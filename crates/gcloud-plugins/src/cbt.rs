@@ -1,0 +1,148 @@
+use gcloud_auth::AuthManager;
+use gcloud_core::{GlobalFlags, RuntimeContext};
+use gcloud_http::{HttpClient, format_api_error};
+use serde_json::json;
+
+const BT_BASE: &str = "https://bigtableadmin.googleapis.com/";
+
+/// Native Rust Cloud Bigtable CLI (`cbt` plugin).
+pub fn run_cbt(args: &[String]) -> i32 {
+    let mut project: Option<String> = None;
+    let mut instance: Option<String> = None;
+    let mut rest = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-project" if i + 1 < args.len() => {
+                i += 1;
+                project = Some(args[i].clone());
+            }
+            "-instance" if i + 1 < args.len() => {
+                i += 1;
+                instance = Some(args[i].clone());
+            }
+            other => rest.push(other.to_string()),
+        }
+        i += 1;
+    }
+
+    let sub = rest.first().map(|s| s.as_str()).unwrap_or("help");
+    let ctx = RuntimeContext::new(
+        GlobalFlags {
+            project,
+            ..Default::default()
+        },
+        format!("cbt.{sub}"),
+    );
+
+    match execute_cbt(&ctx, instance.as_deref(), &rest) {
+        Ok(out) => {
+            print!("{out}");
+            0
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
+
+fn execute_cbt(
+    ctx: &RuntimeContext,
+    instance: Option<&str>,
+    args: &[String],
+) -> gcloud_core::Result<String> {
+    let sub = args.first().map(|s| s.as_str()).unwrap_or("help");
+    match sub {
+        "version" => Ok(format!("cbt (gcloud-rs {} native Rust)\n", env!("CARGO_PKG_VERSION"))),
+        "help" | "-h" | "--help" => Ok(
+            "cbt - Cloud Bigtable CLI (gcloud-rs native Rust)\n\nCommands: listinstances, ls, createtable, deletetable, version\n"
+                .into(),
+        ),
+        "listinstances" => {
+            let proj = ctx.require_project()?;
+            let http = HttpClient::from_context(ctx)?;
+            let tok = AuthManager::get_access_token(ctx, &http)?;
+            let base = ctx.resolve_api_base_url("bigtableadmin", BT_BASE);
+            let url = format!("{base}v2/projects/{proj}/instances?alt=json");
+            let resp = http.api_request(ctx, "GET", &url, Some(&tok), None, None)?;
+            if !resp.is_success() {
+                return Err(format_api_error("cbt.listinstances", &resp));
+            }
+            let val = resp.json()?;
+            let mut out = String::from("Instance Name\tInfo\n-------------\t----\n");
+            if let Some(arr) = val.get("instances").and_then(|v| v.as_array()) {
+                for inst in arr {
+                    let name = inst
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or("");
+                    let disp = inst
+                        .get("displayName")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    out.push_str(&format!("{name}\t{disp}\n"));
+                }
+            }
+            Ok(out)
+        }
+        "ls" => {
+            let proj = ctx.require_project()?;
+            let inst = instance.unwrap_or("default");
+            let http = HttpClient::from_context(ctx)?;
+            let tok = AuthManager::get_access_token(ctx, &http)?;
+            let base = ctx.resolve_api_base_url("bigtableadmin", BT_BASE);
+            let url = format!("{base}v2/projects/{proj}/instances/{inst}/tables?alt=json");
+            let resp = http.api_request(ctx, "GET", &url, Some(&tok), None, None)?;
+            if !resp.is_success() {
+                return Err(format_api_error("cbt.ls", &resp));
+            }
+            let val = resp.json()?;
+            let mut out = String::new();
+            if let Some(arr) = val.get("tables").and_then(|v| v.as_array()) {
+                for t in arr {
+                    if let Some(name) = t.get("name").and_then(|v| v.as_str()) {
+                        out.push_str(name.rsplit('/').next().unwrap_or(name));
+                        out.push('\n');
+                    }
+                }
+            }
+            Ok(out)
+        }
+        "createtable" => {
+            let proj = ctx.require_project()?;
+            let inst = instance.unwrap_or("default");
+            let tbl = args.get(1).map(|s| s.as_str()).unwrap_or("table1");
+            let http = HttpClient::from_context(ctx)?;
+            let tok = AuthManager::get_access_token(ctx, &http)?;
+            let base = ctx.resolve_api_base_url("bigtableadmin", BT_BASE);
+            let url = format!("{base}v2/projects/{proj}/instances/{inst}/tables?alt=json");
+            let body = json!({"tableId": tbl, "table": {}});
+            let resp = http.api_request(ctx, "POST", &url, Some(&tok), Some(&body), None)?;
+            if !resp.is_success() {
+                return Err(format_api_error("cbt.createtable", &resp));
+            }
+            Ok(String::new())
+        }
+        "deletetable" => {
+            let proj = ctx.require_project()?;
+            let inst = instance.unwrap_or("default");
+            let tbl = args.get(1).map(|s| s.as_str()).unwrap_or("");
+            let http = HttpClient::from_context(ctx)?;
+            let tok = AuthManager::get_access_token(ctx, &http)?;
+            let base = ctx.resolve_api_base_url("bigtableadmin", BT_BASE);
+            let url = format!("{base}v2/projects/{proj}/instances/{inst}/tables/{tbl}?alt=json");
+            let resp = http.api_request(ctx, "DELETE", &url, Some(&tok), None, None)?;
+            if !resp.is_success() {
+                return Err(format_api_error("cbt.deletetable", &resp));
+            }
+            Ok(String::new())
+        }
+        other => Err(gcloud_core::GcloudError::Message(format!(
+            "Unsupported cbt command: {other}"
+        ))),
+    }
+}

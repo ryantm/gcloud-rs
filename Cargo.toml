@@ -8,6 +8,7 @@ members = [
     "crates/gcloud-registry",
     "crates/gcloud-declarative",
     "crates/gcloud-commands",
+    "crates/gcloud-plugins",
     "crates/gcloud-cli",
     "crates/gcloud-sdk-compiler",
     "crates/gcloud-mock-internet",

@@ -17,6 +17,7 @@ pub fn dispatch(
         ["print-access-token"] => Ok(Some(cmd_print_access_token(ctx)?)),
         ["activate-service-account"] => Ok(Some(cmd_activate_sa(ctx, args)?)),
         ["revoke"] => Ok(Some(cmd_revoke(ctx, args)?)),
+        ["configure-docker"] => Ok(Some(cmd_configure_docker(ctx, args)?)),
         ["application-default", "print-access-token"] => Ok(Some(cmd_adc_print_token(ctx)?)),
         _ => Ok(None),
     }
@@ -108,5 +109,19 @@ fn cmd_revoke(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
             }
         }
     }
+    Ok(CommandOutput::with_stderr(String::new(), stderr))
+}
+
+fn cmd_configure_docker(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
+    let msg = gcloud_plugins::docker_cred::configure_docker_config(&args.positionals, "gcloud")
+        .map_err(|e| GcloudError::CommandError {
+            command: ctx.command_dot_path.clone(),
+            message: e,
+        })?;
+    let stderr = if ctx.user_output_enabled() {
+        format!("{msg}\n")
+    } else {
+        String::new()
+    };
     Ok(CommandOutput::with_stderr(String::new(), stderr))
 }

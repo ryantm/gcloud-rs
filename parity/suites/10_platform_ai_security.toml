@@ -1,0 +1,103 @@
+suite = "platform_ai_security"
+
+[[cases]]
+name = "tasks_queues_list"
+args = ["tasks", "queues", "list", "--location=us-central1", "--format=json"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "tasks_queues_describe"
+args = ["tasks", "queues", "describe", "email-queue", "--location=us-central1"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "monitoring_policies_list"
+args = ["monitoring", "policies", "list", "--format=json"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "monitoring_channels_list_beta"
+args = ["beta", "monitoring", "channels", "list", "--format=json"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "deploy_pipelines_list"
+args = ["deploy", "delivery-pipelines", "list", "--region=us-central1", "--format=json"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "eventarc_triggers_list"
+args = ["eventarc", "triggers", "list", "--location=us-central1", "--format=json"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "redis_instances_list"
+args = ["redis", "instances", "list", "--region=us-central1", "--format=json"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "redis_instances_describe"
+args = ["redis", "instances", "describe", "cache-1", "--region=us-central1"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "memcache_instances_list"
+args = ["memcache", "instances", "list", "--region=us-central1", "--format=json"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "filestore_instances_describe"
+args = ["filestore", "instances", "describe", "nfs-1", "--zone=us-central1-a"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "app_describe"
+args = ["app", "describe"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "ai_custom_jobs_list"
+args = ["ai", "custom-jobs", "list", "--region=us-central1", "--format=json"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "ai_models_list"
+args = ["ai", "models", "list", "--region=us-central1", "--format=json"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "ai_endpoints_list"
+args = ["ai", "endpoints", "list", "--region=us-central1", "--format=json"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "org_policies_list"
+args = ["org-policies", "list", "--project=demo-proj", "--format=json"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "privateca_pools_list"
+args = ["privateca", "pools", "list", "--location=us-central1", "--format=json"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "api_gateway_apis_list"
+args = ["api-gateway", "apis", "list", "--format=json"]
+seed_project = "demo-proj"
+use_token_file = true

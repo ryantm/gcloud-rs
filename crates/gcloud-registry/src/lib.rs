@@ -41,6 +41,7 @@ pub struct RegistryStats {
     pub total_collections: usize,
     pub total_resource_specs: usize,
     pub total_declarative_commands: usize,
+    pub total_synthesized_python_commands: usize,
     pub total_python_commands: usize,
     pub total_command_groups: usize,
 }
@@ -102,6 +103,7 @@ pub enum ReleaseTrack {
     Ga,
     Beta,
     Alpha,
+    Preview,
 }
 
 impl ReleaseTrack {
@@ -110,6 +112,7 @@ impl ReleaseTrack {
             "GA" => Some(Self::Ga),
             "BETA" => Some(Self::Beta),
             "ALPHA" => Some(Self::Alpha),
+            "PREVIEW" => Some(Self::Preview),
             _ => None,
         }
     }
@@ -140,6 +143,7 @@ pub struct CommandEntry {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CommandKind {
     DeclarativeYaml,
+    SynthesizedPython,
     PythonSurface,
 }
 

@@ -137,6 +137,60 @@ pub fn dispatch_container(
             let opts = make_display_options(ctx, "yaml");
             Ok(Some(CommandOutput::ok(format_single(&val, &opts))))
         }
+        ["clusters", "get-credentials"] => {
+            let project = ctx.require_project()?;
+            let name = req_pos(ctx, args, "NAME")?;
+            let loc = args
+                .flag("zone")
+                .or_else(|| args.flag("region"))
+                .or_else(|| args.flag("location"))
+                .map(|s| s.to_string())
+                .or_else(|| ctx.config.get_property("compute", "zone", &ctx.flags))
+                .or_else(|| ctx.config.get_property("compute", "region", &ctx.flags))
+                .unwrap_or_else(|| "-".to_string());
+            let val = api_get(
+                ctx,
+                "container",
+                CONTAINER_V1,
+                &format!("v1/projects/{project}/locations/{loc}/clusters/{name}"),
+                &[("alt", "json")],
+            )?;
+            let endpoint = val
+                .get("endpoint")
+                .and_then(|v| v.as_str())
+                .unwrap_or("127.0.0.1");
+            let ca = val
+                .get("masterAuth")
+                .and_then(|m| m.get("clusterCaCertificate"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let ctx_name = format!("gke_{project}_{loc}_{name}");
+            let kubeconfig_path = std::env::var("KUBECONFIG")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(std::path::PathBuf::from)
+                .or_else(|| {
+                    std::env::var("HOME")
+                        .ok()
+                        .map(|h| std::path::PathBuf::from(h).join(".kube").join("config"))
+                })
+                .unwrap_or_else(|| std::path::PathBuf::from(".kube/config"));
+            if let Some(p) = kubeconfig_path.parent() {
+                std::fs::create_dir_all(p)?;
+            }
+            let kube_yaml = format!(
+                "apiVersion: v1\nkind: Config\ncurrent-context: {ctx_name}\nclusters:\n- name: {ctx_name}\n  cluster:\n    certificate-authority-data: {ca}\n    server: https://{endpoint}\ncontexts:\n- name: {ctx_name}\n  context:\n    cluster: {ctx_name}\n    user: {ctx_name}\nusers:\n- name: {ctx_name}\n  user:\n    exec:\n      apiVersion: client.authentication.k8s.io/v1beta1\n      command: gke-gcloud-auth-plugin\n      installHint: Install gke-gcloud-auth-plugin for use with kubectl\n      interactiveMode: IfAvailable\n      provideClusterInfo: true\n"
+            );
+            std::fs::write(&kubeconfig_path, kube_yaml)?;
+            let stderr = if ctx.user_output_enabled() {
+                format!(
+                    "Fetching cluster endpoint and auth data.\nkubeconfig entry generated for {name}.\n"
+                )
+            } else {
+                String::new()
+            };
+            Ok(Some(CommandOutput::with_stderr(String::new(), stderr)))
+        }
         _ => Ok(None),
     }
 }

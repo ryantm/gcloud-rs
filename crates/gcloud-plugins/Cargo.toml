@@ -1,0 +1,59 @@
+[package]
+name = "gcloud-plugins"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "docker-credential-gcloud"
+path = "src/bin/docker_credential_gcloud.rs"
+
+[[bin]]
+name = "docker-credential-gcr"
+path = "src/bin/docker_credential_gcr.rs"
+
+[[bin]]
+name = "git-credential-gcloud"
+path = "src/bin/git_credential_gcloud.rs"
+
+[[bin]]
+name = "gke-gcloud-auth-plugin"
+path = "src/bin/gke_gcloud_auth_plugin.rs"
+
+[[bin]]
+name = "gcloud-crc32c"
+path = "src/bin/gcloud_crc32c.rs"
+
+[[bin]]
+name = "bq"
+path = "src/bin/bq.rs"
+
+[[bin]]
+name = "gsutil"
+path = "src/bin/gsutil.rs"
+
+[[bin]]
+name = "cbt"
+path = "src/bin/cbt.rs"
+
+[[bin]]
+name = "cloud-run-proxy"
+path = "src/bin/cloud_run_proxy.rs"
+
+[dependencies]
+gcloud-core = { path = "../gcloud-core" }
+gcloud-auth = { path = "../gcloud-auth" }
+gcloud-http = { path = "../gcloud-http" }
+gcloud-format = { path = "../gcloud-format" }
+serde.workspace = true
+serde_json.workspace = true
+base64.workspace = true
+chrono.workspace = true
+percent-encoding.workspace = true
+indexmap.workspace = true
+url.workspace = true
+dirs.workspace = true
+
+[dev-dependencies]
+gcloud-mock-internet = { path = "../gcloud-mock-internet" }
+tempfile.workspace = true

@@ -1,0 +1,605 @@
+use crate::{CommandOutput, api_get, api_list_paginated, make_display_options};
+use gcloud_core::{GcloudError, Result, RuntimeContext};
+use gcloud_declarative::ParsedCmdArgs;
+use gcloud_format::{format_list, format_single};
+
+const TASKS_V2: &str = "https://cloudtasks.googleapis.com/";
+const MONITORING_V3: &str = "https://monitoring.googleapis.com/";
+const DEPLOY_V1: &str = "https://clouddeploy.googleapis.com/";
+const EVENTARC_V1: &str = "https://eventarc.googleapis.com/";
+const REDIS_V1: &str = "https://redis.googleapis.com/";
+const MEMCACHE_V1: &str = "https://memcache.googleapis.com/";
+const FILE_V1: &str = "https://file.googleapis.com/";
+const APPENGINE_V1: &str = "https://appengine.googleapis.com/";
+const AIPLATFORM_V1: &str = "https://aiplatform.googleapis.com/";
+const ASSET_V1: &str = "https://cloudasset.googleapis.com/";
+const ORGPOLICY_V2: &str = "https://orgpolicy.googleapis.com/";
+const PRIVATECA_V1: &str = "https://privateca.googleapis.com/";
+const ENDPOINTS_V1: &str = "https://servicemanagement.googleapis.com/";
+const APIGATEWAY_V1: &str = "https://apigateway.googleapis.com/";
+
+pub fn dispatch_tasks(
+    ctx: &RuntimeContext,
+    sub: &[&str],
+    args: &ParsedCmdArgs,
+) -> Result<Option<CommandOutput>> {
+    match sub {
+        ["queues", "list"] => {
+            let project = ctx.require_project()?;
+            let loc = req_flag(ctx, args, "location")?;
+            let items = api_list_paginated(
+                ctx,
+                "cloudtasks",
+                TASKS_V2,
+                &format!("v2/projects/{project}/locations/{loc}/queues"),
+                &[("alt", "json")],
+                "queues",
+                "pageToken",
+            )?;
+            let opts = make_display_options(ctx, "table(name.basename():label=QUEUE_NAME, state)");
+            Ok(Some(CommandOutput::ok(format_list(items, &opts))))
+        }
+        ["queues", "describe"] => {
+            let project = ctx.require_project()?;
+            let q = req_pos(ctx, args, "QUEUE")?;
+            let loc = req_flag(ctx, args, "location")?;
+            let val = api_get(
+                ctx,
+                "cloudtasks",
+                TASKS_V2,
+                &format!("v2/projects/{project}/locations/{loc}/queues/{q}"),
+                &[("alt", "json")],
+            )?;
+            let opts = make_display_options(ctx, "yaml");
+            Ok(Some(CommandOutput::ok(format_single(&val, &opts))))
+        }
+        _ => Ok(None),
+    }
+}
+
+pub fn dispatch_monitoring(
+    ctx: &RuntimeContext,
+    sub: &[&str],
+    args: &ParsedCmdArgs,
+) -> Result<Option<CommandOutput>> {
+    match sub {
+        ["policies", "list"] => {
+            let project = ctx.require_project()?;
+            let items = api_list_paginated(
+                ctx,
+                "monitoring",
+                MONITORING_V3,
+                &format!("v3/projects/{project}/alertPolicies"),
+                &[("alt", "json")],
+                "alertPolicies",
+                "pageToken",
+            )?;
+            let opts = make_display_options(ctx, "yaml");
+            Ok(Some(CommandOutput::ok(format_list(items, &opts))))
+        }
+        ["channels", "list"] => {
+            let project = ctx.require_project()?;
+            let items = api_list_paginated(
+                ctx,
+                "monitoring",
+                MONITORING_V3,
+                &format!("v3/projects/{project}/notificationChannels"),
+                &[("alt", "json")],
+                "notificationChannels",
+                "pageToken",
+            )?;
+            let opts = make_display_options(ctx, "yaml");
+            Ok(Some(CommandOutput::ok(format_list(items, &opts))))
+        }
+        ["dashboards", "list"] => {
+            let project = ctx.require_project()?;
+            let items = api_list_paginated(
+                ctx,
+                "monitoring",
+                MONITORING_V3,
+                &format!("v1/projects/{project}/dashboards"),
+                &[("alt", "json")],
+                "dashboards",
+                "pageToken",
+            )?;
+            let opts = make_display_options(ctx, "yaml");
+            Ok(Some(CommandOutput::ok(format_list(items, &opts))))
+        }
+        ["uptime", "list-configs"] => {
+            let project = ctx.require_project()?;
+            let _ = args;
+            let items = api_list_paginated(
+                ctx,
+                "monitoring",
+                MONITORING_V3,
+                &format!("v3/projects/{project}/uptimeCheckConfigs"),
+                &[("alt", "json")],
+                "uptimeCheckConfigs",
+                "pageToken",
+            )?;
+            let opts = make_display_options(ctx, "yaml");
+            Ok(Some(CommandOutput::ok(format_list(items, &opts))))
+        }
+        _ => Ok(None),
+    }
+}
+
+pub fn dispatch_deploy(
+    ctx: &RuntimeContext,
+    sub: &[&str],
+    args: &ParsedCmdArgs,
+) -> Result<Option<CommandOutput>> {
+    match sub {
+        ["delivery-pipelines", "list"] => {
+            let project = ctx.require_project()?;
+            let region = args.flag("region").unwrap_or("-");
+            let items = api_list_paginated(
+                ctx,
+                "clouddeploy",
+                DEPLOY_V1,
+                &format!("v1/projects/{project}/locations/{region}/deliveryPipelines"),
+                &[("alt", "json")],
+                "deliveryPipelines",
+                "pageToken",
+            )?;
+            let opts = make_display_options(ctx, "yaml");
+            Ok(Some(CommandOutput::ok(format_list(items, &opts))))
+        }
+        ["targets", "list"] => {
+            let project = ctx.require_project()?;
+            let region = args.flag("region").unwrap_or("-");
+            let items = api_list_paginated(
+                ctx,
+                "clouddeploy",
+                DEPLOY_V1,
+                &format!("v1/projects/{project}/locations/{region}/targets"),
+                &[("alt", "json")],
+                "targets",
+                "pageToken",
+            )?;
+            let opts = make_display_options(ctx, "yaml");
+            Ok(Some(CommandOutput::ok(format_list(items, &opts))))
+        }
+        _ => Ok(None),
+    }
+}
+
+pub fn dispatch_eventarc(
+    ctx: &RuntimeContext,
+    sub: &[&str],
+    args: &ParsedCmdArgs,
+) -> Result<Option<CommandOutput>> {
+    match sub {
+        ["triggers", "list"] => {
+            let project = ctx.require_project()?;
+            let loc = args.flag("location").unwrap_or("-");
+            let items = api_list_paginated(
+                ctx,
+                "eventarc",
+                EVENTARC_V1,
+                &format!("v1/projects/{project}/locations/{loc}/triggers"),
+                &[("alt", "json")],
+                "triggers",
+                "pageToken",
+            )?;
+            let opts = make_display_options(
+                ctx,
+                "table(name.basename():label=NAME, eventFilters.filter(attribute:type).value:label=TYPE, name.segment(3):label=LOCATION)",
+            );
+            Ok(Some(CommandOutput::ok(format_list(items, &opts))))
+        }
+        ["channels", "list"] => {
+            let project = ctx.require_project()?;
+            let loc = args.flag("location").unwrap_or("-");
+            let items = api_list_paginated(
+                ctx,
+                "eventarc",
+                EVENTARC_V1,
+                &format!("v1/projects/{project}/locations/{loc}/channels"),
+                &[("alt", "json")],
+                "channels",
+                "pageToken",
+            )?;
+            let opts = make_display_options(ctx, "table(name.basename():label=NAME, state)");
+            Ok(Some(CommandOutput::ok(format_list(items, &opts))))
+        }
+        _ => Ok(None),
+    }
+}
+
+pub fn dispatch_redis(
+    ctx: &RuntimeContext,
+    sub: &[&str],
+    args: &ParsedCmdArgs,
+) -> Result<Option<CommandOutput>> {
+    match sub {
+        ["instances", "list"] => {
+            let project = ctx.require_project()?;
+            let region = args.flag("region").unwrap_or("-");
+            let items = api_list_paginated(
+                ctx,
+                "redis",
+                REDIS_V1,
+                &format!("v1/projects/{project}/locations/{region}/instances"),
+                &[("alt", "json")],
+                "instances",
+                "pageToken",
+            )?;
+            let opts = make_display_options(
+                ctx,
+                "table(name.basename():label=INSTANCE_NAME, name.segment(3):label=REGION, redisVersion:label=VERSION, tier, memorySizeGb:label=SIZE_GB, host, port, state:label=STATUS)",
+            );
+            Ok(Some(CommandOutput::ok(format_list(items, &opts))))
+        }
+        ["instances", "describe"] => {
+            let project = ctx.require_project()?;
+            let name = req_pos(ctx, args, "INSTANCE")?;
+            let region = req_flag(ctx, args, "region")?;
+            let val = api_get(
+                ctx,
+                "redis",
+                REDIS_V1,
+                &format!("v1/projects/{project}/locations/{region}/instances/{name}"),
+                &[("alt", "json")],
+            )?;
+            let opts = make_display_options(ctx, "yaml");
+            Ok(Some(CommandOutput::ok(format_single(&val, &opts))))
+        }
+        _ => Ok(None),
+    }
+}
+
+pub fn dispatch_memcache(
+    ctx: &RuntimeContext,
+    sub: &[&str],
+    args: &ParsedCmdArgs,
+) -> Result<Option<CommandOutput>> {
+    match sub {
+        ["instances", "list"] => {
+            let project = ctx.require_project()?;
+            let region = args.flag("region").unwrap_or("-");
+            let items = api_list_paginated(
+                ctx,
+                "memcache",
+                MEMCACHE_V1,
+                &format!("v1/projects/{project}/locations/{region}/instances"),
+                &[("alt", "json")],
+                "instances",
+                "pageToken",
+            )?;
+            let opts = make_display_options(ctx, "table(name.basename():label=NAME, state)");
+            Ok(Some(CommandOutput::ok(format_list(items, &opts))))
+        }
+        _ => Ok(None),
+    }
+}
+
+pub fn dispatch_filestore(
+    ctx: &RuntimeContext,
+    sub: &[&str],
+    args: &ParsedCmdArgs,
+) -> Result<Option<CommandOutput>> {
+    match sub {
+        ["instances", "list"] => {
+            let project = ctx.require_project()?;
+            let loc = args
+                .flag("zone")
+                .or_else(|| args.flag("location"))
+                .unwrap_or("-");
+            let items = api_list_paginated(
+                ctx,
+                "file",
+                FILE_V1,
+                &format!("v1/projects/{project}/locations/{loc}/instances"),
+                &[("alt", "json"), ("pageSize", "100")],
+                "instances",
+                "pageToken",
+            )?;
+            let opts = make_display_options(
+                ctx,
+                "table(name.basename():label=INSTANCE_NAME, name.segment(3):label=LOCATION, tier, state)",
+            );
+            Ok(Some(CommandOutput::ok(format_list(items, &opts))))
+        }
+        ["instances", "describe"] => {
+            let project = ctx.require_project()?;
+            let name = req_pos(ctx, args, "INSTANCE")?;
+            let loc = args
+                .flag("zone")
+                .or_else(|| args.flag("location"))
+                .unwrap_or("-");
+            let val = api_get(
+                ctx,
+                "file",
+                FILE_V1,
+                &format!("v1/projects/{project}/locations/{loc}/instances/{name}"),
+                &[("alt", "json")],
+            )?;
+            let opts = make_display_options(ctx, "yaml");
+            Ok(Some(CommandOutput::ok(format_single(&val, &opts))))
+        }
+        _ => Ok(None),
+    }
+}
+
+pub fn dispatch_app(
+    ctx: &RuntimeContext,
+    sub: &[&str],
+    _args: &ParsedCmdArgs,
+) -> Result<Option<CommandOutput>> {
+    match sub {
+        ["describe"] => {
+            let project = ctx.require_project()?;
+            let val = api_get(
+                ctx,
+                "appengine",
+                APPENGINE_V1,
+                &format!("v1/apps/{project}"),
+                &[("alt", "json")],
+            )?;
+            let opts = make_display_options(ctx, "yaml");
+            Ok(Some(CommandOutput::ok(format_single(&val, &opts))))
+        }
+        ["services", "list"] => {
+            let project = ctx.require_project()?;
+            let items = api_list_paginated(
+                ctx,
+                "appengine",
+                APPENGINE_V1,
+                &format!("v1/apps/{project}/services"),
+                &[("alt", "json")],
+                "services",
+                "pageToken",
+            )?;
+            let opts = make_display_options(ctx, "table(id:label=SERVICE)");
+            Ok(Some(CommandOutput::ok(format_list(items, &opts))))
+        }
+        ["versions", "list"] => {
+            let project = ctx.require_project()?;
+            let items = api_list_paginated(
+                ctx,
+                "appengine",
+                APPENGINE_V1,
+                &format!("v1/apps/{project}/services/-/versions"),
+                &[("alt", "json")],
+                "versions",
+                "pageToken",
+            )?;
+            let opts = make_display_options(
+                ctx,
+                "table(id:label=VERSION.ID, servingStatus:label=SERVING_STATUS)",
+            );
+            Ok(Some(CommandOutput::ok(format_list(items, &opts))))
+        }
+        _ => Ok(None),
+    }
+}
+
+pub fn dispatch_ai(
+    ctx: &RuntimeContext,
+    sub: &[&str],
+    args: &ParsedCmdArgs,
+) -> Result<Option<CommandOutput>> {
+    let project = ctx.require_project()?;
+    let region = args.flag("region").unwrap_or("us-central1");
+    let regional_base = format!("https://{region}-aiplatform.googleapis.com/");
+    let endpoint_stderr = if ctx.user_output_enabled() {
+        format!("Using endpoint [{regional_base}]\n")
+    } else {
+        String::new()
+    };
+    match sub {
+        ["models", "list"] => {
+            let items = api_list_paginated(
+                ctx,
+                "aiplatform",
+                &regional_base,
+                &format!("v1/projects/{project}/locations/{region}/models"),
+                &[("alt", "json"), ("pageSize", "100")],
+                "models",
+                "pageToken",
+            )?;
+            let opts =
+                make_display_options(ctx, "table(name.basename():label=MODEL_ID, displayName)");
+            Ok(Some(CommandOutput::with_stderr(
+                format_list(items, &opts),
+                endpoint_stderr,
+            )))
+        }
+        ["endpoints", "list"] => {
+            let items = api_list_paginated(
+                ctx,
+                "aiplatform",
+                &regional_base,
+                &format!("v1/projects/{project}/locations/{region}/endpoints"),
+                &[("alt", "json"), ("pageSize", "100")],
+                "endpoints",
+                "pageToken",
+            )?;
+            let opts =
+                make_display_options(ctx, "table(name.basename():label=ENDPOINT_ID, displayName)");
+            Ok(Some(CommandOutput::with_stderr(
+                format_list(items, &opts),
+                endpoint_stderr,
+            )))
+        }
+        ["datasets", "list"] => {
+            let items = api_list_paginated(
+                ctx,
+                "aiplatform",
+                &regional_base,
+                &format!("v1/projects/{project}/locations/{region}/datasets"),
+                &[("alt", "json"), ("pageSize", "100")],
+                "datasets",
+                "pageToken",
+            )?;
+            let opts =
+                make_display_options(ctx, "table(name.basename():label=DATASET_ID, displayName)");
+            Ok(Some(CommandOutput::with_stderr(
+                format_list(items, &opts),
+                endpoint_stderr,
+            )))
+        }
+        ["custom-jobs", "list"] => {
+            let items = api_list_paginated(
+                ctx,
+                "aiplatform",
+                &regional_base,
+                &format!("v1/projects/{project}/locations/{region}/customJobs"),
+                &[("alt", "json"), ("pageSize", "100")],
+                "customJobs",
+                "pageToken",
+            )?;
+            let opts = make_display_options(
+                ctx,
+                "table(name.basename():label=JOB_ID, displayName, state)",
+            );
+            Ok(Some(CommandOutput::with_stderr(
+                format_list(items, &opts),
+                endpoint_stderr,
+            )))
+        }
+        _ => {
+            let _ = AIPLATFORM_V1;
+            Ok(None)
+        }
+    }
+}
+
+pub fn dispatch_security_and_apis(
+    ctx: &RuntimeContext,
+    group: &str,
+    sub: &[&str],
+    args: &ParsedCmdArgs,
+) -> Result<Option<CommandOutput>> {
+    match (group, sub) {
+        ("asset", ["search-all-resources"]) => {
+            let scope = args
+                .flag("scope")
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| format!("projects/{}", ctx.project().unwrap_or_default()));
+            let items = api_list_paginated(
+                ctx,
+                "cloudasset",
+                ASSET_V1,
+                &format!("v1/{scope}:searchAllResources"),
+                &[("alt", "json")],
+                "results",
+                "pageToken",
+            )?;
+            let opts = make_display_options(ctx, "yaml");
+            Ok(Some(CommandOutput::ok(format_list(items, &opts))))
+        }
+        ("org-policies", ["list"]) => {
+            let parent = if let Some(p) = args.flag("project") {
+                format!("projects/{p}")
+            } else if let Some(o) = args.flag("organization") {
+                format!("organizations/{o}")
+            } else if let Some(f) = args.flag("folder") {
+                format!("folders/{f}")
+            } else {
+                format!("projects/{}", ctx.require_project()?)
+            };
+            let raw_items = api_list_paginated(
+                ctx,
+                "orgpolicy",
+                ORGPOLICY_V2,
+                &format!("v2/{parent}/policies"),
+                &[("alt", "json")],
+                "policies",
+                "pageToken",
+            )?;
+            let items: Vec<serde_json::Value> = raw_items
+                .into_iter()
+                .map(|p| {
+                    let cname = p
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or("");
+                    let etag = p
+                        .get("spec")
+                        .and_then(|s| s.get("etag"))
+                        .cloned()
+                        .unwrap_or(serde_json::Value::Null);
+                    serde_json::json!({
+                        "booleanPolicy": "-",
+                        "constraint": cname,
+                        "etag": etag,
+                        "listPolicy": "-"
+                    })
+                })
+                .collect();
+            let opts = make_display_options(ctx, "table(constraint:label=CONSTRAINT)");
+            Ok(Some(CommandOutput::ok(format_list(items, &opts))))
+        }
+        ("privateca", ["pools", "list"]) => {
+            let project = ctx.require_project()?;
+            let loc = args.flag("location").unwrap_or("-");
+            let items = api_list_paginated(
+                ctx,
+                "privateca",
+                PRIVATECA_V1,
+                &format!("v1/projects/{project}/locations/{loc}/caPools"),
+                &[("alt", "json"), ("pageSize", "100")],
+                "caPools",
+                "pageToken",
+            )?;
+            let opts = make_display_options(ctx, "table(name.basename():label=NAME, tier)");
+            Ok(Some(CommandOutput::ok(format_list(items, &opts))))
+        }
+        ("endpoints", ["services", "list"]) => {
+            let project = ctx.require_project()?;
+            let items = api_list_paginated(
+                ctx,
+                "servicemanagement",
+                ENDPOINTS_V1,
+                "v1/services",
+                &[("alt", "json"), ("producerProjectId", project.as_str())],
+                "services",
+                "pageToken",
+            )?;
+            let opts = make_display_options(ctx, "table(serviceName:label=NAME)");
+            Ok(Some(CommandOutput::ok(format_list(items, &opts))))
+        }
+        ("api-gateway", ["apis", "list"]) => {
+            let project = ctx.require_project()?;
+            let items = api_list_paginated(
+                ctx,
+                "apigateway",
+                APIGATEWAY_V1,
+                &format!("v1/projects/{project}/locations/global/apis"),
+                &[("alt", "json")],
+                "apis",
+                "pageToken",
+            )?;
+            let opts = make_display_options(
+                ctx,
+                "table(name.basename():label=API_ID, displayName, state)",
+            );
+            Ok(Some(CommandOutput::ok(format_list(items, &opts))))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn req_pos<'a>(ctx: &RuntimeContext, args: &'a ParsedCmdArgs, label: &str) -> Result<&'a str> {
+    args.positionals
+        .first()
+        .map(|s| s.as_str())
+        .ok_or_else(|| GcloudError::InvalidArgument {
+            command: ctx.command_dot_path.clone(),
+            flag: label.into(),
+            message: "Must be specified.".into(),
+        })
+}
+
+fn req_flag<'a>(ctx: &RuntimeContext, args: &'a ParsedCmdArgs, flag: &str) -> Result<&'a str> {
+    args.flag(flag).ok_or_else(|| GcloudError::InvalidArgument {
+        command: ctx.command_dot_path.clone(),
+        flag: format!("--{flag}"),
+        message: "Must be specified.".into(),
+    })
+}

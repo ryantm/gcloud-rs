@@ -80,26 +80,51 @@ pub fn execute_declarative(
     });
 
     let mut path_vars: BTreeMap<String, String> = BTreeMap::new();
-    // Default project/location fallbacks
+    // Default project/location/common-resource fallbacks
     if let Some(proj) = ctx.project() {
         path_vars.insert("project".into(), proj.clone());
-        path_vars.insert("projectsId".into(), proj);
+        path_vars.insert("projectId".into(), proj.clone());
+        path_vars.insert("projectsId".into(), proj.clone());
+        path_vars.insert("appsId".into(), proj.clone());
+        path_vars.insert("namespacesId".into(), proj);
     }
-    if let Some(zone) = ctx.config.get_property("compute", "zone", &ctx.flags) {
+    if let Some(zone) = args
+        .flag("zone")
+        .map(|s| s.to_string())
+        .or_else(|| ctx.config.get_property("compute", "zone", &ctx.flags))
+    {
         path_vars.insert("zone".into(), zone.clone());
         path_vars.insert("zonesId".into(), zone);
     }
-    if let Some(region) = ctx.config.get_property("compute", "region", &ctx.flags) {
+    if let Some(region) = args
+        .flag("region")
+        .map(|s| s.to_string())
+        .or_else(|| ctx.config.get_property("compute", "region", &ctx.flags))
+    {
         path_vars.insert("region".into(), region.clone());
         path_vars.insert("regionsId".into(), region.clone());
+        path_vars.insert("location".into(), region.clone());
         path_vars.insert("locationsId".into(), region);
     }
     if let Some(loc) = args.flag("location") {
         path_vars.insert("location".into(), loc.to_string());
         path_vars.insert("locationsId".into(), loc.to_string());
     }
+    // Map any --<flag> to both <flag> and <flag>sId / camelCaseId for synthesized Python commands
+    for (k, vals) in &args.flags {
+        if let Some(v) = vals.last() {
+            let camel = kebab_to_camel(k);
+            path_vars.insert(k.clone(), v.clone());
+            path_vars.insert(camel.clone(), v.clone());
+            path_vars.insert(format!("{camel}Id"), v.clone());
+            path_vars.insert(format!("{camel}sId"), v.clone());
+        }
+    }
     path_vars
         .entry("locationsId".into())
+        .or_insert_with(|| "global".to_string());
+    path_vars
+        .entry("location".into())
         .or_insert_with(|| "global".to_string());
 
     if let Some(rs) = &res_spec {
@@ -395,4 +420,20 @@ fn extract_list_items(json: &Value) -> Vec<Value> {
         }
     }
     vec![]
+}
+
+fn kebab_to_camel(s: &str) -> String {
+    let mut out = String::new();
+    let mut up = false;
+    for ch in s.chars() {
+        if ch == '-' || ch == '_' {
+            up = true;
+        } else if up {
+            out.push(ch.to_ascii_uppercase());
+            up = false;
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }

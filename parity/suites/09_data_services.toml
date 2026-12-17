@@ -1,0 +1,97 @@
+suite = "data_services"
+
+[[cases]]
+name = "spanner_instances_list"
+args = ["spanner", "instances", "list", "--format=json"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "spanner_instances_describe"
+args = ["spanner", "instances", "describe", "prod-spanner"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "spanner_databases_list"
+args = ["spanner", "databases", "list", "--instance=prod-spanner", "--format=json"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "spanner_databases_describe"
+args = ["spanner", "databases", "describe", "orders", "--instance=prod-spanner"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "bigtable_instances_list"
+args = ["bigtable", "instances", "list", "--format=json"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "bigtable_instances_describe"
+args = ["bigtable", "instances", "describe", "bt-prod"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "bigtable_clusters_list"
+args = ["bigtable", "clusters", "list", "--format=json"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "firestore_databases_list"
+args = ["firestore", "databases", "list", "--format=json"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "firestore_databases_describe"
+args = ["firestore", "databases", "describe", "--database=(default)"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "alloydb_clusters_list"
+args = ["alloydb", "clusters", "list", "--region=us-central1", "--format=json"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "alloydb_clusters_describe"
+args = ["alloydb", "clusters", "describe", "alloy-1", "--region=us-central1"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "dataproc_clusters_list"
+args = ["dataproc", "clusters", "list", "--region=us-central1", "--format=json"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "dataproc_clusters_describe"
+args = ["dataproc", "clusters", "describe", "spark-1", "--region=us-central1"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "composer_environments_list"
+args = ["composer", "environments", "list", "--locations=us-central1", "--format=json"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "scheduler_jobs_list"
+args = ["scheduler", "jobs", "list", "--location=us-central1", "--format=json"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "scheduler_jobs_describe"
+args = ["scheduler", "jobs", "describe", "daily-backup", "--location=us-central1"]
+seed_project = "demo-proj"
+use_token_file = true

@@ -10,6 +10,20 @@ use serde_json::{Value, json};
 
 const COMPUTE_V1: &str = "https://compute.googleapis.com/";
 
+fn compute_version_and_headers(
+    ctx: &RuntimeContext,
+) -> (&'static str, Option<IndexMap<String, String>>) {
+    if ctx.command_dot_path.starts_with("gcloud.beta.") {
+        ("beta", None)
+    } else if ctx.command_dot_path.starts_with("gcloud.alpha.") {
+        ("alpha", None)
+    } else {
+        let mut h = IndexMap::new();
+        h.insert("X-Goog-Api-Version".into(), "2026-11-01".into());
+        ("v1", Some(h))
+    }
+}
+
 fn compute_headers() -> IndexMap<String, String> {
     let mut h = IndexMap::new();
     h.insert("X-Goog-Api-Version".into(), "2026-11-01".into());
@@ -177,16 +191,16 @@ fn instances_delete(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comman
 
 fn zones_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
     let project = ctx.require_project()?;
-    let hdrs = compute_headers();
+    let (ver, hdrs) = compute_version_and_headers(ctx);
     let items = api_list_paginated_with_headers(
         ctx,
         "compute",
         COMPUTE_V1,
-        &format!("compute/v1/projects/{project}/zones"),
+        &format!("compute/{ver}/projects/{project}/zones"),
         &[("alt", "json"), ("maxResults", "500")],
         "items",
         "pageToken",
-        Some(&hdrs),
+        hdrs.as_ref(),
     )?;
     let opts = make_display_options(
         ctx,

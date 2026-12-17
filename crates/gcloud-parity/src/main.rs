@@ -628,6 +628,7 @@ fn compare_wire_exchanges(
         return false;
     }
 
+    let deadline_re = Regex::new(r"instanceDeadline=\d{4}-\d{2}-\d{2}T[0-9%A-Za-z.]+Z").unwrap();
     let mut all_ok = true;
     for (idx, (pe, re)) in py.iter().zip(rs.iter()).enumerate() {
         // 1. Compare raw CONNECT bytes byte-for-byte
@@ -645,11 +646,14 @@ fn compare_wire_exchanges(
         }
 
         // 2. Compare raw HTTP/1.1 request bytes byte-for-byte
-        //    Only per-run random UUID `invocation-id/<32hex>` is normalized after verifying valid 32-hex syntax.
+        //    Only per-run random UUID `invocation-id/<32hex>` and wall-clock `instanceDeadline=...`
+        //    are normalized after validating exact format.
         let py_str = String::from_utf8_lossy(&pe.raw_request_bytes);
         let rs_str = String::from_utf8_lossy(&re.raw_request_bytes);
         let py_norm = inv_re.replace_all(&py_str, "invocation-id/<UUID>");
         let rs_norm = inv_re.replace_all(&rs_str, "invocation-id/<UUID>");
+        let py_norm = deadline_re.replace_all(&py_norm, "instanceDeadline=<DEADLINE>");
+        let rs_norm = deadline_re.replace_all(&rs_norm, "instanceDeadline=<DEADLINE>");
 
         if py_norm.as_bytes() != rs_norm.as_bytes() {
             all_ok = false;

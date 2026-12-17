@@ -644,8 +644,16 @@ impl MockGcpBackend {
             "artifactregistry" => handle_ar(&st, method, path),
             "cloudbuild" => handle_builds(&st, method, path),
             "cloudfunctions" => handle_functions(&st, method, path),
-            // Generic deterministic fallback for ALL other 210+ Google Cloud APIs
-            _ => handle_generic_api(service, method, path, body),
+            other => {
+                if let Some(resp) =
+                    crate::extra_services::handle_extended_service(other, method, path, body)
+                {
+                    resp
+                } else {
+                    // Generic deterministic fallback for ALL other 210+ Google Cloud APIs
+                    handle_generic_api(service, method, path, body)
+                }
+            }
         }
     }
 }

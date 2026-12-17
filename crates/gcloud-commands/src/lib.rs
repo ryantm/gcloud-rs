@@ -1,7 +1,10 @@
 pub mod auth;
 pub mod cloud_services;
+pub mod components_emulators;
 pub mod compute;
 pub mod config;
+pub mod gcp_data;
+pub mod gcp_platform;
 pub mod meta;
 pub mod projects;
 pub mod services_iam;
@@ -72,6 +75,30 @@ pub fn dispatch_native(
         ["artifacts", rest @ ..] => cloud_services::dispatch_artifacts(ctx, rest, args),
         ["builds", rest @ ..] => cloud_services::dispatch_builds(ctx, rest, args),
         ["functions", rest @ ..] => cloud_services::dispatch_functions(ctx, rest, args),
+        ["components", rest @ ..] => components_emulators::dispatch_components(ctx, rest, args),
+        ["emulators", rest @ ..] => components_emulators::dispatch_emulators(ctx, rest, args),
+        ["spanner", rest @ ..] => gcp_data::dispatch_spanner(ctx, rest, args),
+        ["bigtable", rest @ ..] => gcp_data::dispatch_bigtable(ctx, rest, args),
+        ["firestore", rest @ ..] => gcp_data::dispatch_firestore(ctx, rest, args),
+        ["datastore", rest @ ..] => gcp_data::dispatch_datastore(ctx, rest, args),
+        ["alloydb", rest @ ..] => gcp_data::dispatch_alloydb(ctx, rest, args),
+        ["dataproc", rest @ ..] => gcp_data::dispatch_dataproc(ctx, rest, args),
+        ["dataflow", rest @ ..] => gcp_data::dispatch_dataflow(ctx, rest, args),
+        ["composer", rest @ ..] => gcp_data::dispatch_composer(ctx, rest, args),
+        ["scheduler", rest @ ..] => gcp_data::dispatch_scheduler(ctx, rest, args),
+        ["tasks", rest @ ..] => gcp_platform::dispatch_tasks(ctx, rest, args),
+        ["monitoring", rest @ ..] => gcp_platform::dispatch_monitoring(ctx, rest, args),
+        ["deploy", rest @ ..] => gcp_platform::dispatch_deploy(ctx, rest, args),
+        ["eventarc", rest @ ..] => gcp_platform::dispatch_eventarc(ctx, rest, args),
+        ["redis", rest @ ..] => gcp_platform::dispatch_redis(ctx, rest, args),
+        ["memcache", rest @ ..] => gcp_platform::dispatch_memcache(ctx, rest, args),
+        ["filestore", rest @ ..] => gcp_platform::dispatch_filestore(ctx, rest, args),
+        ["app", rest @ ..] => gcp_platform::dispatch_app(ctx, rest, args),
+        ["ai", rest @ ..] => gcp_platform::dispatch_ai(ctx, rest, args),
+        [
+            grp @ ("asset" | "org-policies" | "privateca" | "endpoints" | "api-gateway"),
+            rest @ ..,
+        ] => gcp_platform::dispatch_security_and_apis(ctx, grp, rest, args),
         _ => Ok(None),
     }
 }

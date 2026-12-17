@@ -139,6 +139,11 @@ fn compile_sdk(sdk_root: &Path) -> Result<SdkRegistry> {
         .values()
         .filter(|c| c.kind == CommandKind::DeclarativeYaml)
         .count();
+    let synth_cmds = reg
+        .commands
+        .values()
+        .filter(|c| c.kind == CommandKind::SynthesizedPython)
+        .count();
     let py_cmds = reg
         .commands
         .values()
@@ -152,6 +157,7 @@ fn compile_sdk(sdk_root: &Path) -> Result<SdkRegistry> {
         total_collections,
         total_resource_specs: reg.resource_specs.len(),
         total_declarative_commands: decl_cmds,
+        total_synthesized_python_commands: synth_cmds,
         total_python_commands: py_cmds,
         total_command_groups: reg.groups.len(),
     };
@@ -621,22 +627,59 @@ fn parse_surface(surface_dir: &Path, reg: &mut SdkRegistry) -> Result<()> {
                         declarative,
                     });
             }
-        } else if ext == "py" && !seen_yaml_cmds.contains(&cmd_path) {
+        } else if ext == "py" {
+            let py_src = fs::read_to_string(path).unwrap_or_default();
+            let (py_brief, py_format, py_params, py_decl) =
+                synthesize_python_command(cmd_parts, &py_src, reg);
+
             let tracks = match forced_track {
                 Some(t) => vec![t],
-                None => vec![ReleaseTrack::Ga, ReleaseTrack::Beta, ReleaseTrack::Alpha],
+                None => vec![
+                    ReleaseTrack::Ga,
+                    ReleaseTrack::Beta,
+                    ReleaseTrack::Alpha,
+                    ReleaseTrack::Preview,
+                ],
             };
+            let kind = if py_decl.is_some() {
+                CommandKind::SynthesizedPython
+            } else {
+                CommandKind::PythonSurface
+            };
+
             reg.commands
                 .entry(cmd_path.clone())
-                .or_insert_with(|| CommandEntry {
-                    path: cmd_path,
-                    release_tracks: tracks,
-                    kind: CommandKind::PythonSurface,
-                    brief: String::new(),
-                    description: String::new(),
-                    examples: String::new(),
-                    read_only: None,
-                    declarative: None,
+                .and_modify(|existing| {
+                    if existing.declarative.is_none()
+                        && let Some(ref d) = py_decl
+                    {
+                        existing.declarative = Some(d.clone());
+                        existing.kind = CommandKind::SynthesizedPython;
+                    }
+                    if existing.brief.is_empty() && !py_brief.is_empty() {
+                        existing.brief = py_brief.clone();
+                    }
+                })
+                .or_insert_with(|| {
+                    let mut decl = py_decl;
+                    if let Some(ref mut d) = decl {
+                        if d.output_format.is_none() {
+                            d.output_format = py_format.clone();
+                        }
+                        if d.params.is_empty() {
+                            d.params = py_params.clone();
+                        }
+                    }
+                    CommandEntry {
+                        path: cmd_path,
+                        release_tracks: tracks,
+                        kind,
+                        brief: py_brief,
+                        description: String::new(),
+                        examples: String::new(),
+                        read_only: None,
+                        declarative: decl,
+                    }
                 });
         }
     }
@@ -921,4 +964,346 @@ fn build_groups(reg: &mut SdkRegistry) {
             },
         );
     }
+}
+
+/// Static Python Surface Synthesizer:
+/// Extracts help text, `AddFormat(...)`, CLI flags, and resolves the exact GCP API method
+/// from our 23,560 compiled API methods across all 210 APIs for any Python surface command.
+fn synthesize_python_command(
+    cmd_parts: &[String],
+    py_src: &str,
+    reg: &SdkRegistry,
+) -> (
+    String,
+    Option<String>,
+    Vec<DeclarativeParam>,
+    Option<DeclarativeCommandSpec>,
+) {
+    // 1. Extract brief help text from detailed_help or docstring
+    let brief_re = Regex::new(r#"['"]brief['"]\s*:\s*['"]([^'"]{4,200})['"]"#).unwrap();
+    let brief = brief_re
+        .captures(py_src)
+        .map(|c| c[1].trim().to_string())
+        .unwrap_or_default();
+
+    // 2. Extract AddFormat(...) string
+    let fmt_re = Regex::new(r#"AddFormat\(\s*['"]([^'"]{3,300})['"]"#).unwrap();
+    let output_format = fmt_re.captures(py_src).map(|c| c[1].trim().to_string());
+
+    // 3. Extract --flag arguments
+    let arg_re = Regex::new(r#"AddArgument\(\s*['"]--([a-z0-9-]+)['"]"#).unwrap();
+    let mut params = Vec::new();
+    let mut seen_flags = BTreeSet::new();
+    for cap in arg_re.captures_iter(py_src) {
+        let flag = cap[1].to_string();
+        if seen_flags.insert(flag.clone()) {
+            params.push(DeclarativeParam {
+                arg_name: flag.clone(),
+                api_field: to_camel_case(&flag),
+                required: false,
+                repeated: false,
+                param_type: "str".into(),
+                default_value: None,
+                help_text: String::new(),
+                choices: BTreeMap::new(),
+            });
+        }
+    }
+
+    if cmd_parts.is_empty() {
+        return (brief, output_format, params, None);
+    }
+
+    // 4. Identify candidate API name and version
+    let client_re =
+        Regex::new(r#"GetClientInstance\(\s*['"]([a-z0-9_]+)['"]\s*,\s*['"]([a-z0-9_]+)['"]"#)
+            .unwrap();
+    let coll_re = Regex::new(r#"collection\s*=\s*['"]([a-z0-9_]+)\.([a-zA-Z0-9_.]+)['"]"#).unwrap();
+
+    let (explicit_api, explicit_ver) = client_re
+        .captures(py_src)
+        .map(|c| (Some(c[1].to_string()), Some(c[2].to_string())))
+        .unwrap_or((None, None));
+    let explicit_coll = coll_re
+        .captures(py_src)
+        .map(|c| (c[1].to_string(), c[2].to_string()));
+
+    let top = cmd_parts[0].as_str();
+    let leaf = cmd_parts.last().map(|s| s.as_str()).unwrap_or("");
+    let middle: Vec<String> = if cmd_parts.len() > 2 {
+        cmd_parts[1..cmd_parts.len() - 1]
+            .iter()
+            .map(|s| s.replace('-', "").to_ascii_lowercase())
+            .collect()
+    } else {
+        vec![]
+    };
+
+    let candidate_apis = resolve_candidate_apis(
+        top,
+        explicit_api.as_deref(),
+        explicit_coll.as_ref().map(|x| x.0.as_str()),
+        reg,
+    );
+
+    let target_methods = map_leaf_to_api_methods(leaf);
+
+    // 5. Score every method across candidate APIs to find the exact API method
+    let mut best: Option<(i32, String, String, String, String)> = None; // (score, api_name, ver, collection, method_leaf)
+
+    for api_name in &candidate_apis {
+        let ver = explicit_ver
+            .as_deref()
+            .filter(|v| reg.apis.contains_key(&format!("{api_name}/{v}")))
+            .or_else(|| reg.default_api_versions.get(api_name).map(|s| s.as_str()));
+        let Some(ver) = ver else { continue };
+        let Some(api_spec) = reg.apis.get(&format!("{api_name}/{ver}")) else {
+            continue;
+        };
+
+        for m in api_spec.methods.values() {
+            let Some((coll_full, m_leaf)) = m.method_id.rsplit_once('.') else {
+                continue;
+            };
+            let m_leaf_lower = m_leaf.to_ascii_lowercase();
+            let method_match_bonus = target_methods
+                .iter()
+                .position(|t| t == &m_leaf_lower)
+                .map(|idx| 100 - (idx as i32 * 10));
+            let Some(mut score) = method_match_bonus else {
+                continue;
+            };
+
+            let coll_lower = coll_full.to_ascii_lowercase();
+            // Boost explicit collection match from .py source
+            if let Some((ref ec_api, ref ec_rest)) = explicit_coll
+                && ec_api == api_name
+                && coll_lower.ends_with(&ec_rest.to_ascii_lowercase())
+            {
+                score += 250;
+            }
+
+            // Score subresource segment matches (e.g. `spanner instances backups list`)
+            let coll_segs: Vec<String> = coll_full
+                .split('.')
+                .map(|s| s.to_ascii_lowercase())
+                .collect();
+            let mut matched_segs = 0;
+            for seg in &middle {
+                if coll_segs
+                    .iter()
+                    .any(|cs| cs == seg || cs.ends_with(seg) || seg.ends_with(cs.as_str()))
+                {
+                    score += 60;
+                    matched_segs += 1;
+                }
+            }
+            if !middle.is_empty() && matched_segs == 0 {
+                // Penalize completely unrelated collections when subresource was specified
+                score -= 80;
+            }
+            // Prefer last collection segment matching last middle token
+            if let (Some(last_mid), Some(last_coll)) = (middle.last(), coll_segs.last())
+                && (last_coll == last_mid
+                    || last_coll.ends_with(last_mid)
+                    || last_mid.ends_with(last_coll.as_str()))
+            {
+                score += 120;
+            }
+            // Prefer shorter/canonical paths (e.g. projects.locations.* over deeply nested)
+            score -= coll_segs.len() as i32 * 2;
+
+            if score >= 80 && best.as_ref().map(|b| score > b.0).unwrap_or(true) {
+                best = Some((
+                    score,
+                    api_name.clone(),
+                    ver.to_string(),
+                    coll_full.to_string(),
+                    m_leaf.to_string(),
+                ));
+            }
+        }
+    }
+
+    let decl = best.map(|(_, _api, ver, coll, method)| DeclarativeCommandSpec {
+        api_version: Some(ver),
+        collection: coll,
+        method,
+        static_fields: BTreeMap::new(),
+        resource_ref: None,
+        resource_inline: None,
+        resource_is_positional: true,
+        params: params.clone(),
+        output_format: output_format.clone(),
+        response_id_field: None,
+        async_collection: None,
+    });
+
+    (brief, output_format, params, decl)
+}
+
+fn to_camel_case(kebab: &str) -> String {
+    let mut out = String::new();
+    let mut upper = false;
+    for ch in kebab.chars() {
+        if ch == '-' || ch == '_' {
+            upper = true;
+        } else if upper {
+            out.push(ch.to_ascii_uppercase());
+            upper = false;
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn map_leaf_to_api_methods(leaf: &str) -> Vec<String> {
+    let mut out: Vec<String> = match leaf {
+        "list" => vec!["list", "aggregatedlist", "search", "query"],
+        "describe" | "get" | "show" => vec!["get", "describe"],
+        "create" => vec!["create", "insert"],
+        "delete" | "remove" => vec!["delete", "remove"],
+        "update" | "edit" | "modify" => vec!["patch", "update"],
+        "get-iam-policy" => vec!["getiampolicy"],
+        "set-iam-policy" | "add-iam-policy-binding" | "remove-iam-policy-binding" => {
+            vec!["setiampolicy", "getiampolicy"]
+        }
+        "test-iam-permissions" => vec!["testiampermissions"],
+        "cancel" => vec!["cancel"],
+        "wait" => vec!["wait", "get"],
+        "enable" => vec!["enable"],
+        "disable" => vec!["disable"],
+        "pause" => vec!["pause"],
+        "resume" => vec!["resume"],
+        "start" => vec!["start"],
+        "stop" => vec!["stop"],
+        "reset" => vec!["reset"],
+        "restart" => vec!["restart"],
+        "run" => vec!["run", "execute"],
+        "export" => vec!["export", "exportdata"],
+        "import" => vec!["import", "importdata"],
+        "restore" => vec!["restore"],
+        "clone" => vec!["clone"],
+        "promote" => vec!["promote"],
+        "deploy" => vec!["deploy", "create"],
+        "undelete" => vec!["undelete"],
+        "rollback" => vec!["rollback"],
+        "publish" => vec!["publish"],
+        "pull" => vec!["pull"],
+        "ack" => vec!["acknowledge"],
+        "access" => vec!["access"],
+        "destroy" => vec!["destroy"],
+        "sign" => vec!["asymmetricsign", "sign"],
+        "encrypt" => vec!["encrypt"],
+        "decrypt" => vec!["decrypt"],
+        _ => vec![],
+    }
+    .into_iter()
+    .map(|s| s.to_string())
+    .collect();
+
+    // Always include direct normalized leaf name (e.g. `attach-disk` -> `attachdisk`, `set-labels` -> `setlabels`)
+    let norm = leaf.replace('-', "").to_ascii_lowercase();
+    if !norm.is_empty() && !out.contains(&norm) {
+        out.push(norm);
+    }
+    // Also support prefix verbs like `list-*`, `get-*`, `set-*`, `add-*`, `remove-*`, `create-*`, `delete-*`
+    if let Some((prefix, _)) = leaf.split_once('-') {
+        let fallback = match prefix {
+            "list" => Some("list"),
+            "get" => Some("get"),
+            "set" => Some("patch"),
+            "add" | "remove" | "update" => Some("patch"),
+            "create" => Some("create"),
+            "delete" => Some("delete"),
+            _ => None,
+        };
+        if let Some(fb) = fallback
+            && !out.iter().any(|x| x == fb)
+        {
+            out.push(fb.to_string());
+        }
+    }
+    out
+}
+
+fn resolve_candidate_apis(
+    top: &str,
+    explicit_api: Option<&str>,
+    explicit_coll_api: Option<&str>,
+    reg: &SdkRegistry,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push_if = |name: &str| {
+        if reg.default_api_versions.contains_key(name) && !out.iter().any(|x| x == name) {
+            out.push(name.to_string());
+        }
+    };
+
+    if let Some(a) = explicit_api {
+        push_if(a);
+    }
+    if let Some(a) = explicit_coll_api {
+        push_if(a);
+    }
+
+    // Direct match and normalized match (remove hyphens/underscores)
+    let stripped = top.replace('-', "");
+    push_if(top);
+    push_if(&stripped);
+    push_if(&format!("cloud{stripped}"));
+
+    // Explicit surface-group -> GCP API mappings for groups whose names differ from API IDs
+    let aliases: &[&str] = match top {
+        "ai" => &["aiplatform"],
+        "ai-platform" => &["ml", "aiplatform"],
+        "active-directory" => &["managedidentities"],
+        "app" => &["appengine"],
+        "artifacts" => &["artifactregistry"],
+        "asset" => &["cloudasset"],
+        "assured" => &["assuredworkloads"],
+        "bigtable" => &["bigtableadmin"],
+        "billing" => &["cloudbilling"],
+        "bms" => &["baremetalsolution"],
+        "builds" => &["cloudbuild"],
+        "database-migration" => &["datamigration"],
+        "deploy" => &["clouddeploy"],
+        "deployment-manager" => &["deploymentmanager"],
+        "domains" => &["domains"],
+        "endpoints" => &["servicemanagement", "servicecontrol"],
+        "error-reporting" => &["clouderrorreporting"],
+        "filestore" => &["file"],
+        "functions" => &["cloudfunctions"],
+        "identity" => &["cloudidentity"],
+        "infra-manager" => &["config"],
+        "kms" => &["cloudkms"],
+        "logging" => &["logging"],
+        "media" => &["livestream", "video"],
+        "ml" => &["vision", "language", "speech", "videointelligence"],
+        "monitoring" => &["monitoring"],
+        "org-policies" => &["orgpolicy"],
+        "organizations" | "projects" | "resource-manager" => &["cloudresourcemanager"],
+        "pam" => &["privilegedaccessmanager"],
+        "privateca" => &["privateca"],
+        "quotas" => &["cloudquotas"],
+        "recaptcha" => &["recaptchaenterprise"],
+        "resource-config" => &["krmapihosting"],
+        "scc" => &["securitycenter"],
+        "scheduler" => &["cloudscheduler"],
+        "secrets" => &["secretmanager"],
+        "services" => &["serviceusage"],
+        "source" => &["sourcerepo"],
+        "source-manager" => &["securesourcemanager"],
+        "sql" => &["sqladmin"],
+        "tasks" => &["cloudtasks"],
+        "trace" => &["cloudtrace"],
+        "transfer" => &["storagetransfer"],
+        "vmware" => &["vmwareengine"],
+        _ => &[],
+    };
+    for &a in aliases {
+        push_if(a);
+    }
+    out
 }

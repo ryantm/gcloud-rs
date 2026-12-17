@@ -419,6 +419,7 @@ dependencies = [
  "gcloud-declarative",
  "gcloud-format",
  "gcloud-http",
+ "gcloud-plugins",
  "gcloud-registry",
  "indexmap",
  "percent-encoding",
@@ -526,6 +527,26 @@ dependencies = [
  "tempfile",
  "toml",
  "walkdir",
+]
+
+[[package]]
+name = "gcloud-plugins"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "chrono",
+ "dirs",
+ "gcloud-auth",
+ "gcloud-core",
+ "gcloud-format",
+ "gcloud-http",
+ "gcloud-mock-internet",
+ "indexmap",
+ "percent-encoding",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "url",
 ]
 
 [[package]]

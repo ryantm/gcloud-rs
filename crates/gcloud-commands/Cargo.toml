@@ -11,6 +11,7 @@ gcloud-http = { path = "../gcloud-http" }
 gcloud-format = { path = "../gcloud-format" }
 gcloud-registry = { path = "../gcloud-registry" }
 gcloud-declarative = { path = "../gcloud-declarative" }
+gcloud-plugins = { path = "../gcloud-plugins" }
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml_ng.workspace = true

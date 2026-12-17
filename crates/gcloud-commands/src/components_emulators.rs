@@ -1,0 +1,172 @@
+use crate::{CommandOutput, make_display_options};
+use gcloud_core::{GcloudError, Result, RuntimeContext};
+use gcloud_declarative::ParsedCmdArgs;
+use gcloud_format::format_list;
+use gcloud_plugins::catalog::{OFFICIAL_COMPONENTS, find_component, is_native_builtin};
+use gcloud_plugins::emulators::{default_emulator_port, emulator_env_init, start_local_emulator};
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::PathBuf;
+
+pub fn dispatch_components(
+    ctx: &RuntimeContext,
+    sub: &[&str],
+    args: &ParsedCmdArgs,
+) -> Result<Option<CommandOutput>> {
+    match sub {
+        ["list"] => Ok(Some(components_list(ctx, args)?)),
+        ["install"] => Ok(Some(components_install(ctx, args)?)),
+        ["remove"] => Ok(Some(components_remove(ctx, args)?)),
+        ["update"] => Ok(Some(components_update(ctx)?)),
+        ["repositories", "list"] => Ok(Some(CommandOutput::ok(
+            "No additional component repositories configured.\n".to_string(),
+        ))),
+        _ => Ok(None),
+    }
+}
+
+pub fn dispatch_emulators(
+    _ctx: &RuntimeContext,
+    sub: &[&str],
+    args: &ParsedCmdArgs,
+) -> Result<Option<CommandOutput>> {
+    match sub {
+        [svc, "env-init"] => {
+            let port = default_emulator_port(svc);
+            let hp = args
+                .flag("host-port")
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| format!("localhost:{port}"));
+            Ok(Some(CommandOutput::ok(emulator_env_init(svc, &hp))))
+        }
+        [svc, "start"] => {
+            let port = default_emulator_port(svc);
+            let hp = args
+                .flag("host-port")
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| format!("127.0.0.1:{port}"));
+            start_local_emulator(svc, &hp)?;
+            Ok(Some(CommandOutput::ok(String::new())))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn installed_plugins_file(ctx: &RuntimeContext) -> PathBuf {
+    ctx.config.config_dir.join("installed_components.json")
+}
+
+fn load_installed_extras(ctx: &RuntimeContext) -> BTreeSet<String> {
+    let p = installed_plugins_file(ctx);
+    fs::read_to_string(p)
+        .ok()
+        .and_then(|s| serde_json::from_str::<BTreeSet<String>>(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_installed_extras(ctx: &RuntimeContext, set: &BTreeSet<String>) -> Result<()> {
+    let p = installed_plugins_file(ctx);
+    if let Some(parent) = p.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(p, serde_json::to_string_pretty(set).unwrap_or_default())?;
+    Ok(())
+}
+
+fn components_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
+    let extras = load_installed_extras(ctx);
+    let only_local = args.bool_flag("only-local-state");
+    let _ = only_local;
+
+    let items: Vec<Value> = OFFICIAL_COMPONENTS
+        .iter()
+        .map(|c| {
+            let installed = is_native_builtin(c.id) || extras.contains(c.id);
+            let status = if installed {
+                "Installed"
+            } else {
+                "Not Installed"
+            };
+            json!({
+                "id": c.id,
+                "name": c.display_name,
+                "state": { "name": status },
+                "category": c.category,
+                "support": c.native_rust_support
+            })
+        })
+        .collect();
+
+    let opts = make_display_options(
+        ctx,
+        "table(state.name:label=Status, name:label=Name, id:label=ID, support:label=GCLOUD_RS_SUPPORT)",
+    );
+    Ok(CommandOutput::ok(format_list(items, &opts)))
+}
+
+fn components_install(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
+    if args.positionals.is_empty() {
+        return Err(GcloudError::InvalidArgument {
+            command: ctx.command_dot_path.clone(),
+            flag: "COMPONENT_IDS".into(),
+            message: "Must specify at least one component ID.".into(),
+        });
+    }
+    let mut extras = load_installed_extras(ctx);
+    let mut stderr = String::new();
+    for id in &args.positionals {
+        if let Some(spec) = find_component(id) {
+            if is_native_builtin(spec.id) {
+                stderr.push_str(&format!(
+                    "Component [{}] ({}) is already natively built into gcloud-rs.\n",
+                    spec.id, spec.display_name
+                ));
+            } else {
+                extras.insert(spec.id.to_string());
+                stderr.push_str(&format!(
+                    "Registered component [{}] ({}).\n",
+                    spec.id, spec.display_name
+                ));
+            }
+        } else {
+            return Err(GcloudError::CommandError {
+                command: ctx.command_dot_path.clone(),
+                message: format!(
+                    "The following components are unknown [{id}]. Run `gcloud components list` to see all 38 official components."
+                ),
+            });
+        }
+    }
+    save_installed_extras(ctx, &extras)?;
+    Ok(CommandOutput::with_stderr(String::new(), stderr))
+}
+
+fn components_remove(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
+    let mut extras = load_installed_extras(ctx);
+    let mut stderr = String::new();
+    for id in &args.positionals {
+        if extras.remove(id) {
+            stderr.push_str(&format!("Removed component [{id}].\n"));
+        } else if is_native_builtin(id) {
+            stderr.push_str(&format!(
+                "Component [{id}] is natively built into gcloud-rs and cannot be removed.\n"
+            ));
+        } else {
+            stderr.push_str(&format!("Component [{id}] is not currently installed.\n"));
+        }
+    }
+    save_installed_extras(ctx, &extras)?;
+    Ok(CommandOutput::with_stderr(String::new(), stderr))
+}
+
+fn components_update(ctx: &RuntimeContext) -> Result<CommandOutput> {
+    Ok(CommandOutput::with_stderr(
+        String::new(),
+        format!(
+            "All gcloud-rs components are up to date (SDK {}, gcloud-rs {}).\n",
+            ctx.sdk_version,
+            env!("CARGO_PKG_VERSION")
+        ),
+    ))
+}

@@ -1,3 +1,4 @@
+pub mod extra_services;
 pub mod recorder;
 pub mod server;
 pub mod state;

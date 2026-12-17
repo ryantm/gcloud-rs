@@ -59,6 +59,7 @@ fn execute_args(raw: &[String]) -> gcloud_core::Result<CommandOutput> {
         ReleaseTrack::Ga => format!("gcloud.{}", cmd_tokens.join(".")),
         ReleaseTrack::Beta => format!("gcloud.beta.{}", cmd_tokens.join(".")),
         ReleaseTrack::Alpha => format!("gcloud.alpha.{}", cmd_tokens.join(".")),
+        ReleaseTrack::Preview => format!("gcloud.preview.{}", cmd_tokens.join(".")),
     };
 
     // Split command tokens into longest matching command path vs trailing positional arguments.
@@ -102,6 +103,9 @@ fn execute_args(raw: &[String]) -> gcloud_core::Result<CommandOutput> {
                     }
                     ReleaseTrack::Alpha => {
                         format!("gcloud.alpha.{}", token_refs[..split].join("."))
+                    }
+                    ReleaseTrack::Preview => {
+                        format!("gcloud.preview.{}", token_refs[..split].join("."))
                     }
                 };
                 let ctx = RuntimeContext::new(global_flags.clone(), effective_dot);
@@ -166,7 +170,23 @@ fn match_native_prefix(tokens: &[&str], track: ReleaseTrack) -> Option<(usize, S
         &["auth", "list"],
         &["auth", "print-access-token"],
         &["auth", "activate-service-account"],
+        &["auth", "configure-docker"],
         &["auth", "revoke"],
+        &["components", "repositories", "list"],
+        &["components", "list"],
+        &["components", "install"],
+        &["components", "remove"],
+        &["components", "update"],
+        &["emulators", "pubsub", "env-init"],
+        &["emulators", "pubsub", "start"],
+        &["emulators", "firestore", "env-init"],
+        &["emulators", "firestore", "start"],
+        &["emulators", "datastore", "env-init"],
+        &["emulators", "datastore", "start"],
+        &["emulators", "bigtable", "env-init"],
+        &["emulators", "bigtable", "start"],
+        &["emulators", "spanner", "env-init"],
+        &["emulators", "spanner", "start"],
         &["projects", "list"],
         &["projects", "describe"],
         &["projects", "create"],
@@ -227,6 +247,7 @@ fn match_native_prefix(tokens: &[&str], track: ReleaseTrack) -> Option<(usize, S
         &["run", "jobs", "list"],
         &["container", "clusters", "list"],
         &["container", "clusters", "describe"],
+        &["container", "clusters", "get-credentials"],
         &["pubsub", "topics", "list"],
         &["pubsub", "topics", "describe"],
         &["pubsub", "topics", "create"],
@@ -254,6 +275,61 @@ fn match_native_prefix(tokens: &[&str], track: ReleaseTrack) -> Option<(usize, S
         &["builds", "describe"],
         &["functions", "list"],
         &["functions", "describe"],
+        &["spanner", "instances", "list"],
+        &["spanner", "instances", "describe"],
+        &["spanner", "databases", "list"],
+        &["spanner", "databases", "describe"],
+        &["spanner", "instance-configs", "list"],
+        &["bigtable", "instances", "list"],
+        &["bigtable", "instances", "describe"],
+        &["bigtable", "clusters", "list"],
+        &["firestore", "databases", "list"],
+        &["firestore", "databases", "describe"],
+        &["firestore", "operations", "list"],
+        &["datastore", "indexes", "list"],
+        &["datastore", "operations", "list"],
+        &["alloydb", "clusters", "list"],
+        &["alloydb", "clusters", "describe"],
+        &["alloydb", "instances", "list"],
+        &["dataproc", "clusters", "list"],
+        &["dataproc", "clusters", "describe"],
+        &["dataproc", "jobs", "list"],
+        &["dataflow", "jobs", "list"],
+        &["dataflow", "jobs", "show"],
+        &["dataflow", "jobs", "describe"],
+        &["composer", "environments", "list"],
+        &["composer", "environments", "describe"],
+        &["scheduler", "jobs", "list"],
+        &["scheduler", "jobs", "describe"],
+        &["scheduler", "jobs", "pause"],
+        &["scheduler", "jobs", "resume"],
+        &["tasks", "queues", "list"],
+        &["tasks", "queues", "describe"],
+        &["monitoring", "policies", "list"],
+        &["monitoring", "channels", "list"],
+        &["monitoring", "dashboards", "list"],
+        &["monitoring", "uptime", "list-configs"],
+        &["deploy", "delivery-pipelines", "list"],
+        &["deploy", "targets", "list"],
+        &["eventarc", "triggers", "list"],
+        &["eventarc", "channels", "list"],
+        &["redis", "instances", "list"],
+        &["redis", "instances", "describe"],
+        &["memcache", "instances", "list"],
+        &["filestore", "instances", "list"],
+        &["filestore", "instances", "describe"],
+        &["app", "describe"],
+        &["app", "services", "list"],
+        &["app", "versions", "list"],
+        &["ai", "models", "list"],
+        &["ai", "endpoints", "list"],
+        &["ai", "datasets", "list"],
+        &["ai", "custom-jobs", "list"],
+        &["asset", "search-all-resources"],
+        &["org-policies", "list"],
+        &["privateca", "pools", "list"],
+        &["endpoints", "services", "list"],
+        &["api-gateway", "apis", "list"],
     ];
 
     for pat in NATIVE_PATHS {
@@ -262,6 +338,7 @@ fn match_native_prefix(tokens: &[&str], track: ReleaseTrack) -> Option<(usize, S
                 ReleaseTrack::Ga => format!("gcloud.{}", pat.join(".")),
                 ReleaseTrack::Beta => format!("gcloud.beta.{}", pat.join(".")),
                 ReleaseTrack::Alpha => format!("gcloud.alpha.{}", pat.join(".")),
+                ReleaseTrack::Preview => format!("gcloud.preview.{}", pat.join(".")),
             };
             return Some((pat.len(), dot));
         }
@@ -485,7 +562,7 @@ fn parse_argv(
             }
         }
 
-        // First non-flag token may be release track alpha/beta
+        // First non-flag token may be release track alpha/beta/preview
         if cmd_tokens.is_empty() && track == ReleaseTrack::Ga {
             if tok == "alpha" {
                 track = ReleaseTrack::Alpha;
@@ -493,6 +570,10 @@ fn parse_argv(
                 continue;
             } else if tok == "beta" {
                 track = ReleaseTrack::Beta;
+                i += 1;
+                continue;
+            } else if tok == "preview" {
+                track = ReleaseTrack::Preview;
                 i += 1;
                 continue;
             }
@@ -546,6 +627,7 @@ fn render_help(cmd_tokens: &[String], track: ReleaseTrack) -> CommandOutput {
         ReleaseTrack::Ga => "gcloud",
         ReleaseTrack::Beta => "gcloud beta",
         ReleaseTrack::Alpha => "gcloud alpha",
+        ReleaseTrack::Preview => "gcloud preview",
     };
 
     if let Some(entry) = reg.get_command(&key) {
@@ -608,12 +690,17 @@ fn render_help(cmd_tokens: &[String], track: ReleaseTrack) -> CommandOutput {
             out.push('\n');
         }
         out.push_str(&format!(
-            "GCLOUD-RS REGISTRY\n    Compiled from Google Cloud SDK {} ({} APIs, {} API methods, {} declarative commands, {} total commands)\n",
+            "GCLOUD-RS REGISTRY\n    Compiled from Google Cloud SDK {} ({} APIs, {} API methods, {} declarative + {} synthesized = {} executable commands, {} total commands)\n",
             reg.index.sdk_version,
             reg.index.stats.total_apis,
             reg.index.stats.total_api_methods,
             reg.index.stats.total_declarative_commands,
-            reg.index.stats.total_declarative_commands + reg.index.stats.total_python_commands
+            reg.index.stats.total_synthesized_python_commands,
+            reg.index.stats.total_declarative_commands
+                + reg.index.stats.total_synthesized_python_commands,
+            reg.index.stats.total_declarative_commands
+                + reg.index.stats.total_synthesized_python_commands
+                + reg.index.stats.total_python_commands
         ));
         return CommandOutput::ok(out);
     }

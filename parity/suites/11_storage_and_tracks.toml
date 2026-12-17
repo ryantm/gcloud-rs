@@ -1,0 +1,25 @@
+suite = "storage_and_tracks"
+
+[[cases]]
+name = "beta_projects_list"
+args = ["beta", "projects", "list"]
+use_token_file = true
+
+[[cases]]
+name = "alpha_projects_describe"
+args = ["alpha", "projects", "describe", "demo-proj"]
+use_token_file = true
+
+[[cases]]
+name = "beta_compute_zones_list"
+args = ["beta", "compute", "zones", "list"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "container_clusters_get_credentials"
+args = ["container", "clusters", "get-credentials", "prod-cluster", "--region=us-central1"]
+seed_project = "demo-proj"
+use_token_file = true
+extra_env = { KUBECONFIG = "/tmp/gcloud-rs-parity-kubeconfig.yaml" }
+check_stderr = false
