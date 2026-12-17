@@ -1,0 +1,127 @@
+suite = "cloud_services"
+
+[[cases]]
+name = "pubsub_topics_list"
+args = ["pubsub", "topics", "list"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "pubsub_topics_describe"
+args = ["pubsub", "topics", "describe", "events"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "pubsub_subscriptions_list"
+args = ["pubsub", "subscriptions", "list"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "secrets_list"
+args = ["secrets", "list"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "secrets_describe"
+args = ["secrets", "describe", "db-password"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "secrets_versions_list"
+args = ["secrets", "versions", "list", "db-password"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "secrets_versions_access"
+args = ["secrets", "versions", "access", "1", "--secret=db-password"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "dns_zones_list"
+args = ["dns", "managed-zones", "list"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "dns_zones_describe"
+args = ["dns", "managed-zones", "describe", "example-zone"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "kms_keyrings_list"
+args = ["kms", "keyrings", "list", "--location=global"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "kms_keys_list"
+args = ["kms", "keys", "list", "--location=global", "--keyring=prod-ring"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "sql_instances_list"
+args = ["sql", "instances", "list"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "sql_instances_describe"
+args = ["sql", "instances", "describe", "prod-pg"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "sql_databases_list"
+args = ["sql", "databases", "list", "--instance=prod-pg"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "artifacts_repos_list"
+args = ["artifacts", "repositories", "list", "--location=us-central1"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "builds_list"
+args = ["builds", "list"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "builds_describe"
+args = ["builds", "describe", "b-1001"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "container_clusters_list"
+args = ["container", "clusters", "list"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "container_clusters_describe"
+args = ["container", "clusters", "describe", "prod-cluster", "--region=us-central1"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "logging_logs_list"
+args = ["logging", "logs", "list"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "logging_sinks_list"
+args = ["logging", "sinks", "list"]
+seed_project = "demo-proj"
+use_token_file = true

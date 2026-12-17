@@ -1,0 +1,15 @@
+[package]
+name = "gcloud-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml_ng.workspace = true
+thiserror.workspace = true
+indexmap.workspace = true
+dirs.workspace = true
+uuid.workspace = true
+chrono.workspace = true

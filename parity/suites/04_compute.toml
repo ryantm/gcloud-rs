@@ -1,0 +1,61 @@
+suite = "compute"
+
+[[cases]]
+name = "instances_list"
+args = ["compute", "instances", "list"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "instances_list_zonal"
+args = ["compute", "instances", "list", "--zones=us-central1-a"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "instances_describe"
+args = ["compute", "instances", "describe", "web-1", "--zone=us-central1-a"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "zones_list"
+args = ["compute", "zones", "list"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "zones_describe"
+args = ["compute", "zones", "describe", "us-central1-a"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "regions_list"
+args = ["compute", "regions", "list"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "networks_list"
+args = ["compute", "networks", "list"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "networks_describe"
+args = ["compute", "networks", "describe", "default"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "firewall_rules_describe"
+args = ["compute", "firewall-rules", "describe", "default-allow-ssh"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "project_info_describe"
+args = ["compute", "project-info", "describe"]
+seed_project = "demo-proj"
+use_token_file = true

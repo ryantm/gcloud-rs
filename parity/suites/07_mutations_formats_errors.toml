@@ -1,0 +1,82 @@
+suite = "mutations_formats_errors"
+
+[[cases]]
+name = "format_csv"
+args = ["projects", "list", "--format=csv(projectId,name)"]
+use_token_file = true
+
+[[cases]]
+name = "format_yaml"
+args = ["projects", "list", "--format=yaml"]
+use_token_file = true
+
+[[cases]]
+name = "format_none"
+args = ["projects", "list", "--format=none"]
+use_token_file = true
+
+[[cases]]
+name = "compute_zones_uri"
+args = ["compute", "zones", "list", "--uri"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "compute_instances_filter_running"
+args = ["compute", "instances", "list", "--filter=status=RUNNING"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "compute_networks_json"
+args = ["compute", "networks", "list", "--format=json"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "pubsub_topics_create"
+args = ["pubsub", "topics", "create", "new-topic"]
+seed_project = "demo-proj"
+use_token_file = true
+check_stdout = false
+check_stderr = false
+
+[[cases]]
+name = "pubsub_topics_delete"
+args = ["pubsub", "topics", "delete", "events"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "pubsub_topics_publish"
+args = ["pubsub", "topics", "publish", "events", "--message=hello-rust"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "iam_sa_create"
+args = ["iam", "service-accounts", "create", "ci-bot", "--display-name=CI Bot"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "iam_sa_delete"
+args = ["iam", "service-accounts", "delete", "runner@demo-proj.iam.gserviceaccount.com", "--quiet"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "projects_delete_quiet"
+args = ["projects", "delete", "beta-proj", "--quiet"]
+use_token_file = true
+
+[[cases]]
+name = "projects_undelete"
+args = ["projects", "undelete", "demo-proj"]
+use_token_file = true
+
+[[cases]]
+name = "error_404_project_not_found"
+args = ["projects", "describe", "does-not-exist-proj"]
+use_token_file = true
+check_stderr = false

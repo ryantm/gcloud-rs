@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Format check
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets
+      - name: Unit tests
+        run: cargo test --workspace
+      - name: Build release binaries
+        run: cargo build --release --workspace
+
+  byte-for-byte-parity:
+    runs-on: ubuntu-latest
+    needs: build-and-test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Google Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+      - name: Build release binaries
+        run: cargo build --release -p gcloud-cli -p gcloud-parity
+      - name: Run byte-for-byte parity & benchmark suite
+        run: |
+          ./target/release/gcloud-parity --rs-iters 5 \
+            --report-md parity/PARITY_REPORT.md \
+            --report-json parity/parity_report.json
+      - name: Upload parity report
+        uses: actions/upload-artifact@v4
+        with:
+          name: parity-report
+          path: |
+            parity/PARITY_REPORT.md
+            parity/parity_report.json

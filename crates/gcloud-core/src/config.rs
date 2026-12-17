@@ -1,0 +1,658 @@
+use crate::error::{GcloudError, Result};
+use crate::properties::PropertyRegistry;
+use indexmap::IndexMap;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::IsTerminal;
+use std::path::{Path, PathBuf};
+
+pub const DEFAULT_SDK_VERSION: &str = "594.0.0";
+
+#[derive(Debug, Clone, Default)]
+pub struct GlobalFlags {
+    pub project: Option<String>,
+    pub account: Option<String>,
+    pub billing_project: Option<String>,
+    pub configuration: Option<String>,
+    pub impersonate_service_account: Option<String>,
+    pub format: Option<String>,
+    pub filter: Option<String>,
+    pub flatten: Vec<String>,
+    pub limit: Option<usize>,
+    pub page_size: Option<usize>,
+    pub sort_by: Vec<String>,
+    pub uri: bool,
+    pub quiet: bool,
+    pub verbosity: Option<String>,
+    pub user_output_enabled: Option<bool>,
+    pub log_http: bool,
+    pub trace_token: Option<String>,
+    pub help: bool,
+    pub version: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConfigurationInfo {
+    pub name: String,
+    pub is_active: bool,
+    pub properties: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ConfigStore {
+    pub config_dir: PathBuf,
+    pub active_config_name: String,
+    pub registry: std::sync::Arc<PropertyRegistry>,
+}
+
+impl ConfigStore {
+    pub fn open(config_override: Option<&str>) -> Self {
+        let config_dir = if let Ok(dir) = std::env::var("CLOUDSDK_CONFIG") {
+            PathBuf::from(dir)
+        } else if let Some(home) = dirs::home_dir() {
+            home.join(".config").join("gcloud")
+        } else {
+            PathBuf::from(".config/gcloud")
+        };
+
+        let active_config_name = config_override
+            .map(|s| s.to_string())
+            .or_else(|| std::env::var("CLOUDSDK_ACTIVE_CONFIG_NAME").ok())
+            .or_else(|| {
+                fs::read_to_string(config_dir.join("active_config"))
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or_else(|| "default".to_string());
+
+        Self {
+            config_dir,
+            active_config_name,
+            registry: std::sync::Arc::new(PropertyRegistry::new()),
+        }
+    }
+
+    pub fn configurations_dir(&self) -> PathBuf {
+        self.config_dir.join("configurations")
+    }
+
+    pub fn config_file_path(&self, name: &str) -> PathBuf {
+        self.configurations_dir().join(format!("config_{name}"))
+    }
+
+    pub fn active_config_file(&self) -> PathBuf {
+        self.config_file_path(&self.active_config_name)
+    }
+
+    pub fn ensure_default_config(&self) -> Result<()> {
+        let cfg_dir = self.configurations_dir();
+        if !cfg_dir.exists() {
+            fs::create_dir_all(&cfg_dir)?;
+        }
+        let default_file = self.config_file_path(&self.active_config_name);
+        if !default_file.exists() {
+            fs::write(&default_file, "")?;
+        }
+        let active_path = self.config_dir.join("active_config");
+        if !active_path.exists() {
+            fs::write(&active_path, &self.active_config_name)?;
+        }
+        Ok(())
+    }
+
+    pub fn read_ini(path: &Path) -> BTreeMap<String, BTreeMap<String, String>> {
+        let mut sections: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+        let Ok(content) = fs::read_to_string(path) else {
+            return sections;
+        };
+        let mut current_section = "core".to_string();
+        for raw_line in content.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+                continue;
+            }
+            if line.starts_with('[') && line.ends_with(']') {
+                current_section = line[1..line.len() - 1].trim().to_string();
+                sections.entry(current_section.clone()).or_default();
+                continue;
+            }
+            if let Some((k, v)) = line.split_once('=') {
+                sections
+                    .entry(current_section.clone())
+                    .or_default()
+                    .insert(k.trim().to_string(), v.trim().to_string());
+            }
+        }
+        sections
+    }
+
+    pub fn write_ini(
+        path: &Path,
+        sections: &BTreeMap<String, BTreeMap<String, String>>,
+    ) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut out = String::new();
+        let mut first = true;
+        for (sec, props) in sections {
+            if !first {
+                out.push('\n');
+            }
+            first = false;
+            out.push_str(&format!("[{sec}]\n"));
+            for (k, v) in props {
+                out.push_str(&format!("{k} = {v}\n"));
+            }
+        }
+        fs::write(path, out)?;
+        Ok(())
+    }
+
+    pub fn get_property(&self, section: &str, name: &str, flags: &GlobalFlags) -> Option<String> {
+        // 1. CLI flags take highest precedence
+        match (section, name) {
+            ("core", "project") if flags.project.is_some() => return flags.project.clone(),
+            ("core", "account") if flags.account.is_some() => return flags.account.clone(),
+            ("billing", "quota_project") if flags.billing_project.is_some() => {
+                return flags.billing_project.clone();
+            }
+            ("auth", "impersonate_service_account")
+                if flags.impersonate_service_account.is_some() =>
+            {
+                return flags.impersonate_service_account.clone();
+            }
+            ("core", "verbosity") if flags.verbosity.is_some() => return flags.verbosity.clone(),
+            ("core", "user_output_enabled") if flags.user_output_enabled.is_some() => {
+                return flags
+                    .user_output_enabled
+                    .map(|b| if b { "true" } else { "false" }.to_string());
+            }
+            ("core", "log_http") if flags.log_http => return Some("true".to_string()),
+            ("core", "trace_token") if flags.trace_token.is_some() => {
+                return flags.trace_token.clone();
+            }
+            _ => {}
+        }
+
+        // 2. Environment variables: CLOUDSDK_<SECTION>_<NAME>
+        let env_key = format!(
+            "CLOUDSDK_{}_{}",
+            section.to_ascii_uppercase(),
+            name.to_ascii_uppercase()
+        );
+        if let Ok(val) = std::env::var(&env_key)
+            && !val.is_empty()
+        {
+            return Some(val);
+        }
+        // Also support shorthand CLOUDSDK_CORE_* fallback or special env vars
+        if section == "core"
+            && name == "project"
+            && let Ok(val) = std::env::var("GOOGLE_CLOUD_PROJECT")
+            && !val.is_empty()
+        {
+            return Some(val);
+        }
+
+        // 3. Active configuration INI file
+        let ini = Self::read_ini(&self.active_config_file());
+        if let Some(sec_map) = ini.get(section)
+            && let Some(val) = sec_map.get(name)
+        {
+            return Some(val.clone());
+        }
+
+        // 4. Default from registry
+        self.registry
+            .get(section, name)
+            .and_then(|d| d.default)
+            .map(|s| s.to_string())
+    }
+
+    pub fn get_explicit_property(
+        &self,
+        section: &str,
+        name: &str,
+        flags: &GlobalFlags,
+    ) -> Option<String> {
+        match (section, name) {
+            ("core", "project") if flags.project.is_some() => return flags.project.clone(),
+            ("core", "account") if flags.account.is_some() => return flags.account.clone(),
+            ("billing", "quota_project") if flags.billing_project.is_some() => {
+                return flags.billing_project.clone();
+            }
+            ("auth", "impersonate_service_account")
+                if flags.impersonate_service_account.is_some() =>
+            {
+                return flags.impersonate_service_account.clone();
+            }
+            _ => {}
+        }
+
+        let env_key = format!(
+            "CLOUDSDK_{}_{}",
+            section.to_ascii_uppercase(),
+            name.to_ascii_uppercase()
+        );
+        if let Ok(val) = std::env::var(&env_key)
+            && !val.is_empty()
+        {
+            return Some(val);
+        }
+
+        let ini = Self::read_ini(&self.active_config_file());
+        ini.get(section).and_then(|m| m.get(name)).cloned()
+    }
+
+    pub fn get_bool(&self, section: &str, name: &str, flags: &GlobalFlags) -> bool {
+        self.get_property(section, name, flags)
+            .map(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes" | "on"))
+            .unwrap_or(false)
+    }
+
+    pub fn set_property(&self, section: &str, name: &str, value: &str) -> Result<()> {
+        self.ensure_default_config()?;
+        let path = self.active_config_file();
+        let mut ini = Self::read_ini(&path);
+        ini.entry(section.to_string())
+            .or_default()
+            .insert(name.to_string(), value.to_string());
+        Self::write_ini(&path, &ini)
+    }
+
+    pub fn unset_property(&self, section: &str, name: &str) -> Result<bool> {
+        let path = self.active_config_file();
+        let mut ini = Self::read_ini(&path);
+        let removed = ini.get_mut(section).and_then(|m| m.remove(name)).is_some();
+        if removed {
+            Self::write_ini(&path, &ini)?;
+        }
+        Ok(removed)
+    }
+
+    pub fn list_effective_properties(
+        &self,
+        flags: &GlobalFlags,
+        include_all: bool,
+    ) -> BTreeMap<String, BTreeMap<String, String>> {
+        let mut props = Self::read_ini(&self.active_config_file());
+
+        // Apply CLOUDSDK_* environment overrides for known sections
+        for (k, v) in std::env::vars() {
+            if v.is_empty() {
+                continue;
+            }
+            if let Some(rest) = k.strip_prefix("CLOUDSDK_") {
+                if rest == "CONFIG" || rest == "ACTIVE_CONFIG_NAME" || rest == "PYTHON" {
+                    continue;
+                }
+                if let Some((sec, name)) = split_env_property(rest) {
+                    if !include_all && sec == "core" && name == "disable_usage_reporting" {
+                        // gcloud config list shows explicitly set env vars too
+                        props.entry(sec).or_default().insert(name, v);
+                    } else {
+                        props.entry(sec).or_default().insert(name, v);
+                    }
+                }
+            }
+        }
+
+        if let Some(p) = &flags.project {
+            props
+                .entry("core".into())
+                .or_default()
+                .insert("project".into(), p.clone());
+        }
+        if let Some(a) = &flags.account {
+            props
+                .entry("core".into())
+                .or_default()
+                .insert("account".into(), a.clone());
+        }
+        if let Some(b) = &flags.billing_project {
+            props
+                .entry("billing".into())
+                .or_default()
+                .insert("quota_project".into(), b.clone());
+        }
+        if let Some(imp) = &flags.impersonate_service_account {
+            props
+                .entry("auth".into())
+                .or_default()
+                .insert("impersonate_service_account".into(), imp.clone());
+        }
+
+        props.retain(|_, m| !m.is_empty());
+        props
+    }
+
+    pub fn list_configurations(&self) -> Vec<ConfigurationInfo> {
+        let mut out = Vec::new();
+        let cfg_dir = self.configurations_dir();
+        if let Ok(entries) = fs::read_dir(&cfg_dir) {
+            for e in entries.flatten() {
+                let fname = e.file_name().to_string_lossy().to_string();
+                if let Some(name) = fname.strip_prefix("config_") {
+                    let props = Self::read_ini(&e.path());
+                    out.push(ConfigurationInfo {
+                        name: name.to_string(),
+                        is_active: name == self.active_config_name,
+                        properties: props,
+                    });
+                }
+            }
+        }
+        if out.is_empty() {
+            out.push(ConfigurationInfo {
+                name: self.active_config_name.clone(),
+                is_active: true,
+                properties: BTreeMap::new(),
+            });
+        }
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        out
+    }
+
+    pub fn create_configuration(&self, name: &str, activate: bool) -> Result<()> {
+        validate_config_name(name)?;
+        let path = self.config_file_path(name);
+        if path.exists() {
+            return Err(GcloudError::CommandError {
+                command: "gcloud.config.configurations.create".into(),
+                message: format!("Cannot create configuration [{name}], it already exists."),
+            });
+        }
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&path, "")?;
+        if activate {
+            self.activate_configuration(name)?;
+        }
+        Ok(())
+    }
+
+    pub fn activate_configuration(&self, name: &str) -> Result<()> {
+        let path = self.config_file_path(name);
+        if !path.exists() {
+            return Err(GcloudError::CommandError {
+                command: "gcloud.config.configurations.activate".into(),
+                message: format!("Cannot activate configuration [{name}], it does not exist."),
+            });
+        }
+        fs::create_dir_all(&self.config_dir)?;
+        fs::write(self.config_dir.join("active_config"), name)?;
+        Ok(())
+    }
+
+    pub fn delete_configuration(&self, name: &str) -> Result<()> {
+        if name == self.active_config_name {
+            return Err(GcloudError::CommandError {
+                command: "gcloud.config.configurations.delete".into(),
+                message: format!(
+                    "Deleting named configuration failed because configuration [{name}] is set as active. Use `gcloud config configurations activate` to change the active configuration."
+                ),
+            });
+        }
+        let path = self.config_file_path(name);
+        if !path.exists() {
+            return Err(GcloudError::CommandError {
+                command: "gcloud.config.configurations.delete".into(),
+                message: format!("Cannot delete configuration [{name}], it does not exist."),
+            });
+        }
+        fs::remove_file(&path)?;
+        Ok(())
+    }
+
+    pub fn rename_configuration(&self, old_name: &str, new_name: &str) -> Result<()> {
+        validate_config_name(new_name)?;
+        let old_path = self.config_file_path(old_name);
+        let new_path = self.config_file_path(new_name);
+        if !old_path.exists() {
+            return Err(GcloudError::CommandError {
+                command: "gcloud.config.configurations.rename".into(),
+                message: format!("Cannot rename configuration [{old_name}], it does not exist."),
+            });
+        }
+        if new_path.exists() {
+            return Err(GcloudError::CommandError {
+                command: "gcloud.config.configurations.rename".into(),
+                message: format!("Cannot rename to [{new_name}], it already exists."),
+            });
+        }
+        fs::rename(&old_path, &new_path)?;
+        if old_name == self.active_config_name {
+            fs::write(self.config_dir.join("active_config"), new_name)?;
+        }
+        Ok(())
+    }
+}
+
+fn validate_config_name(name: &str) -> Result<()> {
+    if name.is_empty()
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        || !name.chars().next().unwrap().is_ascii_lowercase()
+    {
+        return Err(GcloudError::Message(format!(
+            "Invalid name [{name}] for a configuration. Except for special cases (NONE), configuration names start with a lower case letter and contain only lower case letters a-z, digits 0-9, and hyphens '-'."
+        )));
+    }
+    Ok(())
+}
+
+fn split_env_property(rest: &str) -> Option<(String, String)> {
+    // Known multi-word section prefixes
+    const MULTI_SECTIONS: &[&str] = &[
+        "API_ENDPOINT_OVERRIDES",
+        "API_CLIENT_OVERRIDES",
+        "COMPONENT_MANAGER",
+        "CONTEXT_AWARE",
+        "APP_ENGINE",
+        "CLOUD_SQL",
+        "ACCESS_CONTEXT_MANAGER",
+    ];
+    for sec in MULTI_SECTIONS {
+        let prefix = format!("{sec}_");
+        if let Some(prop) = rest.strip_prefix(&prefix) {
+            return Some((sec.to_ascii_lowercase(), prop.to_ascii_lowercase()));
+        }
+    }
+    if let Some((sec, prop)) = rest.split_once('_') {
+        return Some((sec.to_ascii_lowercase(), prop.to_ascii_lowercase()));
+    }
+    None
+}
+
+#[derive(Debug, Clone)]
+pub struct RuntimeContext {
+    pub config: ConfigStore,
+    pub flags: GlobalFlags,
+    pub invocation_id: String,
+    pub sdk_version: String,
+    pub command_dot_path: String,
+    pub extra_env: IndexMap<String, String>,
+}
+
+impl RuntimeContext {
+    pub fn new(flags: GlobalFlags, command_dot_path: String) -> Self {
+        let config = ConfigStore::open(flags.configuration.as_deref());
+        let invocation_id = std::env::var("GCLOUD_RS_INVOCATION_ID")
+            .ok()
+            .filter(|s| s.len() == 32)
+            .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
+        let sdk_version = std::env::var("GCLOUD_RS_SDK_VERSION")
+            .unwrap_or_else(|_| DEFAULT_SDK_VERSION.to_string());
+        Self {
+            config,
+            flags,
+            invocation_id,
+            sdk_version,
+            command_dot_path,
+            extra_env: IndexMap::new(),
+        }
+    }
+
+    pub fn project(&self) -> Option<String> {
+        self.config.get_property("core", "project", &self.flags)
+    }
+
+    pub fn require_project(&self) -> Result<String> {
+        self.project().ok_or_else(|| GcloudError::CommandError {
+            command: self.command_dot_path.clone(),
+            message: "The required property [project] is not currently set.\nIt can be set on a per-command basis by re-running your command with the [--project] flag.\n\nYou may set it for your current workspace by running:\n\n  $ gcloud config set project VALUE\n\nor it can be set temporarily by the environment variable [CLOUDSDK_CORE_PROJECT]".into(),
+        })
+    }
+
+    pub fn account(&self) -> Option<String> {
+        self.config.get_property("core", "account", &self.flags)
+    }
+
+    pub fn universe_domain(&self) -> String {
+        self.config
+            .get_property("core", "universe_domain", &self.flags)
+            .unwrap_or_else(|| "googleapis.com".to_string())
+    }
+
+    pub fn api_endpoint_override(&self, api_name: &str) -> Option<String> {
+        self.config
+            .get_property("api_endpoint_overrides", api_name, &self.flags)
+    }
+
+    pub fn resolve_api_base_url(&self, api_name: &str, default_base: &str) -> String {
+        if let Some(ov) = self.api_endpoint_override(api_name) {
+            if ov.ends_with('/') {
+                ov
+            } else {
+                format!("{ov}/")
+            }
+        } else {
+            let universe = self.universe_domain();
+            let url = if universe != "googleapis.com" {
+                default_base.replace("googleapis.com", &universe)
+            } else {
+                default_base.to_string()
+            };
+            if url.ends_with('/') {
+                url
+            } else {
+                format!("{url}/")
+            }
+        }
+    }
+
+    pub fn user_output_enabled(&self) -> bool {
+        self.config
+            .get_bool("core", "user_output_enabled", &self.flags)
+    }
+
+    /// Build exact Python gcloud User-Agent string for 100% wire parity.
+    pub fn build_user_agent(&self) -> String {
+        let os_release = read_kernel_release();
+        let os_name = match std::env::consts::OS {
+            "linux" => "LINUX",
+            "macos" => "MACOSX",
+            "windows" => "WINDOWS",
+            other => other,
+        };
+        let os_pretty = match std::env::consts::OS {
+            "linux" => "Linux",
+            "macos" => "Darwin",
+            "windows" => "Windows",
+            other => other,
+        };
+        let arch = match std::env::consts::ARCH {
+            "x86_64" => "x86_64",
+            "aarch64" => "arm64",
+            other => other,
+        };
+        let interactive = if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+            "True"
+        } else {
+            "False"
+        };
+        let from_script = if is_run_from_shell_script() {
+            "True"
+        } else {
+            "False"
+        };
+        let term = std::env::var("TERM").unwrap_or_else(|_| "dumb".to_string());
+        let term = if term.is_empty() {
+            "dumb".to_string()
+        } else {
+            term
+        };
+
+        // Detect agent-name fragment identically to Python gcloud if set or running under an agent
+        let agent_fragment = if let Ok(agent) = std::env::var("GCLOUD_RS_AGENT_NAME") {
+            if agent.is_empty() {
+                String::new()
+            } else {
+                format!(" agent-name/{agent}")
+            }
+        } else if std::env::var("ANTIGRAVITY_AGENT").is_ok()
+            || std::env::var("AGY_SESSION_ID").is_ok()
+            || std::env::var("PATH")
+                .map(|p| p.contains("antigravity"))
+                .unwrap_or(false)
+        {
+            " agent-name/antigravity".to_string()
+        } else {
+            String::new()
+        };
+
+        let runtime_fragment = if let Ok(py_ver) = std::env::var("GCLOUD_RS_COMPAT_PYTHON_VERSION")
+        {
+            format!("python/{py_ver}")
+        } else {
+            format!("gl-rust/{}", env!("CARGO_PKG_VERSION"))
+        };
+
+        format!(
+            "google-cloud-sdk gcloud/{}{} command/{} invocation-id/{} environment/None environment-version/None client-os/{} client-os-ver/{} client-pltf-arch/{} interactive/{} from-script/{} {} term/{}  ({} {})",
+            self.sdk_version,
+            agent_fragment,
+            self.command_dot_path,
+            self.invocation_id,
+            os_name,
+            os_release,
+            arch,
+            interactive,
+            from_script,
+            runtime_fragment,
+            term,
+            os_pretty,
+            os_release
+        )
+    }
+}
+
+fn read_kernel_release() -> String {
+    if let Ok(s) = fs::read_to_string("/proc/sys/kernel/osrelease") {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    "unknown".to_string()
+}
+
+/// Exact match for Python gcloud's `console_io.IsRunFromShellScript()`:
+/// returns true iff `os.getppid() == os.getpgrp()`.
+fn is_run_from_shell_script() -> bool {
+    if let Ok(stat) = fs::read_to_string("/proc/self/stat")
+        && let Some(rparen) = stat.rfind(')')
+    {
+        let fields: Vec<&str> = stat[rparen + 2..].split_whitespace().collect();
+        // After ") ": [0]=state, [1]=ppid, [2]=pgrp
+        if fields.len() >= 3 {
+            return fields[1] == fields[2];
+        }
+    }
+    false
+}

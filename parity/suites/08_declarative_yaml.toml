@@ -1,0 +1,22 @@
+suite = "declarative_yaml"
+
+[[cases]]
+name = "workflows_list_declarative"
+args = ["workflows", "list", "--location=us-central1", "--format=json"]
+seed_project = "demo-proj"
+use_token_file = true
+check_stderr = false
+
+[[cases]]
+name = "workflows_describe_declarative"
+args = ["workflows", "describe", "my-wf", "--location=us-central1", "--format=json"]
+seed_project = "demo-proj"
+use_token_file = true
+check_stderr = false
+
+[[cases]]
+name = "active_directory_domains_list_declarative"
+args = ["active-directory", "domains", "list", "--format=json"]
+seed_project = "demo-proj"
+use_token_file = true
+check_stderr = false

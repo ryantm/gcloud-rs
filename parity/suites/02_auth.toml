@@ -1,0 +1,10 @@
+suite = "auth"
+
+[[cases]]
+name = "print_access_token_from_file"
+args = ["auth", "print-access-token"]
+use_token_file = true
+
+[[cases]]
+name = "auth_list_empty"
+args = ["auth", "list"]

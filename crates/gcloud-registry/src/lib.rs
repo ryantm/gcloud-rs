@@ -1,0 +1,457 @@
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::io::Read;
+use std::path::Path;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum RegistryError {
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("codec error: {0}")]
+    Codec(#[from] bincode::Error),
+}
+
+/// Complete compiled Google Cloud SDK surface and API registry.
+/// Generated from upstream `google-cloud-sdk` by `gcloud-sdk-compiler` and
+/// embedded or loaded in <1ms via zstd + bincode.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SdkRegistry {
+    /// Upstream google-cloud-sdk VERSION string (e.g., "594.0.0")
+    pub sdk_version: String,
+    /// Map of `<api>/<version>` -> ApiSpec (e.g. "compute/v1", "cloudresourcemanager/v1")
+    pub apis: BTreeMap<String, ApiSpec>,
+    /// Default version per API name (e.g. "compute" -> "v1")
+    pub default_api_versions: BTreeMap<String, String>,
+    /// Map of resource spec ref (`module.path:key`) -> ResourceSpec
+    pub resource_specs: BTreeMap<String, ResourceSpec>,
+    /// Map of command path (e.g. "projects list", "alpha access-context-manager ...") -> CommandEntry
+    pub commands: BTreeMap<String, CommandEntry>,
+    /// Map of group path (e.g. "compute instances", "") -> GroupEntry
+    pub groups: BTreeMap<String, GroupEntry>,
+    /// Summary statistics for telemetry and parity reporting
+    pub stats: RegistryStats,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct RegistryStats {
+    pub total_apis: usize,
+    pub total_api_versions: usize,
+    pub total_api_methods: usize,
+    pub total_collections: usize,
+    pub total_resource_specs: usize,
+    pub total_declarative_commands: usize,
+    pub total_python_commands: usize,
+    pub total_command_groups: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApiSpec {
+    pub name: String,
+    pub version: String,
+    pub base_url: String,
+    pub mtls_base_url: String,
+    pub collections: BTreeMap<String, CollectionSpec>,
+    /// Map of `method_id` (e.g. "compute.instances.list") -> MethodSpec
+    pub methods: BTreeMap<String, MethodSpec>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CollectionSpec {
+    /// Collection name without API prefix (e.g. "projects.zones.instances")
+    pub name: String,
+    /// URI template path (e.g. "projects/{project}/zones/{zone}/instances/{instance}")
+    pub path: String,
+    pub flat_paths: BTreeMap<String, String>,
+    pub params: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MethodSpec {
+    pub method_id: String,
+    pub http_method: String,
+    pub relative_path: String,
+    pub flat_path: Option<String>,
+    pub ordered_params: Vec<String>,
+    pub path_params: Vec<String>,
+    pub query_params: Vec<String>,
+    pub request_field: Option<String>,
+    pub request_type_name: Option<String>,
+    pub response_type_name: Option<String>,
+    pub supports_download: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResourceSpec {
+    pub name: String,
+    pub collection: String,
+    pub request_id_field: Option<String>,
+    pub attributes: Vec<ResourceAttribute>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResourceAttribute {
+    pub parameter_name: String,
+    pub attribute_name: String,
+    pub property: Option<String>,
+    pub help: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum ReleaseTrack {
+    Ga,
+    Beta,
+    Alpha,
+}
+
+impl ReleaseTrack {
+    pub fn from_str_upper(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_uppercase().as_str() {
+            "GA" => Some(Self::Ga),
+            "BETA" => Some(Self::Beta),
+            "ALPHA" => Some(Self::Alpha),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GroupEntry {
+    pub path: String,
+    pub brief: String,
+    pub subcommands: Vec<String>,
+    pub subgroups: Vec<String>,
+    pub release_tracks: Vec<ReleaseTrack>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommandEntry {
+    /// Canonical space-separated command path without track prefix (e.g. "compute instances list")
+    pub path: String,
+    pub release_tracks: Vec<ReleaseTrack>,
+    pub kind: CommandKind,
+    pub brief: String,
+    pub description: String,
+    pub examples: String,
+    pub read_only: Option<bool>,
+    pub declarative: Option<DeclarativeCommandSpec>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CommandKind {
+    DeclarativeYaml,
+    PythonSurface,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeclarativeCommandSpec {
+    pub api_version: Option<String>,
+    pub collection: String,
+    pub method: String,
+    /// JSON-serialized static field values (stored as strings for fast zero-any bincode decoding)
+    pub static_fields: BTreeMap<String, String>,
+    pub resource_ref: Option<String>,
+    pub resource_inline: Option<ResourceSpec>,
+    pub resource_is_positional: bool,
+    pub params: Vec<DeclarativeParam>,
+    pub output_format: Option<String>,
+    pub response_id_field: Option<String>,
+    pub async_collection: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeclarativeParam {
+    pub arg_name: String,
+    pub api_field: String,
+    pub required: bool,
+    pub repeated: bool,
+    pub param_type: String,
+    pub default_value: Option<String>,
+    pub help_text: String,
+    pub choices: BTreeMap<String, String>,
+}
+
+impl SdkRegistry {
+    pub fn to_compressed_bytes(&self) -> Result<Vec<u8>, RegistryError> {
+        let raw = bincode::serialize(self)?;
+        let compressed = zstd::encode_all(raw.as_slice(), 6)?;
+        Ok(compressed)
+    }
+
+    pub fn from_compressed_bytes(bytes: &[u8]) -> Result<Self, RegistryError> {
+        let mut decoder = zstd::Decoder::new(bytes)?;
+        let mut raw = Vec::new();
+        decoder.read_to_end(&mut raw)?;
+        let reg = bincode::deserialize(&raw)?;
+        Ok(reg)
+    }
+
+    pub fn save_to_file(&self, path: &Path) -> Result<(), RegistryError> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let bytes = self.to_compressed_bytes()?;
+        std::fs::write(path, bytes)?;
+        Ok(())
+    }
+
+    pub fn load_from_file(path: &Path) -> Result<Self, RegistryError> {
+        let bytes = std::fs::read(path)?;
+        Self::from_compressed_bytes(&bytes)
+    }
+
+    pub fn find_api(&self, api_name: &str, version: Option<&str>) -> Option<&ApiSpec> {
+        let ver = version
+            .map(|v| v.to_string())
+            .or_else(|| self.default_api_versions.get(api_name).cloned())?;
+        self.apis.get(&format!("{api_name}/{ver}"))
+    }
+
+    pub fn find_command(&self, path: &str, track: ReleaseTrack) -> Option<&CommandEntry> {
+        let entry = self.commands.get(path)?;
+        if entry.release_tracks.contains(&track) {
+            Some(entry)
+        } else {
+            None
+        }
+    }
+
+    /// Compute a structured diff between an older registry and a newer registry.
+    pub fn diff(&self, newer: &SdkRegistry) -> RegistryDiff {
+        let mut added_commands = Vec::new();
+        let mut removed_commands = Vec::new();
+        let mut modified_commands = Vec::new();
+
+        for (k, v) in &newer.commands {
+            match self.commands.get(k) {
+                None => added_commands.push(k.clone()),
+                Some(old) => {
+                    if old.kind != v.kind || old.release_tracks != v.release_tracks {
+                        modified_commands.push(k.clone());
+                    }
+                }
+            }
+        }
+        for k in self.commands.keys() {
+            if !newer.commands.contains_key(k) {
+                removed_commands.push(k.clone());
+            }
+        }
+
+        let mut added_apis = Vec::new();
+        let mut removed_apis = Vec::new();
+        for k in newer.apis.keys() {
+            if !self.apis.contains_key(k) {
+                added_apis.push(k.clone());
+            }
+        }
+        for k in self.apis.keys() {
+            if !newer.apis.contains_key(k) {
+                removed_apis.push(k.clone());
+            }
+        }
+
+        RegistryDiff {
+            old_version: self.sdk_version.clone(),
+            new_version: newer.sdk_version.clone(),
+            added_apis,
+            removed_apis,
+            added_commands,
+            removed_commands,
+            modified_commands,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegistryDiff {
+    pub old_version: String,
+    pub new_version: String,
+    pub added_apis: Vec<String>,
+    pub removed_apis: Vec<String>,
+    pub added_commands: Vec<String>,
+    pub removed_commands: Vec<String>,
+    pub modified_commands: Vec<String>,
+}
+
+/// Fast O(1) sharded binary archive for sub-millisecond single-command lookups
+/// without decompressing all 210 APIs and 7,919 commands on startup.
+const SHARD_MAGIC: &[u8; 8] = b"GCRS0001";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShardIndex {
+    pub sdk_version: String,
+    pub stats: RegistryStats,
+    pub default_api_versions: BTreeMap<String, String>,
+    /// top-level group name -> (offset, len) into payload
+    pub cmd_shards: BTreeMap<String, (u32, u32)>,
+    /// `<api>/<version>` -> (offset, len) into payload
+    pub api_shards: BTreeMap<String, (u32, u32)>,
+    /// resource module prefix -> (offset, len) into payload
+    pub res_shards: BTreeMap<String, (u32, u32)>,
+    /// top-level group name (or "__root__") -> (offset, len) into payload
+    pub group_shards: BTreeMap<String, (u32, u32)>,
+}
+
+pub struct ShardedRegistryView<'a> {
+    pub index: ShardIndex,
+    payload: &'a [u8],
+}
+
+impl SdkRegistry {
+    /// Serialize into a sharded archive where each top-level command group and each API version
+    /// is independently zstd-compressed for ~0.1ms single-command lookup.
+    pub fn to_sharded_bytes(&self) -> Result<Vec<u8>, RegistryError> {
+        let mut payload: Vec<u8> = Vec::new();
+        let mut append_shard = |data: &[u8]| -> Result<(u32, u32), RegistryError> {
+            let compressed = zstd::encode_all(data, 6)?;
+            let off = payload.len() as u32;
+            let len = compressed.len() as u32;
+            payload.extend_from_slice(&compressed);
+            Ok((off, len))
+        };
+
+        // Shard commands by top-level token (e.g. "workflows", "compute")
+        let mut cmd_buckets: BTreeMap<String, BTreeMap<String, CommandEntry>> = BTreeMap::new();
+        for (k, v) in &self.commands {
+            let top = k.split(' ').next().unwrap_or("__root__").to_string();
+            cmd_buckets
+                .entry(top)
+                .or_default()
+                .insert(k.clone(), v.clone());
+        }
+        let mut cmd_shards = BTreeMap::new();
+        for (top, map) in cmd_buckets {
+            let raw = bincode::serialize(&map)?;
+            cmd_shards.insert(top, append_shard(&raw)?);
+        }
+
+        // Shard APIs by `<api>/<version>`
+        let mut api_shards = BTreeMap::new();
+        for (k, v) in &self.apis {
+            let raw = bincode::serialize(v)?;
+            api_shards.insert(k.clone(), append_shard(&raw)?);
+        }
+
+        // Shard resource specs by module path (before ':')
+        let mut res_buckets: BTreeMap<String, BTreeMap<String, ResourceSpec>> = BTreeMap::new();
+        for (k, v) in &self.resource_specs {
+            let mod_key = k.split(':').next().unwrap_or("__misc__").to_string();
+            res_buckets
+                .entry(mod_key)
+                .or_default()
+                .insert(k.clone(), v.clone());
+        }
+        let mut res_shards = BTreeMap::new();
+        for (mk, map) in res_buckets {
+            let raw = bincode::serialize(&map)?;
+            res_shards.insert(mk, append_shard(&raw)?);
+        }
+
+        // Shard groups by top-level token
+        let mut grp_buckets: BTreeMap<String, BTreeMap<String, GroupEntry>> = BTreeMap::new();
+        for (k, v) in &self.groups {
+            let top = if k.is_empty() {
+                "__root__".to_string()
+            } else {
+                k.split(' ').next().unwrap_or("__root__").to_string()
+            };
+            grp_buckets
+                .entry(top)
+                .or_default()
+                .insert(k.clone(), v.clone());
+        }
+        let mut group_shards = BTreeMap::new();
+        for (top, map) in grp_buckets {
+            let raw = bincode::serialize(&map)?;
+            group_shards.insert(top, append_shard(&raw)?);
+        }
+
+        let index = ShardIndex {
+            sdk_version: self.sdk_version.clone(),
+            stats: self.stats.clone(),
+            default_api_versions: self.default_api_versions.clone(),
+            cmd_shards,
+            api_shards,
+            res_shards,
+            group_shards,
+        };
+        let index_bytes = bincode::serialize(&index)?;
+        let mut out = Vec::with_capacity(12 + index_bytes.len() + payload.len());
+        out.extend_from_slice(SHARD_MAGIC);
+        out.extend_from_slice(&(index_bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(&index_bytes);
+        out.extend_from_slice(&payload);
+        Ok(out)
+    }
+
+    pub fn save_sharded_to_file(&self, path: &Path) -> Result<(), RegistryError> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let bytes = self.to_sharded_bytes()?;
+        std::fs::write(path, bytes)?;
+        Ok(())
+    }
+}
+
+impl<'a> ShardedRegistryView<'a> {
+    pub fn open(bytes: &'a [u8]) -> Result<Self, RegistryError> {
+        if bytes.len() < 12 || &bytes[0..8] != SHARD_MAGIC {
+            return Err(RegistryError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Invalid sharded registry magic",
+            )));
+        }
+        let idx_len = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+        let index: ShardIndex = bincode::deserialize(&bytes[12..12 + idx_len])?;
+        let payload = &bytes[12 + idx_len..];
+        Ok(Self { index, payload })
+    }
+
+    fn load_shard<T: serde::de::DeserializeOwned>(
+        &self,
+        span: (u32, u32),
+    ) -> Result<T, RegistryError> {
+        let start = span.0 as usize;
+        let end = start + span.1 as usize;
+        let mut dec = zstd::Decoder::new(&self.payload[start..end])?;
+        let mut raw = Vec::new();
+        dec.read_to_end(&mut raw)?;
+        Ok(bincode::deserialize(&raw)?)
+    }
+
+    pub fn get_command(&self, path: &str) -> Option<CommandEntry> {
+        let top = path.split(' ').next()?;
+        let span = *self.index.cmd_shards.get(top)?;
+        let map: BTreeMap<String, CommandEntry> = self.load_shard(span).ok()?;
+        map.get(path).cloned()
+    }
+
+    pub fn get_api(&self, api_name: &str, version: Option<&str>) -> Option<ApiSpec> {
+        let ver = version
+            .map(|v| v.to_string())
+            .or_else(|| self.index.default_api_versions.get(api_name).cloned())?;
+        let key = format!("{api_name}/{ver}");
+        let span = *self.index.api_shards.get(&key)?;
+        self.load_shard(span).ok()
+    }
+
+    pub fn get_resource_spec(&self, ref_key: &str) -> Option<ResourceSpec> {
+        let mod_key = ref_key.split(':').next()?;
+        let span = *self.index.res_shards.get(mod_key)?;
+        let map: BTreeMap<String, ResourceSpec> = self.load_shard(span).ok()?;
+        map.get(ref_key).cloned()
+    }
+
+    pub fn get_group(&self, path: &str) -> Option<GroupEntry> {
+        let top = if path.is_empty() {
+            "__root__"
+        } else {
+            path.split(' ').next().unwrap_or("__root__")
+        };
+        let span = *self.index.group_shards.get(top)?;
+        let map: BTreeMap<String, GroupEntry> = self.load_shard(span).ok()?;
+        map.get(path).cloned()
+    }
+}

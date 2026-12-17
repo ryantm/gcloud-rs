@@ -1,0 +1,112 @@
+use crate::{CommandOutput, make_display_options};
+use gcloud_auth::AuthManager;
+use gcloud_core::{GcloudError, Result, RuntimeContext};
+use gcloud_declarative::ParsedCmdArgs;
+use gcloud_format::format_list;
+use gcloud_http::HttpClient;
+use serde_json::json;
+use std::path::Path;
+
+pub fn dispatch(
+    ctx: &RuntimeContext,
+    sub: &[&str],
+    args: &ParsedCmdArgs,
+) -> Result<Option<CommandOutput>> {
+    match sub {
+        ["list"] => Ok(Some(cmd_list(ctx)?)),
+        ["print-access-token"] => Ok(Some(cmd_print_access_token(ctx)?)),
+        ["activate-service-account"] => Ok(Some(cmd_activate_sa(ctx, args)?)),
+        ["revoke"] => Ok(Some(cmd_revoke(ctx, args)?)),
+        ["application-default", "print-access-token"] => Ok(Some(cmd_adc_print_token(ctx)?)),
+        _ => Ok(None),
+    }
+}
+
+fn cmd_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
+    let accounts = AuthManager::list_accounts(ctx)?;
+    if accounts.is_empty() && ctx.flags.format.is_none() {
+        return Ok(CommandOutput::with_stderr(
+            String::new(),
+            "\nNo credentialed accounts.\n\nTo login, run:\n  $ gcloud auth login `ACCOUNT`\n\n"
+                .to_string(),
+        ));
+    }
+    let items: Vec<serde_json::Value> = accounts
+        .into_iter()
+        .map(|a| {
+            json!({
+                "account": a.account,
+                "status": a.status
+            })
+        })
+        .collect();
+    let opts = make_display_options(
+        ctx,
+        "table[title='Credentialed Accounts'](status.yesno(yes='*', no=''):label=ACTIVE, account:label=ACCOUNT)",
+    );
+    let stdout = format_list(items, &opts);
+    let stderr = if ctx.flags.format.is_none() && ctx.user_output_enabled() {
+        "\nTo set the active account, run:\n    $ gcloud config set account `ACCOUNT`\n".to_string()
+    } else {
+        String::new()
+    };
+    Ok(CommandOutput::with_stderr(stdout, stderr))
+}
+
+fn cmd_print_access_token(ctx: &RuntimeContext) -> Result<CommandOutput> {
+    let http = HttpClient::from_context(ctx)?;
+    let tok = AuthManager::get_access_token(ctx, &http)?;
+    if let Some(ref fmt) = ctx.flags.format {
+        let val = json!({ "token": tok });
+        let opts = make_display_options(ctx, fmt);
+        return Ok(CommandOutput::ok(gcloud_format::format_single(&val, &opts)));
+    }
+    Ok(CommandOutput::ok(format!("{tok}\n")))
+}
+
+fn cmd_adc_print_token(ctx: &RuntimeContext) -> Result<CommandOutput> {
+    let http = HttpClient::from_context(ctx)?;
+    let tok = AuthManager::get_adc_access_token(ctx, &http)?;
+    Ok(CommandOutput::ok(format!("{tok}\n")))
+}
+
+fn cmd_activate_sa(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
+    let key_file = args
+        .flag("key-file")
+        .ok_or_else(|| GcloudError::InvalidArgument {
+            command: ctx.command_dot_path.clone(),
+            flag: "--key-file".into(),
+            message: "Must be specified.".into(),
+        })?;
+    let account_override = args.positionals.first().map(|s| s.as_str());
+    let sa = AuthManager::store_service_account_key(ctx, Path::new(key_file), account_override)?;
+    if let Some(proj) = ctx.flags.project.as_deref() {
+        let _ = ctx.config.set_property("core", "project", proj);
+    }
+    let stderr = if ctx.user_output_enabled() {
+        format!(
+            "Activated service account credentials for: [{}]\n",
+            account_override.unwrap_or(&sa.client_email)
+        )
+    } else {
+        String::new()
+    };
+    Ok(CommandOutput::with_stderr(String::new(), stderr))
+}
+
+fn cmd_revoke(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
+    let all = args.bool_flag("all");
+    let removed = AuthManager::revoke_accounts(ctx, &args.positionals, all)?;
+    let mut stderr = String::new();
+    if ctx.user_output_enabled() {
+        if removed.is_empty() {
+            stderr.push_str("No credentials available to revoke.\n");
+        } else {
+            stderr.push_str("Revoked credentials:\n");
+            for acc in &removed {
+                stderr.push_str(&format!(" - {acc}\n"));
+            }
+        }
+    }
+    Ok(CommandOutput::with_stderr(String::new(), stderr))
+}

@@ -1,0 +1,18 @@
+[package]
+name = "gcloud-declarative"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+gcloud-core = { path = "../gcloud-core" }
+gcloud-auth = { path = "../gcloud-auth" }
+gcloud-http = { path = "../gcloud-http" }
+gcloud-format = { path = "../gcloud-format" }
+gcloud-registry = { path = "../gcloud-registry" }
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml_ng.workspace = true
+thiserror.workspace = true
+indexmap.workspace = true
+percent-encoding.workspace = true

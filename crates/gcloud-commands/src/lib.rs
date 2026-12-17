@@ -1,0 +1,224 @@
+pub mod auth;
+pub mod cloud_services;
+pub mod compute;
+pub mod config;
+pub mod meta;
+pub mod projects;
+pub mod services_iam;
+pub mod storage;
+
+use gcloud_auth::AuthManager;
+use gcloud_core::{Result, RuntimeContext};
+use gcloud_declarative::ParsedCmdArgs;
+use gcloud_format::DisplayOptions;
+use gcloud_http::{HttpClient, build_query_string, format_api_error};
+use serde_json::Value;
+
+#[derive(Debug, Clone)]
+pub struct CommandOutput {
+    pub stdout: String,
+    pub stderr: String,
+    pub exit_code: i32,
+}
+
+impl CommandOutput {
+    pub fn ok(stdout: String) -> Self {
+        Self {
+            stdout,
+            stderr: String::new(),
+            exit_code: 0,
+        }
+    }
+
+    pub fn with_stderr(stdout: String, stderr: String) -> Self {
+        Self {
+            stdout,
+            stderr,
+            exit_code: 0,
+        }
+    }
+}
+
+/// Dispatch native Rust commands in O(1) without decompressing the full SDK registry.
+/// Returns `Ok(Some(output))` if handled natively, or `Ok(None)` to fall back to the
+/// declarative YAML engine (`gcloud-declarative`).
+pub fn dispatch_native(
+    ctx: &RuntimeContext,
+    cmd_path: &[&str],
+    args: &ParsedCmdArgs,
+) -> Result<Option<CommandOutput>> {
+    match cmd_path {
+        ["version"] => Ok(Some(meta::cmd_version(ctx)?)),
+        ["info"] => Ok(Some(meta::cmd_info(ctx, args)?)),
+        ["topic", rest @ ..] => Ok(Some(meta::cmd_topic(ctx, rest)?)),
+        ["config", rest @ ..] => config::dispatch(ctx, rest, args),
+        ["auth", rest @ ..] => auth::dispatch(ctx, rest, args),
+        ["projects", rest @ ..] => projects::dispatch_projects(ctx, rest, args),
+        ["organizations", rest @ ..] => projects::dispatch_organizations(ctx, rest, args),
+        ["resource-manager", rest @ ..] => projects::dispatch_resource_manager(ctx, rest, args),
+        ["compute", rest @ ..] => compute::dispatch(ctx, rest, args),
+        ["storage", rest @ ..] => storage::dispatch(ctx, rest, args),
+        ["iam", rest @ ..] => services_iam::dispatch_iam(ctx, rest, args),
+        ["services", rest @ ..] => services_iam::dispatch_services(ctx, rest, args),
+        ["billing", rest @ ..] => services_iam::dispatch_billing(ctx, rest, args),
+        ["run", rest @ ..] => cloud_services::dispatch_run(ctx, rest, args),
+        ["container", rest @ ..] => cloud_services::dispatch_container(ctx, rest, args),
+        ["pubsub", rest @ ..] => cloud_services::dispatch_pubsub(ctx, rest, args),
+        ["secrets", rest @ ..] => cloud_services::dispatch_secrets(ctx, rest, args),
+        ["logging", rest @ ..] => cloud_services::dispatch_logging(ctx, rest, args),
+        ["dns", rest @ ..] => cloud_services::dispatch_dns(ctx, rest, args),
+        ["kms", rest @ ..] => cloud_services::dispatch_kms(ctx, rest, args),
+        ["sql", rest @ ..] => cloud_services::dispatch_sql(ctx, rest, args),
+        ["artifacts", rest @ ..] => cloud_services::dispatch_artifacts(ctx, rest, args),
+        ["builds", rest @ ..] => cloud_services::dispatch_builds(ctx, rest, args),
+        ["functions", rest @ ..] => cloud_services::dispatch_functions(ctx, rest, args),
+        _ => Ok(None),
+    }
+}
+
+pub fn make_display_options(ctx: &RuntimeContext, default_format: &str) -> DisplayOptions {
+    DisplayOptions {
+        format: ctx.flags.format.clone(),
+        default_format: default_format.to_string(),
+        filter: ctx.flags.filter.clone(),
+        flatten: ctx.flags.flatten.clone(),
+        sort_by: ctx.flags.sort_by.clone(),
+        limit: ctx.flags.limit,
+        page_size: ctx.flags.page_size,
+        uri: ctx.flags.uri,
+    }
+}
+
+/// Shared authenticated GET helper with query parameters and optional extra headers.
+pub fn api_get_with_headers(
+    ctx: &RuntimeContext,
+    api_name: &str,
+    default_base: &str,
+    path: &str,
+    query: &[(&str, &str)],
+    extra_headers: Option<&indexmap::IndexMap<String, String>>,
+) -> Result<Value> {
+    let http = HttpClient::from_context(ctx)?;
+    let token = AuthManager::get_access_token(ctx, &http)?;
+    let base = ctx.resolve_api_base_url(api_name, default_base);
+    let qs = build_query_string(query);
+    let url = if qs.is_empty() {
+        format!("{}{}", base, path.trim_start_matches('/'))
+    } else {
+        format!("{}{}?{}", base, path.trim_start_matches('/'), qs)
+    };
+    let resp = http.api_request(ctx, "GET", &url, Some(&token), None, extra_headers)?;
+    if !resp.is_success() {
+        return Err(format_api_error(&ctx.command_dot_path, &resp));
+    }
+    resp.json()
+}
+
+/// Shared authenticated GET helper with query parameters.
+pub fn api_get(
+    ctx: &RuntimeContext,
+    api_name: &str,
+    default_base: &str,
+    path: &str,
+    query: &[(&str, &str)],
+) -> Result<Value> {
+    api_get_with_headers(ctx, api_name, default_base, path, query, None)
+}
+
+/// Shared authenticated paginated list helper following `nextPageToken`.
+#[allow(clippy::too_many_arguments)]
+pub fn api_list_paginated_with_headers(
+    ctx: &RuntimeContext,
+    api_name: &str,
+    default_base: &str,
+    path: &str,
+    base_query: &[(&str, &str)],
+    items_field: &str,
+    page_token_param: &str,
+    extra_headers: Option<&indexmap::IndexMap<String, String>>,
+) -> Result<Vec<Value>> {
+    let http = HttpClient::from_context(ctx)?;
+    let token = AuthManager::get_access_token(ctx, &http)?;
+    let base = ctx.resolve_api_base_url(api_name, default_base);
+    let mut all_items = Vec::new();
+    let mut page_token: Option<String> = None;
+
+    loop {
+        let mut q: Vec<(&str, &str)> = base_query.to_vec();
+        if let Some(ref pt) = page_token {
+            q.push((page_token_param, pt.as_str()));
+        }
+        let qs = build_query_string(&q);
+        let url = if qs.is_empty() {
+            format!("{}{}", base, path.trim_start_matches('/'))
+        } else {
+            format!("{}{}?{}", base, path.trim_start_matches('/'), qs)
+        };
+        let resp = http.api_request(ctx, "GET", &url, Some(&token), None, extra_headers)?;
+        if !resp.is_success() {
+            return Err(format_api_error(&ctx.command_dot_path, &resp));
+        }
+        let json = resp.json()?;
+        if let Some(arr) = json.get(items_field).and_then(|v| v.as_array()) {
+            all_items.extend(arr.iter().cloned());
+        }
+        if let Some(lim) = ctx.flags.limit
+            && all_items.len() >= lim
+        {
+            break;
+        }
+        match json.get("nextPageToken").and_then(|v| v.as_str()) {
+            Some(tok) if !tok.is_empty() => page_token = Some(tok.to_string()),
+            _ => break,
+        }
+    }
+    Ok(all_items)
+}
+
+/// Shared authenticated paginated list helper following `nextPageToken`.
+pub fn api_list_paginated(
+    ctx: &RuntimeContext,
+    api_name: &str,
+    default_base: &str,
+    path: &str,
+    base_query: &[(&str, &str)],
+    items_field: &str,
+    page_token_param: &str,
+) -> Result<Vec<Value>> {
+    api_list_paginated_with_headers(
+        ctx,
+        api_name,
+        default_base,
+        path,
+        base_query,
+        items_field,
+        page_token_param,
+        None,
+    )
+}
+
+/// Shared authenticated POST/PUT/PATCH/DELETE helper.
+pub fn api_mutate(
+    ctx: &RuntimeContext,
+    method: &str,
+    api_name: &str,
+    default_base: &str,
+    path: &str,
+    query: &[(&str, &str)],
+    body: Option<&Value>,
+) -> Result<Value> {
+    let http = HttpClient::from_context(ctx)?;
+    let token = AuthManager::get_access_token(ctx, &http)?;
+    let base = ctx.resolve_api_base_url(api_name, default_base);
+    let qs = build_query_string(query);
+    let url = if qs.is_empty() {
+        format!("{}{}", base, path.trim_start_matches('/'))
+    } else {
+        format!("{}{}?{}", base, path.trim_start_matches('/'), qs)
+    };
+    let resp = http.api_request(ctx, method, &url, Some(&token), body, None)?;
+    if !resp.is_success() {
+        return Err(format_api_error(&ctx.command_dot_path, &resp));
+    }
+    resp.json()
+}

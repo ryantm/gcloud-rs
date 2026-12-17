@@ -1,0 +1,924 @@
+use anyhow::{Context, Result};
+use gcloud_registry::*;
+use regex::Regex;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use walkdir::WalkDir;
+
+fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() < 2 {
+        eprintln!(
+            "Usage:\n  {} compile --sdk-root <DIR> --out <FILE> [--summary <JSON>]\n  {} diff --old <REG1> --new <REG2>",
+            args[0], args[0]
+        );
+        std::process::exit(2);
+    }
+
+    match args[1].as_str() {
+        "compile" => {
+            let mut sdk_root: Option<PathBuf> = None;
+            let mut out_path: Option<PathBuf> = None;
+            let mut summary_path: Option<PathBuf> = None;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--sdk-root" => {
+                        i += 1;
+                        sdk_root = Some(PathBuf::from(&args[i]));
+                    }
+                    "--out" => {
+                        i += 1;
+                        out_path = Some(PathBuf::from(&args[i]));
+                    }
+                    "--summary" => {
+                        i += 1;
+                        summary_path = Some(PathBuf::from(&args[i]));
+                    }
+                    other => anyhow::bail!("Unknown flag: {other}"),
+                }
+                i += 1;
+            }
+            let sdk_root = sdk_root
+                .or_else(|| std::env::var("GCLOUD_SDK_ROOT").ok().map(PathBuf::from))
+                .context("Missing --sdk-root or GCLOUD_SDK_ROOT")?;
+            let out_path = out_path.context("Missing --out")?;
+
+            let registry = compile_sdk(&sdk_root)?;
+            registry.save_to_file(&out_path)?;
+            let sharded_path = out_path.with_file_name("gcloud-registry.sharded.bin");
+            registry.save_sharded_to_file(&sharded_path)?;
+
+            let size = fs::metadata(&out_path)?.len();
+            let sharded_size = fs::metadata(&sharded_path)?.len();
+            println!(
+                "Compiled google-cloud-sdk {} -> {} ({:.2} MiB) + {} ({:.2} MiB sharded)",
+                registry.sdk_version,
+                out_path.display(),
+                size as f64 / (1024.0 * 1024.0),
+                sharded_path.display(),
+                sharded_size as f64 / (1024.0 * 1024.0)
+            );
+            println!("{:#?}", registry.stats);
+
+            if let Some(sp) = summary_path {
+                if let Some(p) = sp.parent() {
+                    fs::create_dir_all(p)?;
+                }
+                fs::write(&sp, serde_json::to_string_pretty(&registry.stats)?)?;
+            }
+        }
+        "diff" => {
+            let mut old_path: Option<PathBuf> = None;
+            let mut new_path: Option<PathBuf> = None;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--old" => {
+                        i += 1;
+                        old_path = Some(PathBuf::from(&args[i]));
+                    }
+                    "--new" => {
+                        i += 1;
+                        new_path = Some(PathBuf::from(&args[i]));
+                    }
+                    other => anyhow::bail!("Unknown flag: {other}"),
+                }
+                i += 1;
+            }
+            let old_reg = SdkRegistry::load_from_file(&old_path.context("Missing --old")?)?;
+            let new_reg = SdkRegistry::load_from_file(&new_path.context("Missing --new")?)?;
+            let diff = old_reg.diff(&new_reg);
+            println!("{}", serde_json::to_string_pretty(&diff)?);
+        }
+        other => anyhow::bail!("Unknown subcommand: {other}"),
+    }
+    Ok(())
+}
+
+fn compile_sdk(sdk_root: &Path) -> Result<SdkRegistry> {
+    let sdk_version = fs::read_to_string(sdk_root.join("VERSION"))
+        .unwrap_or_else(|_| "unknown".to_string())
+        .trim()
+        .to_string();
+
+    let mut reg = SdkRegistry {
+        sdk_version,
+        ..Default::default()
+    };
+
+    // 1. Parse all generated API clients & collections
+    let apis_dir = sdk_root.join("lib/googlecloudsdk/generated_clients/apis");
+    if apis_dir.exists() {
+        parse_apis_map(&apis_dir.join("apis_map.py"), &mut reg.default_api_versions);
+        parse_all_apis(&apis_dir, &mut reg)?;
+    }
+
+    // 2. Parse all command_lib resources.yaml specs for !REF resolution
+    let cmd_lib_dir = sdk_root.join("lib/googlecloudsdk/command_lib");
+    if cmd_lib_dir.exists() {
+        parse_all_resource_specs(&cmd_lib_dir, &mut reg.resource_specs);
+    }
+
+    // 3. Parse all surface YAML and Python commands
+    let surface_dir = sdk_root.join("lib/surface");
+    if surface_dir.exists() {
+        parse_surface(&surface_dir, &mut reg)?;
+    }
+
+    // 4. Build command group tree
+    build_groups(&mut reg);
+
+    // 5. Compute stats
+    let unique_apis: BTreeSet<&str> = reg.apis.values().map(|a| a.name.as_str()).collect();
+    let total_methods: usize = reg.apis.values().map(|a| a.methods.len()).sum();
+    let total_collections: usize = reg.apis.values().map(|a| a.collections.len()).sum();
+    let decl_cmds = reg
+        .commands
+        .values()
+        .filter(|c| c.kind == CommandKind::DeclarativeYaml)
+        .count();
+    let py_cmds = reg
+        .commands
+        .values()
+        .filter(|c| c.kind == CommandKind::PythonSurface)
+        .count();
+
+    reg.stats = RegistryStats {
+        total_apis: unique_apis.len(),
+        total_api_versions: reg.apis.len(),
+        total_api_methods: total_methods,
+        total_collections,
+        total_resource_specs: reg.resource_specs.len(),
+        total_declarative_commands: decl_cmds,
+        total_python_commands: py_cmds,
+        total_command_groups: reg.groups.len(),
+    };
+
+    Ok(reg)
+}
+
+fn parse_apis_map(path: &Path, defaults: &mut BTreeMap<String, String>) {
+    let Ok(text) = fs::read_to_string(path) else {
+        return;
+    };
+    // Match patterns in MAP = { 'api': { 'v1': APIDef(..., default_version=True, ...) } }
+    let api_re = Regex::new(r"(?m)^\s*'([a-zA-Z0-9_]+)':\s*\{").unwrap();
+    let ver_re = Regex::new(r"(?m)^\s*'([a-zA-Z0-9_]+)':\s*APIDef\(").unwrap();
+
+    let mut current_api: Option<String> = None;
+    let mut current_ver: Option<String> = None;
+    for line in text.lines() {
+        if let Some(cap) = api_re.captures(line) {
+            // Top-level api keys have 4 spaces indent in apis_map.py
+            let indent = line.len() - line.trim_start().len();
+            if indent <= 4 {
+                current_api = Some(cap[1].to_string());
+                current_ver = None;
+            }
+        }
+        if let Some(cap) = ver_re.captures(line) {
+            current_ver = Some(cap[1].to_string());
+        }
+        if line.contains("default_version=True")
+            && let (Some(api), Some(ver)) = (&current_api, &current_ver)
+        {
+            defaults.insert(api.clone(), ver.clone());
+        }
+    }
+}
+
+fn parse_all_apis(apis_dir: &Path, reg: &mut SdkRegistry) -> Result<()> {
+    let base_url_re = Regex::new(r#"BASE_URL\s*=\s*['"]([^'"]+)['"]"#).unwrap();
+    let mtls_url_re = Regex::new(r#"MTLS_BASE_URL\s*=\s*['"]([^'"]+)['"]"#).unwrap();
+    let method_info_re = Regex::new(r"(?s)base_api\.ApiMethodInfo\((.*?)\)").unwrap();
+    let str_field_re = Regex::new(r#"([a-z_]+)\s*=\s*(?:u|r)?['"]([^'"]*)['"]"#).unwrap();
+    let list_field_re = Regex::new(r"(?s)([a-z_]+)\s*=\s*\[(.*?)\]").unwrap();
+    let list_item_re = Regex::new(r#"['"]([^'"]+)['"]"#).unwrap();
+    let bool_field_re = Regex::new(r"([a-z_]+)\s*=\s*(True|False)").unwrap();
+
+    for api_entry in fs::read_dir(apis_dir)? {
+        let api_entry = api_entry?;
+        if !api_entry.file_type()?.is_dir() {
+            continue;
+        }
+        let api_name = api_entry.file_name().to_string_lossy().to_string();
+        if api_name.starts_with('_') {
+            continue;
+        }
+
+        for ver_entry in fs::read_dir(api_entry.path())? {
+            let ver_entry = ver_entry?;
+            if !ver_entry.file_type()?.is_dir() {
+                continue;
+            }
+            let ver_name = ver_entry.file_name().to_string_lossy().to_string();
+            if ver_name.starts_with('_') {
+                continue;
+            }
+
+            let ver_dir = ver_entry.path();
+            let client_path = ver_dir.join(format!("{api_name}_{ver_name}_client.py"));
+            let resources_path = ver_dir.join("resources.py");
+
+            let mut base_url = format!("https://{api_name}.googleapis.com/");
+            let mut mtls_base_url = format!("https://{api_name}.mtls.googleapis.com/");
+            let mut methods = BTreeMap::new();
+
+            if let Ok(client_src) = fs::read_to_string(&client_path) {
+                if let Some(c) = base_url_re.captures(&client_src) {
+                    base_url = c[1].to_string();
+                }
+                if let Some(c) = mtls_url_re.captures(&client_src) {
+                    mtls_base_url = c[1].to_string();
+                }
+
+                for cap in method_info_re.captures_iter(&client_src) {
+                    let body = &cap[1];
+                    let mut str_fields: BTreeMap<String, String> = BTreeMap::new();
+                    for sc in str_field_re.captures_iter(body) {
+                        str_fields.insert(sc[1].to_string(), sc[2].to_string());
+                    }
+                    let mut list_fields: BTreeMap<String, Vec<String>> = BTreeMap::new();
+                    for lc in list_field_re.captures_iter(body) {
+                        let items = list_item_re
+                            .captures_iter(&lc[2])
+                            .map(|m| m[1].to_string())
+                            .collect();
+                        list_fields.insert(lc[1].to_string(), items);
+                    }
+                    let mut supports_download = false;
+                    for bc in bool_field_re.captures_iter(body) {
+                        if &bc[1] == "supports_download" {
+                            supports_download = &bc[2] == "True";
+                        }
+                    }
+
+                    if let Some(method_id) = str_fields.get("method_id") {
+                        let spec = MethodSpec {
+                            method_id: method_id.clone(),
+                            http_method: str_fields
+                                .get("http_method")
+                                .cloned()
+                                .unwrap_or_else(|| "GET".to_string()),
+                            relative_path: str_fields
+                                .get("relative_path")
+                                .cloned()
+                                .unwrap_or_default(),
+                            flat_path: str_fields.get("flat_path").cloned(),
+                            ordered_params: list_fields
+                                .remove("ordered_params")
+                                .unwrap_or_default(),
+                            path_params: list_fields.remove("path_params").unwrap_or_default(),
+                            query_params: list_fields.remove("query_params").unwrap_or_default(),
+                            request_field: str_fields.get("request_field").cloned(),
+                            request_type_name: str_fields.get("request_type_name").cloned(),
+                            response_type_name: str_fields.get("response_type_name").cloned(),
+                            supports_download,
+                        };
+                        methods.insert(method_id.clone(), spec);
+                    }
+                }
+            }
+
+            let collections = if resources_path.exists() {
+                parse_resources_py(&resources_path)
+            } else {
+                BTreeMap::new()
+            };
+
+            reg.default_api_versions
+                .entry(api_name.clone())
+                .or_insert_with(|| ver_name.clone());
+
+            let key = format!("{api_name}/{ver_name}");
+            reg.apis.insert(
+                key,
+                ApiSpec {
+                    name: api_name.clone(),
+                    version: ver_name,
+                    base_url,
+                    mtls_base_url,
+                    collections,
+                    methods,
+                },
+            );
+        }
+    }
+    Ok(())
+}
+
+fn parse_resources_py(path: &Path) -> BTreeMap<String, CollectionSpec> {
+    let mut out = BTreeMap::new();
+    let Ok(src) = fs::read_to_string(path) else {
+        return out;
+    };
+    let coll_re = Regex::new(
+        r"(?s)\n\s+([A-Z0-9_]+)\s*=\s*\(\s*'([^']+)',\s*'([^']+)',\s*\{(.*?)\},\s*\[(.*?)\]",
+    )
+    .unwrap();
+    let item_re = Regex::new(r"'([^']+)'").unwrap();
+    let flat_re = Regex::new(r"'([^']*)':\s*'([^']+)'").unwrap();
+
+    for cap in coll_re.captures_iter(&src) {
+        let name = cap[2].to_string();
+        let template = cap[3].to_string();
+        let mut flat_paths = BTreeMap::new();
+        for fc in flat_re.captures_iter(&cap[4]) {
+            flat_paths.insert(fc[1].to_string(), fc[2].to_string());
+        }
+        let params: Vec<String> = item_re
+            .captures_iter(&cap[5])
+            .map(|m| m[1].to_string())
+            .collect();
+        out.insert(
+            name.clone(),
+            CollectionSpec {
+                name,
+                path: template,
+                flat_paths,
+                params,
+            },
+        );
+    }
+    out
+}
+
+fn preprocess_gcloud_yaml(raw: &str) -> String {
+    // Convert custom `!REF foo.bar:baz` tags into valid YAML strings `"__REF__:foo.bar:baz"`
+    let ref_re = Regex::new(r"!REF\s+([^\s,\}\]]+)").unwrap();
+    ref_re.replace_all(raw, r#""__REF__:$1""#).into_owned()
+}
+
+fn parse_all_resource_specs(cmd_lib_dir: &Path, out: &mut BTreeMap<String, ResourceSpec>) {
+    for entry in WalkDir::new(cmd_lib_dir).into_iter().filter_map(|e| e.ok()) {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let fname = entry.file_name().to_string_lossy();
+        if !fname.ends_with(".yaml") {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(entry.path()) else {
+            continue;
+        };
+        let cleaned = preprocess_gcloud_yaml(&raw);
+        let Ok(doc) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&cleaned) else {
+            continue;
+        };
+        let Some(map) = doc.as_mapping() else {
+            continue;
+        };
+
+        let rel = entry
+            .path()
+            .strip_prefix(cmd_lib_dir)
+            .unwrap_or(entry.path())
+            .with_extension("");
+        let mod_path = format!(
+            "googlecloudsdk.command_lib.{}",
+            rel.to_string_lossy().replace(['/', '\\'], ".")
+        );
+
+        for (k, v) in map {
+            let Some(key_str) = k.as_str() else { continue };
+            if let Some(spec) = extract_resource_spec(v) {
+                out.insert(format!("{mod_path}:{key_str}"), spec);
+            }
+        }
+    }
+}
+
+fn extract_resource_spec(val: &serde_yaml_ng::Value) -> Option<ResourceSpec> {
+    let map = val.as_mapping()?;
+    let collection = map.get("collection")?.as_str()?.to_string();
+    let name = map
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("resource")
+        .to_string();
+    let request_id_field = map
+        .get("request_id_field")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let mut attributes = Vec::new();
+    if let Some(seq) = map.get("attributes").and_then(|v| v.as_sequence()) {
+        for item in seq {
+            if let Some(amap) = item.as_mapping() {
+                let parameter_name = amap
+                    .get("parameter_name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let attribute_name = amap
+                    .get("attribute_name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&parameter_name)
+                    .to_string();
+                let property = amap
+                    .get("property")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                let help = amap
+                    .get("help")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_string());
+                if !parameter_name.is_empty() {
+                    attributes.push(ResourceAttribute {
+                        parameter_name,
+                        attribute_name,
+                        property,
+                        help,
+                    });
+                }
+            }
+        }
+    }
+    Some(ResourceSpec {
+        name,
+        collection,
+        request_id_field,
+        attributes,
+    })
+}
+
+fn parse_surface(surface_dir: &Path, reg: &mut SdkRegistry) -> Result<()> {
+    let mut seen_yaml_cmds: BTreeSet<String> = BTreeSet::new();
+
+    for entry in WalkDir::new(surface_dir).into_iter().filter_map(|e| e.ok()) {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        let fname = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        if fname.starts_with('_') {
+            continue;
+        }
+        // Skip files directly inside _partials (they are loaded via their parent _PARTIALS_: true file)
+        if path
+            .components()
+            .any(|c| c.as_os_str().to_string_lossy() == "_partials")
+        {
+            continue;
+        }
+
+        let rel = path.strip_prefix(surface_dir).unwrap_or(path);
+        let parts: Vec<String> = rel
+            .with_extension("")
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().replace('_', "-"))
+            .collect();
+        if parts.is_empty() {
+            continue;
+        }
+        // Strip leading alpha/beta directory if present
+        let (forced_track, cmd_parts) = match parts[0].as_str() {
+            "alpha" => (Some(ReleaseTrack::Alpha), &parts[1..]),
+            "beta" => (Some(ReleaseTrack::Beta), &parts[1..]),
+            _ => (None, &parts[..]),
+        };
+        if cmd_parts.is_empty() {
+            continue;
+        }
+        let cmd_path = cmd_parts.join(" ");
+
+        if ext == "yaml" {
+            let Ok(raw) = fs::read_to_string(path) else {
+                continue;
+            };
+            let mut docs_to_process: Vec<serde_yaml_ng::Value> = Vec::new();
+            if raw.contains("_PARTIALS_: true") {
+                if let Some(parent_dir) = path.parent() {
+                    let partials_dir = parent_dir.join("_partials");
+                    if partials_dir.is_dir() {
+                        let prefix = format!("_{}_", fname);
+                        if let Ok(rd) = fs::read_dir(&partials_dir) {
+                            for pe in rd.flatten() {
+                                let pn = pe.file_name().to_string_lossy().to_string();
+                                if pn.starts_with(&prefix)
+                                    && pn.ends_with(".yaml")
+                                    && let Ok(praw) = fs::read_to_string(pe.path())
+                                {
+                                    let pcleaned = preprocess_gcloud_yaml(&praw);
+                                    if let Ok(pdoc) =
+                                        serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&pcleaned)
+                                    {
+                                        docs_to_process.push(pdoc);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                let cleaned = preprocess_gcloud_yaml(&raw);
+                if let Ok(doc) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&cleaned) {
+                    docs_to_process.push(doc);
+                }
+            }
+
+            let mut items: Vec<serde_yaml_ng::Value> = Vec::new();
+            for doc in docs_to_process {
+                if let Some(seq) = doc.as_sequence() {
+                    items.extend(seq.iter().cloned());
+                } else if doc.is_mapping() {
+                    items.push(doc);
+                }
+            }
+            if items.is_empty() {
+                continue;
+            }
+
+            for item in &items {
+                let Some(map) = item.as_mapping() else {
+                    continue;
+                };
+                let is_py = map
+                    .get("is_python_command")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+
+                let mut tracks = extract_tracks(map);
+                if let Some(ft) = forced_track
+                    && tracks.is_empty()
+                {
+                    tracks.push(ft);
+                }
+                if tracks.is_empty() {
+                    tracks.push(ReleaseTrack::Ga);
+                }
+
+                let read_only = map
+                    .get("hints")
+                    .and_then(|h| h.as_mapping())
+                    .and_then(|m| m.get("read_only"))
+                    .and_then(|v| v.as_bool());
+
+                let brief = map
+                    .get("help_text")
+                    .and_then(|h| h.as_mapping())
+                    .and_then(|m| m.get("brief"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let description = map
+                    .get("help_text")
+                    .and_then(|h| h.as_mapping())
+                    .and_then(|m| m.get("description"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let examples = map
+                    .get("help_text")
+                    .and_then(|h| h.as_mapping())
+                    .and_then(|m| m.get("examples"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+
+                let declarative = if !is_py {
+                    extract_declarative(map, cmd_parts.last().map(|s| s.as_str()).unwrap_or(""))
+                } else {
+                    None
+                };
+
+                let kind = if declarative.is_some() {
+                    CommandKind::DeclarativeYaml
+                } else {
+                    CommandKind::PythonSurface
+                };
+
+                seen_yaml_cmds.insert(cmd_path.clone());
+                reg.commands
+                    .entry(cmd_path.clone())
+                    .and_modify(|existing| {
+                        for t in &tracks {
+                            if !existing.release_tracks.contains(t) {
+                                existing.release_tracks.push(*t);
+                            }
+                        }
+                        if existing.declarative.is_none() && declarative.is_some() {
+                            existing.declarative = declarative.clone();
+                            existing.kind = CommandKind::DeclarativeYaml;
+                        }
+                        if existing.brief.is_empty() && !brief.is_empty() {
+                            existing.brief = brief.clone();
+                        }
+                    })
+                    .or_insert_with(|| CommandEntry {
+                        path: cmd_path.clone(),
+                        release_tracks: tracks,
+                        kind,
+                        brief,
+                        description,
+                        examples,
+                        read_only,
+                        declarative,
+                    });
+            }
+        } else if ext == "py" && !seen_yaml_cmds.contains(&cmd_path) {
+            let tracks = match forced_track {
+                Some(t) => vec![t],
+                None => vec![ReleaseTrack::Ga, ReleaseTrack::Beta, ReleaseTrack::Alpha],
+            };
+            reg.commands
+                .entry(cmd_path.clone())
+                .or_insert_with(|| CommandEntry {
+                    path: cmd_path,
+                    release_tracks: tracks,
+                    kind: CommandKind::PythonSurface,
+                    brief: String::new(),
+                    description: String::new(),
+                    examples: String::new(),
+                    read_only: None,
+                    declarative: None,
+                });
+        }
+    }
+
+    Ok(())
+}
+
+fn extract_tracks(map: &serde_yaml_ng::Mapping) -> Vec<ReleaseTrack> {
+    let mut tracks = Vec::new();
+    if let Some(seq) = map.get("release_tracks").and_then(|v| v.as_sequence()) {
+        for item in seq {
+            if let Some(s) = item.as_str()
+                && let Some(t) = ReleaseTrack::from_str_upper(s)
+                && !tracks.contains(&t)
+            {
+                tracks.push(t);
+            }
+        }
+    }
+    tracks
+}
+
+fn infer_default_method(cmd_leaf: &str) -> String {
+    match cmd_leaf {
+        "list" => "list".to_string(),
+        "describe" | "get" => "get".to_string(),
+        "create" => "create".to_string(),
+        "delete" => "delete".to_string(),
+        "update" => "patch".to_string(),
+        "get-iam-policy" => "getIamPolicy".to_string(),
+        "set-iam-policy" => "setIamPolicy".to_string(),
+        other => other.replace('-', ""),
+    }
+}
+
+fn extract_declarative(
+    map: &serde_yaml_ng::Mapping,
+    cmd_leaf: &str,
+) -> Option<DeclarativeCommandSpec> {
+    let req = map.get("request")?.as_mapping()?;
+    let collection = req.get("collection").and_then(|v| {
+        v.as_str().map(|s| s.to_string()).or_else(|| {
+            v.as_sequence()
+                .and_then(|seq| seq.first())
+                .and_then(|first| first.as_str())
+                .map(|s| s.to_string())
+        })
+    })?;
+    let api_version = req
+        .get("api_version")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let method = req
+        .get("method")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| infer_default_method(cmd_leaf));
+
+    let mut static_fields = BTreeMap::new();
+    if let Some(sf) = req.get("static_fields").and_then(|v| v.as_mapping()) {
+        for (k, v) in sf {
+            if let (Some(ks), Ok(jv)) = (k.as_str(), serde_json::to_value(v))
+                && let Ok(js) = serde_json::to_string(&jv)
+            {
+                static_fields.insert(ks.to_string(), js);
+            }
+        }
+    }
+
+    let mut resource_ref = None;
+    let mut resource_inline = None;
+    let mut resource_is_positional = true;
+    let mut params = Vec::new();
+
+    if let Some(args) = map.get("arguments").and_then(|v| v.as_mapping()) {
+        if let Some(res) = args.get("resource").and_then(|v| v.as_mapping()) {
+            if let Some(pos) = res.get("is_positional").and_then(|v| v.as_bool()) {
+                resource_is_positional = pos;
+            }
+            if let Some(spec) = res.get("spec") {
+                if let Some(s) = spec.as_str() {
+                    if let Some(stripped) = s.strip_prefix("__REF__:") {
+                        resource_ref = Some(stripped.to_string());
+                    }
+                } else {
+                    resource_inline = extract_resource_spec(spec);
+                }
+            }
+        }
+        if let Some(pseq) = args.get("params").and_then(|v| v.as_sequence()) {
+            // Check for autogen primary resource inside params
+            for p in pseq {
+                if let Some(pmap) = p.as_mapping()
+                    && pmap
+                        .get("is_primary_resource")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false)
+                {
+                    if let Some(pos) = pmap.get("is_positional").and_then(|v| v.as_bool()) {
+                        resource_is_positional = pos;
+                    }
+                    if let Some(spec) = pmap.get("resource_spec") {
+                        if let Some(s) = spec.as_str() {
+                            if let Some(stripped) = s.strip_prefix("__REF__:") {
+                                resource_ref = Some(stripped.to_string());
+                            }
+                        } else {
+                            resource_inline = extract_resource_spec(spec);
+                        }
+                    }
+                }
+            }
+            collect_params(pseq, &mut params);
+        }
+    }
+
+    let output_format = map
+        .get("output")
+        .and_then(|v| v.as_mapping())
+        .and_then(|m| m.get("format"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string());
+
+    let response_id_field = map
+        .get("response")
+        .and_then(|v| v.as_mapping())
+        .and_then(|m| m.get("id_field"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+
+    let async_collection = map
+        .get("async")
+        .and_then(|v| v.as_mapping())
+        .and_then(|m| m.get("collection"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+
+    Some(DeclarativeCommandSpec {
+        api_version,
+        collection,
+        method,
+        static_fields,
+        resource_ref,
+        resource_inline,
+        resource_is_positional,
+        params,
+        output_format,
+        response_id_field,
+        async_collection,
+    })
+}
+
+fn collect_params(seq: &[serde_yaml_ng::Value], out: &mut Vec<DeclarativeParam>) {
+    for item in seq {
+        let Some(pmap) = item.as_mapping() else {
+            continue;
+        };
+        if let Some(group) = pmap.get("group").and_then(|v| v.as_mapping()) {
+            if let Some(nested) = group.get("params").and_then(|v| v.as_sequence()) {
+                collect_params(nested, out);
+            }
+            continue;
+        }
+        let Some(arg_name) = pmap.get("arg_name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let api_field = pmap
+            .get("api_field")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let required = pmap
+            .get("required")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let repeated = pmap
+            .get("repeated")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let param_type = pmap
+            .get("type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("str")
+            .to_string();
+        let default_value = pmap.get("default").and_then(|v| {
+            v.as_str()
+                .map(|s| s.to_string())
+                .or_else(|| v.as_bool().map(|b| b.to_string()))
+                .or_else(|| v.as_i64().map(|n| n.to_string()))
+        });
+        let help_text = pmap
+            .get("help_text")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let mut choices = BTreeMap::new();
+        if let Some(cseq) = pmap.get("choices").and_then(|v| v.as_sequence()) {
+            for c in cseq {
+                if let Some(cm) = c.as_mapping()
+                    && let (Some(arg), Some(ev)) = (
+                        cm.get("arg_value").and_then(|v| v.as_str()),
+                        cm.get("enum_value").and_then(|v| v.as_str()),
+                    )
+                {
+                    choices.insert(arg.to_string(), ev.to_string());
+                }
+            }
+        }
+        out.push(DeclarativeParam {
+            arg_name: arg_name.replace('_', "-"),
+            api_field,
+            required,
+            repeated,
+            param_type,
+            default_value,
+            help_text,
+            choices,
+        });
+    }
+}
+
+fn build_groups(reg: &mut SdkRegistry) {
+    let mut group_subcmds: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut group_subgroups: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut group_tracks: BTreeMap<String, BTreeSet<ReleaseTrack>> = BTreeMap::new();
+
+    for (cmd_path, entry) in &reg.commands {
+        let parts: Vec<&str> = cmd_path.split(' ').collect();
+        if parts.is_empty() {
+            continue;
+        }
+        let parent = parts[..parts.len() - 1].join(" ");
+        let leaf = parts[parts.len() - 1].to_string();
+        group_subcmds
+            .entry(parent.clone())
+            .or_default()
+            .insert(leaf);
+        for &t in &entry.release_tracks {
+            group_tracks.entry(parent.clone()).or_default().insert(t);
+        }
+
+        // Register all ancestor group edges
+        for depth in 1..parts.len() {
+            let g_parent = parts[..depth - 1].join(" ");
+            let g_child = parts[depth - 1].to_string();
+            group_subgroups
+                .entry(g_parent.clone())
+                .or_default()
+                .insert(g_child);
+            for &t in &entry.release_tracks {
+                group_tracks.entry(g_parent.clone()).or_default().insert(t);
+            }
+        }
+    }
+
+    let mut all_groups: BTreeSet<String> = BTreeSet::new();
+    all_groups.extend(group_subcmds.keys().cloned());
+    all_groups.extend(group_subgroups.keys().cloned());
+
+    for g in all_groups {
+        let subcommands = group_subcmds
+            .remove(&g)
+            .map(|s| s.into_iter().collect())
+            .unwrap_or_default();
+        let subgroups = group_subgroups
+            .remove(&g)
+            .map(|s| s.into_iter().collect())
+            .unwrap_or_default();
+        let release_tracks = group_tracks
+            .remove(&g)
+            .map(|s| s.into_iter().collect())
+            .unwrap_or_else(|| vec![ReleaseTrack::Ga]);
+        reg.groups.insert(
+            g.clone(),
+            GroupEntry {
+                path: g,
+                brief: String::new(),
+                subcommands,
+                subgroups,
+                release_tracks,
+            },
+        );
+    }
+}

@@ -1,0 +1,9 @@
+/target
+**/*.rs.bk
+.direnv/
+result
+result-*
+.DS_Store
+*.swp
+parity/reports/*.html
+parity/tmp/

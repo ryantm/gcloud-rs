@@ -1,0 +1,49 @@
+suite = "iam_services_billing"
+
+[[cases]]
+name = "iam_sa_list"
+args = ["iam", "service-accounts", "list"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "iam_sa_describe"
+args = ["iam", "service-accounts", "describe", "runner@demo-proj.iam.gserviceaccount.com"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "iam_sa_keys_list"
+args = ["iam", "service-accounts", "keys", "list", "--iam-account=runner@demo-proj.iam.gserviceaccount.com"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "iam_roles_describe"
+args = ["iam", "roles", "describe", "roles/viewer"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "services_list"
+args = ["services", "list"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "billing_accounts_list"
+args = ["billing", "accounts", "list"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "billing_accounts_describe"
+args = ["billing", "accounts", "describe", "012345-6789AB-CDEF01"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "billing_projects_describe"
+args = ["billing", "projects", "describe", "demo-proj"]
+seed_project = "demo-proj"
+use_token_file = true

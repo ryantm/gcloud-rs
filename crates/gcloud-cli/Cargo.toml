@@ -1,0 +1,25 @@
+[package]
+name = "gcloud-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "gcloud-rs"
+path = "src/bin/gcloud-rs.rs"
+
+[[bin]]
+name = "gcloud"
+path = "src/bin/gcloud.rs"
+
+[dependencies]
+gcloud-core = { path = "../gcloud-core" }
+gcloud-auth = { path = "../gcloud-auth" }
+gcloud-http = { path = "../gcloud-http" }
+gcloud-format = { path = "../gcloud-format" }
+gcloud-registry = { path = "../gcloud-registry" }
+gcloud-declarative = { path = "../gcloud-declarative" }
+gcloud-commands = { path = "../gcloud-commands" }
+serde_json.workspace = true
+serde_yaml_ng.workspace = true
+indexmap.workspace = true

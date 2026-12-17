@@ -1,0 +1,46 @@
+name: Weekly Upstream SDK Parity Sync
+
+on:
+  schedule:
+    # Run every Monday at 06:00 UTC to track weekly Google Cloud SDK releases
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+
+jobs:
+  parity-drift-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install latest Google Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+      - name: Build compiler and parity tools
+        run: cargo build --release --workspace
+      - name: Detect upstream SDK surface diff
+        run: |
+          SDK_ROOT="$(gcloud info --format='value(installation.sdk_root)')"
+          cp registry/compiled/gcloud-registry.bin.zst /tmp/prev-registry.bin.zst
+          ./target/release/gcloud-sdk-compiler compile \
+            --sdk-root "$SDK_ROOT" \
+            --out /tmp/latest-registry.bin.zst \
+            --summary /tmp/latest-summary.json
+          ./target/release/gcloud-sdk-compiler diff \
+            --old /tmp/prev-registry.bin.zst \
+            --new /tmp/latest-registry.bin.zst > /tmp/sdk-diff.json
+          cat /tmp/sdk-diff.json
+      - name: Run byte-for-byte parity against latest upstream Python gcloud
+        run: |
+          ./target/release/gcloud-parity --rs-iters 5 \
+            --report-md /tmp/latest-parity-report.md \
+            --report-json /tmp/latest-parity-report.json
+      - name: Upload drift & parity artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: weekly-parity-sync
+          path: |
+            /tmp/sdk-diff.json
+            /tmp/latest-summary.json
+            /tmp/latest-parity-report.md
+            /tmp/latest-parity-report.json

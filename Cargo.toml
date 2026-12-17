@@ -1,0 +1,59 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/gcloud-core",
+    "crates/gcloud-auth",
+    "crates/gcloud-http",
+    "crates/gcloud-format",
+    "crates/gcloud-registry",
+    "crates/gcloud-declarative",
+    "crates/gcloud-commands",
+    "crates/gcloud-cli",
+    "crates/gcloud-sdk-compiler",
+    "crates/gcloud-mock-internet",
+    "crates/gcloud-parity",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/ryantm/gcloud-rs"
+authors = ["ryantm"]
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+serde_yaml_ng = "0.10"
+toml = "0.8"
+thiserror = "2"
+anyhow = "1"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pemfile = "2"
+webpki-roots = "0.26"
+rcgen = { version = "0.13", features = ["x509-parser", "ring"] }
+flate2 = "1"
+base64 = "0.22"
+sha2 = "0.10"
+hmac = "0.12"
+hex = "0.4"
+ring = "0.17"
+rsa = { version = "0.9", features = ["sha2", "pem"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+chrono = { version = "0.4", features = ["serde"] }
+regex = "1"
+url = "2"
+percent-encoding = "2"
+bincode = "1"
+zstd = "0.13"
+uuid = { version = "1", features = ["v4"] }
+dirs = "6"
+tempfile = "3"
+walkdir = "2"
+indexmap = { version = "2", features = ["serde"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

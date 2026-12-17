@@ -1,0 +1,398 @@
+use gcloud_auth::AuthManager;
+use gcloud_core::{GcloudError, Result, RuntimeContext};
+use gcloud_format::{DisplayOptions, format_list, format_single};
+use gcloud_http::{HttpClient, build_query_string, format_api_error};
+use gcloud_registry::{DeclarativeCommandSpec, MethodSpec, ResourceSpec, ShardedRegistryView};
+use indexmap::IndexMap;
+use serde_json::{Map, Value};
+use std::collections::BTreeMap;
+
+/// Parsed command-specific arguments (positionals + flags).
+#[derive(Debug, Clone, Default)]
+pub struct ParsedCmdArgs {
+    pub positionals: Vec<String>,
+    pub flags: IndexMap<String, Vec<String>>,
+}
+
+impl ParsedCmdArgs {
+    pub fn flag(&self, name: &str) -> Option<&str> {
+        self.flags
+            .get(name)
+            .and_then(|v| v.last())
+            .map(|s| s.as_str())
+    }
+
+    pub fn flag_values(&self, name: &str) -> Vec<String> {
+        self.flags.get(name).cloned().unwrap_or_default()
+    }
+
+    pub fn has_flag(&self, name: &str) -> bool {
+        self.flags.contains_key(name)
+    }
+
+    pub fn bool_flag(&self, name: &str) -> bool {
+        self.flag(name)
+            .map(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes" | ""))
+            .unwrap_or(false)
+    }
+}
+
+/// Execute ANY declarative YAML command compiled into `ShardedRegistryView` against ANY of the 210+ GCP APIs.
+pub fn execute_declarative(
+    ctx: &RuntimeContext,
+    registry: &ShardedRegistryView<'_>,
+    spec: &DeclarativeCommandSpec,
+    args: &ParsedCmdArgs,
+) -> Result<String> {
+    let (api_name, coll_rest) =
+        spec.collection
+            .split_once('.')
+            .ok_or_else(|| GcloudError::CommandError {
+                command: ctx.command_dot_path.clone(),
+                message: format!("Malformed collection '{}'", spec.collection),
+            })?;
+
+    let api = registry
+        .get_api(api_name, spec.api_version.as_deref())
+        .ok_or_else(|| GcloudError::CommandError {
+            command: ctx.command_dot_path.clone(),
+            message: format!(
+                "API '{}' (version {:?}) not found in compiled registry",
+                api_name, spec.api_version
+            ),
+        })?;
+
+    let method = find_method(&api, &spec.collection, coll_rest, &spec.method).ok_or_else(|| {
+        GcloudError::CommandError {
+            command: ctx.command_dot_path.clone(),
+            message: format!(
+                "Method '{}.{}' not found in API {}/{}",
+                spec.collection, spec.method, api.name, api.version
+            ),
+        }
+    })?;
+
+    // Resolve resource attributes
+    let res_spec: Option<ResourceSpec> = spec.resource_inline.clone().or_else(|| {
+        spec.resource_ref
+            .as_ref()
+            .and_then(|r| registry.get_resource_spec(r))
+    });
+
+    let mut path_vars: BTreeMap<String, String> = BTreeMap::new();
+    // Default project/location fallbacks
+    if let Some(proj) = ctx.project() {
+        path_vars.insert("project".into(), proj.clone());
+        path_vars.insert("projectsId".into(), proj);
+    }
+    if let Some(zone) = ctx.config.get_property("compute", "zone", &ctx.flags) {
+        path_vars.insert("zone".into(), zone.clone());
+        path_vars.insert("zonesId".into(), zone);
+    }
+    if let Some(region) = ctx.config.get_property("compute", "region", &ctx.flags) {
+        path_vars.insert("region".into(), region.clone());
+        path_vars.insert("regionsId".into(), region.clone());
+        path_vars.insert("locationsId".into(), region);
+    }
+    if let Some(loc) = args.flag("location") {
+        path_vars.insert("location".into(), loc.to_string());
+        path_vars.insert("locationsId".into(), loc.to_string());
+    }
+    path_vars
+        .entry("locationsId".into())
+        .or_insert_with(|| "global".to_string());
+
+    if let Some(rs) = &res_spec {
+        for (idx, attr) in rs.attributes.iter().enumerate() {
+            let flag_name = attr.attribute_name.replace('_', "-");
+            let is_last = idx + 1 == rs.attributes.len();
+            let val = if let Some(v) = args.flag(&flag_name) {
+                Some(v.to_string())
+            } else if is_last && spec.resource_is_positional && !args.positionals.is_empty() {
+                Some(args.positionals[0].clone())
+            } else if let Some(prop) = &attr.property {
+                let (psec, pname) = gcloud_core::PropertyRegistry::parse_property_name(prop);
+                ctx.config.get_property(psec, pname, &ctx.flags)
+            } else {
+                None
+            };
+            if let Some(v) = val {
+                path_vars.insert(attr.parameter_name.clone(), v.clone());
+                path_vars.insert(attr.attribute_name.clone(), v);
+            }
+        }
+    }
+
+    // Also inspect flags directly matching method path params
+    for pp in &method.path_params {
+        if let Some(v) = args.flag(&pp.replace('_', "-")) {
+            path_vars.insert(pp.clone(), v.to_string());
+        }
+    }
+
+    // Substitute path template (prefer relative_path when flat_path is empty)
+    let template = method
+        .flat_path
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&method.relative_path);
+
+    let resolved_path = substitute_path_template(template, &path_vars, args, res_spec.as_ref())?;
+
+    // Build query parameters & JSON body
+    let mut query_pairs: Vec<(String, String)> = vec![("alt".into(), "json".into())];
+    let mut body_root = Value::Object(Map::new());
+
+    for (k, v) in &spec.static_fields {
+        let parsed: Value = serde_json::from_str(v).unwrap_or_else(|_| Value::String(v.clone()));
+        insert_dotted_json(&mut body_root, k, parsed);
+    }
+
+    for param in &spec.params {
+        let vals = args.flag_values(&param.arg_name);
+        if vals.is_empty() {
+            if let Some(def) = &param.default_value {
+                apply_param(
+                    &param.api_field,
+                    def,
+                    method,
+                    &mut query_pairs,
+                    &mut body_root,
+                );
+            }
+            continue;
+        }
+        if param.repeated {
+            let arr: Vec<Value> = vals
+                .iter()
+                .map(|v| {
+                    let mapped = param.choices.get(v).map(|s| s.as_str()).unwrap_or(v);
+                    parse_typed_value(mapped, &param.param_type)
+                })
+                .collect();
+            insert_dotted_json(&mut body_root, &param.api_field, Value::Array(arr));
+        } else if let Some(v) = vals.last() {
+            let mapped = param.choices.get(v).map(|s| s.as_str()).unwrap_or(v);
+            apply_param(
+                &param.api_field,
+                mapped,
+                method,
+                &mut query_pairs,
+                &mut body_root,
+            );
+        }
+    }
+
+    if let Some(ps) = ctx.flags.page_size
+        && method.query_params.iter().any(|q| q == "pageSize")
+    {
+        query_pairs.push(("pageSize".into(), ps.to_string()));
+    }
+
+    let base = ctx.resolve_api_base_url(api_name, &api.base_url);
+    let qrefs: Vec<(&str, &str)> = query_pairs
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let qs = build_query_string(&qrefs);
+    let url = format!("{}{}?{}", base, resolved_path.trim_start_matches('/'), qs);
+
+    let http = HttpClient::from_context(ctx)?;
+    let token = AuthManager::get_access_token(ctx, &http)?;
+
+    let body_to_send = if matches!(method.http_method.as_str(), "POST" | "PUT" | "PATCH") {
+        // Unwrap request_field if body_root contains it
+        if let Some(rf) = &method.request_field {
+            if let Some(inner) = body_root.get(rf) {
+                Some(inner.clone())
+            } else if body_root
+                .as_object()
+                .map(|m| !m.is_empty())
+                .unwrap_or(false)
+            {
+                Some(body_root)
+            } else {
+                Some(Value::Object(Map::new()))
+            }
+        } else {
+            Some(body_root)
+        }
+    } else {
+        None
+    };
+
+    let resp = http.api_request(
+        ctx,
+        &method.http_method,
+        &url,
+        Some(&token),
+        body_to_send.as_ref(),
+        None,
+    )?;
+
+    if !resp.is_success() {
+        return Err(format_api_error(&ctx.command_dot_path, &resp));
+    }
+
+    let json = resp.json()?;
+    let disp = DisplayOptions {
+        format: ctx.flags.format.clone(),
+        default_format: spec
+            .output_format
+            .clone()
+            .unwrap_or_else(|| "yaml".to_string()),
+        filter: ctx.flags.filter.clone(),
+        flatten: ctx.flags.flatten.clone(),
+        sort_by: ctx.flags.sort_by.clone(),
+        limit: ctx.flags.limit,
+        page_size: ctx.flags.page_size,
+        uri: ctx.flags.uri,
+    };
+
+    if spec.method == "list" {
+        let items = extract_list_items(&json);
+        Ok(format_list(items, &disp))
+    } else {
+        Ok(format_single(&json, &disp))
+    }
+}
+
+fn find_method<'a>(
+    api: &'a gcloud_registry::ApiSpec,
+    full_collection: &str,
+    coll_rest: &str,
+    method: &str,
+) -> Option<&'a MethodSpec> {
+    let exact = format!("{full_collection}.{method}");
+    if let Some(m) = api.methods.get(&exact) {
+        return Some(m);
+    }
+    let alt = format!("{}.{coll_rest}.{method}", api.name);
+    if let Some(m) = api.methods.get(&alt) {
+        return Some(m);
+    }
+    let suffix = format!(".{method}");
+    api.methods
+        .values()
+        .find(|m| m.method_id.ends_with(&suffix) && m.method_id.contains(coll_rest))
+}
+
+fn substitute_path_template(
+    template: &str,
+    vars: &BTreeMap<String, String>,
+    args: &ParsedCmdArgs,
+    res_spec: Option<&ResourceSpec>,
+) -> Result<String> {
+    let mut out = String::new();
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        let close = after.find('}').unwrap_or(after.len());
+        let expr = &after[..close];
+        let var_name = expr.trim_start_matches('+');
+        if let Some(val) = vars.get(var_name) {
+            out.push_str(val);
+        } else if var_name == "parent" || var_name == "name" {
+            // Construct hierarchical resource path (e.g. projects/{projectsId}/locations/{locationsId}...)
+            let proj = vars.get("projectsId").map(|s| s.as_str()).unwrap_or("-");
+            let loc = vars
+                .get("locationsId")
+                .map(|s| s.as_str())
+                .unwrap_or("global");
+            if var_name == "parent" {
+                out.push_str(&format!("projects/{proj}/locations/{loc}"));
+            } else if let Some(pos) = args.positionals.first() {
+                if pos.contains('/') {
+                    out.push_str(pos);
+                } else {
+                    let coll_leaf = res_spec
+                        .map(|r| r.collection.rsplit('.').next().unwrap_or("resources"))
+                        .unwrap_or("resources");
+                    out.push_str(&format!(
+                        "projects/{proj}/locations/{loc}/{coll_leaf}/{pos}"
+                    ));
+                }
+            }
+        } else if let Some(first_pos) = args.positionals.first() {
+            out.push_str(first_pos);
+        } else {
+            return Err(GcloudError::Message(format!(
+                "Missing required resource parameter '{{{var_name}}}' for path template '{template}'"
+            )));
+        }
+        rest = if close < after.len() {
+            &after[close + 1..]
+        } else {
+            ""
+        };
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+fn apply_param(
+    api_field: &str,
+    value: &str,
+    method: &MethodSpec,
+    query_pairs: &mut Vec<(String, String)>,
+    body_root: &mut Value,
+) {
+    if api_field.is_empty() {
+        return;
+    }
+    if method.query_params.iter().any(|q| q == api_field) {
+        query_pairs.push((api_field.to_string(), value.to_string()));
+    } else {
+        insert_dotted_json(body_root, api_field, Value::String(value.to_string()));
+    }
+}
+
+fn parse_typed_value(s: &str, param_type: &str) -> Value {
+    match param_type {
+        "int" | "long" => s
+            .parse::<i64>()
+            .map(|n| Value::Number(n.into()))
+            .unwrap_or_else(|_| Value::String(s.to_string())),
+        "bool" => Value::Bool(matches!(
+            s.to_ascii_lowercase().as_str(),
+            "true" | "1" | "yes"
+        )),
+        _ => Value::String(s.to_string()),
+    }
+}
+
+fn insert_dotted_json(root: &mut Value, dotted: &str, val: Value) {
+    let parts: Vec<&str> = dotted.split('.').collect();
+    let mut cur = root;
+    for &p in &parts[..parts.len() - 1] {
+        if !cur.is_object() {
+            *cur = Value::Object(Map::new());
+        }
+        cur = cur
+            .as_object_mut()
+            .unwrap()
+            .entry(p.to_string())
+            .or_insert_with(|| Value::Object(Map::new()));
+    }
+    if let Some(map) = cur.as_object_mut() {
+        map.insert(parts[parts.len() - 1].to_string(), val);
+    }
+}
+
+fn extract_list_items(json: &Value) -> Vec<Value> {
+    if let Some(arr) = json.as_array() {
+        return arr.clone();
+    }
+    if let Some(map) = json.as_object() {
+        for (k, v) in map {
+            if k != "nextPageToken"
+                && k != "unreachable"
+                && let Some(arr) = v.as_array()
+            {
+                return arr.clone();
+            }
+        }
+    }
+    vec![]
+}

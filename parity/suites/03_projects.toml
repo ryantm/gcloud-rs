@@ -1,0 +1,66 @@
+suite = "projects"
+
+[[cases]]
+name = "list_default_table"
+args = ["projects", "list"]
+use_token_file = true
+
+[[cases]]
+name = "list_json"
+args = ["projects", "list", "--format=json"]
+use_token_file = true
+
+[[cases]]
+name = "list_value_projection"
+args = ["projects", "list", "--format=value(projectId,projectNumber)"]
+use_token_file = true
+
+[[cases]]
+name = "list_filter"
+args = ["projects", "list", "--filter=projectId=demo-proj"]
+use_token_file = true
+
+[[cases]]
+name = "list_sort_and_limit"
+args = ["projects", "list", "--sort-by=~projectId", "--limit=2"]
+use_token_file = true
+
+[[cases]]
+name = "list_paginated"
+args = ["projects", "list", "--page-size=2"]
+use_token_file = true
+
+[[cases]]
+name = "describe_project"
+args = ["projects", "describe", "demo-proj"]
+use_token_file = true
+
+[[cases]]
+name = "describe_project_json"
+args = ["projects", "describe", "demo-proj", "--format=json"]
+use_token_file = true
+
+[[cases]]
+name = "get_iam_policy"
+args = ["projects", "get-iam-policy", "demo-proj"]
+use_token_file = true
+
+[[cases]]
+name = "organizations_list"
+args = ["organizations", "list"]
+use_token_file = true
+
+[[cases]]
+name = "organizations_describe"
+args = ["organizations", "describe", "111222333444"]
+use_token_file = true
+
+[[cases]]
+name = "folders_list"
+args = ["resource-manager", "folders", "list", "--organization=111222333444"]
+use_token_file = true
+
+[[cases]]
+name = "folders_describe"
+args = ["resource-manager", "folders", "describe", "444555666"]
+use_token_file = true

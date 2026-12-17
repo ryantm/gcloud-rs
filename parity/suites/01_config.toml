@@ -1,0 +1,55 @@
+suite = "config"
+
+[[cases]]
+name = "set_project"
+args = ["config", "set", "project", "demo-proj"]
+check_config_files = true
+
+[[cases]]
+name = "get_value_project"
+args = ["config", "get-value", "project"]
+seed_project = "demo-proj"
+
+[[cases]]
+name = "get_project"
+args = ["config", "get", "core/project"]
+seed_project = "demo-proj"
+
+[[cases]]
+name = "get_value_unset"
+args = ["config", "get-value", "compute/zone"]
+seed_project = "demo-proj"
+
+[[cases]]
+name = "unset_project"
+args = ["config", "unset", "project"]
+seed_project = "demo-proj"
+check_config_files = true
+
+[[cases]]
+name = "list_properties"
+args = ["config", "list"]
+seed_project = "demo-proj"
+seed_zone = "us-central1-a"
+
+[[cases]]
+name = "list_properties_json"
+args = ["config", "list", "--format=json"]
+seed_project = "demo-proj"
+seed_zone = "us-central1-a"
+
+[[cases]]
+name = "configurations_list"
+args = ["config", "configurations", "list"]
+seed_project = "demo-proj"
+seed_zone = "us-central1-a"
+
+[[cases]]
+name = "configurations_create"
+args = ["config", "configurations", "create", "staging"]
+check_config_files = true
+
+[[cases]]
+name = "configurations_create_no_activate"
+args = ["config", "configurations", "create", "staging", "--no-activate"]
+check_config_files = true

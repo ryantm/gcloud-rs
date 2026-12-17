@@ -1,0 +1,520 @@
+pub mod filter;
+pub mod projection;
+
+use serde_json::Value;
+
+#[derive(Debug, Clone, Default)]
+pub struct DisplayOptions {
+    pub format: Option<String>,
+    pub default_format: String,
+    pub filter: Option<String>,
+    pub flatten: Vec<String>,
+    pub sort_by: Vec<String>,
+    pub limit: Option<usize>,
+    pub page_size: Option<usize>,
+    pub uri: bool,
+}
+
+/// Apply `--flatten`, `--filter`, `--sort-by`, `--limit`, and `--format` to a list of resources.
+pub fn format_list(mut items: Vec<Value>, opts: &DisplayOptions) -> String {
+    // 1. Flatten
+    for flat_key in &opts.flatten {
+        let clean_key = flat_key.trim_end_matches("[]");
+        let mut next = Vec::new();
+        for item in items {
+            if let Some(Value::Array(arr)) = projection::lookup_single(&item, clean_key) {
+                for elem in arr {
+                    let mut cloned = item.clone();
+                    set_nested(&mut cloned, clean_key, elem);
+                    next.push(cloned);
+                }
+            } else {
+                next.push(item);
+            }
+        }
+        items = next;
+    }
+
+    // 2. Filter
+    if let Some(ref f) = opts.filter {
+        items.retain(|item| filter::matches_filter(item, f));
+    }
+
+    // 3. Sort
+    if !opts.sort_by.is_empty() {
+        items.sort_by(|a, b| {
+            for key in &opts.sort_by {
+                let (desc, field) = if let Some(k) = key.strip_prefix('~') {
+                    (true, k)
+                } else {
+                    (false, key.as_str())
+                };
+                let va = projection::lookup_single(a, field)
+                    .map(|v| projection::scalar_to_string(&v))
+                    .unwrap_or_default();
+                let vb = projection::lookup_single(b, field)
+                    .map(|v| projection::scalar_to_string(&v))
+                    .unwrap_or_default();
+                let ord = va.cmp(&vb);
+                let ord = if desc { ord.reverse() } else { ord };
+                if ord != std::cmp::Ordering::Equal {
+                    return ord;
+                }
+            }
+            std::cmp::Ordering::Equal
+        });
+    }
+
+    // 4. Limit
+    if let Some(limit) = opts.limit {
+        items.truncate(limit);
+    }
+
+    // 5. URI mode
+    if opts.uri {
+        let mut out = String::new();
+        for item in &items {
+            if let Some(uri) = item
+                .get("selfLink")
+                .or_else(|| item.get("uri"))
+                .and_then(|v| v.as_str())
+            {
+                out.push_str(uri);
+                out.push('\n');
+            }
+        }
+        return out;
+    }
+
+    let fmt = opts
+        .format
+        .as_deref()
+        .unwrap_or(opts.default_format.as_str())
+        .trim();
+
+    if let Some(ps) = opts.page_size
+        && ps > 0
+        && items.len() > ps
+        && fmt.starts_with("table")
+    {
+        let mut chunks_out = Vec::new();
+        for chunk in items.chunks(ps) {
+            chunks_out.push(render_items(chunk, fmt, true));
+        }
+        return chunks_out.join("\n");
+    }
+
+    render_items(&items, fmt, true)
+}
+
+/// Format a single resource (e.g. `describe` command).
+pub fn format_single(item: &Value, opts: &DisplayOptions) -> String {
+    let sorted = sort_json_keys(item);
+    let fmt = opts
+        .format
+        .as_deref()
+        .unwrap_or(opts.default_format.as_str())
+        .trim();
+    if fmt == "json" {
+        return format!(
+            "{}\n",
+            serde_json::to_string_pretty(&sorted).unwrap_or_default()
+        );
+    }
+    if fmt == "yaml" || fmt == "default" || fmt.is_empty() {
+        return format_yaml_single(&sorted);
+    }
+    render_items(&[sorted], fmt, false)
+}
+
+fn render_items(items: &[Value], fmt: &str, is_list: bool) -> String {
+    if fmt == "none" || fmt == "disable" {
+        return String::new();
+    }
+    if fmt == "json" {
+        let sorted_items: Vec<Value> = items.iter().map(sort_json_keys).collect();
+        if is_list {
+            return format!(
+                "{}\n",
+                serde_json::to_string_pretty(&sorted_items).unwrap_or_default()
+            );
+        } else if let Some(first) = sorted_items.first() {
+            return format!(
+                "{}\n",
+                serde_json::to_string_pretty(first).unwrap_or_default()
+            );
+        } else {
+            return "null\n".to_string();
+        }
+    }
+    if fmt == "yaml" {
+        if !is_list {
+            return items
+                .first()
+                .map(|v| format_yaml_single(&sort_json_keys(v)))
+                .unwrap_or_default();
+        }
+        let mut out = String::new();
+        for item in items {
+            out.push_str("---\n");
+            out.push_str(&format_yaml_single(&sort_json_keys(item)));
+        }
+        return out;
+    }
+    if fmt == "text" || fmt == "flattened" {
+        let mut out = String::new();
+        for (idx, item) in items.iter().enumerate() {
+            if idx > 0 {
+                out.push_str("---\n");
+            }
+            flatten_text(item, "", &mut out);
+        }
+        return out;
+    }
+
+    let (kind, attrs, inner) = parse_format_expr(fmt);
+    match kind.as_str() {
+        "table" => render_table(items, &attrs, &inner),
+        "value" => render_value(items, &attrs, &inner),
+        "csv" => render_csv(items, &attrs, &inner),
+        "list" => render_bullet_list(items, &inner),
+        "get" => render_value(items, &attrs, &inner),
+        "json" => render_items(items, "json", is_list),
+        "yaml" | "default" | "" => render_items(items, "yaml", is_list),
+        _ => render_items(items, "yaml", is_list),
+    }
+}
+
+fn parse_format_expr(fmt: &str) -> (String, Vec<String>, String) {
+    let mut name = String::new();
+    let mut attrs = Vec::new();
+    let mut inner = String::new();
+
+    let mut rest = fmt.trim();
+    // Extract format name up to '[' or '('
+    let split_idx = rest.find(['[', '(']).unwrap_or(rest.len());
+    name.push_str(rest[..split_idx].trim());
+    rest = &rest[split_idx..];
+
+    if rest.starts_with('[')
+        && let Some(close) = rest.find(']')
+    {
+        let attr_str = &rest[1..close];
+        attrs = projection::split_top_level(attr_str, ',')
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        rest = &rest[close + 1..];
+    }
+
+    if rest.starts_with('(') && rest.ends_with(')') {
+        inner = rest[1..rest.len() - 1].to_string();
+    }
+
+    (name, attrs, inner)
+}
+
+fn render_table(items: &[Value], attrs: &[String], inner: &str) -> String {
+    if items.is_empty() {
+        return String::new();
+    }
+    let cols = projection::parse_columns(inner);
+    if cols.is_empty() {
+        return String::new();
+    }
+    let no_heading = attrs.iter().any(|a| a == "no-heading");
+    let boxed = attrs.iter().any(|a| a == "box");
+    let title = attrs
+        .iter()
+        .find_map(|a| a.strip_prefix("title="))
+        .map(|s| s.trim_matches(&['\'', '"'][..]).to_string());
+
+    let mut rows: Vec<Vec<String>> = Vec::with_capacity(items.len());
+    for item in items {
+        rows.push(
+            cols.iter()
+                .map(|c| projection::eval_column(item, c))
+                .collect(),
+        );
+    }
+
+    // Apply column sort attributes if specified
+    let mut sort_cols: Vec<(usize, usize, bool)> = cols
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, c)| c.sort_order.map(|o| (o, idx, c.reverse)))
+        .collect();
+    sort_cols.sort_by_key(|x| x.0);
+    if !sort_cols.is_empty() {
+        rows.sort_by(|a, b| {
+            for &(_, idx, rev) in &sort_cols {
+                let ord = a[idx].cmp(&b[idx]);
+                let ord = if rev { ord.reverse() } else { ord };
+                if ord != std::cmp::Ordering::Equal {
+                    return ord;
+                }
+            }
+            std::cmp::Ordering::Equal
+        });
+    }
+
+    let mut widths: Vec<usize> = cols
+        .iter()
+        .map(|c| if no_heading { 0 } else { c.label.len() })
+        .collect();
+    for row in &rows {
+        for (i, cell) in row.iter().enumerate() {
+            if cell.len() > widths[i] {
+                widths[i] = cell.len();
+            }
+        }
+    }
+
+    let mut out = String::new();
+    if let Some(t) = title {
+        out.push_str(&t);
+        out.push('\n');
+    }
+
+    if boxed {
+        let sep: String = format!(
+            "+{}+\n",
+            widths
+                .iter()
+                .map(|w| "-".repeat(w + 2))
+                .collect::<Vec<_>>()
+                .join("+")
+        );
+        out.push_str(&sep);
+        if !no_heading {
+            out.push('|');
+            for (i, c) in cols.iter().enumerate() {
+                out.push_str(&format!(" {:width$} |", c.label, width = widths[i]));
+            }
+            out.push('\n');
+            out.push_str(&sep);
+        }
+        for row in &rows {
+            out.push('|');
+            for (i, cell) in row.iter().enumerate() {
+                if cols[i].align_right {
+                    out.push_str(&format!(" {:>width$} |", cell, width = widths[i]));
+                } else {
+                    out.push_str(&format!(" {:width$} |", cell, width = widths[i]));
+                }
+            }
+            out.push('\n');
+        }
+        out.push_str(&sep);
+        return out;
+    }
+
+    if !no_heading {
+        let header_line = format_plain_row(
+            &cols.iter().map(|c| c.label.clone()).collect::<Vec<_>>(),
+            &widths,
+            &cols,
+        );
+        out.push_str(header_line.trim_end());
+        out.push('\n');
+    }
+    for row in &rows {
+        let line = format_plain_row(row, &widths, &cols);
+        out.push_str(line.trim_end());
+        out.push('\n');
+    }
+    out
+}
+
+fn format_plain_row(cells: &[String], widths: &[usize], cols: &[projection::ColumnSpec]) -> String {
+    let mut line = String::new();
+    for (i, cell) in cells.iter().enumerate() {
+        if i > 0 {
+            line.push_str("  ");
+        }
+        if i + 1 == cells.len() && !cols[i].align_right {
+            line.push_str(cell);
+        } else if cols[i].align_right {
+            line.push_str(&format!("{:>width$}", cell, width = widths[i]));
+        } else {
+            line.push_str(&format!("{:<width$}", cell, width = widths[i]));
+        }
+    }
+    line
+}
+
+fn render_value(items: &[Value], attrs: &[String], inner: &str) -> String {
+    let cols = projection::parse_columns(inner);
+    let sep = attrs
+        .iter()
+        .find_map(|a| a.strip_prefix("separator="))
+        .map(|s| s.trim_matches(&['\'', '"'][..]).to_string())
+        .unwrap_or_else(|| "\t".to_string());
+    let mut out = String::new();
+    for item in items {
+        let vals: Vec<String> = cols
+            .iter()
+            .map(|c| projection::eval_column(item, c))
+            .collect();
+        out.push_str(&vals.join(&sep));
+        out.push('\n');
+    }
+    out
+}
+
+fn render_csv(items: &[Value], attrs: &[String], inner: &str) -> String {
+    let cols = projection::parse_columns(inner);
+    let no_heading = attrs.iter().any(|a| a == "no-heading");
+    let mut out = String::new();
+    if !no_heading {
+        let hdr: Vec<String> = cols
+            .iter()
+            .map(|c| csv_escape(&c.label.to_ascii_lowercase()))
+            .collect();
+        out.push_str(&hdr.join(","));
+        out.push('\n');
+    }
+    for item in items {
+        let row: Vec<String> = cols
+            .iter()
+            .map(|c| csv_escape(&projection::eval_column(item, c)))
+            .collect();
+        out.push_str(&row.join(","));
+        out.push('\n');
+    }
+    out
+}
+
+fn csv_escape(s: &str) -> String {
+    if s.contains(',') || s.contains('"') || s.contains('\n') {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
+    }
+}
+
+fn render_bullet_list(items: &[Value], inner: &str) -> String {
+    let cols = if inner.is_empty() {
+        vec![]
+    } else {
+        projection::parse_columns(inner)
+    };
+    let mut out = String::new();
+    for item in items {
+        let line = if cols.is_empty() {
+            projection::scalar_to_string(item)
+        } else {
+            cols.iter()
+                .map(|c| projection::eval_column(item, c))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        out.push_str(&format!(" - {line}\n"));
+    }
+    out
+}
+
+fn format_yaml_single(item: &Value) -> String {
+    let raw = serde_yaml_ng::to_string(item).unwrap_or_default();
+    // PyYAML quotes ISO-8601 timestamp strings (YYYY-MM-DDTHH:MM:SS...)
+    let ts_re =
+        regex::Regex::new(r"(?m)^(\s*[a-zA-Z0-9_.-]+: )(\d{4}-\d{2}-\d{2}T[0-9:.+\-Z]+)$").unwrap();
+    ts_re.replace_all(&raw, "$1'$2'").into_owned()
+}
+
+/// Recursively sort all JSON object keys alphabetically to match Python gcloud's canonical output.
+pub fn sort_json_keys(val: &Value) -> Value {
+    match val {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let mut out = serde_json::Map::new();
+            for k in keys {
+                out.insert(k.clone(), sort_json_keys(&map[k]));
+            }
+            Value::Object(out)
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(sort_json_keys).collect()),
+        other => other.clone(),
+    }
+}
+
+fn flatten_text(val: &Value, prefix: &str, out: &mut String) {
+    match val {
+        Value::Object(map) => {
+            for (k, v) in map {
+                let next = if prefix.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{prefix}.{k}")
+                };
+                flatten_text(v, &next, out);
+            }
+        }
+        Value::Array(arr) => {
+            for (i, v) in arr.iter().enumerate() {
+                let next = format!("{prefix}[{i}]");
+                flatten_text(v, &next, out);
+            }
+        }
+        _ => {
+            out.push_str(&format!(
+                "{prefix}: {}\n",
+                projection::scalar_to_string(val)
+            ));
+        }
+    }
+}
+
+fn set_nested(target: &mut Value, path: &str, new_val: Value) {
+    let parts: Vec<&str> = path.split('.').collect();
+    if parts.is_empty() {
+        return;
+    }
+    let mut cur = target;
+    for &p in &parts[..parts.len() - 1] {
+        if let Some(next) = cur.get_mut(p) {
+            cur = next;
+        } else {
+            return;
+        }
+    }
+    if let Value::Object(map) = cur {
+        map.insert(parts[parts.len() - 1].to_string(), new_val);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn test_filter_and_sort_and_table() {
+        let items = vec![
+            json!({"projectId": "b-proj", "name": "B", "lifecycleState": "ACTIVE"}),
+            json!({"projectId": "a-proj", "name": "A", "lifecycleState": "ACTIVE"}),
+            json!({"projectId": "c-proj", "name": "C", "lifecycleState": "DELETE_REQUESTED"}),
+        ];
+        let opts = DisplayOptions {
+            default_format: "table(projectId, name)".into(),
+            filter: Some("lifecycleState=ACTIVE".into()),
+            sort_by: vec!["projectId".into()],
+            ..Default::default()
+        };
+        let out = format_list(items, &opts);
+        assert_eq!(out, "PROJECT_ID  NAME\na-proj      A\nb-proj      B\n");
+    }
+
+    #[test]
+    fn test_yaml_quotes_iso_timestamps_and_sorts_keys() {
+        let val = json!({"z": 1, "createTime": "2025-01-15T10:00:00.000Z", "a": "ok"});
+        let opts = DisplayOptions {
+            default_format: "yaml".into(),
+            ..Default::default()
+        };
+        let out = format_single(&val, &opts);
+        assert_eq!(out, "a: ok\ncreateTime: '2025-01-15T10:00:00.000Z'\nz: 1\n");
+    }
+}
