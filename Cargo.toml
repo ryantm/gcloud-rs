@@ -13,6 +13,7 @@ members = [
     "crates/gcloud-sdk-compiler",
     "crates/gcloud-mock-internet",
     "crates/gcloud-parity",
+    "crates/gcloud-live-test",
 ]
 
 [workspace.package]

@@ -15,6 +15,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install latest Google Cloud SDK
         uses: google-github-actions/setup-gcloud@v2
+        with:
+          install_components: 'alpha,beta'
       - name: Build compiler and parity tools
         run: cargo build --release --workspace
       - name: Detect upstream SDK surface diff

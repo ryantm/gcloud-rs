@@ -33,6 +33,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install Google Cloud SDK
         uses: google-github-actions/setup-gcloud@v2
+        with:
+          install_components: 'alpha,beta'
       - name: Build release binaries
         run: cargo build --release -p gcloud-cli -p gcloud-parity
       - name: Run byte-for-byte parity & benchmark suite

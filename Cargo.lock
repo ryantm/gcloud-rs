@@ -492,6 +492,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "gcloud-live-test"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "dirs",
+ "serde",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
 name = "gcloud-mock-internet"
 version = "0.1.0"
 dependencies = [

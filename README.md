@@ -118,6 +118,7 @@ export CLOUDSDK_CORE_CUSTOM_CA_CERTS_FILE=/tmp/mock-ca.pem
 ## Documentation
 
 - [PLUGINS.md](PLUGINS.md) — All 9 native Rust companion plugin binaries, 5 native emulators, and the 38-component official SDK catalog.
+- [LIVE_TESTING.md](LIVE_TESTING.md) — Always-Free Tier live GCP API testing with RAII persistent cleanup journal (`gcloud-live-test`).
 - [METHODOLOGY.md](METHODOLOGY.md) — How 100% byte-for-byte parity with Python `gcloud` is guaranteed over time across weekly upstream SDK releases.
 - [ARCHITECTURE.md](ARCHITECTURE.md) — Deep dive into the sharded binary registry, custom wire-exact HTTP/1.1 transport, and Mock GCloud Internet.
 - [CONTRIBUTING.md](CONTRIBUTING.md) — How to add native commands, expand parity suites, and run benchmarks.
