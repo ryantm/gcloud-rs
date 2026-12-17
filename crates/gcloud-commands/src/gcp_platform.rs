@@ -491,14 +491,20 @@ pub fn dispatch_security_and_apis(
             Ok(Some(CommandOutput::ok(format_list(items, &opts))))
         }
         ("org-policies", ["list"]) => {
-            let parent = if let Some(p) = args.flag("project") {
+            let parent = if let Some(p) = args.flag("project").or(ctx.flags.project.as_deref()) {
                 format!("projects/{p}")
             } else if let Some(o) = args.flag("organization") {
                 format!("organizations/{o}")
             } else if let Some(f) = args.flag("folder") {
                 format!("folders/{f}")
             } else {
-                format!("projects/{}", ctx.require_project()?)
+                return Err(GcloudError::InvalidArgument {
+                    command: ctx.command_dot_path.clone(),
+                    flag: "(--folder | --organization | --project)".into(),
+                    message:
+                        "Exactly one of (--folder | --organization | --project) must be specified."
+                            .into(),
+                });
             };
             let raw_items = api_list_paginated(
                 ctx,

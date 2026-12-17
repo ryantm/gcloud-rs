@@ -407,10 +407,8 @@ pub fn dispatch_logging(
                 "logNames",
                 "pageToken",
             )?;
-            let objs: Vec<serde_json::Value> =
-                items.into_iter().map(|v| json!({"NAME": v})).collect();
-            let opts = make_display_options(ctx, "table(NAME)");
-            Ok(Some(CommandOutput::ok(format_list(objs, &opts))))
+            let opts = make_display_options(ctx, "table(.:label=NAME)");
+            Ok(Some(CommandOutput::ok(format_list(items, &opts))))
         }
         ["read"] => {
             let project = ctx.require_project()?;

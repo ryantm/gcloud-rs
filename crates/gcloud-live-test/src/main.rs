@@ -117,6 +117,7 @@ impl LiveResourceGuard {
         let mut j = self.journal.lock().unwrap();
         let total = j.entries.iter().filter(|e| !e.cleaned).count();
         if total == 0 {
+            let _ = fs::remove_file(&self.journal_path);
             return 0;
         }
         let account = j.account.clone();
@@ -361,9 +362,10 @@ fn main() -> Result<()> {
 
     // 2. Resolve target project under ryantmulligan@gmail.com
     let project = resolve_project(&opts)?;
+    let billing_enabled = check_billing_enabled(&opts, &project);
     println!(
-        "  Verified Project: {project} (account: {})\n",
-        opts.account
+        "  Verified Project: {project} (account: {}, billingEnabled: {})\n",
+        opts.account, billing_enabled
     );
 
     // 3. Create RAII cleanup guard (automatically deletes all provisioned resources on exit/error)
@@ -399,6 +401,12 @@ fn main() -> Result<()> {
                 "Always free (read-only)",
             ),
             (
+                "projects_list_table",
+                "cloudresourcemanager.googleapis.com",
+                &["projects", "list"],
+                "Always free (default table parity)",
+            ),
+            (
                 "projects_describe",
                 "cloudresourcemanager.googleapis.com",
                 &["projects", "describe", &project, "--format=json"],
@@ -423,6 +431,12 @@ fn main() -> Result<()> {
                 "Always free (read-only)",
             ),
             (
+                "iam_sa_list_table",
+                "iam.googleapis.com",
+                &["iam", "service-accounts", "list"],
+                "Always free (default table parity)",
+            ),
+            (
                 "iam_roles_describe",
                 "iam.googleapis.com",
                 &["iam", "roles", "describe", "roles/viewer", "--format=json"],
@@ -432,6 +446,12 @@ fn main() -> Result<()> {
                 "billing_accounts_list",
                 "cloudbilling.googleapis.com",
                 &["billing", "accounts", "list", "--format=json"],
+                "Always free (read-only)",
+            ),
+            (
+                "billing_project_describe",
+                "cloudbilling.googleapis.com",
+                &["billing", "projects", "describe", &project, "--format=json"],
                 "Always free (read-only)",
             ),
         ],
@@ -446,6 +466,7 @@ fn main() -> Result<()> {
         &opts,
         &project,
         &run_id,
+        billing_enabled,
         &enabled_apis,
         &guard,
         &mut results,
@@ -554,6 +575,24 @@ fn resolve_project(opts: &CliOpts) -> Result<String> {
     Ok(proj)
 }
 
+fn check_billing_enabled(opts: &CliOpts, project: &str) -> bool {
+    run_bin(
+        &opts.py_bin,
+        &[
+            "billing",
+            "projects",
+            "describe",
+            project,
+            "--format=value(billingEnabled)",
+        ],
+        &opts.config_dir,
+        &opts.account,
+        Some(project),
+    )
+    .map(|o| o.stdout.trim().eq_ignore_ascii_case("true"))
+    .unwrap_or(false)
+}
+
 fn discover_enabled_apis(opts: &CliOpts, project: &str) -> Result<BTreeSet<String>> {
     let out = run_bin(
         &opts.py_bin,
@@ -634,26 +673,42 @@ fn run_readonly_parity_checks(
                 let parity = p.exit_code == r.exit_code
                     && (p.stdout == r.stdout || (py_json.is_some() && py_json == rs_json));
                 let speedup = if r.ms > 0.0 { p.ms / r.ms } else { 0.0 };
+                let both_precondition_err = p.exit_code != 0
+                    && r.exit_code == p.exit_code
+                    && ((p.stderr.contains("BILLING_DISABLED") && r.stderr.contains("billing"))
+                        || (p.stderr.contains("Billing is disabled")
+                            && r.stderr.contains("Billing is disabled"))
+                        || (p.stderr.contains("does not exist")
+                            && r.stderr.contains("does not exist")));
                 let ok = p.exit_code == 0 && parity;
-                let tag = if ok { "PASS" } else { "FAIL" };
-                println!(
-                    "  [{tag}] {phase}/{name:<30} py={:>7.1}ms  rs={:>6.1}ms  speedup={:>5.1}x  parity={}",
-                    p.ms,
-                    r.ms,
-                    speedup,
-                    if parity { "EXACT" } else { "DIFF" }
-                );
-                let detail = if ok {
-                    "Live parity verified".into()
+                let (tag, parity_str, detail) = if ok {
+                    ("PASS", "EXACT", "Live parity verified".to_string())
+                } else if both_precondition_err {
+                    (
+                        "SKIP",
+                        "ERR-MATCH",
+                        format!(
+                            "Both Python & Rust matched server precondition/billing error (exit {})",
+                            p.exit_code
+                        ),
+                    )
                 } else {
-                    format!(
-                        "py_exit={} rs_exit={} py_err={} rs_err={}",
-                        p.exit_code,
-                        r.exit_code,
-                        p.stderr.trim(),
-                        r.stderr.trim()
+                    (
+                        "FAIL",
+                        if parity { "EXACT" } else { "DIFF" },
+                        format!(
+                            "py_exit={} rs_exit={} py_err={} rs_err={}",
+                            p.exit_code,
+                            r.exit_code,
+                            p.stderr.trim(),
+                            r.stderr.trim()
+                        ),
                     )
                 };
+                println!(
+                    "  [{tag}] {phase}/{name:<30} py={:>7.1}ms  rs={:>6.1}ms  speedup={:>5.1}x  parity={parity_str}",
+                    p.ms, r.ms, speedup
+                );
                 results.push(LiveCheckResult {
                     phase: phase.into(),
                     name: name.into(),
@@ -825,28 +880,17 @@ fn run_live_plugin_checks(opts: &CliOpts, project: &str, results: &mut Vec<LiveC
         });
     }
 
-    // 1d. gcloud-crc32c (local RFC 3720 CRC32C checksum verification)
+    // 1d. gcloud-crc32c (local RFC 3720 CRC32C checksum verification via -d flag)
     let crc_plugin = rs_dir.join("gcloud-crc32c");
     if crc_plugin.exists() {
         let start = Instant::now();
-        let child = Command::new(&crc_plugin)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn();
-        let ok = if let Ok(mut c) = child {
-            if let Some(mut stdin) = c.stdin.take() {
-                use std::io::Write;
-                let _ = stdin.write_all(b"123456789");
-            }
-            c.wait_with_output()
-                .map(|o| {
-                    o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "3808858755"
-                })
-                .unwrap_or(false)
-        } else {
-            false
-        };
+        let out = Command::new(&crc_plugin).args(["-d", "123456789"]).output();
+        let ok = out
+            .as_ref()
+            .map(|o| {
+                o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "3808858755"
+            })
+            .unwrap_or(false);
         let ms = start.elapsed().as_secs_f64() * 1000.0;
         let tag = if ok { "PASS" } else { "FAIL" };
         println!("  [{tag}] 1-plugins/gcloud-crc32c            rs={ms:>6.1}ms");
@@ -854,7 +898,7 @@ fn run_live_plugin_checks(opts: &CliOpts, project: &str, results: &mut Vec<LiveC
             phase: "1-plugins".into(),
             name: "gcloud_crc32c".into(),
             api: "local".into(),
-            command: "gcloud-crc32c".into(),
+            command: "gcloud-crc32c -d 123456789".into(),
             status: tag.into(),
             free_tier_note: "Always free (local compute)".into(),
             py_ms: None,
@@ -874,6 +918,7 @@ fn run_ephemeral_lifecycle_tests(
     opts: &CliOpts,
     project: &str,
     run_id: &str,
+    billing_enabled: bool,
     enabled_apis: &BTreeSet<String>,
     guard: &LiveResourceGuard,
     results: &mut Vec<LiveCheckResult>,
@@ -929,9 +974,10 @@ fn run_ephemeral_lifecycle_tests(
         }
     }
 
-    // 2. Cloud Storage Bucket + Object CRUD in us-central1 (Always Free: 5 GB/mo in us-central1)
-    if enabled_apis.contains("storage.googleapis.com")
-        || enabled_apis.contains("storage-api.googleapis.com")
+    // 2. Cloud Storage Bucket CRUD in us-central1 (Always Free: 5 GB/mo in us-central1; requires billing account linked)
+    if (enabled_apis.contains("storage.googleapis.com")
+        || enabled_apis.contains("storage-api.googleapis.com"))
+        && billing_enabled
     {
         let bucket = format!("{run_id}-bkt");
         let gs_bucket = format!("gs://{bucket}");
@@ -1243,6 +1289,7 @@ fn run_all_enabled_apis_sweep(
     enabled_apis: &BTreeSet<String>,
     results: &mut Vec<LiveCheckResult>,
 ) {
+    let project_flag = format!("--project={project}");
     let sweep: &[(&str, &str, &[&str], &str)] = &[
         (
             "storage_buckets_list",
@@ -1308,6 +1355,12 @@ fn run_all_enabled_apis_sweep(
             "logging.googleapis.com",
             &["logging", "logs", "list", "--format=json"],
             "Always free (50 GiB/mo)",
+        ),
+        (
+            "logging_logs_list_table",
+            "logging.googleapis.com",
+            &["logging", "logs", "list"],
+            "Always free (default table parity)",
         ),
         (
             "logging_sinks_list",
@@ -1539,7 +1592,7 @@ fn run_all_enabled_apis_sweep(
         (
             "org_policies_list",
             "orgpolicy.googleapis.com",
-            &["org-policies", "list", "--format=json"],
+            &["org-policies", "list", &project_flag, "--format=json"],
             "Free read-only",
         ),
         (

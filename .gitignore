@@ -7,3 +7,5 @@ result-*
 *.swp
 parity/reports/*.html
 parity/tmp/
+parity/LIVE_TEST_REPORT.md
+parity/live_test_report.json

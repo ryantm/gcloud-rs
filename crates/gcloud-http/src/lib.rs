@@ -209,7 +209,26 @@ impl HttpClient {
             headers,
             body,
         };
-        self.execute(&req)
+
+        // Match Python gcloud/apitools automatic exponential backoff retry on transient
+        // HTTP 429 (Quota/Rate Limit) and 5xx responses without affecting 2xx/400/401/403/404.
+        let max_retries: u32 = 5;
+        let mut attempt: u32 = 0;
+        loop {
+            let resp = self.execute(&req)?;
+            if !matches!(resp.status, 429 | 500 | 502 | 503 | 504) || attempt >= max_retries {
+                return Ok(resp);
+            }
+            let retry_after_secs = resp
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("retry-after"))
+                .and_then(|(_, v)| v.trim().parse::<u64>().ok())
+                .map(|s| s.min(16));
+            let backoff_secs = retry_after_secs.unwrap_or_else(|| 1u64 << attempt.min(4));
+            std::thread::sleep(Duration::from_secs(backoff_secs));
+            attempt += 1;
+        }
     }
 
     fn send_http(

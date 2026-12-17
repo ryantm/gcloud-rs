@@ -54,7 +54,7 @@ pub fn dispatch_billing(
 
 fn sa_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
     let project = ctx.require_project()?;
-    let items = api_list_paginated(
+    let mut items = api_list_paginated(
         ctx,
         "iam",
         IAM_V1,
@@ -63,6 +63,12 @@ fn sa_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
         "accounts",
         "pageToken",
     )?;
+    // Python gcloud hydrates proto3 default `disabled: false` when omitted by live IAM API.
+    for item in &mut items {
+        if let Some(obj) = item.as_object_mut() {
+            obj.entry("disabled").or_insert(json!(false));
+        }
+    }
     let opts = make_display_options(
         ctx,
         "table(displayName:label=DISPLAY NAME, email, disabled)",
