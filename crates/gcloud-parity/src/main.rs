@@ -43,6 +43,9 @@ struct ParityCase {
     /// Optional multi-step setup commands executed before the tested command on both clients
     #[serde(default)]
     setup_cmds: Vec<Vec<String>>,
+    /// Run Rust only once (used for fault-injection retry tests that intentionally sleep on backoff)
+    #[serde(default)]
+    single_iter: bool,
 }
 
 fn default_true() -> bool {
@@ -379,7 +382,7 @@ fn run_parity_case(
 
     // Measure median Rust execution time across rs_iters for clean timing
     let mut rs_durs = vec![rs_cap.duration_us];
-    if case.setup_cmds.is_empty() && !case.check_config_files && rs_iters > 1 {
+    if case.setup_cmds.is_empty() && !case.check_config_files && !case.single_iter && rs_iters > 1 {
         for _ in 1..rs_iters {
             let bench_tmp = tempfile::tempdir()?;
             seed_workspace(bench_tmp.path(), case)?;

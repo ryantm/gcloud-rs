@@ -1,0 +1,69 @@
+suite = "real_world_fidelity"
+
+# 1. Proto3 default omission: live IAM API omits `"disabled": false` on active service accounts;
+#    clients MUST hydrate `disabled: false` for exact JSON and default table parity.
+[[cases]]
+name = "iam_sa_list_proto3_json"
+args = ["iam", "service-accounts", "list", "--format=json"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "iam_sa_list_proto3_table"
+args = ["iam", "service-accounts", "list"]
+seed_project = "demo-proj"
+use_token_file = true
+
+# 2. Raw string-array APIs: live Cloud Logging returns `logNames: ["..."]` strings;
+#    must remain a JSON array of strings under --format=json AND render NAME table by default.
+[[cases]]
+name = "logging_logs_list_json"
+args = ["logging", "logs", "list", "--format=json"]
+seed_project = "demo-proj"
+use_token_file = true
+
+# 3. Explicit scope flag requirement: org-policies list must reject missing --project/--folder/--organization
+#    with exit code 2 instead of silently inheriting CLOUDSDK_CORE_PROJECT.
+[[cases]]
+name = "org_policies_list_missing_scope"
+args = ["org-policies", "list", "--format=json"]
+seed_project = "demo-proj"
+use_token_file = true
+check_stderr = false
+
+# 4. Deterministic MITM transient fault injection: HTTP 429 Quota Exceeded (with Retry-After: 1)
+#    and HTTP 503 Service Unavailable must both transparently retry and succeed with exact 2-request wire parity.
+[[cases]]
+name = "projects_describe_retry_429"
+args = ["projects", "describe", "flaky-429-proj", "--format=json"]
+seed_project = "demo-proj"
+use_token_file = true
+single_iter = true
+
+[[cases]]
+name = "projects_describe_retry_503"
+args = ["projects", "describe", "flaky-503-proj", "--format=json"]
+seed_project = "demo-proj"
+use_token_file = true
+single_iter = true
+
+# 5. Billing-disabled project & Google RPC PreconditionFailure / ErrorInfo responses
+[[cases]]
+name = "billing_project_describe_disabled"
+args = ["billing", "projects", "describe", "billing-disabled-proj", "--format=json"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "kms_keyrings_billing_disabled_400"
+args = ["kms", "keyrings", "list", "--project=billing-disabled-proj", "--location=global", "--format=json"]
+seed_project = "demo-proj"
+use_token_file = true
+check_stderr = false
+
+[[cases]]
+name = "alloydb_clusters_billing_disabled_403"
+args = ["alloydb", "clusters", "list", "--project=billing-disabled-proj", "--region=us-central1", "--format=json"]
+seed_project = "demo-proj"
+use_token_file = true
+check_stderr = false

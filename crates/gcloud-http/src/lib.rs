@@ -4,11 +4,12 @@ use indexmap::IndexMap;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use url::Url;
 
@@ -59,6 +60,7 @@ pub struct HttpClient {
     proxy: Option<ProxyConfig>,
     log_http: bool,
     timeout: Duration,
+    tls_pool: Mutex<HashMap<(String, u16), StreamOwned<ClientConnection, TcpStream>>>,
 }
 
 impl HttpClient {
@@ -74,6 +76,7 @@ impl HttpClient {
             proxy,
             log_http,
             timeout: Duration::from_secs(60),
+            tls_pool: Mutex::new(HashMap::new()),
         })
     }
 
@@ -258,6 +261,23 @@ impl HttpClient {
     }
 
     fn send_https(&self, host: &str, port: u16, wire_bytes: &[u8]) -> Result<HttpResponse> {
+        let key = (host.to_string(), port);
+        // Reuse existing HTTP/1.1 keep-alive TLS tunnel when available (matches Python urllib3 pool)
+        let maybe_pooled = self.tls_pool.lock().unwrap().remove(&key);
+        if let Some(mut pooled) = maybe_pooled
+            && pooled.write_all(wire_bytes).is_ok()
+            && pooled.flush().is_ok()
+            && let Ok(resp) = read_http1_response(&mut pooled)
+        {
+            let conn_close = resp.headers.iter().any(|(k, v)| {
+                k.eq_ignore_ascii_case("connection") && v.eq_ignore_ascii_case("close")
+            });
+            if !conn_close {
+                self.tls_pool.lock().unwrap().insert(key, pooled);
+            }
+            return Ok(resp);
+        }
+
         let use_proxy = self.proxy.as_ref().filter(|_| !should_bypass_proxy(host));
         let tcp = if let Some(proxy) = use_proxy {
             let mut s = TcpStream::connect((proxy.host.as_str(), proxy.port)).map_err(|e| {
@@ -323,7 +343,15 @@ impl HttpClient {
         let mut tls = StreamOwned::new(conn, tcp);
         tls.write_all(wire_bytes)?;
         tls.flush()?;
-        read_http1_response(&mut tls)
+        let resp = read_http1_response(&mut tls)?;
+        let conn_close = resp
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("connection") && v.eq_ignore_ascii_case("close"));
+        if !conn_close {
+            self.tls_pool.lock().unwrap().insert(key, tls);
+        }
+        Ok(resp)
     }
 }
 

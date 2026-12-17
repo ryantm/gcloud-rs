@@ -9,6 +9,7 @@ pub struct MockHttpResponse {
     pub status: u16,
     pub content_type: String,
     pub body: Vec<u8>,
+    pub extra_headers: Vec<(String, String)>,
 }
 
 impl MockHttpResponse {
@@ -17,6 +18,7 @@ impl MockHttpResponse {
             status,
             content_type: "application/json; charset=UTF-8".to_string(),
             body: serde_json::to_vec(val).unwrap_or_default(),
+            extra_headers: Vec::new(),
         }
     }
 
@@ -25,7 +27,14 @@ impl MockHttpResponse {
             status,
             content_type: content_type.to_string(),
             body,
+            extra_headers: Vec::new(),
         }
+    }
+
+    pub fn with_header(mut self, name: &str, value: &str) -> Self {
+        self.extra_headers
+            .push((name.to_string(), value.to_string()));
+        self
     }
 
     pub fn not_found(msg: &str) -> Self {
@@ -36,6 +45,88 @@ impl MockHttpResponse {
                     "code": 404,
                     "message": msg,
                     "status": "NOT_FOUND"
+                }
+            }),
+        )
+    }
+
+    /// Real-world Google Cloud HTTP 429 quota exceeded response with Retry-After header.
+    pub fn quota_429(service: &str) -> Self {
+        Self::json(
+            429,
+            &json!({
+                "error": {
+                    "code": 429,
+                    "message": format!("Quota exceeded for quota metric 'Read requests' and limit 'Read requests per minute' of service '{service}' for consumer 'project_number:32555940559'."),
+                    "status": "RESOURCE_EXHAUSTED",
+                    "details": [{
+                        "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                        "reason": "RATE_LIMIT_EXCEEDED",
+                        "domain": "googleapis.com",
+                        "metadata": {
+                            "service": service,
+                            "consumer": "projects/32555940559"
+                        }
+                    }]
+                }
+            }),
+        )
+        .with_header("Retry-After", "1")
+    }
+
+    /// Real-world Google Cloud transient HTTP 503 Service Unavailable response.
+    pub fn unavailable_503(service: &str) -> Self {
+        Self::json(
+            503,
+            &json!({
+                "error": {
+                    "code": 503,
+                    "message": format!("The service '{service}' is currently unavailable. Please try again."),
+                    "status": "UNAVAILABLE"
+                }
+            }),
+        )
+    }
+
+    /// Real-world Google Cloud HTTP 400 FAILED_PRECONDITION billing disabled error (e.g. Cloud KMS).
+    pub fn billing_disabled_400(project_number: &str) -> Self {
+        Self::json(
+            400,
+            &json!({
+                "error": {
+                    "code": 400,
+                    "message": format!("Billing is disabled for project {project_number}. Enable it by visiting https://console.cloud.google.com/billing/projects and associating your project with a billing account."),
+                    "status": "FAILED_PRECONDITION",
+                    "details": [{
+                        "@type": "type.googleapis.com/google.rpc.PreconditionFailure",
+                        "violations": [{
+                            "type": "BILLING_DISABLED",
+                            "subject": project_number
+                        }]
+                    }]
+                }
+            }),
+        )
+    }
+
+    /// Real-world Google Cloud HTTP 403 PERMISSION_DENIED billing disabled error (e.g. AlloyDB, Vertex AI, Storage).
+    pub fn billing_disabled_403(project: &str, service: &str) -> Self {
+        Self::json(
+            403,
+            &json!({
+                "error": {
+                    "code": 403,
+                    "message": format!("This API method requires billing to be enabled. Please enable billing on project #{project} by visiting https://console.developers.google.com/billing/enable?project={project} then retry."),
+                    "status": "PERMISSION_DENIED",
+                    "details": [{
+                        "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                        "reason": "BILLING_DISABLED",
+                        "domain": "googleapis.com",
+                        "metadata": {
+                            "consumer": format!("projects/{project}"),
+                            "service": service
+                        }
+                    }]
                 }
             }),
         )
@@ -84,6 +175,8 @@ pub struct MockGcpState {
     pub ar_repos: BTreeMap<String, Value>,
     pub builds: BTreeMap<String, Value>,
     pub functions: BTreeMap<String, Value>,
+    /// Deterministic per-run fault injection counters (reset before every client run)
+    pub fault_counters: BTreeMap<String, usize>,
 }
 
 impl Default for MockGcpState {
@@ -307,6 +400,8 @@ impl MockGcpState {
         );
 
         let mut service_accounts = BTreeMap::new();
+        // Real Google IAM proto3 JSON omits `"disabled": false` when an account is enabled;
+        // omit it here so offline parity catches clients that forget to hydrate `disabled: false`.
         service_accounts.insert(
             "runner@demo-proj.iam.gserviceaccount.com".into(),
             json!({
@@ -314,8 +409,18 @@ impl MockGcpState {
                 "projectId": "demo-proj",
                 "uniqueId": "109876543210987654321",
                 "email": "runner@demo-proj.iam.gserviceaccount.com",
-                "displayName": "Runner SA",
-                "disabled": false
+                "displayName": "Runner SA"
+            }),
+        );
+        service_accounts.insert(
+            "disabled-bot@demo-proj.iam.gserviceaccount.com".into(),
+            json!({
+                "name": "projects/demo-proj/serviceAccounts/disabled-bot@demo-proj.iam.gserviceaccount.com",
+                "projectId": "demo-proj",
+                "uniqueId": "109876543210987654322",
+                "email": "disabled-bot@demo-proj.iam.gserviceaccount.com",
+                "displayName": "Disabled Bot SA",
+                "disabled": true
             }),
         );
 
@@ -584,6 +689,7 @@ impl MockGcpState {
             ar_repos,
             builds,
             functions,
+            fault_counters: BTreeMap::new(),
         }
     }
 }
@@ -624,6 +730,28 @@ impl MockGcpBackend {
 
         let service = host.split('.').next().unwrap_or(host);
         let mut st = self.state.lock().unwrap();
+
+        // Real-world Google Cloud billing-disabled enforcement for `billing-disabled-proj`
+        if path.contains("/projects/billing-disabled-proj/")
+            || query.get("project").map(|s| s.as_str()) == Some("billing-disabled-proj")
+        {
+            match service {
+                "cloudkms" => return MockHttpResponse::billing_disabled_400("635931585658"),
+                "storage" if method == "POST" => {
+                    return MockHttpResponse::billing_disabled_403(
+                        "billing-disabled-proj",
+                        "storage.googleapis.com",
+                    );
+                }
+                s if s == "alloydb" || s.ends_with("aiplatform") => {
+                    return MockHttpResponse::billing_disabled_403(
+                        "billing-disabled-proj",
+                        &format!("{s}.googleapis.com"),
+                    );
+                }
+                _ => {}
+            }
+        }
 
         match service {
             "oauth2" => handle_oauth2(method, path, body),
@@ -744,6 +872,49 @@ fn handle_crm(
             return MockHttpResponse::json(200, &json!({}));
         }
         if method == "GET" {
+            // Deterministic transient HTTP 429 & 503 fault injection to verify automatic retries
+            if rest == "flaky-429-proj" {
+                let count = st
+                    .fault_counters
+                    .entry("crm:flaky-429-proj".to_string())
+                    .or_insert(0);
+                *count += 1;
+                if *count == 1 {
+                    return MockHttpResponse::quota_429("cloudresourcemanager.googleapis.com");
+                }
+                return MockHttpResponse::json(
+                    200,
+                    &json!({
+                        "projectNumber": "429000000001",
+                        "projectId": "flaky-429-proj",
+                        "lifecycleState": "ACTIVE",
+                        "name": "Flaky 429 Project",
+                        "createTime": "2025-04-01T00:00:00.000Z"
+                    }),
+                );
+            }
+            if rest == "flaky-503-proj" {
+                let count = st
+                    .fault_counters
+                    .entry("crm:flaky-503-proj".to_string())
+                    .or_insert(0);
+                *count += 1;
+                if *count == 1 {
+                    return MockHttpResponse::unavailable_503(
+                        "cloudresourcemanager.googleapis.com",
+                    );
+                }
+                return MockHttpResponse::json(
+                    200,
+                    &json!({
+                        "projectNumber": "503000000001",
+                        "projectId": "flaky-503-proj",
+                        "lifecycleState": "ACTIVE",
+                        "name": "Flaky 503 Project",
+                        "createTime": "2025-04-02T00:00:00.000Z"
+                    }),
+                );
+            }
             return match st.projects.get(rest) {
                 Some(p) => MockHttpResponse::json(200, p),
                 None => MockHttpResponse::not_found(&format!("Project '{rest}' not found.")),
@@ -1030,8 +1201,7 @@ fn handle_iam(
                     "name": format!("projects/{proj}/serviceAccounts/{email}"),
                     "projectId": proj,
                     "email": email,
-                    "displayName": dn,
-                    "disabled": false
+                    "displayName": dn
                 });
                 st.service_accounts.insert(email, sa.clone());
                 return MockHttpResponse::json(200, &sa);
@@ -1103,6 +1273,17 @@ fn handle_billing(st: &MockGcpState, method: &str, path: &str) -> MockHttpRespon
         }
     }
     if path.ends_with("/billingInfo") {
+        if path.contains("/projects/billing-disabled-proj/") {
+            return MockHttpResponse::json(
+                200,
+                &json!({
+                    "name": "projects/billing-disabled-proj/billingInfo",
+                    "projectId": "billing-disabled-proj",
+                    "billingAccountName": "",
+                    "billingEnabled": false
+                }),
+            );
+        }
         return MockHttpResponse::json(
             200,
             &json!({

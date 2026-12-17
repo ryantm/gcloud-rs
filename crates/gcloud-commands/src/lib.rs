@@ -183,6 +183,11 @@ pub fn api_list_paginated_with_headers(
         };
         let resp = http.api_request(ctx, "GET", &url, Some(&token), None, extra_headers)?;
         if !resp.is_success() {
+            // Python gcloud ListCommand initializes JsonPrinter before iterating, flushing `[]\n` on API error.
+            if ctx.flags.format.as_deref() == Some("json") && all_items.is_empty() {
+                use std::io::Write;
+                let _ = std::io::stdout().write_all(b"[]\n");
+            }
             return Err(format_api_error(&ctx.command_dot_path, &resp));
         }
         let json = resp.json()?;

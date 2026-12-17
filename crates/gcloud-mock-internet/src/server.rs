@@ -305,18 +305,26 @@ fn write_http1_response<W: Write>(
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
+        429 => "Too Many Requests",
         500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
         _ => "OK",
     };
     let conn = if keep_alive { "keep-alive" } else { "close" };
-    let hdr = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: {}\r\n\r\n",
+    let mut hdr = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: {}\r\n",
         resp.status,
         reason,
         resp.content_type,
         resp.body.len(),
         conn
     );
+    for (k, v) in &resp.extra_headers {
+        hdr.push_str(&format!("{k}: {v}\r\n"));
+    }
+    hdr.push_str("\r\n");
     stream.write_all(hdr.as_bytes())?;
     stream.write_all(&resp.body)?;
     stream.flush()?;
