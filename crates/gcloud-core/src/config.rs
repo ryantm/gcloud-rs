@@ -613,14 +613,26 @@ impl RuntimeContext {
             format!("gl-rust/{}", env!("CARGO_PKG_VERSION"))
         };
 
+        let env_name = std::env::var("CLOUDSDK_METRICS_ENVIRONMENT")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "None".to_string());
+        let env_ver = std::env::var("CLOUDSDK_METRICS_ENVIRONMENT_VERSION")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "None".to_string());
+        let os_ver_short = os_release.split('-').next().unwrap_or(&os_release);
+
         format!(
-            "google-cloud-sdk gcloud/{}{} command/{} invocation-id/{} environment/None environment-version/None client-os/{} client-os-ver/{} client-pltf-arch/{} interactive/{} from-script/{} {} term/{}  ({} {})",
+            "google-cloud-sdk gcloud/{}{} command/{} invocation-id/{} environment/{} environment-version/{} client-os/{} client-os-ver/{} client-pltf-arch/{} interactive/{} from-script/{} {} term/{}  ({} {})",
             self.sdk_version,
             agent_fragment,
             self.command_dot_path,
             self.invocation_id,
+            env_name,
+            env_ver,
             os_name,
-            os_release,
+            os_ver_short,
             arch,
             interactive,
             from_script,
