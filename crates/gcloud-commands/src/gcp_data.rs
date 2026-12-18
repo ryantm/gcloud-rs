@@ -42,9 +42,69 @@ pub fn dispatch_spanner(
             )?;
             let opts = make_display_options(
                 ctx,
-                "table(name.basename(), displayName, config.basename(), nodeCount, processingUnits, state)",
+                "table(name.basename(), displayName, config.basename(), nodeCount, processingUnits, state, instanceType)",
             );
             Ok(Some(format_list_with_opts(ctx, items, &opts)))
+        }
+        ["instances", "create"] => {
+            let project = ctx.require_project()?;
+            let inst = req_pos(ctx, args, "INSTANCE")?;
+            let config_raw = req_flag(ctx, args, "config")?;
+            let full_cfg = if config_raw.starts_with("projects/") {
+                config_raw.to_string()
+            } else {
+                format!("projects/{project}/instanceConfigs/{config_raw}")
+            };
+            let desc = req_flag(ctx, args, "description")?;
+            let mut instance_obj = serde_json::Map::new();
+            instance_obj.insert("config".into(), json!(full_cfg));
+            instance_obj.insert("displayName".into(), json!(desc));
+            if let Some(pu) = args
+                .flag("processing-units")
+                .and_then(|s| s.parse::<i64>().ok())
+            {
+                instance_obj.insert("processingUnits".into(), json!(pu));
+            } else if let Some(n) = args.flag("nodes").and_then(|s| s.parse::<i64>().ok()) {
+                instance_obj.insert("nodeCount".into(), json!(n));
+            }
+            let val = api_mutate(
+                ctx,
+                "POST",
+                "spanner",
+                SPANNER_V1,
+                &format!("v1/projects/{project}/instances"),
+                &[("alt", "json")],
+                Some(&json!({
+                    "instanceId": inst,
+                    "instance": serde_json::Value::Object(instance_obj),
+                })),
+            )?;
+            let stderr = if ctx.user_output_enabled() {
+                "Creating instance...done.\n".to_string()
+            } else {
+                String::new()
+            };
+            let stdout = if ctx.flags.format.is_some() {
+                let opts = make_display_options(ctx, "yaml");
+                format_single(&val, &opts)
+            } else {
+                String::new()
+            };
+            Ok(Some(CommandOutput::with_stderr(stdout, stderr)))
+        }
+        ["instances", "delete"] => {
+            let project = ctx.require_project()?;
+            let inst = req_pos(ctx, args, "INSTANCE")?;
+            let _ = api_mutate(
+                ctx,
+                "DELETE",
+                "spanner",
+                SPANNER_V1,
+                &format!("v1/projects/{project}/instances/{inst}"),
+                &[("alt", "json")],
+                None,
+            )?;
+            Ok(Some(CommandOutput::ok(String::new())))
         }
         ["instances", "describe"] => {
             let project = ctx.require_project()?;
@@ -73,9 +133,77 @@ pub fn dispatch_spanner(
             )?;
             let opts = make_display_options(
                 ctx,
-                "table(name.basename(), state, versionRetentionPeriod, earliestVersionTime, kmsKeyName, enableDropProtection, databaseDialect)",
+                "table(name.basename(), state, versionRetentionPeriod, earliestVersionTime, kmsKeyName, enableDropProtection)",
             );
             Ok(Some(format_list_with_opts(ctx, items, &opts)))
+        }
+        ["databases", "create"] => {
+            let project = ctx.require_project()?;
+            let db = req_pos(ctx, args, "DATABASE")?;
+            let inst = req_flag(ctx, args, "instance")?;
+            let mut body = serde_json::Map::new();
+            let is_pg = args
+                .flag("database-dialect")
+                .is_some_and(|d| d.eq_ignore_ascii_case("POSTGRESQL"));
+            let create_stmt = if is_pg {
+                format!("CREATE DATABASE \"{db}\"")
+            } else {
+                format!("CREATE DATABASE `{db}`")
+            };
+            body.insert("createStatement".into(), json!(create_stmt));
+            let mut ddls = args.flag_values("ddl");
+            if let Some(ddl_file) = args.flag("ddl-file") {
+                let raw =
+                    std::fs::read_to_string(ddl_file).map_err(|e| GcloudError::CommandError {
+                        command: ctx.command_dot_path.clone(),
+                        message: format!("Unable to read file [{ddl_file}]: {e}"),
+                    })?;
+                for stmt in raw.split(';').map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                    ddls.push(stmt.to_string());
+                }
+            }
+            if !ddls.is_empty() {
+                body.insert("extraStatements".into(), json!(ddls));
+            }
+            if let Some(dialect) = args.flag("database-dialect") {
+                body.insert("databaseDialect".into(), json!(dialect));
+            }
+            let val = api_mutate(
+                ctx,
+                "POST",
+                "spanner",
+                SPANNER_V1,
+                &format!("v1/projects/{project}/instances/{inst}/databases"),
+                &[("alt", "json")],
+                Some(&serde_json::Value::Object(body)),
+            )?;
+            let stderr = if ctx.user_output_enabled() {
+                "Creating database...done.\n".to_string()
+            } else {
+                String::new()
+            };
+            let stdout = if ctx.flags.format.is_some() {
+                let opts = make_display_options(ctx, "yaml");
+                format_single(&val, &opts)
+            } else {
+                String::new()
+            };
+            Ok(Some(CommandOutput::with_stderr(stdout, stderr)))
+        }
+        ["databases", "delete"] => {
+            let project = ctx.require_project()?;
+            let db = req_pos(ctx, args, "DATABASE")?;
+            let inst = req_flag(ctx, args, "instance")?;
+            let _ = api_mutate(
+                ctx,
+                "DELETE",
+                "spanner",
+                SPANNER_V1,
+                &format!("v1/projects/{project}/instances/{inst}/databases/{db}"),
+                &[("alt", "json")],
+                None,
+            )?;
+            Ok(Some(CommandOutput::ok(String::new())))
         }
         ["databases", "describe"] => {
             let project = ctx.require_project()?;
@@ -104,7 +232,7 @@ pub fn dispatch_spanner(
             )?;
             let opts = make_display_options(
                 ctx,
-                "table(name.basename(), displayName, leaderOptions.list():label=FREE_INSTANCE_AVAILABILITY)",
+                "table(name.basename(), displayName, freeInstanceAvailability:label=FREE_INSTANCE_AVAILABILITY)",
             );
             Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
@@ -148,16 +276,26 @@ pub fn dispatch_bigtable(
         }
         ["clusters", "list"] => {
             let project = ctx.require_project()?;
-            let inst = args.flag("instances").unwrap_or("-");
-            let items = api_list_paginated(
-                ctx,
-                "bigtableadmin",
-                BIGTABLE_V2,
-                &format!("v2/projects/{project}/instances/{inst}/clusters"),
-                &[("alt", "json")],
-                "clusters",
-                "pageToken",
-            )?;
+            let inst_raw = args
+                .flag("instances")
+                .or_else(|| args.flag("instance"))
+                .unwrap_or("-");
+            let mut items = Vec::new();
+            for inst in inst_raw
+                .split(',')
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+            {
+                items.extend(api_list_paginated(
+                    ctx,
+                    "bigtableadmin",
+                    BIGTABLE_V2,
+                    &format!("v2/projects/{project}/instances/{inst}/clusters"),
+                    &[("alt", "json")],
+                    "clusters",
+                    "pageToken",
+                )?);
+            }
             let opts = make_display_options(
                 ctx,
                 "table(name.segment(3):label=INSTANCE, name.basename():label=NAME, location.basename():label=ZONE, serveNodes:label=NODES, defaultStorageType:label=STORAGE, state)",
@@ -400,12 +538,16 @@ pub fn dispatch_dataflow(
     match sub {
         ["jobs", "list"] => {
             let project = ctx.require_project()?;
-            let region = args.flag("region").unwrap_or("us-central1");
+            let path = if let Some(region) = args.flag("region") {
+                format!("v1b3/projects/{project}/locations/{region}/jobs")
+            } else {
+                format!("v1b3/projects/{project}/jobs:aggregated")
+            };
             let items = api_list_paginated(
                 ctx,
                 "dataflow",
                 DATAFLOW_V1B3,
-                &format!("v1b3/projects/{project}/locations/{region}/jobs"),
+                &path,
                 &[("alt", "json")],
                 "jobs",
                 "pageToken",
@@ -442,16 +584,23 @@ pub fn dispatch_composer(
     match sub {
         ["environments", "list"] => {
             let project = ctx.require_project()?;
-            let loc = req_flag(ctx, args, "locations")?;
-            let items = api_list_paginated(
-                ctx,
-                "composer",
-                COMPOSER_V1,
-                &format!("v1/projects/{project}/locations/{loc}/environments"),
-                &[("alt", "json"), ("pageSize", "30")],
-                "environments",
-                "pageToken",
-            )?;
+            let locs_raw = req_flag(ctx, args, "locations")?;
+            let mut items = Vec::new();
+            for loc in locs_raw
+                .split(',')
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+            {
+                items.extend(api_list_paginated(
+                    ctx,
+                    "composer",
+                    COMPOSER_V1,
+                    &format!("v1/projects/{project}/locations/{loc}/environments"),
+                    &[("alt", "json"), ("pageSize", "30")],
+                    "environments",
+                    "pageToken",
+                )?);
+            }
             let opts = make_display_options(
                 ctx,
                 "table(name.basename():label=NAME, name.segment(3):label=LOCATION, state, createTime)",

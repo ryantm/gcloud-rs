@@ -3,7 +3,7 @@ use crate::{
 };
 use gcloud_core::{GcloudError, Result, RuntimeContext};
 use gcloud_declarative::ParsedCmdArgs;
-use gcloud_format::{format_list, format_single};
+use gcloud_format::format_single;
 
 const TASKS_V2: &str = "https://cloudtasks.googleapis.com/";
 const MONITORING_V3: &str = "https://monitoring.googleapis.com/";
@@ -412,10 +412,9 @@ pub fn dispatch_ai(
             )?;
             let opts =
                 make_display_options(ctx, "table(name.basename():label=MODEL_ID, displayName)");
-            Ok(Some(CommandOutput::with_stderr(
-                format_list(items, &opts),
-                endpoint_stderr,
-            )))
+            let mut out = format_list_with_opts(ctx, items, &opts);
+            out.stderr = format!("{endpoint_stderr}{}", out.stderr);
+            Ok(Some(out))
         }
         ["endpoints", "list"] => {
             let items = api_list_paginated(
@@ -429,10 +428,9 @@ pub fn dispatch_ai(
             )?;
             let opts =
                 make_display_options(ctx, "table(name.basename():label=ENDPOINT_ID, displayName)");
-            Ok(Some(CommandOutput::with_stderr(
-                format_list(items, &opts),
-                endpoint_stderr,
-            )))
+            let mut out = format_list_with_opts(ctx, items, &opts);
+            out.stderr = format!("{endpoint_stderr}{}", out.stderr);
+            Ok(Some(out))
         }
         ["datasets", "list"] => {
             let items = api_list_paginated(
@@ -446,10 +444,9 @@ pub fn dispatch_ai(
             )?;
             let opts =
                 make_display_options(ctx, "table(name.basename():label=DATASET_ID, displayName)");
-            Ok(Some(CommandOutput::with_stderr(
-                format_list(items, &opts),
-                endpoint_stderr,
-            )))
+            let mut out = format_list_with_opts(ctx, items, &opts);
+            out.stderr = format!("{endpoint_stderr}{}", out.stderr);
+            Ok(Some(out))
         }
         ["custom-jobs", "list"] => {
             let items = api_list_paginated(
@@ -465,10 +462,9 @@ pub fn dispatch_ai(
                 ctx,
                 "table(name.basename():label=JOB_ID, displayName, state)",
             );
-            Ok(Some(CommandOutput::with_stderr(
-                format_list(items, &opts),
-                endpoint_stderr,
-            )))
+            let mut out = format_list_with_opts(ctx, items, &opts);
+            out.stderr = format!("{endpoint_stderr}{}", out.stderr);
+            Ok(Some(out))
         }
         _ => {
             let _ = AIPLATFORM_V1;

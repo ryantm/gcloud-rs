@@ -62,15 +62,50 @@ pub fn run_cli(args: &[String]) -> i32 {
             "-e" => encode_b64 = true,
             "-o" if i + 1 < args.len() => {
                 i += 1;
-                offset = args[i].parse().unwrap_or(0);
+                match args[i].parse() {
+                    Ok(v) => offset = v,
+                    Err(_) => {
+                        eprintln!("invalid value {:?} for flag -o: parse error", args[i]);
+                        return 2;
+                    }
+                }
+            }
+            other if other.starts_with("-o=") => {
+                let raw = &other[3..];
+                match raw.parse() {
+                    Ok(v) => offset = v,
+                    Err(_) => {
+                        eprintln!("invalid value {:?} for flag -o: parse error", raw);
+                        return 2;
+                    }
+                }
             }
             "-l" if i + 1 < args.len() => {
                 i += 1;
-                length = args[i].parse().ok();
+                match args[i].parse() {
+                    Ok(v) => length = Some(v),
+                    Err(_) => {
+                        eprintln!("invalid value {:?} for flag -l: parse error", args[i]);
+                        return 2;
+                    }
+                }
+            }
+            other if other.starts_with("-l=") => {
+                let raw = &other[3..];
+                match raw.parse() {
+                    Ok(v) => length = Some(v),
+                    Err(_) => {
+                        eprintln!("invalid value {:?} for flag -l: parse error", raw);
+                        return 2;
+                    }
+                }
             }
             "-d" if i + 1 < args.len() => {
                 i += 1;
                 inline_data = Some(args[i].clone());
+            }
+            other if other.starts_with("-d=") => {
+                inline_data = Some(other[3..].to_string());
             }
             other if !other.starts_with('-') => {
                 file_path = Some(other.to_string());

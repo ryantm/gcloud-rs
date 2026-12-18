@@ -200,19 +200,28 @@ fn sa_keys_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
 }
 
 fn roles_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
-    let path = if let Some(proj) = args.flag("project") {
+    let path = if let Some(proj) = args.flag("project").or(ctx.flags.project.as_deref()) {
         format!("v1/projects/{proj}/roles")
     } else if let Some(org) = args.flag("organization") {
         format!("v1/organizations/{org}/roles")
     } else {
         "v1/roles".to_string()
     };
+    let show_deleted = if args.bool_flag("show-deleted") {
+        "True"
+    } else {
+        "False"
+    };
     let items = api_list_paginated(
         ctx,
         "iam",
         IAM_V1,
         &path,
-        &[("alt", "json")],
+        &[
+            ("alt", "json"),
+            ("pageSize", "100"),
+            ("showDeleted", show_deleted),
+        ],
         "roles",
         "pageToken",
     )?;
@@ -268,25 +277,45 @@ fn services_toggle(
     action: &str,
 ) -> Result<CommandOutput> {
     let project = ctx.require_project()?;
-    let svc = args
-        .positionals
-        .first()
-        .ok_or_else(|| GcloudError::InvalidArgument {
+    if args.positionals.is_empty() {
+        return Err(GcloudError::InvalidArgument {
             command: ctx.command_dot_path.clone(),
             flag: "SERVICE".into(),
             message: "Must be specified.".into(),
-        })?;
-    let val = api_mutate(
-        ctx,
-        "POST",
-        "serviceusage",
-        SU_V1,
-        &format!("v1/projects/{project}/services/{svc}:{action}"),
-        &[("alt", "json")],
-        Some(&json!({})),
-    )?;
+        });
+    }
+    if action == "enable" && args.positionals.len() > 1 {
+        let val = api_mutate(
+            ctx,
+            "POST",
+            "serviceusage",
+            SU_V1,
+            &format!("v1/projects/{project}/services:batchEnable"),
+            &[("alt", "json")],
+            Some(&json!({"serviceIds": args.positionals})),
+        )?;
+        let opts = make_display_options(ctx, "yaml");
+        return Ok(CommandOutput::ok(format_single(&val, &opts)));
+    }
+    let mut vals = Vec::new();
+    for svc in &args.positionals {
+        let val = api_mutate(
+            ctx,
+            "POST",
+            "serviceusage",
+            SU_V1,
+            &format!("v1/projects/{project}/services/{svc}:{action}"),
+            &[("alt", "json")],
+            Some(&json!({})),
+        )?;
+        vals.push(val);
+    }
     let opts = make_display_options(ctx, "yaml");
-    Ok(CommandOutput::ok(format_single(&val, &opts)))
+    if vals.len() == 1 {
+        Ok(CommandOutput::ok(format_single(&vals[0], &opts)))
+    } else {
+        Ok(format_list_with_opts(ctx, vals, &opts))
+    }
 }
 
 fn billing_accounts_list(ctx: &RuntimeContext) -> Result<CommandOutput> {

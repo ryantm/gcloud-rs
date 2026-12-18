@@ -27,28 +27,52 @@ pub fn dispatch(
 fn cmd_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
     let include_all = args.bool_flag("all");
     let raw_target = args.positionals.first().map(|s| s.as_str());
-    let filter_section: Option<&str> = if let Some(target) = raw_target {
+    let mut filter_section: Option<String> = None;
+    let mut filter_prop: Option<String> = None;
+
+    if let Some(target) = raw_target {
         if let Some(sec) = target.strip_suffix('/') {
-            Some(sec)
+            filter_section = Some(sec.to_string());
         } else if include_all {
             return Err(GcloudError::CommandError {
                 command: ctx.command_dot_path.clone(),
                 message: "Commands with the `--all` flag must be in the format `gcloud config list <SECTION>/` without a property specified.".into(),
             });
+        } else if let Some((sec, prop)) = target.split_once('/') {
+            filter_section = Some(sec.to_string());
+            filter_prop = Some(prop.to_string());
         } else {
-            Some(target)
+            // Bare name like `project` -> `core/project` unless it is a known section with no core prop
+            let reg = PropertyRegistry::new();
+            if reg.get("core", target).is_some() {
+                filter_section = Some("core".to_string());
+                filter_prop = Some(target.to_string());
+            } else {
+                filter_section = Some(target.to_string());
+            }
         }
-    } else {
-        None
-    };
+    }
 
     let props = ctx
         .config
         .list_effective_properties_opt(&ctx.flags, include_all);
 
     let mut filtered = props;
-    if let Some(sec) = filter_section {
+    if let Some(ref sec) = filter_section {
         filtered.retain(|k, _| k == sec);
+        if let Some(ref p) = filter_prop {
+            for map in filtered.values_mut() {
+                map.retain(|k, _| k == p);
+            }
+            filtered.retain(|_, m| !m.is_empty());
+            // When a specific valid property is requested and unset, Python prints `[sec]\nprop (unset)`
+            if filtered.is_empty() && PropertyRegistry::new().get(sec, p).is_some() {
+                filtered
+                    .entry(sec.clone())
+                    .or_default()
+                    .insert(p.clone(), None);
+            }
+        }
     }
 
     let stderr = if ctx.user_output_enabled() && ctx.flags.format.is_none() {
@@ -120,7 +144,16 @@ fn cmd_get(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> 
             message: format!("Section [{sec}] has no property [{prop}]."),
         });
     }
-    let val = ctx.config.get_property(sec, prop, &ctx.flags);
+    let val = ctx.config.get_explicit_property(sec, prop, &ctx.flags);
+
+    if let Some(ref fmt) = ctx.flags.format {
+        let jval = match val {
+            Some(ref v) => json!(v),
+            None => serde_json::Value::Null,
+        };
+        let opts = make_display_options(ctx, fmt);
+        return Ok(CommandOutput::ok(format_single(&jval, &opts)));
+    }
 
     let mut stderr = String::new();
     let stdout = match val {
@@ -156,6 +189,35 @@ fn cmd_set(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> 
         });
     }
     let val = &args.positionals[1];
+    // Validate boolean and enum properties matching Python gcloud
+    if let Some(def) = reg.get(sec, prop)
+        && def.is_bool
+        && !matches!(
+            val.to_ascii_lowercase().as_str(),
+            "true" | "1" | "on" | "yes" | "y" | "false" | "0" | "off" | "no" | "n"
+        )
+    {
+        return Err(GcloudError::CommandError {
+            command: ctx.command_dot_path.clone(),
+            message: format!(
+                "Invalid value for property [{sec}/{prop}]: The [{prop}] value [{val}] is not valid. Possible values: [true, 1, on, yes, y, false, 0, off, no, n] (case insensitive)."
+            ),
+        });
+    }
+    if sec == "core"
+        && prop == "verbosity"
+        && !matches!(
+            val.as_str(),
+            "debug" | "info" | "warning" | "error" | "critical" | "none"
+        )
+    {
+        return Err(GcloudError::CommandError {
+            command: ctx.command_dot_path.clone(),
+            message: format!(
+                "Invalid value for property [core/verbosity]: The [verbosity] value [{val}] is not valid. Possible values: [debug, info, warning, error, critical, none]."
+            ),
+        });
+    }
     ctx.config.set_property(sec, prop, val)?;
     let stderr = if ctx.user_output_enabled() {
         format!("Updated property [{sec}/{prop}].\n")
@@ -297,6 +359,13 @@ fn cmd_configs_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Co
 }
 
 fn cmd_configs_delete(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
+    if args.positionals.is_empty() {
+        return Err(GcloudError::MissingRequiredArg {
+            command: ctx.command_dot_path.clone(),
+            arg: "CONFIGURATION_NAMES [CONFIGURATION_NAMES ...]".into(),
+            usage: "Usage: gcloud config configurations delete CONFIGURATION_NAMES [CONFIGURATION_NAMES ...] [optional flags]\n  optional flags may be  --help\n\nFor detailed information on this command and its flags, run:\n  gcloud config configurations delete --help".into(),
+        });
+    }
     let mut stderr = String::new();
     for name in &args.positionals {
         ctx.config.delete_configuration(name)?;

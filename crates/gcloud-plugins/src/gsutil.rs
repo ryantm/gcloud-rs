@@ -9,9 +9,27 @@ const STORAGE_BASE: &str = "https://storage.googleapis.com/";
 
 /// Native Rust `gsutil` CLI plugin.
 pub fn run_gsutil(args: &[String]) -> i32 {
-    let sub = args.first().map(|s| s.as_str()).unwrap_or("help");
+    // Strip leading global gsutil flags (`-q`, `-m`, `-D`, `-o key=val`, `-h hdr`)
+    let mut sub_args: Vec<String> = Vec::new();
+    let mut i = 0;
+    let mut seen_sub = false;
+    while i < args.len() {
+        let a = &args[i];
+        if !seen_sub && a.starts_with('-') && a != "--help" && a != "-h" {
+            if matches!(a.as_str(), "-o" | "-u" | "-i") && i + 1 < args.len() {
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        seen_sub = true;
+        sub_args.push(a.clone());
+        i += 1;
+    }
+    let sub = sub_args.first().map(|s| s.as_str()).unwrap_or("help");
     let ctx = RuntimeContext::new(GlobalFlags::default(), format!("gsutil.{sub}"));
-    match execute_gsutil(&ctx, args) {
+    match execute_gsutil(&ctx, &sub_args) {
         Ok(out) => {
             print!("{out}");
             0
@@ -33,6 +51,20 @@ fn strip_gs(raw: &str) -> (&str, Option<&str>) {
     } else {
         (t, None)
     }
+}
+
+fn resolve_storage_base(ctx: &RuntimeContext) -> String {
+    if let Ok(emu) = std::env::var("STORAGE_EMULATOR_HOST")
+        && !emu.is_empty()
+    {
+        let u = if emu.starts_with("http://") || emu.starts_with("https://") {
+            emu
+        } else {
+            format!("http://{emu}")
+        };
+        return if u.ends_with('/') { u } else { format!("{u}/") };
+    }
+    ctx.resolve_api_base_url("storage", STORAGE_BASE)
 }
 
 fn execute_gsutil(ctx: &RuntimeContext, args: &[String]) -> gcloud_core::Result<String> {
@@ -58,7 +90,7 @@ fn execute_gsutil(ctx: &RuntimeContext, args: &[String]) -> gcloud_core::Result<
         "ls" => {
             let http = HttpClient::from_context(ctx)?;
             let tok = AuthManager::get_access_token(ctx, &http)?;
-            let base = ctx.resolve_api_base_url("storage", STORAGE_BASE);
+            let base = resolve_storage_base(ctx);
             let targets: Vec<&String> = args.iter().skip(1).filter(|a| !a.starts_with('-')).collect();
             let mut out = String::new();
             if targets.is_empty() {
@@ -109,7 +141,7 @@ fn execute_gsutil(ctx: &RuntimeContext, args: &[String]) -> gcloud_core::Result<
         "cat" => {
             let http = HttpClient::from_context(ctx)?;
             let tok = AuthManager::get_access_token(ctx, &http)?;
-            let base = ctx.resolve_api_base_url("storage", STORAGE_BASE);
+            let base = resolve_storage_base(ctx);
             let mut out = String::new();
             for t in args.iter().skip(1).filter(|a| !a.starts_with('-')) {
                 let (b, obj) = strip_gs(t);
@@ -129,7 +161,7 @@ fn execute_gsutil(ctx: &RuntimeContext, args: &[String]) -> gcloud_core::Result<
             let proj = ctx.require_project()?;
             let http = HttpClient::from_context(ctx)?;
             let tok = AuthManager::get_access_token(ctx, &http)?;
-            let base = ctx.resolve_api_base_url("storage", STORAGE_BASE);
+            let base = resolve_storage_base(ctx);
             let mut out = String::new();
             for t in args.iter().skip(1).filter(|a| !a.starts_with('-')) {
                 let (b, _) = strip_gs(t);
@@ -146,7 +178,7 @@ fn execute_gsutil(ctx: &RuntimeContext, args: &[String]) -> gcloud_core::Result<
         "rb" | "rm" => {
             let http = HttpClient::from_context(ctx)?;
             let tok = AuthManager::get_access_token(ctx, &http)?;
-            let base = ctx.resolve_api_base_url("storage", STORAGE_BASE);
+            let base = resolve_storage_base(ctx);
             let mut out = String::new();
             for t in args.iter().skip(1).filter(|a| !a.starts_with('-')) {
                 let (b, obj) = strip_gs(t);
@@ -167,7 +199,7 @@ fn execute_gsutil(ctx: &RuntimeContext, args: &[String]) -> gcloud_core::Result<
         "stat" => {
             let http = HttpClient::from_context(ctx)?;
             let tok = AuthManager::get_access_token(ctx, &http)?;
-            let base = ctx.resolve_api_base_url("storage", STORAGE_BASE);
+            let base = resolve_storage_base(ctx);
             let mut out = String::new();
             for t in args.iter().skip(1).filter(|a| !a.starts_with('-')) {
                 let (b, obj) = strip_gs(t);

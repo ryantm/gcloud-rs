@@ -25,6 +25,7 @@ pub enum Transform {
     Lower,
     Slice(Option<usize>, Option<usize>),
     Encode(String),
+    Decode(String),
     FirstOf(Vec<String>),
     Quota,
 }
@@ -176,6 +177,7 @@ fn parse_transform(s: &str) -> Option<Transform> {
             let end = parts.next().and_then(|x| x.trim().parse().ok());
             Some(Transform::Slice(start, end))
         }
+        "decode" => Some(Transform::Decode(unquote(args_str.trim()).to_string())),
         "quota" => Some(Transform::Quota),
         _ => None,
     }
@@ -305,6 +307,18 @@ fn apply_transform(val: Value, t: &Transform) -> Value {
             let s = scalar_to_string(&val);
             if enc.eq_ignore_ascii_case("base64") {
                 Value::String(base64::engine::general_purpose::STANDARD.encode(s.as_bytes()))
+            } else {
+                Value::String(s)
+            }
+        }
+        Transform::Decode(enc) => {
+            let s = scalar_to_string(&val);
+            if enc.eq_ignore_ascii_case("base64") {
+                let decoded = base64::engine::general_purpose::STANDARD
+                    .decode(s.as_bytes())
+                    .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(s.as_bytes()))
+                    .unwrap_or_else(|_| s.as_bytes().to_vec());
+                Value::String(String::from_utf8_lossy(&decoded).into_owned())
             } else {
                 Value::String(s)
             }

@@ -10,6 +10,7 @@ const BQ_BASE: &str = "https://bigquery.googleapis.com/";
 pub fn run_bq(args: &[String]) -> i32 {
     let mut project: Option<String> = None;
     let mut format: Option<String> = None;
+    let mut api_override: Option<String> = None;
     let mut sub_args: Vec<String> = Vec::new();
 
     let mut i = 0;
@@ -28,6 +29,14 @@ pub fn run_bq(args: &[String]) -> i32 {
         } else if a == "--format" && i + 1 < args.len() {
             i += 1;
             format = Some(args[i].clone());
+        } else if let Some(u) = a.strip_prefix("--api=") {
+            api_override = Some(u.to_string());
+        } else if a == "--api" && i + 1 < args.len() {
+            i += 1;
+            api_override = Some(args[i].clone());
+        } else if a == "--version" {
+            println!("This is BigQuery CLI 2.1.42");
+            return 0;
         } else {
             sub_args.push(a.clone());
         }
@@ -42,7 +51,7 @@ pub fn run_bq(args: &[String]) -> i32 {
     let sub = sub_args.first().map(|s| s.as_str()).unwrap_or("help");
     let ctx = RuntimeContext::new(flags, format!("bq.{sub}"));
 
-    match execute_bq(&ctx, &sub_args) {
+    match execute_bq(&ctx, &sub_args, api_override.as_deref()) {
         Ok(out) => {
             print!("{out}");
             0
@@ -54,7 +63,41 @@ pub fn run_bq(args: &[String]) -> i32 {
     }
 }
 
-fn execute_bq(ctx: &RuntimeContext, args: &[String]) -> gcloud_core::Result<String> {
+fn resolve_bq_base(ctx: &RuntimeContext, api_override: Option<&str>) -> String {
+    if let Some(u) = api_override {
+        return if u.ends_with('/') {
+            u.to_string()
+        } else {
+            format!("{u}/")
+        };
+    }
+    if let Ok(emu) = std::env::var("BIGQUERY_EMULATOR_HOST")
+        && !emu.is_empty()
+    {
+        let u = if emu.starts_with("http://") || emu.starts_with("https://") {
+            emu
+        } else {
+            format!("http://{emu}")
+        };
+        return if u.ends_with('/') { u } else { format!("{u}/") };
+    }
+    ctx.resolve_api_base_url("bigquery", BQ_BASE)
+}
+
+fn split_bq_project_resource<'a>(spec: &'a str, default_proj: &'a str) -> (&'a str, &'a str) {
+    if let Some((p, rest)) = spec.split_once(':') {
+        let proj = if p.is_empty() { default_proj } else { p };
+        (proj, rest)
+    } else {
+        (default_proj, spec)
+    }
+}
+
+fn execute_bq(
+    ctx: &RuntimeContext,
+    args: &[String],
+    api_override: Option<&str>,
+) -> gcloud_core::Result<String> {
     let sub = args.first().map(|s| s.as_str()).unwrap_or("help");
     match sub {
         "version" => Ok("This is BigQuery CLI 2.1.42\n".to_string()),
@@ -66,11 +109,31 @@ fn execute_bq(ctx: &RuntimeContext, args: &[String]) -> gcloud_core::Result<Stri
             let proj = ctx.require_project()?;
             let http = HttpClient::from_context(ctx)?;
             let tok = AuthManager::get_access_token(ctx, &http)?;
-            let base = ctx.resolve_api_base_url("bigquery", BQ_BASE);
+            let base = resolve_bq_base(ctx, api_override);
 
-            if let Some(dataset) = args.get(1) {
-                let ds = dataset.split(':').next_back().unwrap_or(dataset);
-                let url = format!("{base}bigquery/v2/projects/{proj}/datasets/{ds}/tables?alt=json");
+            let (target_proj, target_ds) = match args.get(1) {
+                Some(spec) if spec.ends_with(':') => {
+                    let p = spec.trim_end_matches(':');
+                    (
+                        if p.is_empty() { proj.as_str() } else { p },
+                        None,
+                    )
+                }
+                Some(spec) => {
+                    if let Some((p, d)) = spec.split_once(':') {
+                        (
+                            if p.is_empty() { proj.as_str() } else { p },
+                            Some(d),
+                        )
+                    } else {
+                        (proj.as_str(), Some(spec.as_str()))
+                    }
+                }
+                None => (proj.as_str(), None),
+            };
+
+            if let Some(ds) = target_ds {
+                let url = format!("{base}bigquery/v2/projects/{target_proj}/datasets/{ds}/tables?alt=json");
                 let resp = http.api_request(ctx, "GET", &url, Some(&tok), None, None)?;
                 if !resp.is_success() {
                     return Err(format_api_error("bq.ls", &resp));
@@ -89,7 +152,7 @@ fn execute_bq(ctx: &RuntimeContext, args: &[String]) -> gcloud_core::Result<Stri
                 };
                 Ok(format_list(items, &opts))
             } else {
-                let url = format!("{base}bigquery/v2/projects/{proj}/datasets?alt=json");
+                let url = format!("{base}bigquery/v2/projects/{target_proj}/datasets?alt=json");
                 let resp = http.api_request(ctx, "GET", &url, Some(&tok), None, None)?;
                 if !resp.is_success() {
                     return Err(format_api_error("bq.ls", &resp));
@@ -111,15 +174,20 @@ fn execute_bq(ctx: &RuntimeContext, args: &[String]) -> gcloud_core::Result<Stri
         }
         "show" => {
             let proj = ctx.require_project()?;
-            let target = args.get(1).map(|s| s.as_str()).unwrap_or("");
+            let target = args
+                .iter()
+                .skip(1)
+                .find(|a| !a.starts_with('-'))
+                .map(|s| s.as_str())
+                .unwrap_or("");
             let http = HttpClient::from_context(ctx)?;
             let tok = AuthManager::get_access_token(ctx, &http)?;
-            let base = ctx.resolve_api_base_url("bigquery", BQ_BASE);
-            let clean = target.split(':').next_back().unwrap_or(target);
+            let base = resolve_bq_base(ctx, api_override);
+            let (target_proj, clean) = split_bq_project_resource(target, &proj);
             let url = if let Some((ds, tbl)) = clean.split_once('.') {
-                format!("{base}bigquery/v2/projects/{proj}/datasets/{ds}/tables/{tbl}?alt=json")
+                format!("{base}bigquery/v2/projects/{target_proj}/datasets/{ds}/tables/{tbl}?alt=json")
             } else {
-                format!("{base}bigquery/v2/projects/{proj}/datasets/{clean}?alt=json")
+                format!("{base}bigquery/v2/projects/{target_proj}/datasets/{clean}?alt=json")
             };
             let resp = http.api_request(ctx, "GET", &url, Some(&tok), None, None)?;
             if !resp.is_success() {
@@ -135,28 +203,50 @@ fn execute_bq(ctx: &RuntimeContext, args: &[String]) -> gcloud_core::Result<Stri
         }
         "mk" => {
             let proj = ctx.require_project()?;
-            let ds = args.last().map(|s| s.as_str()).unwrap_or("dataset");
-            let ds = ds.split(':').next_back().unwrap_or(ds);
+            let raw = args
+                .iter()
+                .skip(1)
+                .rev()
+                .find(|a| !a.starts_with('-'))
+                .map(|s| s.as_str())
+                .unwrap_or("dataset");
+            let (target_proj, ds) = split_bq_project_resource(raw, &proj);
             let http = HttpClient::from_context(ctx)?;
             let tok = AuthManager::get_access_token(ctx, &http)?;
-            let base = ctx.resolve_api_base_url("bigquery", BQ_BASE);
-            let url = format!("{base}bigquery/v2/projects/{proj}/datasets?alt=json");
-            let body = json!({"datasetReference": {"datasetId": ds, "projectId": proj}});
+            let base = resolve_bq_base(ctx, api_override);
+            let url = format!("{base}bigquery/v2/projects/{target_proj}/datasets?alt=json");
+            let body = json!({"datasetReference": {"datasetId": ds, "projectId": target_proj}});
             let resp = http.api_request(ctx, "POST", &url, Some(&tok), Some(&body), None)?;
             if !resp.is_success() {
                 return Err(format_api_error("bq.mk", &resp));
             }
-            Ok(format!("Dataset '{proj}:{ds}' successfully created.\n"))
+            Ok(format!("Dataset '{target_proj}:{ds}' successfully created.\n"))
         }
         "rm" => {
             let proj = ctx.require_project()?;
-            let ds = args.last().map(|s| s.as_str()).unwrap_or("");
-            let ds = ds.split(':').next_back().unwrap_or(ds);
+            let recursive = args.iter().skip(1).any(|a| {
+                a == "-r"
+                    || a == "--recursive"
+                    || a == "--recursive=true"
+                    || (a.starts_with('-') && !a.starts_with("--") && a.contains('r'))
+            });
+            let raw = args
+                .iter()
+                .skip(1)
+                .rev()
+                .find(|a| !a.starts_with('-'))
+                .map(|s| s.as_str())
+                .unwrap_or("");
+            let (target_proj, ds) = split_bq_project_resource(raw, &proj);
             let http = HttpClient::from_context(ctx)?;
             let tok = AuthManager::get_access_token(ctx, &http)?;
-            let base = ctx.resolve_api_base_url("bigquery", BQ_BASE);
-            let qs = build_query_string(&[("alt", "json"), ("deleteContents", "true")]);
-            let url = format!("{base}bigquery/v2/projects/{proj}/datasets/{ds}?{qs}");
+            let base = resolve_bq_base(ctx, api_override);
+            let mut q = vec![("alt", "json")];
+            if recursive {
+                q.push(("deleteContents", "true"));
+            }
+            let qs = build_query_string(&q);
+            let url = format!("{base}bigquery/v2/projects/{target_proj}/datasets/{ds}?{qs}");
             let resp = http.api_request(ctx, "DELETE", &url, Some(&tok), None, None)?;
             if !resp.is_success() {
                 return Err(format_api_error("bq.rm", &resp));
@@ -174,7 +264,7 @@ fn execute_bq(ctx: &RuntimeContext, args: &[String]) -> gcloud_core::Result<Stri
                 .join(" ");
             let http = HttpClient::from_context(ctx)?;
             let tok = AuthManager::get_access_token(ctx, &http)?;
-            let base = ctx.resolve_api_base_url("bigquery", BQ_BASE);
+            let base = resolve_bq_base(ctx, api_override);
             let url = format!("{base}bigquery/v2/projects/{proj}/queries?alt=json");
             let body = json!({
                 "query": sql,

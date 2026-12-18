@@ -31,6 +31,14 @@ impl ParsedCmdArgs {
     }
 
     pub fn bool_flag(&self, name: &str) -> bool {
+        let neg_name = format!("no-{name}");
+        let pos_idx = self.flags.get_index_of(name);
+        let neg_idx = self.flags.get_index_of(&neg_name);
+        match (pos_idx, neg_idx) {
+            (Some(p), Some(n)) if n > p => return false,
+            (None, Some(_)) => return false,
+            _ => {}
+        }
         self.flag(name)
             .map(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes" | ""))
             .unwrap_or(false)
@@ -192,12 +200,15 @@ pub fn execute_declarative(
     }
 
     for param in &spec.params {
-        let vals = args.flag_values(&param.arg_name);
-        if vals.is_empty() {
+        let neg_arg = format!("no-{}", param.arg_name);
+        let pos_vals = args.flag_values(&param.arg_name);
+        let has_neg = args.has_flag(&neg_arg);
+        if pos_vals.is_empty() && !has_neg {
             if let Some(def) = &param.default_value {
                 apply_param(
                     &param.api_field,
                     def,
+                    &param.param_type,
                     method,
                     &mut query_pairs,
                     &mut body_root,
@@ -205,8 +216,29 @@ pub fn execute_declarative(
             }
             continue;
         }
+        if has_neg {
+            let neg_wins = match (
+                args.flags.get_index_of(&param.arg_name),
+                args.flags.get_index_of(&neg_arg),
+            ) {
+                (Some(p), Some(n)) => n > p,
+                (None, Some(_)) => true,
+                _ => false,
+            };
+            if neg_wins {
+                apply_param(
+                    &param.api_field,
+                    "false",
+                    "bool",
+                    method,
+                    &mut query_pairs,
+                    &mut body_root,
+                );
+                continue;
+            }
+        }
         if param.repeated {
-            let arr: Vec<Value> = vals
+            let arr: Vec<Value> = pos_vals
                 .iter()
                 .map(|v| {
                     let mapped = param.choices.get(v).map(|s| s.as_str()).unwrap_or(v);
@@ -214,15 +246,47 @@ pub fn execute_declarative(
                 })
                 .collect();
             insert_dotted_json(&mut body_root, &param.api_field, Value::Array(arr));
-        } else if let Some(v) = vals.last() {
+        } else if let Some(v) = pos_vals.last() {
             let mapped = param.choices.get(v).map(|s| s.as_str()).unwrap_or(v);
             apply_param(
                 &param.api_field,
                 mapped,
+                &param.param_type,
                 method,
                 &mut query_pairs,
                 &mut body_root,
             );
+        }
+    }
+
+    // Auto-compute `updateMask` query parameter on PATCH mutations if supported by the API method
+    if method.http_method == "PATCH"
+        && method.query_params.iter().any(|q| q == "updateMask")
+        && !query_pairs.iter().any(|(k, _)| k == "updateMask")
+    {
+        let mut mask_fields: Vec<String> = Vec::new();
+        for param in &spec.params {
+            let neg_arg = format!("no-{}", param.arg_name);
+            let provided = !args.flag_values(&param.arg_name).is_empty() || args.has_flag(&neg_arg);
+            if provided && !param.api_field.is_empty() {
+                if method.query_params.iter().any(|q| q == &param.api_field) {
+                    continue;
+                }
+                let field = if let Some(rf) = &method.request_field {
+                    param
+                        .api_field
+                        .strip_prefix(&format!("{rf}."))
+                        .unwrap_or(&param.api_field)
+                } else {
+                    &param.api_field
+                };
+                if !field.is_empty() && !mask_fields.contains(&field.to_string()) {
+                    mask_fields.push(field.to_string());
+                }
+            }
+        }
+        if !mask_fields.is_empty() {
+            query_pairs.push(("updateMask".into(), mask_fields.join(",")));
         }
     }
 
@@ -278,25 +342,6 @@ pub fn execute_declarative(
         None
     };
 
-    let resp = http.api_request(
-        ctx,
-        &method.http_method,
-        &url,
-        Some(&token),
-        body_to_send.as_ref(),
-        None,
-    )?;
-
-    if !resp.is_success() {
-        // Python gcloud ListCommand initializes JsonPrinter before iterating, flushing `[]\n` on API error.
-        if spec.method == "list" && ctx.flags.format.as_deref() == Some("json") {
-            use std::io::Write;
-            let _ = std::io::stdout().write_all(b"[]\n");
-        }
-        return Err(format_api_error(&ctx.command_dot_path, &resp));
-    }
-
-    let json = resp.json()?;
     let disp = DisplayOptions {
         format: ctx.flags.format.clone(),
         default_format: spec
@@ -312,9 +357,68 @@ pub fn execute_declarative(
     };
 
     if spec.method == "list" {
-        let items = extract_list_items(&json);
-        Ok(format_list(items, &disp))
+        // Full `nextPageToken` pagination loop for declarative list commands
+        let mut all_items = Vec::new();
+        let mut page_token: Option<String> = None;
+        loop {
+            let mut page_q = query_pairs.clone();
+            if let Some(ref pt) = page_token {
+                page_q.push(("pageToken".into(), pt.clone()));
+            }
+            let qrefs: Vec<(&str, &str)> = page_q
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            let qs = build_query_string(&qrefs);
+            let page_url = format!("{}{}?{}", base, resolved_path.trim_start_matches('/'), qs);
+            let resp = http.api_request(
+                ctx,
+                &method.http_method,
+                &page_url,
+                Some(&token),
+                body_to_send.as_ref(),
+                None,
+            )?;
+            if !resp.is_success() {
+                if ctx.flags.format.as_deref() == Some("json") && all_items.is_empty() {
+                    use std::io::Write;
+                    let _ = std::io::stdout().write_all(b"[]\n");
+                }
+                return Err(format_api_error(&ctx.command_dot_path, &resp));
+            }
+            let json = resp.json()?;
+            all_items.extend(extract_list_items(&json));
+            if let Some(lim) = ctx.flags.limit
+                && ctx.flags.filter.is_none()
+                && ctx.flags.sort_by.is_empty()
+                && all_items.len() >= lim
+            {
+                break;
+            }
+            if let Some(next) = json
+                .get("nextPageToken")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                page_token = Some(next.to_string());
+            } else {
+                break;
+            }
+        }
+        Ok(format_list(all_items, &disp))
     } else {
+        let resp = http.api_request(
+            ctx,
+            &method.http_method,
+            &url,
+            Some(&token),
+            body_to_send.as_ref(),
+            None,
+        )?;
+        if !resp.is_success() {
+            return Err(format_api_error(&ctx.command_dot_path, &resp));
+        }
+        let json = resp.json()?;
         Ok(format_single(&json, &disp))
     }
 }
@@ -418,6 +522,7 @@ fn substitute_path_template(
 fn apply_param(
     api_field: &str,
     value: &str,
+    param_type: &str,
     method: &MethodSpec,
     query_pairs: &mut Vec<(String, String)>,
     body_root: &mut Value,
@@ -428,7 +533,7 @@ fn apply_param(
     if method.query_params.iter().any(|q| q == api_field) {
         query_pairs.push((api_field.to_string(), value.to_string()));
     } else {
-        insert_dotted_json(body_root, api_field, Value::String(value.to_string()));
+        insert_dotted_json(body_root, api_field, parse_typed_value(value, param_type));
     }
 }
 

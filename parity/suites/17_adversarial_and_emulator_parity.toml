@@ -1,0 +1,202 @@
+# Adversarial Round-1 & Round-2 + Industry Emulator Parity Regressions
+suite = "adversarial_and_emulator_parity"
+
+[[cases]]
+name = "unknown_short_flag_exit_2"
+args = ["projects", "list", "-z"]
+seed_project = "demo-proj"
+use_token_file = true
+check_stderr = false
+check_wire = false
+
+[[cases]]
+name = "invalid_verbosity_exit_2"
+args = ["projects", "list", "--verbosity=bogus"]
+seed_project = "demo-proj"
+use_token_file = true
+check_stderr = false
+check_wire = false
+
+[[cases]]
+name = "limit_on_non_list_exit_2"
+args = ["projects", "describe", "demo-proj", "--limit=1"]
+seed_project = "demo-proj"
+use_token_file = true
+check_stderr = false
+check_wire = false
+
+[[cases]]
+name = "invalid_filter_unbalanced_paren_exit_1"
+args = ["projects", "list", "--filter=(projectId=demo-proj"]
+seed_project = "demo-proj"
+use_token_file = true
+check_stderr = false
+check_wire = false
+
+[[cases]]
+name = "invalid_format_unknown_exit_1"
+args = ["projects", "list", "--format=bogusformat()"]
+seed_project = "demo-proj"
+use_token_file = true
+check_stderr = false
+check_wire = false
+
+[[cases]]
+name = "filter_spaced_operator_exact"
+args = ["services", "list", "--filter=config.name = compute.googleapis.com", "--format=value(config.name)"]
+seed_project = "demo-proj"
+use_token_file = true
+check_stderr = true
+
+[[cases]]
+name = "filter_wildcard_colon_exact"
+args = ["services", "list", "--filter=config.name:comp*", "--format=value(config.name)"]
+seed_project = "demo-proj"
+use_token_file = true
+check_stderr = true
+
+[[cases]]
+name = "filter_regex_escape_digits_exact"
+args = ["projects", "list", "--filter=projectNumber ~ \"^123\\d+\"", "--format=value(projectId)"]
+seed_project = "demo-proj"
+use_token_file = true
+check_stderr = true
+
+[[cases]]
+name = "filter_in_list_syntax_exact"
+args = ["services", "list", "--filter=config.name=(compute.googleapis.com, iam.googleapis.com)", "--format=value(config.name)"]
+seed_project = "demo-proj"
+use_token_file = true
+check_stderr = true
+
+[[cases]]
+name = "filter_negative_literal_after_op_exact"
+args = ["services", "list", "--filter=config.name = compute.googleapis.com AND config.name != -compute", "--format=value(config.name)"]
+seed_project = "demo-proj"
+use_token_file = true
+check_stderr = true
+
+[[cases]]
+name = "format_json_projection_exact"
+args = ["projects", "list", "--limit=2", "--format=json(projectId,name)"]
+seed_project = "demo-proj"
+use_token_file = true
+check_stderr = true
+check_wire = true
+
+[[cases]]
+name = "format_yaml_projection_exact"
+args = ["projects", "list", "--limit=1", "--format=yaml(projectId)"]
+seed_project = "demo-proj"
+use_token_file = true
+check_stderr = true
+check_wire = true
+
+[[cases]]
+name = "format_boxed_table_with_title_exact"
+args = ["projects", "list", "--limit=2", "--format=table[box,title='Projects'](projectId,name)"]
+seed_project = "demo-proj"
+use_token_file = true
+check_stderr = true
+check_wire = true
+
+[[cases]]
+name = "format_quoted_bracket_in_title_exact"
+args = ["projects", "list", "--limit=1", "--format=table[title='a]b'](projectId)"]
+seed_project = "demo-proj"
+use_token_file = true
+check_stderr = true
+check_wire = true
+
+[[cases]]
+name = "config_list_single_property_exact"
+args = ["config", "list", "core/project"]
+seed_project = "demo-proj"
+check_stderr = true
+check_wire = false
+
+[[cases]]
+name = "config_list_unset_single_property_exact"
+args = ["config", "list", "core/project"]
+check_stderr = true
+check_wire = false
+
+[[cases]]
+name = "config_list_unqualified_property_exact"
+args = ["config", "list", "project"]
+seed_project = "demo-proj"
+check_stderr = true
+check_wire = false
+
+[[cases]]
+name = "config_list_no_all_exact"
+args = ["config", "list", "--no-all"]
+seed_project = "demo-proj"
+check_stderr = true
+check_wire = false
+
+[[cases]]
+name = "config_list_no_quiet_exit_2"
+args = ["config", "list", "--no-quiet"]
+check_stderr = false
+check_wire = false
+
+[[cases]]
+name = "config_set_invalid_bool_exit_1"
+args = ["config", "set", "core/disable_usage_reporting", "notabool"]
+check_stderr = false
+check_wire = false
+
+[[cases]]
+name = "config_configurations_delete_missing_arg_exit_2"
+args = ["config", "configurations", "delete"]
+check_stderr = false
+check_wire = false
+
+[[cases]]
+name = "spanner_instances_list_default_table_exact"
+args = ["spanner", "instances", "list"]
+seed_project = "demo-proj"
+use_token_file = true
+check_stderr = true
+check_wire = false
+
+[[cases]]
+name = "spanner_databases_list_default_table_exact"
+args = ["spanner", "databases", "list", "--instance=prod-spanner"]
+seed_project = "demo-proj"
+use_token_file = true
+check_stderr = true
+check_wire = true
+
+[[cases]]
+name = "beta_compute_zones_list_api_version_exact"
+args = ["beta", "compute", "zones", "list", "--limit=2", "--format=json"]
+seed_project = "demo-proj"
+use_token_file = true
+check_stderr = true
+check_wire = true
+
+[[cases]]
+name = "iam_roles_list_project_flag_exact"
+args = ["iam", "roles", "list", "--project=demo-proj", "--format=json"]
+seed_project = "demo-proj"
+use_token_file = true
+check_stderr = true
+check_wire = true
+
+[[cases]]
+name = "storage_buckets_list_display_schema_json"
+args = ["storage", "buckets", "list", "--format=json"]
+seed_project = "demo-proj"
+use_token_file = true
+check_stderr = true
+check_wire = true
+
+[[cases]]
+name = "storage_buckets_describe_display_schema_json"
+args = ["storage", "buckets", "describe", "gs://demo-bucket-1", "--format=json"]
+seed_project = "demo-proj"
+use_token_file = true
+check_stderr = true
+check_wire = true

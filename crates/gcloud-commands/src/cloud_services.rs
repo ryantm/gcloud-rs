@@ -31,18 +31,20 @@ pub fn dispatch_run(
             let region = args
                 .flag("region")
                 .map(|s| s.to_string())
-                .or_else(|| ctx.config.get_property("run", "region", &ctx.flags))
-                .unwrap_or_else(|| "-".to_string());
+                .or_else(|| ctx.config.get_property("run", "region", &ctx.flags));
+            let base = match region.as_deref() {
+                Some(r) if !r.is_empty() && r != "-" => format!("https://{r}-run.googleapis.com/"),
+                _ => RUN_V1.to_string(),
+            };
             let items = api_list_paginated(
                 ctx,
                 "run",
-                RUN_V1,
+                &base,
                 &format!("apis/serving.knative.dev/v1/namespaces/{project}/services"),
                 &[("alt", "json")],
                 "items",
                 "continue",
             )?;
-            let _ = region;
             let opts = make_display_options(
                 ctx,
                 "table(metadata.name:label=SERVICE, metadata.labels.cloud\\.googleapis\\.com/location:label=REGION, status.url:label=URL)",
@@ -52,10 +54,18 @@ pub fn dispatch_run(
         ["services", "describe"] => {
             let project = ctx.require_project()?;
             let name = req_pos(ctx, args, "SERVICE")?;
+            let region = args
+                .flag("region")
+                .map(|s| s.to_string())
+                .or_else(|| ctx.config.get_property("run", "region", &ctx.flags));
+            let base = match region.as_deref() {
+                Some(r) if !r.is_empty() && r != "-" => format!("https://{r}-run.googleapis.com/"),
+                _ => RUN_V1.to_string(),
+            };
             let val = api_get(
                 ctx,
                 "run",
-                RUN_V1,
+                &base,
                 &format!("apis/serving.knative.dev/v1/namespaces/{project}/services/{name}"),
                 &[("alt", "json")],
             )?;
@@ -158,10 +168,17 @@ pub fn dispatch_container(
                 &format!("v1/projects/{project}/locations/{loc}/clusters/{name}"),
                 &[("alt", "json")],
             )?;
-            let endpoint = val
-                .get("endpoint")
-                .and_then(|v| v.as_str())
-                .unwrap_or("127.0.0.1");
+            let endpoint = if args.bool_flag("internal-ip") {
+                val.get("privateClusterConfig")
+                    .and_then(|p| p.get("privateEndpoint"))
+                    .and_then(|v| v.as_str())
+                    .or_else(|| val.get("endpoint").and_then(|v| v.as_str()))
+                    .unwrap_or("127.0.0.1")
+            } else {
+                val.get("endpoint")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("127.0.0.1")
+            };
             let ca = val
                 .get("masterAuth")
                 .and_then(|m| m.get("clusterCaCertificate"))
@@ -170,8 +187,11 @@ pub fn dispatch_container(
             let ctx_name = format!("gke_{project}_{loc}_{name}");
             let kubeconfig_path = std::env::var("KUBECONFIG")
                 .ok()
-                .filter(|s| !s.is_empty())
-                .map(std::path::PathBuf::from)
+                .and_then(|s| {
+                    s.split(':')
+                        .find(|p| !p.trim().is_empty())
+                        .map(|p| std::path::PathBuf::from(p.trim()))
+                })
                 .or_else(|| {
                     std::env::var("HOME")
                         .ok()
@@ -181,10 +201,85 @@ pub fn dispatch_container(
             if let Some(p) = kubeconfig_path.parent() {
                 std::fs::create_dir_all(p)?;
             }
-            let kube_yaml = format!(
-                "apiVersion: v1\nkind: Config\ncurrent-context: {ctx_name}\nclusters:\n- name: {ctx_name}\n  cluster:\n    certificate-authority-data: {ca}\n    server: https://{endpoint}\ncontexts:\n- name: {ctx_name}\n  context:\n    cluster: {ctx_name}\n    user: {ctx_name}\nusers:\n- name: {ctx_name}\n  user:\n    exec:\n      apiVersion: client.authentication.k8s.io/v1beta1\n      command: gke-gcloud-auth-plugin\n      installHint: Install gke-gcloud-auth-plugin for use with kubectl\n      interactiveMode: IfAvailable\n      provideClusterInfo: true\n"
-            );
+            // Non-destructively merge into existing kubeconfig YAML if present (W17)
+            let mut kube_doc: serde_json::Value = std::fs::read_to_string(&kubeconfig_path)
+                .ok()
+                .and_then(|s| serde_yaml_ng::from_str::<serde_json::Value>(&s).ok())
+                .filter(|v| v.is_object())
+                .unwrap_or_else(|| {
+                    json!({
+                        "apiVersion": "v1",
+                        "kind": "Config",
+                        "preferences": {},
+                        "clusters": [],
+                        "contexts": [],
+                        "users": [],
+                    })
+                });
+            let new_cluster = json!({
+                "name": ctx_name,
+                "cluster": {
+                    "certificate-authority-data": ca,
+                    "server": format!("https://{endpoint}"),
+                }
+            });
+            let new_context = json!({
+                "name": ctx_name,
+                "context": {
+                    "cluster": ctx_name,
+                    "user": ctx_name,
+                }
+            });
+            let new_user = json!({
+                "name": ctx_name,
+                "user": {
+                    "exec": {
+                        "apiVersion": "client.authentication.k8s.io/v1beta1",
+                        "command": "gke-gcloud-auth-plugin",
+                        "installHint": "Install gke-gcloud-auth-plugin for use with kubectl",
+                        "interactiveMode": "IfAvailable",
+                        "provideClusterInfo": true,
+                    }
+                }
+            });
+            if let Some(root) = kube_doc.as_object_mut() {
+                root.entry("apiVersion".to_string())
+                    .or_insert_with(|| json!("v1"));
+                root.entry("kind".to_string())
+                    .or_insert_with(|| json!("Config"));
+                root.insert("current-context".into(), json!(ctx_name));
+                for (section, entry) in [
+                    ("clusters", new_cluster),
+                    ("contexts", new_context),
+                    ("users", new_user),
+                ] {
+                    // Replace `null` or non-array sections (valid YAML for empty lists) with `[]`
+                    let slot = root.entry(section.to_string()).or_insert_with(|| json!([]));
+                    if !slot.is_array() {
+                        *slot = json!([]);
+                    }
+                    if let Some(arr) = slot.as_array_mut() {
+                        if let Some(existing) = arr
+                            .iter_mut()
+                            .find(|e| e.get("name").and_then(|n| n.as_str()) == Some(&ctx_name))
+                        {
+                            *existing = entry;
+                        } else {
+                            arr.push(entry);
+                        }
+                    }
+                }
+            }
+            let kube_yaml = serde_yaml_ng::to_string(&kube_doc).unwrap_or_default();
             std::fs::write(&kubeconfig_path, kube_yaml)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(
+                    &kubeconfig_path,
+                    std::fs::Permissions::from_mode(0o600),
+                );
+            }
             let stderr = if ctx.user_output_enabled() {
                 format!(
                     "Fetching cluster endpoint and auth data.\nkubeconfig entry generated for {name}.\n"
@@ -249,28 +344,48 @@ pub fn dispatch_pubsub(
         }
         ["topics", "delete"] => {
             let project = ctx.require_project()?;
-            let topic = req_pos(ctx, args, "TOPIC")?;
-            let full = full_resource(&format!("projects/{project}/topics"), topic);
-            let _ = api_mutate(
-                ctx,
-                "DELETE",
-                "pubsub",
-                PUBSUB_V1,
-                &format!("v1/{full}"),
-                &[("alt", "json")],
-                None,
-            )?;
-            Ok(Some(CommandOutput::with_stderr(
-                String::new(),
-                format!("Deleted topic [{full}].\n"),
-            )))
+            if args.positionals.is_empty() {
+                let _ = req_pos(ctx, args, "TOPIC")?;
+            }
+            let mut stderr = String::new();
+            for topic in &args.positionals {
+                let full = full_resource(&format!("projects/{project}/topics"), topic);
+                let _ = api_mutate(
+                    ctx,
+                    "DELETE",
+                    "pubsub",
+                    PUBSUB_V1,
+                    &format!("v1/{full}"),
+                    &[("alt", "json")],
+                    None,
+                )?;
+                if ctx.user_output_enabled() {
+                    stderr.push_str(&format!("Deleted topic [{full}].\n"));
+                }
+            }
+            Ok(Some(CommandOutput::with_stderr(String::new(), stderr)))
         }
         ["topics", "publish"] => {
             let project = ctx.require_project()?;
             let topic = req_pos(ctx, args, "TOPIC")?;
             let full = full_resource(&format!("projects/{project}/topics"), topic);
-            let msg = args.flag("message").unwrap_or("");
-            let b64 = base64::engine::general_purpose::STANDARD.encode(msg.as_bytes());
+            let mut attrs = serde_json::Map::new();
+            for raw_attr in args.flag_values("attribute") {
+                for pair in raw_attr.split(',') {
+                    if let Some((k, v)) = pair.split_once('=') {
+                        attrs.insert(k.trim().to_string(), json!(v.trim()));
+                    }
+                }
+            }
+            let mut msg_obj = serde_json::Map::new();
+            msg_obj.insert("attributes".into(), serde_json::Value::Object(attrs));
+            if let Some(msg) = args.flag("message") {
+                let b64 = base64::engine::general_purpose::STANDARD.encode(msg.as_bytes());
+                msg_obj.insert("data".into(), json!(b64));
+            }
+            if let Some(ok) = args.flag("ordering-key") {
+                msg_obj.insert("orderingKey".into(), json!(ok));
+            }
             let val = api_mutate(
                 ctx,
                 "POST",
@@ -278,7 +393,7 @@ pub fn dispatch_pubsub(
                 PUBSUB_V1,
                 &format!("v1/{full}:publish"),
                 &[("alt", "json")],
-                Some(&json!({"messages": [{"attributes": {}, "data": b64}]})),
+                Some(&json!({"messages": [serde_json::Value::Object(msg_obj)]})),
             )?;
             let opts = make_display_options(ctx, "yaml");
             Ok(Some(CommandOutput::ok(format_single(&val, &opts))))
@@ -296,6 +411,152 @@ pub fn dispatch_pubsub(
             )?;
             let opts = make_display_options(ctx, "yaml");
             Ok(Some(format_list_with_opts(ctx, items, &opts)))
+        }
+        ["subscriptions", "describe"] => {
+            let project = ctx.require_project()?;
+            let sub_name = req_pos(ctx, args, "SUBSCRIPTION")?;
+            let full = full_resource(&format!("projects/{project}/subscriptions"), sub_name);
+            let val = api_get(
+                ctx,
+                "pubsub",
+                PUBSUB_V1,
+                &format!("v1/{full}"),
+                &[("alt", "json")],
+            )?;
+            let opts = make_display_options(ctx, "yaml");
+            Ok(Some(CommandOutput::ok(format_single(&val, &opts))))
+        }
+        ["subscriptions", "create"] => {
+            let project = ctx.require_project()?;
+            let topic = args
+                .flag("topic")
+                .ok_or_else(|| GcloudError::InvalidArgument {
+                    command: ctx.command_dot_path.clone(),
+                    flag: "--topic".into(),
+                    message: "Must be specified.".into(),
+                })?;
+            let topic_proj = args.flag("topic-project").unwrap_or(&project);
+            let full_topic = full_resource(&format!("projects/{topic_proj}/topics"), topic);
+            if args.positionals.is_empty() {
+                let _ = req_pos(ctx, args, "SUBSCRIPTION")?;
+            }
+            let mut created = Vec::new();
+            let mut stderr = String::new();
+            for sub_name in &args.positionals {
+                let full = full_resource(&format!("projects/{project}/subscriptions"), sub_name);
+                let mut body = serde_json::Map::new();
+                body.insert("topic".into(), json!(full_topic));
+                if let Some(ack) = args
+                    .flag("ack-deadline")
+                    .and_then(|s| s.parse::<i64>().ok())
+                {
+                    body.insert("ackDeadlineSeconds".into(), json!(ack));
+                }
+                let val = api_mutate(
+                    ctx,
+                    "PUT",
+                    "pubsub",
+                    PUBSUB_V1,
+                    &format!("v1/{full}"),
+                    &[("alt", "json")],
+                    Some(&serde_json::Value::Object(body)),
+                )?;
+                if ctx.user_output_enabled() {
+                    stderr.push_str(&format!("Created subscription [{full}].\n"));
+                }
+                created.push(val);
+            }
+            let stdout = if ctx.flags.format.is_some() {
+                let opts = make_display_options(ctx, "yaml");
+                if created.len() == 1 {
+                    format_single(&created[0], &opts)
+                } else {
+                    format_list_with_opts(ctx, created, &opts).stdout
+                }
+            } else {
+                String::new()
+            };
+            Ok(Some(CommandOutput::with_stderr(stdout, stderr)))
+        }
+        ["subscriptions", "delete"] => {
+            let project = ctx.require_project()?;
+            if args.positionals.is_empty() {
+                let _ = req_pos(ctx, args, "SUBSCRIPTION")?;
+            }
+            let mut stderr = String::new();
+            for sub_name in &args.positionals {
+                let full = full_resource(&format!("projects/{project}/subscriptions"), sub_name);
+                let _ = api_mutate(
+                    ctx,
+                    "DELETE",
+                    "pubsub",
+                    PUBSUB_V1,
+                    &format!("v1/{full}"),
+                    &[("alt", "json")],
+                    None,
+                )?;
+                if ctx.user_output_enabled() {
+                    stderr.push_str(&format!("Deleted subscription [{full}].\n"));
+                }
+            }
+            Ok(Some(CommandOutput::with_stderr(String::new(), stderr)))
+        }
+        ["subscriptions", "pull"] => {
+            let project = ctx.require_project()?;
+            let sub_name = req_pos(ctx, args, "SUBSCRIPTION")?;
+            let full = full_resource(&format!("projects/{project}/subscriptions"), sub_name);
+            let max_messages = ctx
+                .flags
+                .limit
+                .or_else(|| {
+                    args.flag("max-messages")
+                        .and_then(|s| s.parse::<usize>().ok())
+                })
+                .unwrap_or(1);
+            let auto_ack = args.bool_flag("auto-ack");
+            let val = api_mutate(
+                ctx,
+                "POST",
+                "pubsub",
+                PUBSUB_V1,
+                &format!("v1/{full}:pull"),
+                &[("alt", "json")],
+                Some(&json!({"maxMessages": max_messages})),
+            )?;
+            let mut msgs = val
+                .get("receivedMessages")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            if auto_ack && !msgs.is_empty() {
+                let ack_ids: Vec<&str> = msgs
+                    .iter()
+                    .filter_map(|m| m.get("ackId").and_then(|v| v.as_str()))
+                    .collect();
+                if !ack_ids.is_empty() {
+                    let _ = api_mutate(
+                        ctx,
+                        "POST",
+                        "pubsub",
+                        PUBSUB_V1,
+                        &format!("v1/{full}:acknowledge"),
+                        &[("alt", "json")],
+                        Some(&json!({"ackIds": ack_ids})),
+                    )?;
+                }
+                for m in &mut msgs {
+                    if let Some(obj) = m.as_object_mut() {
+                        obj.insert("ackStatus".into(), json!("SUCCESS"));
+                    }
+                }
+            }
+            let default_fmt = if auto_ack {
+                "table[box](message.data.decode(base64), message.messageId, message.orderingKey, message.attributes.list(separator='\n'), deliveryAttempt, ackStatus)"
+            } else {
+                "table[box](message.data.decode(base64), message.messageId, message.orderingKey, message.attributes.list(separator='\n'), deliveryAttempt, ackId)"
+            };
+            let opts = make_display_options(ctx, default_fmt);
+            Ok(Some(format_list_with_opts(ctx, msgs, &opts)))
         }
         _ => Ok(None),
     }

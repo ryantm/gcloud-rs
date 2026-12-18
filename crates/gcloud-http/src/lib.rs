@@ -152,7 +152,35 @@ impl HttpClient {
             eprintln!("-- headers end --");
             if !resp.body.is_empty() {
                 eprintln!("-- body start --");
-                eprintln!("{}", String::from_utf8_lossy(&resp.body));
+                let raw_body = String::from_utf8_lossy(&resp.body);
+                // Redact sensitive OAuth2/IAM access tokens in `--log-http` response bodies
+                let redacted = if raw_body.contains("\"accessToken\"")
+                    || raw_body.contains("\"access_token\"")
+                    || raw_body.contains("\"id_token\"")
+                {
+                    let mut s = raw_body.into_owned();
+                    for key in ["accessToken", "access_token", "id_token"] {
+                        let pat = format!("\"{key}\"");
+                        if let Some(pos) = s.find(&pat) {
+                            let after = &s[pos + pat.len()..];
+                            if let Some(colon) = after.find(':') {
+                                let val_part = &after[colon + 1..];
+                                if let Some(q1) = val_part.find('"') {
+                                    let rest = &val_part[q1 + 1..];
+                                    if let Some(q2) = rest.find('"') {
+                                        let abs_start = pos + pat.len() + colon + 1 + q1 + 1;
+                                        let abs_end = abs_start + q2;
+                                        s.replace_range(abs_start..abs_end, "---");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    s
+                } else {
+                    raw_body.into_owned()
+                };
+                eprintln!("{redacted}");
                 eprintln!("-- body end --");
             }
             eprintln!("---- response end ----");
@@ -195,7 +223,9 @@ impl HttpClient {
                 headers.insert(k.clone(), v.clone());
             }
         }
-        if let Some(tok) = access_token {
+        if let Some(tok) = access_token
+            && !tok.is_empty()
+        {
             headers.insert("authorization".to_string(), format!("Bearer {tok}"));
         }
         if let Some(qp) = ctx
@@ -216,10 +246,16 @@ impl HttpClient {
         // Match Python gcloud/apitools automatic exponential backoff retry on transient
         // HTTP 429 (Quota/Rate Limit) and 5xx responses without affecting 2xx/400/401/403/404.
         let max_retries: u32 = 5;
+        let is_idempotent = matches!(method, "GET" | "HEAD" | "PUT" | "DELETE" | "OPTIONS");
         let mut attempt: u32 = 0;
         loop {
             let resp = self.execute(&req)?;
-            if !matches!(resp.status, 429 | 500 | 502 | 503 | 504) || attempt >= max_retries {
+            let retryable = match resp.status {
+                429 | 502 | 503 | 504 => true,
+                500 => is_idempotent,
+                _ => false,
+            };
+            if !retryable || attempt >= max_retries {
                 return Ok(resp);
             }
             let retry_after_secs = resp
@@ -474,9 +510,14 @@ fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>> {
         let len = usize::from_str_radix(hex_len, 16)
             .map_err(|e| GcloudError::Message(format!("Invalid chunk size '{hex_len}': {e}")))?;
         if len == 0 {
-            // Read trailing CRLF
-            let mut end = String::new();
-            let _ = reader.read_line(&mut end);
+            // Drain any optional HTTP trailers until the terminating blank CRLF line
+            loop {
+                let mut end = String::new();
+                let n = reader.read_line(&mut end)?;
+                if n == 0 || end == "\r\n" || end == "\n" {
+                    break;
+                }
+            }
             break;
         }
         let mut chunk = vec![0u8; len];
@@ -576,8 +617,12 @@ fn should_bypass_proxy(host: &str) -> bool {
 /// matching `apitools` (`alt=json` + sorted query params).
 pub fn build_query_string(params: &[(&str, &str)]) -> String {
     use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
-    // Python urllib.parse.quote_plus safe chars: ALPHA / DIGIT / '-' / '.' / '_'
-    const QUERY_SET: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'.').remove(b'_');
+    // Python 3.7+ urllib.parse.quote_plus safe chars: ALPHA / DIGIT / '-' / '.' / '_' / '~'
+    const QUERY_SET: &AsciiSet = &NON_ALPHANUMERIC
+        .remove(b'-')
+        .remove(b'.')
+        .remove(b'_')
+        .remove(b'~');
 
     let mut pairs: Vec<(&str, &str)> = params.to_vec();
     pairs.sort_by(|a, b| a.0.cmp(b.0));

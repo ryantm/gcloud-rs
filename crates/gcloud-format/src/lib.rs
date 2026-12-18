@@ -15,6 +15,73 @@ pub struct DisplayOptions {
     pub uri: bool,
 }
 
+/// Validate a `--format` specification string, rejecting unknown format names and unbalanced brackets.
+pub fn validate_format(fmt: &str) -> Result<(), String> {
+    let trimmed = fmt.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let mut paren_depth: i32 = 0;
+    let mut bracket_depth: i32 = 0;
+    let mut in_quote: Option<char> = None;
+    let mut chars = trimmed.chars().peekable();
+    while let Some(c) = chars.next() {
+        if let Some(q) = in_quote {
+            if c == '\\' {
+                let _ = chars.next();
+            } else if c == q {
+                in_quote = None;
+            }
+            continue;
+        }
+        match c {
+            '"' | '\'' => in_quote = Some(c),
+            '(' => paren_depth += 1,
+            ')' => {
+                paren_depth -= 1;
+                if paren_depth < 0 {
+                    return Err(format!("Unexpected ')' in format [{trimmed}]."));
+                }
+            }
+            '[' => bracket_depth += 1,
+            ']' => {
+                bracket_depth -= 1;
+                if bracket_depth < 0 {
+                    return Err(format!("Unexpected ']' in format [{trimmed}]."));
+                }
+            }
+            _ => {}
+        }
+    }
+    if in_quote.is_some() || paren_depth != 0 || bracket_depth != 0 {
+        return Err(format!("More tokens expected [{trimmed}]."));
+    }
+    let split_idx = trimmed.find(['[', '(']).unwrap_or(trimmed.len());
+    let name = trimmed[..split_idx].trim();
+    if !matches!(
+        name,
+        "table"
+            | "json"
+            | "yaml"
+            | "csv"
+            | "value"
+            | "list"
+            | "text"
+            | "flattened"
+            | "get"
+            | "none"
+            | "disable"
+            | "default"
+            | "config"
+            | "multi"
+            | "object"
+            | ""
+    ) {
+        return Err(format!("Name expected [{trimmed}]."));
+    }
+    Ok(())
+}
+
 /// Apply `--flatten`, `--filter`, `--sort-by`, `--limit`, and `--format` to a list of resources.
 pub fn format_list(mut items: Vec<Value>, opts: &DisplayOptions) -> String {
     // 1. Flatten
@@ -41,7 +108,8 @@ pub fn format_list(mut items: Vec<Value>, opts: &DisplayOptions) -> String {
     }
 
     // 3. Sort
-    if !opts.sort_by.is_empty() {
+    let explicit_sort = !opts.sort_by.is_empty();
+    if explicit_sort {
         items.sort_by(|a, b| {
             for key in &opts.sort_by {
                 let (desc, field) = if let Some(k) = key.strip_prefix('~') {
@@ -55,7 +123,11 @@ pub fn format_list(mut items: Vec<Value>, opts: &DisplayOptions) -> String {
                 let vb = projection::lookup_single(b, field)
                     .map(|v| projection::scalar_to_string(&v))
                     .unwrap_or_default();
-                let ord = va.cmp(&vb);
+                let ord = if let (Ok(na), Ok(nb)) = (va.parse::<f64>(), vb.parse::<f64>()) {
+                    na.partial_cmp(&nb).unwrap_or(std::cmp::Ordering::Equal)
+                } else {
+                    va.cmp(&vb)
+                };
                 let ord = if desc { ord.reverse() } else { ord };
                 if ord != std::cmp::Ordering::Equal {
                     return ord;
@@ -72,14 +144,22 @@ pub fn format_list(mut items: Vec<Value>, opts: &DisplayOptions) -> String {
 
     // 5. URI mode
     if opts.uri {
+        let uris: Vec<Value> = items
+            .iter()
+            .filter_map(|item| {
+                item.get("selfLink")
+                    .or_else(|| item.get("uri"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| Value::String(s.to_string()))
+            })
+            .collect();
+        if let Some(ref fmt) = opts.format {
+            return render_items(&uris, fmt.trim(), true, explicit_sort);
+        }
         let mut out = String::new();
-        for item in &items {
-            if let Some(uri) = item
-                .get("selfLink")
-                .or_else(|| item.get("uri"))
-                .and_then(|v| v.as_str())
-            {
-                out.push_str(uri);
+        for u in uris {
+            if let Some(s) = u.as_str() {
+                out.push_str(s);
                 out.push('\n');
             }
         }
@@ -99,12 +179,12 @@ pub fn format_list(mut items: Vec<Value>, opts: &DisplayOptions) -> String {
     {
         let mut chunks_out = Vec::new();
         for chunk in items.chunks(ps) {
-            chunks_out.push(render_items(chunk, fmt, true));
+            chunks_out.push(render_items(chunk, fmt, true, explicit_sort));
         }
         return chunks_out.join("\n");
     }
 
-    render_items(&items, fmt, true)
+    render_items(&items, fmt, true, explicit_sort)
 }
 
 /// Format a single resource (e.g. `describe` command).
@@ -124,10 +204,10 @@ pub fn format_single(item: &Value, opts: &DisplayOptions) -> String {
     if fmt == "yaml" || fmt == "default" || fmt.is_empty() {
         return format_yaml_single(&sorted);
     }
-    render_items(&[sorted], fmt, false)
+    render_items(&[sorted], fmt, false, false)
 }
 
-fn render_items(items: &[Value], fmt: &str, is_list: bool) -> String {
+fn render_items(items: &[Value], fmt: &str, is_list: bool, explicit_sort: bool) -> String {
     if fmt == "none" || fmt == "disable" {
         return String::new();
     }
@@ -167,15 +247,60 @@ fn render_items(items: &[Value], fmt: &str, is_list: bool) -> String {
 
     let (kind, attrs, inner) = parse_format_expr(fmt);
     match kind.as_str() {
-        "table" => render_table(items, &attrs, &inner),
+        "table" => render_table(items, &attrs, &inner, explicit_sort),
         "value" => render_value(items, &attrs, &inner),
         "csv" => render_csv(items, &attrs, &inner),
         "list" => render_bullet_list(items, &inner),
         "get" => render_value(items, &attrs, &inner),
         "text" | "flattened" => render_flattened_projected(items, &inner, is_list),
-        "json" => render_items(items, "json", is_list),
-        "yaml" | "default" | "" => render_items(items, "yaml", is_list),
-        _ => render_items(items, "yaml", is_list),
+        "json" => {
+            if inner.is_empty() {
+                render_items(items, "json", is_list, explicit_sort)
+            } else {
+                let projected: Vec<Value> =
+                    items.iter().map(|it| project_object(it, &inner)).collect();
+                render_items(&projected, "json", is_list, explicit_sort)
+            }
+        }
+        "yaml" | "default" | "" => {
+            if inner.is_empty() {
+                render_items(items, "yaml", is_list, explicit_sort)
+            } else {
+                let projected: Vec<Value> =
+                    items.iter().map(|it| project_object(it, &inner)).collect();
+                render_items(&projected, "yaml", is_list, explicit_sort)
+            }
+        }
+        _ => render_items(items, "yaml", is_list, explicit_sort),
+    }
+}
+
+/// Project a resource JSON object down to only the keys requested in `json(...)` / `yaml(...)`.
+fn project_object(item: &Value, inner: &str) -> Value {
+    let cols = projection::parse_columns(inner);
+    let mut root = serde_json::Map::new();
+    for c in &cols {
+        if let Some(val) = projection::lookup_single(item, &c.key) {
+            insert_projected_path(&mut root, &c.key, val);
+        }
+    }
+    Value::Object(root)
+}
+
+fn insert_projected_path(map: &mut serde_json::Map<String, Value>, path: &str, val: Value) {
+    let parts: Vec<&str> = path.split('.').collect();
+    if parts.is_empty() {
+        return;
+    }
+    if parts.len() == 1 {
+        map.insert(parts[0].to_string(), val);
+        return;
+    }
+    let entry = map
+        .entry(parts[0].to_string())
+        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+    if let Value::Object(sub) = entry {
+        insert_projected_path(sub, &parts[1..].join("."), val);
     }
 }
 
@@ -244,7 +369,7 @@ fn parse_format_expr(fmt: &str) -> (String, Vec<String>, String) {
     rest = &rest[split_idx..];
 
     if rest.starts_with('[')
-        && let Some(close) = rest.find(']')
+        && let Some(close) = find_matching_bracket(rest)
     {
         let attr_str = &rest[1..close];
         attrs = projection::split_top_level(attr_str, ',')
@@ -262,7 +387,37 @@ fn parse_format_expr(fmt: &str) -> (String, Vec<String>, String) {
     (name, attrs, inner)
 }
 
-fn render_table(items: &[Value], attrs: &[String], inner: &str) -> String {
+fn find_matching_bracket(s: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut in_quote: Option<char> = None;
+    let mut escaped = false;
+    for (idx, c) in s.char_indices() {
+        if let Some(q) = in_quote {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == q {
+                in_quote = None;
+            }
+            continue;
+        }
+        match c {
+            '"' | '\'' => in_quote = Some(c),
+            '[' => depth += 1,
+            ']' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(idx);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn render_table(items: &[Value], attrs: &[String], inner: &str, explicit_sort: bool) -> String {
     if items.is_empty() {
         return String::new();
     }
@@ -303,24 +458,26 @@ fn render_table(items: &[Value], attrs: &[String], inner: &str) -> String {
         return String::new();
     }
 
-    // Apply column sort attributes if specified
-    let mut sort_cols: Vec<(usize, usize, bool)> = cols
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, c)| c.sort_order.map(|o| (o, idx, c.reverse)))
-        .collect();
-    sort_cols.sort_by_key(|x| x.0);
-    if !sort_cols.is_empty() {
-        rows.sort_by(|a, b| {
-            for &(_, idx, rev) in &sort_cols {
-                let ord = a[idx].cmp(&b[idx]);
-                let ord = if rev { ord.reverse() } else { ord };
-                if ord != std::cmp::Ordering::Equal {
-                    return ord;
+    // Apply column sort attributes only if user did NOT supply an explicit `--sort-by`
+    if !explicit_sort {
+        let mut sort_cols: Vec<(usize, usize, bool)> = cols
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, c)| c.sort_order.map(|o| (o, idx, c.reverse)))
+            .collect();
+        sort_cols.sort_by_key(|x| x.0);
+        if !sort_cols.is_empty() {
+            rows.sort_by(|a, b| {
+                for &(_, idx, rev) in &sort_cols {
+                    let ord = a[idx].cmp(&b[idx]);
+                    let ord = if rev { ord.reverse() } else { ord };
+                    if ord != std::cmp::Ordering::Equal {
+                        return ord;
+                    }
                 }
-            }
-            std::cmp::Ordering::Equal
-        });
+                std::cmp::Ordering::Equal
+            });
+        }
     }
 
     let mut widths: Vec<usize> = cols
@@ -336,24 +493,30 @@ fn render_table(items: &[Value], attrs: &[String], inner: &str) -> String {
     }
 
     let mut out = String::new();
-    if let Some(t) = title {
-        // Center table[title='...'] over total rendered table width (matching Python table_printer)
-        let table_width = if boxed {
-            widths.iter().map(|w| w + 3).sum::<usize>() + 1
-        } else {
-            widths.iter().sum::<usize>() + widths.len().saturating_sub(1) * 2
-        };
-        let pad = table_width.saturating_sub(t.len()) / 2;
-        if pad > 0 {
-            out.push_str(&" ".repeat(pad));
-        }
-        out.push_str(&t);
-        out.push('\n');
-    }
 
     if boxed {
-        let top: String = format!(
+        if let Some(ref t) = title {
+            let cur_inner: usize =
+                widths.iter().map(|w| w + 2).sum::<usize>() + widths.len().saturating_sub(1);
+            let min_inner = t.len() + 2;
+            if min_inner > cur_inner
+                && let Some(last_w) = widths.last_mut()
+            {
+                *last_w += min_inner - cur_inner;
+            }
+        }
+        let inner_total_w =
+            widths.iter().map(|w| w + 2).sum::<usize>() + widths.len().saturating_sub(1);
+        let top_no_title: String = format!(
             "┌{}┐\n",
+            widths
+                .iter()
+                .map(|w| "─".repeat(w + 2))
+                .collect::<Vec<_>>()
+                .join("┬")
+        );
+        let title_sep: String = format!(
+            "├{}┤\n",
             widths
                 .iter()
                 .map(|w| "─".repeat(w + 2))
@@ -376,7 +539,22 @@ fn render_table(items: &[Value], attrs: &[String], inner: &str) -> String {
                 .collect::<Vec<_>>()
                 .join("┴")
         );
-        out.push_str(&top);
+        if let Some(t) = title {
+            let box_inner = inner_total_w.max(t.len() + 2);
+            let pad_total = box_inner.saturating_sub(t.len());
+            let pad_left = pad_total / 2;
+            let pad_right = pad_total - pad_left;
+            out.push_str(&format!("┌{}┐\n", "─".repeat(box_inner)));
+            out.push_str(&format!(
+                "│{}{}{}│\n",
+                " ".repeat(pad_left),
+                t,
+                " ".repeat(pad_right)
+            ));
+            out.push_str(&title_sep);
+        } else {
+            out.push_str(&top_no_title);
+        }
         if !no_heading {
             out.push('│');
             for (i, c) in cols.iter().enumerate() {
@@ -407,6 +585,16 @@ fn render_table(items: &[Value], attrs: &[String], inner: &str) -> String {
         }
         out.push_str(&bot);
         return out;
+    }
+
+    if let Some(t) = title {
+        let table_width = widths.iter().sum::<usize>() + widths.len().saturating_sub(1) * 2;
+        let pad = table_width.saturating_sub(t.len()) / 2;
+        if pad > 0 {
+            out.push_str(&" ".repeat(pad));
+        }
+        out.push_str(&t);
+        out.push('\n');
     }
 
     if !no_heading {
@@ -463,6 +651,9 @@ fn render_value(items: &[Value], attrs: &[String], inner: &str) -> String {
 }
 
 fn render_csv(items: &[Value], attrs: &[String], inner: &str) -> String {
+    if items.is_empty() {
+        return String::new();
+    }
     let cols = projection::parse_columns(inner);
     let no_heading = attrs.iter().any(|a| a == "no-heading");
     let mut out = String::new();
@@ -516,12 +707,13 @@ fn render_bullet_list(items: &[Value], inner: &str) -> String {
 
 fn format_yaml_single(item: &Value) -> String {
     let raw = serde_yaml_ng::to_string(item).unwrap_or_default();
-    // PyYAML quotes ISO-8601 timestamp strings (YYYY-MM-DDTHH:MM:SS...)
-    let ts_re =
-        regex::Regex::new(r"(?m)^(\s*[a-zA-Z0-9_.-]+: )(\d{4}-\d{2}-\d{2}T[0-9:.+\-Z]+)$").unwrap();
+    // PyYAML/ruamel quotes YAML-parseable ISO-8601 timestamps (Z or ±HH:MM, NOT ±HHMM without colon)
+    let ts_re = regex::Regex::new(
+        r"(?m)^(\s*[a-zA-Z0-9_.-]+: )(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?)$",
+    )
+    .unwrap();
     let step1 = ts_re.replace_all(&raw, "$1'$2'");
-    // PyYAML 1.1 also single-quotes numeric-underscore strings like `0_0_1` so YAML 1.1 parsers
-    // do not interpret them as integers.
+    // PyYAML/ruamel also single-quotes numeric-underscore strings like `0_0_1` and date-only strings.
     let num_under_re = regex::Regex::new(r"(?m)^(\s*[a-zA-Z0-9_.-]+: )(\d+(?:_\d+)+)$").unwrap();
     let step2 = num_under_re.replace_all(&step1, "$1'$2'");
     wrap_yaml_long_scalars(&step2)
@@ -639,6 +831,7 @@ fn collect_flattened_pairs(val: &Value, prefix: &str, out: &mut Vec<(String, Str
                 collect_flattened_pairs(v, &next, out);
             }
         }
+        Value::Null => {}
         _ => {
             out.push((prefix.to_string(), projection::scalar_to_string(val)));
         }

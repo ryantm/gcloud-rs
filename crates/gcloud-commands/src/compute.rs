@@ -24,12 +24,6 @@ fn compute_version_and_headers(
     }
 }
 
-fn compute_headers() -> IndexMap<String, String> {
-    let mut h = IndexMap::new();
-    h.insert("X-Goog-Api-Version".into(), "2026-11-01".into());
-    h
-}
-
 pub fn dispatch(
     ctx: &RuntimeContext,
     sub: &[&str],
@@ -47,7 +41,7 @@ pub fn dispatch(
         ["regions", "list"] => Ok(Some(regions_list(ctx)?)),
         ["regions", "describe"] => Ok(Some(simple_get(ctx, args, "regions")?)),
         ["disks", "list"] => Ok(Some(disks_list(ctx, args)?)),
-        ["disks", "describe"] => Ok(Some(zonal_get(ctx, args, "disks")?)),
+        ["disks", "describe"] => Ok(Some(disks_describe(ctx, args)?)),
         ["networks", "list"] => Ok(Some(networks_list(ctx)?)),
         ["networks", "describe"] => Ok(Some(networks_describe(ctx, args)?)),
         ["networks", "subnets", "list"] => Ok(Some(subnets_list(ctx, args)?)),
@@ -88,10 +82,42 @@ fn flatten_aggregated_items(resp: Value, field: &str) -> Vec<Value> {
     items
 }
 
+fn api_list_aggregated_with_headers(
+    ctx: &RuntimeContext,
+    path: &str,
+    field: &str,
+    hdrs: Option<&IndexMap<String, String>>,
+) -> Result<Vec<Value>> {
+    let mut all = Vec::new();
+    let mut page_token: Option<String> = None;
+    loop {
+        let mut q = vec![
+            ("alt", "json"),
+            ("includeAllScopes", "True"),
+            ("maxResults", "500"),
+        ];
+        if let Some(ref pt) = page_token {
+            q.push(("pageToken", pt.as_str()));
+        }
+        let val = api_get_with_headers(ctx, "compute", COMPUTE_V1, path, &q, hdrs)?;
+        let next = val
+            .get("nextPageToken")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+        all.extend(flatten_aggregated_items(val, field));
+        match next {
+            Some(tok) => page_token = Some(tok),
+            None => break,
+        }
+    }
+    Ok(all)
+}
+
 fn instances_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
     let project = ctx.require_project()?;
-    let hdrs = compute_headers();
-    let items = if let Some(zones) = args.flag("zones") {
+    let (ver, hdrs) = compute_version_and_headers(ctx);
+    let items = if let Some(zones) = args.flag("zones").or_else(|| args.flag("zone")) {
         let mut out = Vec::new();
         for z in zones.split(',') {
             let z = z.trim();
@@ -102,29 +128,22 @@ fn instances_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandO
                 ctx,
                 "compute",
                 COMPUTE_V1,
-                &format!("compute/v1/projects/{project}/zones/{z}/instances"),
+                &format!("compute/{ver}/projects/{project}/zones/{z}/instances"),
                 &[("alt", "json"), ("maxResults", "500")],
                 "items",
                 "pageToken",
-                Some(&hdrs),
+                hdrs.as_ref(),
             )?;
             out.extend(part);
         }
         out
     } else {
-        let val = api_get_with_headers(
+        api_list_aggregated_with_headers(
             ctx,
-            "compute",
-            COMPUTE_V1,
-            &format!("compute/v1/projects/{project}/aggregated/instances"),
-            &[
-                ("alt", "json"),
-                ("includeAllScopes", "True"),
-                ("maxResults", "500"),
-            ],
-            Some(&hdrs),
-        )?;
-        flatten_aggregated_items(val, "instances")
+            &format!("compute/{ver}/projects/{project}/aggregated/instances"),
+            "instances",
+            hdrs.as_ref(),
+        )?
     };
 
     let opts = make_display_options(
@@ -144,50 +163,66 @@ fn instances_action(
     action: &str,
 ) -> Result<CommandOutput> {
     let project = ctx.require_project()?;
+    let (ver, _) = compute_version_and_headers(ctx);
     let zone = require_zone(ctx, args)?;
-    let name = args
-        .positionals
-        .first()
-        .ok_or_else(|| GcloudError::InvalidArgument {
+    if args.positionals.is_empty() {
+        return Err(GcloudError::InvalidArgument {
             command: ctx.command_dot_path.clone(),
             flag: "INSTANCE_NAMES".into(),
             message: "Must be specified.".into(),
-        })?;
-    let val = api_mutate(
-        ctx,
-        "POST",
-        "compute",
-        COMPUTE_V1,
-        &format!("compute/v1/projects/{project}/zones/{zone}/instances/{name}/{action}"),
-        &[("alt", "json")],
-        Some(&json!({})),
-    )?;
+        });
+    }
+    let mut vals = Vec::new();
+    for name in &args.positionals {
+        let val = api_mutate(
+            ctx,
+            "POST",
+            "compute",
+            COMPUTE_V1,
+            &format!("compute/{ver}/projects/{project}/zones/{zone}/instances/{name}/{action}"),
+            &[("alt", "json")],
+            Some(&json!({})),
+        )?;
+        vals.push(val);
+    }
     let opts = make_display_options(ctx, "yaml");
-    Ok(CommandOutput::ok(format_single(&val, &opts)))
+    if vals.len() == 1 {
+        Ok(CommandOutput::ok(format_single(&vals[0], &opts)))
+    } else {
+        Ok(format_list_with_opts(ctx, vals, &opts))
+    }
 }
 
 fn instances_delete(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
     let project = ctx.require_project()?;
+    let (ver, _) = compute_version_and_headers(ctx);
     let zone = require_zone(ctx, args)?;
-    let name = args
-        .positionals
-        .first()
-        .ok_or_else(|| GcloudError::InvalidArgument {
+    if args.positionals.is_empty() {
+        return Err(GcloudError::InvalidArgument {
             command: ctx.command_dot_path.clone(),
             flag: "INSTANCE_NAMES".into(),
             message: "Must be specified.".into(),
-        })?;
-    let val = api_mutate(
-        ctx,
-        "DELETE",
-        "compute",
-        COMPUTE_V1,
-        &format!("compute/v1/projects/{project}/zones/{zone}/instances/{name}"),
-        &[("alt", "json")],
-        None,
-    )?;
+        });
+    }
+    let mut vals = Vec::new();
+    for name in &args.positionals {
+        let val = api_mutate(
+            ctx,
+            "DELETE",
+            "compute",
+            COMPUTE_V1,
+            &format!("compute/{ver}/projects/{project}/zones/{zone}/instances/{name}"),
+            &[("alt", "json")],
+            None,
+        )?;
+        vals.push(val);
+    }
     let opts = make_display_options(ctx, "yaml");
-    Ok(CommandOutput::ok(format_single(&val, &opts)))
+    if vals.len() == 1 {
+        Ok(CommandOutput::ok(format_single(&vals[0], &opts)))
+    } else {
+        Ok(format_list_with_opts(ctx, vals, &opts))
+    }
 }
 
 fn zones_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
@@ -212,16 +247,16 @@ fn zones_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
 
 fn regions_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
     let project = ctx.require_project()?;
-    let hdrs = compute_headers();
+    let (ver, hdrs) = compute_version_and_headers(ctx);
     let mut items = api_list_paginated_with_headers(
         ctx,
         "compute",
         COMPUTE_V1,
-        &format!("compute/v1/projects/{project}/regions"),
+        &format!("compute/{ver}/projects/{project}/regions"),
         &[("alt", "json"), ("maxResults", "500")],
         "items",
         "pageToken",
-        Some(&hdrs),
+        hdrs.as_ref(),
     )?;
     for item in &mut items {
         normalize_compute_quotas_to_float(item);
@@ -251,69 +286,107 @@ fn normalize_compute_quotas_to_float(val: &mut Value) {
 
 fn routers_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
     let project = ctx.require_project()?;
-    let hdrs = compute_headers();
+    let (ver, hdrs) = compute_version_and_headers(ctx);
     let items = if let Some(region) = args.flag("region").or_else(|| args.flag("regions")) {
-        api_list_paginated_with_headers(
-            ctx,
-            "compute",
-            COMPUTE_V1,
-            &format!("compute/v1/projects/{project}/regions/{region}/routers"),
-            &[("alt", "json"), ("maxResults", "500")],
-            "items",
-            "pageToken",
-            Some(&hdrs),
-        )?
+        let mut out = Vec::new();
+        for r in region
+            .split(',')
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            out.extend(api_list_paginated_with_headers(
+                ctx,
+                "compute",
+                COMPUTE_V1,
+                &format!("compute/{ver}/projects/{project}/regions/{r}/routers"),
+                &[("alt", "json"), ("maxResults", "500")],
+                "items",
+                "pageToken",
+                hdrs.as_ref(),
+            )?);
+        }
+        out
     } else {
-        let val = api_get_with_headers(
+        api_list_aggregated_with_headers(
             ctx,
-            "compute",
-            COMPUTE_V1,
-            &format!("compute/v1/projects/{project}/aggregated/routers"),
-            &[
-                ("alt", "json"),
-                ("includeAllScopes", "True"),
-                ("maxResults", "500"),
-            ],
-            Some(&hdrs),
-        )?;
-        flatten_aggregated_items(val, "routers")
+            &format!("compute/{ver}/projects/{project}/aggregated/routers"),
+            "routers",
+            hdrs.as_ref(),
+        )?
     };
     let opts = make_display_options(ctx, "table(name, region.basename(), network.basename())");
     Ok(format_list_with_opts(ctx, items, &opts))
 }
 
+fn disks_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
+    if let Some(region) = args.flag("region") {
+        let project = ctx.require_project()?;
+        let (ver, hdrs) = compute_version_and_headers(ctx);
+        let name = args
+            .positionals
+            .first()
+            .ok_or_else(|| GcloudError::InvalidArgument {
+                command: ctx.command_dot_path.clone(),
+                flag: "NAME".into(),
+                message: "Must be specified.".into(),
+            })?;
+        let val = api_get_with_headers(
+            ctx,
+            "compute",
+            COMPUTE_V1,
+            &format!("compute/{ver}/projects/{project}/regions/{region}/disks/{name}"),
+            &[("alt", "json")],
+            hdrs.as_ref(),
+        )?;
+        let opts = make_display_options(ctx, "yaml");
+        return Ok(CommandOutput::ok(format_single(&val, &opts)));
+    }
+    zonal_get(ctx, args, "disks")
+}
+
 fn disks_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
     let project = ctx.require_project()?;
-    let hdrs = compute_headers();
-    let items = if let Some(zones) = args.flag("zones") {
+    let (ver, hdrs) = compute_version_and_headers(ctx);
+    let items = if let Some(zones) = args.flag("zones").or_else(|| args.flag("zone")) {
         let mut out = Vec::new();
         for z in zones.split(',') {
             out.extend(api_list_paginated_with_headers(
                 ctx,
                 "compute",
                 COMPUTE_V1,
-                &format!("compute/v1/projects/{project}/zones/{}/disks", z.trim()),
+                &format!("compute/{ver}/projects/{project}/zones/{}/disks", z.trim()),
                 &[("alt", "json"), ("maxResults", "500")],
                 "items",
                 "pageToken",
-                Some(&hdrs),
+                hdrs.as_ref(),
+            )?);
+        }
+        out
+    } else if let Some(regions) = args.flag("regions").or_else(|| args.flag("region")) {
+        let mut out = Vec::new();
+        for r in regions.split(',') {
+            out.extend(api_list_paginated_with_headers(
+                ctx,
+                "compute",
+                COMPUTE_V1,
+                &format!(
+                    "compute/{ver}/projects/{project}/regions/{}/disks",
+                    r.trim()
+                ),
+                &[("alt", "json"), ("maxResults", "500")],
+                "items",
+                "pageToken",
+                hdrs.as_ref(),
             )?);
         }
         out
     } else {
-        let val = api_get_with_headers(
+        api_list_aggregated_with_headers(
             ctx,
-            "compute",
-            COMPUTE_V1,
-            &format!("compute/v1/projects/{project}/aggregated/disks"),
-            &[
-                ("alt", "json"),
-                ("includeAllScopes", "True"),
-                ("maxResults", "500"),
-            ],
-            Some(&hdrs),
-        )?;
-        flatten_aggregated_items(val, "disks")
+            &format!("compute/{ver}/projects/{project}/aggregated/disks"),
+            "disks",
+            hdrs.as_ref(),
+        )?
     };
     let opts = make_display_options(
         ctx,
@@ -324,16 +397,16 @@ fn disks_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
 
 fn networks_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
     let project = ctx.require_project()?;
-    let hdrs = compute_headers();
+    let (ver, hdrs) = compute_version_and_headers(ctx);
     let mut items = api_list_paginated_with_headers(
         ctx,
         "compute",
         COMPUTE_V1,
-        &format!("compute/v1/projects/{project}/global/networks"),
+        &format!("compute/{ver}/projects/{project}/global/networks"),
         &[("alt", "json"), ("maxResults", "500")],
         "items",
         "pageToken",
-        Some(&hdrs),
+        hdrs.as_ref(),
     )?;
     for item in &mut items {
         if let Some(obj) = item.as_object_mut() {
@@ -366,7 +439,7 @@ fn networks_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
 
 fn networks_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
     let project = ctx.require_project()?;
-    let hdrs = compute_headers();
+    let (ver, hdrs) = compute_version_and_headers(ctx);
     let name = args
         .positionals
         .first()
@@ -379,9 +452,9 @@ fn networks_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comma
         ctx,
         "compute",
         COMPUTE_V1,
-        &format!("compute/v1/projects/{project}/global/networks/{name}"),
+        &format!("compute/{ver}/projects/{project}/global/networks/{name}"),
         &[("alt", "json")],
-        Some(&hdrs),
+        hdrs.as_ref(),
     )?;
     if let Some(obj) = val.as_object_mut() {
         let subnet_mode = if obj
@@ -409,7 +482,7 @@ fn networks_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comma
 
 fn subnets_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
     let project = ctx.require_project()?;
-    let hdrs = compute_headers();
+    let (ver, hdrs) = compute_version_and_headers(ctx);
     let items = if let Some(regions) = args.flag("regions") {
         let mut out = Vec::new();
         for r in regions.split(',') {
@@ -418,30 +491,23 @@ fn subnets_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
                 "compute",
                 COMPUTE_V1,
                 &format!(
-                    "compute/v1/projects/{project}/regions/{}/subnetworks",
+                    "compute/{ver}/projects/{project}/regions/{}/subnetworks",
                     r.trim()
                 ),
                 &[("alt", "json"), ("maxResults", "500")],
                 "items",
                 "pageToken",
-                Some(&hdrs),
+                hdrs.as_ref(),
             )?);
         }
         out
     } else {
-        let val = api_get_with_headers(
+        api_list_aggregated_with_headers(
             ctx,
-            "compute",
-            COMPUTE_V1,
-            &format!("compute/v1/projects/{project}/aggregated/subnetworks"),
-            &[
-                ("alt", "json"),
-                ("includeAllScopes", "True"),
-                ("maxResults", "500"),
-            ],
-            Some(&hdrs),
-        )?;
-        flatten_aggregated_items(val, "subnetworks")
+            &format!("compute/{ver}/projects/{project}/aggregated/subnetworks"),
+            "subnetworks",
+            hdrs.as_ref(),
+        )?
     };
     let opts = make_display_options(
         ctx,
@@ -452,16 +518,16 @@ fn subnets_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
 
 fn firewalls_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
     let project = ctx.require_project()?;
-    let hdrs = compute_headers();
+    let (ver, hdrs) = compute_version_and_headers(ctx);
     let items = api_list_paginated_with_headers(
         ctx,
         "compute",
         COMPUTE_V1,
-        &format!("compute/v1/projects/{project}/global/firewalls"),
+        &format!("compute/{ver}/projects/{project}/global/firewalls"),
         &[("alt", "json"), ("maxResults", "500")],
         "items",
         "pageToken",
-        Some(&hdrs),
+        hdrs.as_ref(),
     )?;
     let opts = make_display_options(
         ctx,
@@ -470,29 +536,53 @@ fn firewalls_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
     Ok(format_list_with_opts(ctx, items, &opts))
 }
 
-fn addresses_list(ctx: &RuntimeContext, _args: &ParsedCmdArgs) -> Result<CommandOutput> {
+fn addresses_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
     let project = ctx.require_project()?;
-    let hdrs = compute_headers();
-    let val = api_get_with_headers(
-        ctx,
-        "compute",
-        COMPUTE_V1,
-        &format!("compute/v1/projects/{project}/aggregated/addresses"),
-        &[
-            ("alt", "json"),
-            ("includeAllScopes", "True"),
-            ("maxResults", "500"),
-        ],
-        Some(&hdrs),
-    )?;
-    let items = flatten_aggregated_items(val, "addresses");
+    let (ver, hdrs) = compute_version_and_headers(ctx);
+    let items = if args.bool_flag("global") {
+        api_list_paginated_with_headers(
+            ctx,
+            "compute",
+            COMPUTE_V1,
+            &format!("compute/{ver}/projects/{project}/global/addresses"),
+            &[("alt", "json"), ("maxResults", "500")],
+            "items",
+            "pageToken",
+            hdrs.as_ref(),
+        )?
+    } else if let Some(regions) = args.flag("regions").or_else(|| args.flag("region")) {
+        let mut out = Vec::new();
+        for r in regions.split(',') {
+            out.extend(api_list_paginated_with_headers(
+                ctx,
+                "compute",
+                COMPUTE_V1,
+                &format!(
+                    "compute/{ver}/projects/{project}/regions/{}/addresses",
+                    r.trim()
+                ),
+                &[("alt", "json"), ("maxResults", "500")],
+                "items",
+                "pageToken",
+                hdrs.as_ref(),
+            )?);
+        }
+        out
+    } else {
+        api_list_aggregated_with_headers(
+            ctx,
+            &format!("compute/{ver}/projects/{project}/aggregated/addresses"),
+            "addresses",
+            hdrs.as_ref(),
+        )?
+    };
     let opts = make_display_options(ctx, "table(name, address, region.basename(), status)");
     Ok(format_list_with_opts(ctx, items, &opts))
 }
 
 fn machine_types_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
     let project = ctx.require_project()?;
-    let hdrs = compute_headers();
+    let (ver, hdrs) = compute_version_and_headers(ctx);
     let items = if let Some(zones) = args.flag("zones") {
         let mut out = Vec::new();
         for z in zones.split(',') {
@@ -501,30 +591,23 @@ fn machine_types_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comm
                 "compute",
                 COMPUTE_V1,
                 &format!(
-                    "compute/v1/projects/{project}/zones/{}/machineTypes",
+                    "compute/{ver}/projects/{project}/zones/{}/machineTypes",
                     z.trim()
                 ),
                 &[("alt", "json"), ("maxResults", "500")],
                 "items",
                 "pageToken",
-                Some(&hdrs),
+                hdrs.as_ref(),
             )?);
         }
         out
     } else {
-        let val = api_get_with_headers(
+        api_list_aggregated_with_headers(
             ctx,
-            "compute",
-            COMPUTE_V1,
-            &format!("compute/v1/projects/{project}/aggregated/machineTypes"),
-            &[
-                ("alt", "json"),
-                ("includeAllScopes", "True"),
-                ("maxResults", "500"),
-            ],
-            Some(&hdrs),
-        )?;
-        flatten_aggregated_items(val, "machineTypes")
+            &format!("compute/{ver}/projects/{project}/aggregated/machineTypes"),
+            "machineTypes",
+            hdrs.as_ref(),
+        )?
     };
     let opts = make_display_options(
         ctx,
@@ -535,14 +618,14 @@ fn machine_types_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comm
 
 fn project_info_describe(ctx: &RuntimeContext) -> Result<CommandOutput> {
     let project = ctx.require_project()?;
-    let hdrs = compute_headers();
+    let (ver, hdrs) = compute_version_and_headers(ctx);
     let mut val = api_get_with_headers(
         ctx,
         "compute",
         COMPUTE_V1,
-        &format!("compute/v1/projects/{project}"),
+        &format!("compute/{ver}/projects/{project}"),
         &[("alt", "json")],
-        Some(&hdrs),
+        hdrs.as_ref(),
     )?;
     normalize_compute_quotas_to_float(&mut val);
     let opts = make_display_options(ctx, "yaml");
@@ -551,20 +634,17 @@ fn project_info_describe(ctx: &RuntimeContext) -> Result<CommandOutput> {
 
 fn operations_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
     let project = ctx.require_project()?;
-    let hdrs = compute_headers();
-    let val = api_get_with_headers(
+    let (ver, hdrs) = compute_version_and_headers(ctx);
+    let items = api_list_paginated_with_headers(
         ctx,
         "compute",
         COMPUTE_V1,
-        &format!("compute/v1/projects/{project}/global/operations"),
+        &format!("compute/{ver}/projects/{project}/global/operations"),
         &[("alt", "json"), ("maxResults", "500")],
-        Some(&hdrs),
+        "items",
+        "pageToken",
+        hdrs.as_ref(),
     )?;
-    let items = val
-        .get("items")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
     let opts = make_display_options(
         ctx,
         "table(name, operationType:label=TYPE, targetLink.basename():label=TARGET, status, insertTime:label=TIMESTAMP)",
@@ -574,7 +654,7 @@ fn operations_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
 
 fn simple_get(ctx: &RuntimeContext, args: &ParsedCmdArgs, resource: &str) -> Result<CommandOutput> {
     let project = ctx.require_project()?;
-    let hdrs = compute_headers();
+    let (ver, hdrs) = compute_version_and_headers(ctx);
     let name = args
         .positionals
         .first()
@@ -587,9 +667,9 @@ fn simple_get(ctx: &RuntimeContext, args: &ParsedCmdArgs, resource: &str) -> Res
         ctx,
         "compute",
         COMPUTE_V1,
-        &format!("compute/v1/projects/{project}/{resource}/{name}"),
+        &format!("compute/{ver}/projects/{project}/{resource}/{name}"),
         &[("alt", "json")],
-        Some(&hdrs),
+        hdrs.as_ref(),
     )?;
     normalize_compute_quotas_to_float(&mut val);
     let opts = make_display_options(ctx, "yaml");
@@ -598,7 +678,7 @@ fn simple_get(ctx: &RuntimeContext, args: &ParsedCmdArgs, resource: &str) -> Res
 
 fn global_get(ctx: &RuntimeContext, args: &ParsedCmdArgs, resource: &str) -> Result<CommandOutput> {
     let project = ctx.require_project()?;
-    let hdrs = compute_headers();
+    let (ver, hdrs) = compute_version_and_headers(ctx);
     let name = args
         .positionals
         .first()
@@ -611,9 +691,9 @@ fn global_get(ctx: &RuntimeContext, args: &ParsedCmdArgs, resource: &str) -> Res
         ctx,
         "compute",
         COMPUTE_V1,
-        &format!("compute/v1/projects/{project}/global/{resource}/{name}"),
+        &format!("compute/{ver}/projects/{project}/global/{resource}/{name}"),
         &[("alt", "json")],
-        Some(&hdrs),
+        hdrs.as_ref(),
     )?;
     let opts = make_display_options(ctx, "yaml");
     Ok(CommandOutput::ok(format_single(&val, &opts)))
@@ -621,7 +701,7 @@ fn global_get(ctx: &RuntimeContext, args: &ParsedCmdArgs, resource: &str) -> Res
 
 fn zonal_get(ctx: &RuntimeContext, args: &ParsedCmdArgs, resource: &str) -> Result<CommandOutput> {
     let project = ctx.require_project()?;
-    let hdrs = compute_headers();
+    let (ver, hdrs) = compute_version_and_headers(ctx);
     let zone = require_zone(ctx, args)?;
     let name = args
         .positionals
@@ -635,9 +715,9 @@ fn zonal_get(ctx: &RuntimeContext, args: &ParsedCmdArgs, resource: &str) -> Resu
         ctx,
         "compute",
         COMPUTE_V1,
-        &format!("compute/v1/projects/{project}/zones/{zone}/{resource}/{name}"),
+        &format!("compute/{ver}/projects/{project}/zones/{zone}/{resource}/{name}"),
         &[("alt", "json")],
-        Some(&hdrs),
+        hdrs.as_ref(),
     )?;
     let opts = make_display_options(ctx, "yaml");
     Ok(CommandOutput::ok(format_single(&val, &opts)))

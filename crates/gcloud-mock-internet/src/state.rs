@@ -1315,7 +1315,7 @@ fn handle_iam(
             let keys = st.sa_keys.get(*email).cloned().unwrap_or_default();
             MockHttpResponse::json(200, &json!({"keys": keys}))
         }
-        ("GET", ["v1", "roles"]) => {
+        ("GET", ["v1", "roles"]) | ("GET", ["v1", "projects", _, "roles"]) => {
             let roles: Vec<Value> = st.roles.values().cloned().collect();
             MockHttpResponse::json(200, &json!({"roles": roles}))
         }

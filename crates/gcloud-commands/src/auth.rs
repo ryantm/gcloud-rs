@@ -56,6 +56,15 @@ fn cmd_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
 }
 
 fn cmd_print_access_token(ctx: &RuntimeContext) -> Result<CommandOutput> {
+    if ctx
+        .config
+        .get_bool("auth", "disable_credentials", &ctx.flags)
+    {
+        return Err(GcloudError::CommandError {
+            command: ctx.command_dot_path.clone(),
+            message: "Credentials are disabled (auth/disable_credentials is set to true).".into(),
+        });
+    }
     let http = HttpClient::from_context(ctx)?;
     let tok = AuthManager::get_access_token(ctx, &http)?;
     if let Some(ref fmt) = ctx.flags.format {
@@ -69,6 +78,11 @@ fn cmd_print_access_token(ctx: &RuntimeContext) -> Result<CommandOutput> {
 fn cmd_adc_print_token(ctx: &RuntimeContext) -> Result<CommandOutput> {
     let http = HttpClient::from_context(ctx)?;
     let tok = AuthManager::get_adc_access_token(ctx, &http)?;
+    if let Some(ref fmt) = ctx.flags.format {
+        let val = json!({ "token": tok });
+        let opts = make_display_options(ctx, fmt);
+        return Ok(CommandOutput::ok(gcloud_format::format_single(&val, &opts)));
+    }
     Ok(CommandOutput::ok(format!("{tok}\n")))
 }
 
@@ -99,15 +113,17 @@ fn cmd_activate_sa(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Command
 fn cmd_revoke(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
     let all = args.bool_flag("all");
     let removed = AuthManager::revoke_accounts(ctx, &args.positionals, all)?;
+    if removed.is_empty() {
+        return Err(GcloudError::CommandError {
+            command: ctx.command_dot_path.clone(),
+            message: "Invalid value for [accounts]: No credentials available to revoke.".into(),
+        });
+    }
     let mut stderr = String::new();
     if ctx.user_output_enabled() {
-        if removed.is_empty() {
-            stderr.push_str("No credentials available to revoke.\n");
-        } else {
-            stderr.push_str("Revoked credentials:\n");
-            for acc in &removed {
-                stderr.push_str(&format!(" - {acc}\n"));
-            }
+        stderr.push_str("Revoked credentials:\n");
+        for acc in &removed {
+            stderr.push_str(&format!(" - {acc}\n"));
         }
     }
     Ok(CommandOutput::with_stderr(String::new(), stderr))

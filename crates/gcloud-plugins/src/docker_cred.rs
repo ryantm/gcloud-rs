@@ -28,13 +28,40 @@ pub fn run_docker_credential(args: &[String], is_gcr: bool) -> i32 {
                     "docker-credential-gcr (gcloud-rs {})",
                     env!("CARGO_PKG_VERSION")
                 );
+            } else {
+                println!(
+                    "Google Cloud SDK {}",
+                    gcloud_core::config::DEFAULT_SDK_VERSION
+                );
             }
             0
         }
         "get" => {
             let mut input = String::new();
             let _ = std::io::stdin().read_to_string(&mut input);
-            let _server = input.trim();
+            let server = input.trim();
+            let host = server
+                .strip_prefix("https://")
+                .or_else(|| server.strip_prefix("http://"))
+                .unwrap_or(server)
+                .split('/')
+                .next()
+                .unwrap_or("")
+                .split(':')
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let is_gcp_registry = host == "gcr.io"
+                || host.ends_with(".gcr.io")
+                || host.ends_with("-docker.pkg.dev")
+                || host == "pkg.dev"
+                || host.ends_with(".pkg.dev");
+            if !is_gcp_registry {
+                eprintln!(
+                    "ERROR: Registry [{server}] is not a supported Google Container/Artifact Registry."
+                );
+                return 1;
+            }
 
             let ctx =
                 RuntimeContext::new(GlobalFlags::default(), "gcloud.auth.docker-helper".into());

@@ -13,6 +13,7 @@ pub const DEFAULT_SDK_VERSION: &str = "594.0.0";
 pub struct GlobalFlags {
     pub project: Option<String>,
     pub account: Option<String>,
+    pub access_token_file: Option<String>,
     pub billing_project: Option<String>,
     pub configuration: Option<String>,
     pub impersonate_service_account: Option<String>,
@@ -26,7 +27,7 @@ pub struct GlobalFlags {
     pub quiet: bool,
     pub verbosity: Option<String>,
     pub user_output_enabled: Option<bool>,
-    pub log_http: bool,
+    pub log_http: Option<bool>,
     pub trace_token: Option<String>,
     pub help: bool,
     pub short_help: bool,
@@ -160,6 +161,9 @@ impl ConfigStore {
             ("billing", "quota_project") if flags.billing_project.is_some() => {
                 return flags.billing_project.clone();
             }
+            ("auth", "access_token_file") if flags.access_token_file.is_some() => {
+                return flags.access_token_file.clone();
+            }
             ("auth", "impersonate_service_account")
                 if flags.impersonate_service_account.is_some() =>
             {
@@ -171,7 +175,11 @@ impl ConfigStore {
                     .user_output_enabled
                     .map(|b| if b { "true" } else { "false" }.to_string());
             }
-            ("core", "log_http") if flags.log_http => return Some("true".to_string()),
+            ("core", "log_http") if flags.log_http.is_some() => {
+                return flags
+                    .log_http
+                    .map(|b| if b { "true" } else { "false" }.to_string());
+            }
             ("core", "trace_token") if flags.trace_token.is_some() => {
                 return flags.trace_token.clone();
             }
@@ -185,14 +193,6 @@ impl ConfigStore {
             name.to_ascii_uppercase()
         );
         if let Ok(val) = std::env::var(&env_key)
-            && !val.is_empty()
-        {
-            return Some(val);
-        }
-        // Also support shorthand CLOUDSDK_CORE_* fallback or special env vars
-        if section == "core"
-            && name == "project"
-            && let Ok(val) = std::env::var("GOOGLE_CLOUD_PROJECT")
             && !val.is_empty()
         {
             return Some(val);
@@ -235,10 +235,27 @@ impl ConfigStore {
             ("billing", "quota_project") if flags.billing_project.is_some() => {
                 return flags.billing_project.clone();
             }
+            ("auth", "access_token_file") if flags.access_token_file.is_some() => {
+                return flags.access_token_file.clone();
+            }
             ("auth", "impersonate_service_account")
                 if flags.impersonate_service_account.is_some() =>
             {
                 return flags.impersonate_service_account.clone();
+            }
+            ("core", "verbosity") if flags.verbosity.is_some() => return flags.verbosity.clone(),
+            ("core", "user_output_enabled") if flags.user_output_enabled.is_some() => {
+                return flags
+                    .user_output_enabled
+                    .map(|b| if b { "true" } else { "false" }.to_string());
+            }
+            ("core", "log_http") if flags.log_http.is_some() => {
+                return flags
+                    .log_http
+                    .map(|b| if b { "true" } else { "false" }.to_string());
+            }
+            ("core", "trace_token") if flags.trace_token.is_some() => {
+                return flags.trace_token.clone();
             }
             _ => {}
         }
@@ -255,7 +272,16 @@ impl ConfigStore {
         }
 
         let ini = Self::read_ini(&self.active_config_file());
-        ini.get(section).and_then(|m| m.get(name)).cloned()
+        if let Some(val) = ini.get(section).and_then(|m| m.get(name)).cloned() {
+            return Some(val);
+        }
+        if let Some(sdk_root) = Self::find_sdk_root() {
+            let inst_ini = Self::read_ini(&sdk_root.join("properties"));
+            if let Some(val) = inst_ini.get(section).and_then(|m| m.get(name)).cloned() {
+                return Some(val);
+            }
+        }
+        None
     }
 
     pub fn get_bool(&self, section: &str, name: &str, flags: &GlobalFlags) -> bool {
@@ -368,6 +394,12 @@ impl ConfigStore {
                 .or_default()
                 .insert("account".into(), Some(a.clone()));
         }
+        if let Some(atf) = &flags.access_token_file {
+            props
+                .entry("auth".into())
+                .or_default()
+                .insert("access_token_file".into(), Some(atf.clone()));
+        }
         if let Some(b) = &flags.billing_project {
             props
                 .entry("billing".into())
@@ -379,6 +411,30 @@ impl ConfigStore {
                 .entry("auth".into())
                 .or_default()
                 .insert("impersonate_service_account".into(), Some(imp.clone()));
+        }
+        if let Some(v) = &flags.verbosity {
+            props
+                .entry("core".into())
+                .or_default()
+                .insert("verbosity".into(), Some(v.clone()));
+        }
+        if let Some(lh) = flags.log_http {
+            props.entry("core".into()).or_default().insert(
+                "log_http".into(),
+                Some(if lh { "true" } else { "false" }.into()),
+            );
+        }
+        if let Some(tt) = &flags.trace_token {
+            props
+                .entry("core".into())
+                .or_default()
+                .insert("trace_token".into(), Some(tt.clone()));
+        }
+        if let Some(uoe) = flags.user_output_enabled {
+            props.entry("core".into()).or_default().insert(
+                "user_output_enabled".into(),
+                Some(if uoe { "true" } else { "false" }.into()),
+            );
         }
 
         if include_all {
@@ -534,11 +590,21 @@ fn split_env_property(rest: &str) -> Option<(String, String)> {
     const MULTI_SECTIONS: &[&str] = &[
         "API_ENDPOINT_OVERRIDES",
         "API_CLIENT_OVERRIDES",
-        "COMPONENT_MANAGER",
-        "CONTEXT_AWARE",
+        "ACCESS_CONTEXT_MANAGER",
+        "AI_PLATFORM",
         "APP_ENGINE",
         "CLOUD_SQL",
-        "ACCESS_CONTEXT_MANAGER",
+        "COMPONENT_MANAGER",
+        "CONTAINER_ATTACHED",
+        "CONTAINER_AWS",
+        "CONTAINER_AZURE",
+        "CONTAINER_BARE_METAL",
+        "CONTAINER_VMWARE",
+        "CONTEXT_AWARE",
+        "DEPLOYMENT_MANAGER",
+        "MEDIA_ASSET",
+        "ML_ENGINE",
+        "VECTOR_SEARCH",
     ];
     for sec in MULTI_SECTIONS {
         let prefix = format!("{sec}_");

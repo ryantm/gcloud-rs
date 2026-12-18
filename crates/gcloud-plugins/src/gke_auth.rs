@@ -13,6 +13,12 @@ pub fn run_gke_auth_plugin(args: &[String]) -> i32 {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "-h" | "--help" => {
+                println!(
+                    "Usage: gke-gcloud-auth-plugin [flags]\n  --use_application_default_credentials\n  --impersonate-service-account string\n  --version"
+                );
+                return 0;
+            }
             "--version" => {
                 println!(
                     "Kubernetes v1.31.0-alpha+gcloud-rs-{}",
@@ -30,7 +36,10 @@ pub fn run_gke_auth_plugin(args: &[String]) -> i32 {
             other if other.starts_with("--impersonate-service-account=") => {
                 impersonate = other.split_once('=').map(|x| x.1.to_string());
             }
-            _ => {}
+            other => {
+                eprintln!("flag provided but not defined: {other}");
+                return 2;
+            }
         }
         i += 1;
     }

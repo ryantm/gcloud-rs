@@ -144,6 +144,28 @@ pub fn format_list_output(
     format_list_with_opts(ctx, items, &opts)
 }
 
+/// Join an API base URL (potentially overridden with a versioned path like
+/// `http://127.0.0.1:4443/storage/v1/`) with a relative API path without duplicating
+/// an overlapping path prefix (e.g. `storage/v1/` or `v1/`).
+pub fn join_api_url(base: &str, path: &str) -> String {
+    let base_slash = if base.ends_with('/') {
+        base.to_string()
+    } else {
+        format!("{base}/")
+    };
+    let rel = path.trim_start_matches('/');
+    if let Some(scheme_end) = base_slash.find("://") {
+        let after_scheme = &base_slash[scheme_end + 3..];
+        if let Some(slash_idx) = after_scheme.find('/') {
+            let base_path = after_scheme[slash_idx + 1..].trim_start_matches('/');
+            if !base_path.is_empty() && rel.starts_with(base_path) {
+                return format!("{}{}", base_slash, &rel[base_path.len()..]);
+            }
+        }
+    }
+    format!("{base_slash}{rel}")
+}
+
 /// Shared authenticated GET helper with query parameters and optional extra headers.
 pub fn api_get_with_headers(
     ctx: &RuntimeContext,
@@ -157,10 +179,11 @@ pub fn api_get_with_headers(
     let token = AuthManager::get_access_token(ctx, &http)?;
     let base = ctx.resolve_api_base_url(api_name, default_base);
     let qs = build_query_string(query);
+    let joined = join_api_url(&base, path);
     let url = if qs.is_empty() {
-        format!("{}{}", base, path.trim_start_matches('/'))
+        joined
     } else {
-        format!("{}{}?{}", base, path.trim_start_matches('/'), qs)
+        format!("{joined}?{qs}")
     };
     let resp = http.api_request(ctx, "GET", &url, Some(&token), None, extra_headers)?;
     if !resp.is_success() {
@@ -204,10 +227,11 @@ pub fn api_list_paginated_with_headers(
             q.push((page_token_param, pt.as_str()));
         }
         let qs = build_query_string(&q);
+        let joined = join_api_url(&base, path);
         let url = if qs.is_empty() {
-            format!("{}{}", base, path.trim_start_matches('/'))
+            joined
         } else {
-            format!("{}{}?{}", base, path.trim_start_matches('/'), qs)
+            format!("{joined}?{qs}")
         };
         let resp = http.api_request(ctx, "GET", &url, Some(&token), None, extra_headers)?;
         if !resp.is_success() {
@@ -223,6 +247,7 @@ pub fn api_list_paginated_with_headers(
             all_items.extend(arr.iter().cloned());
         }
         if let Some(lim) = ctx.flags.limit
+            && ctx.flags.filter.is_none()
             && all_items.len() >= lim
         {
             break;
@@ -271,10 +296,11 @@ pub fn api_mutate(
     let token = AuthManager::get_access_token(ctx, &http)?;
     let base = ctx.resolve_api_base_url(api_name, default_base);
     let qs = build_query_string(query);
+    let joined = join_api_url(&base, path);
     let url = if qs.is_empty() {
-        format!("{}{}", base, path.trim_start_matches('/'))
+        joined
     } else {
-        format!("{}{}?{}", base, path.trim_start_matches('/'), qs)
+        format!("{joined}?{qs}")
     };
     let resp = http.api_request(ctx, method, &url, Some(&token), body, None)?;
     if !resp.is_success() {

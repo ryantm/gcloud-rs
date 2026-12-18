@@ -1,15 +1,148 @@
 use regex::Regex;
 use serde_json::Value;
 
+/// Validate a gcloud `--filter` expression for syntax errors (e.g. unbalanced parentheses).
+pub fn validate_filter(expr: &str) -> Result<(), String> {
+    let trimmed = expr.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let mut depth: i32 = 0;
+    let mut in_quote: Option<char> = None;
+    let mut chars = trimmed.chars().peekable();
+    while let Some(c) = chars.next() {
+        if let Some(q) = in_quote {
+            if c == '\\' {
+                let _ = chars.next();
+            } else if c == q {
+                in_quote = None;
+            }
+            continue;
+        }
+        match c {
+            '"' | '\'' => in_quote = Some(c),
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth < 0 {
+                    return Err(format!("Unmatched ')' in filter [{trimmed}]."));
+                }
+            }
+            _ => {}
+        }
+    }
+    if in_quote.is_some() {
+        return Err(format!("Unterminated quoted string in filter [{trimmed}]."));
+    }
+    if depth != 0 {
+        return Err(format!("More tokens expected [{trimmed} *HERE*]."));
+    }
+    Ok(())
+}
+
 /// Evaluate a gcloud `--filter` expression against a JSON resource.
 pub fn matches_filter(resource: &Value, expr: &str) -> bool {
     let trimmed = expr.trim();
     if trimmed.is_empty() {
         return true;
     }
-    let tokens = tokenize(trimmed);
+    let tokens = merge_spaced_operators(tokenize(trimmed));
     let mut pos = 0;
     eval_or(resource, &tokens, &mut pos)
+}
+
+/// Merge spaced binary comparison tokens such as `name = default` or `count >= 5`,
+/// AND expand gcloud IN-list syntax `key=(v1, v2)` into `(key=v1 OR key=v2)`.
+fn merge_spaced_operators(tokens: Vec<Token>) -> Vec<Token> {
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut i = 0;
+    while i < tokens.len() {
+        // Expand `key=(v1, v2)` or `key = (v1, v2)` or `key:(v1, v2)` into `(key=v1 OR key=v2)`
+        let in_list = if i + 1 < tokens.len()
+            && let Token::Word(lhs) = &tokens[i]
+            && tokens[i + 1] == Token::LParen
+            && ["!=", "!~", "<=", ">=", "=", "~", ":", "<", ">"]
+                .iter()
+                .any(|op| lhs.ends_with(op))
+        {
+            Some((lhs.clone(), i + 2))
+        } else if i + 2 < tokens.len()
+            && let Token::Word(lhs) = &tokens[i]
+            && let Token::Word(op) = &tokens[i + 1]
+            && matches!(
+                op.as_str(),
+                "=" | "!=" | ":" | "~" | "!~" | "<" | "<=" | ">" | ">="
+            )
+            && tokens[i + 2] == Token::LParen
+        {
+            Some((format!("{lhs}{op}"), i + 3))
+        } else {
+            None
+        };
+        if let Some((prefix, start)) = in_list {
+            let mut j = start;
+            let mut vals = Vec::new();
+            let mut valid = false;
+            while j < tokens.len() {
+                if tokens[j] == Token::RParen {
+                    valid = !vals.is_empty();
+                    j += 1;
+                    break;
+                }
+                if let Token::Word(w) = &tokens[j] {
+                    for part in w.split(',') {
+                        let p = part.trim();
+                        if !p.is_empty() {
+                            vals.push(p.to_string());
+                        }
+                    }
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            if valid {
+                out.push(Token::LParen);
+                for (vi, v) in vals.into_iter().enumerate() {
+                    if vi > 0 {
+                        out.push(Token::Or);
+                    }
+                    out.push(Token::Word(format!("{prefix}{v}")));
+                }
+                out.push(Token::RParen);
+                i = j;
+                continue;
+            }
+        }
+        if i + 2 < tokens.len()
+            && let Token::Word(lhs) = &tokens[i]
+            && let Token::Word(op) = &tokens[i + 1]
+            && matches!(
+                op.as_str(),
+                "=" | "!=" | ":" | "~" | "!~" | "<" | "<=" | ">" | ">="
+            )
+            && let Token::Word(rhs) = &tokens[i + 2]
+        {
+            out.push(Token::Word(format!("{lhs}{op}{rhs}")));
+            i += 3;
+            continue;
+        }
+        // Also handle `name= default` (operator attached to lhs)
+        if i + 1 < tokens.len()
+            && let Token::Word(lhs) = &tokens[i]
+            && ["!=", "!~", "<=", ">=", "=", "~", ":", "<", ">"]
+                .iter()
+                .any(|op| lhs.ends_with(op))
+            && let Token::Word(rhs) = &tokens[i + 1]
+        {
+            out.push(Token::Word(format!("{lhs}{rhs}")));
+            i += 2;
+            continue;
+        }
+        out.push(tokens[i].clone());
+        i += 1;
+    }
+    out
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -41,7 +174,17 @@ fn tokenize(input: &str) -> Vec<Token> {
             i += 1;
             continue;
         }
-        if chars[i] == '-' && (i + 1 < chars.len() && !chars[i + 1].is_whitespace()) {
+        // Leading `-` is a logical NOT only when NOT immediately following a comparison operator
+        let prev_is_op = matches!(
+            out.last(),
+            Some(Token::Word(w))
+                if matches!(w.as_str(), "=" | "!=" | ":" | "~" | "!~" | "<" | "<=" | ">" | ">=")
+                    || ["!=", "!~", "<=", ">=", "=", "~", ":", "<", ">"]
+                        .iter()
+                        .any(|op| w.ends_with(op))
+        );
+        if chars[i] == '-' && !prev_is_op && (i + 1 < chars.len() && !chars[i + 1].is_whitespace())
+        {
             out.push(Token::Not);
             i += 1;
             continue;
@@ -54,10 +197,21 @@ fn tokenize(input: &str) -> Vec<Token> {
                 i += 1;
                 while i < chars.len() && chars[i] != q {
                     if chars[i] == '\\' && i + 1 < chars.len() {
+                        let next_c = chars[i + 1];
+                        if next_c == q || next_c == '\\' {
+                            i += 1;
+                            word.push(chars[i]);
+                            i += 1;
+                        } else {
+                            // Preserve regex escapes like `\d`, `\w`, `\.` inside quoted strings!
+                            word.push('\\');
+                            word.push(next_c);
+                            i += 2;
+                        }
+                    } else {
+                        word.push(chars[i]);
                         i += 1;
                     }
-                    word.push(chars[i]);
-                    i += 1;
                 }
                 if i < chars.len() {
                     word.push(chars[i]);
@@ -140,16 +294,41 @@ fn eval_atom(res: &Value, tokens: &[Token], pos: &mut usize) -> bool {
 }
 
 fn eval_term(res: &Value, term: &str) -> bool {
-    // Check two-char operators first
-    for op in ["!=", "!~", "<=", ">="] {
-        if let Some((lhs, rhs)) = term.split_once(op) {
-            return eval_comparison(res, lhs, op, unquote(rhs));
+    // Find the earliest comparison operator outside quotes so `foo:a=b` splits on `:` not `=`
+    let ops = ["!=", "!~", "<=", ">=", "=", "~", ":", "<", ">"];
+    let bytes = term.as_bytes();
+    let mut in_quote: Option<u8> = None;
+    let mut best: Option<(usize, &str)> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
         }
+        if b == b'"' || b == b'\'' {
+            in_quote = Some(b);
+            i += 1;
+            continue;
+        }
+        let rest = &term[i..];
+        if let Some(&op) = ops.iter().find(|&&op| rest.starts_with(op)) {
+            best = Some((i, op));
+            break;
+        }
+        i += 1;
     }
-    for op in ["=", "~", ":", "<", ">"] {
-        if let Some((lhs, rhs)) = term.split_once(op) {
-            return eval_comparison(res, lhs, op, unquote(rhs));
-        }
+    if let Some((pos, op)) = best {
+        let lhs = term[..pos].trim();
+        let rhs = &term[pos + op.len()..];
+        return eval_comparison(res, lhs, op, unquote(rhs));
     }
     // Global substring search on whole serialized resource
     let needle = unquote(term).to_ascii_lowercase();
@@ -181,6 +360,12 @@ fn eval_comparison(res: &Value, path: &str, op: &str, rhs: &str) -> bool {
                 values
                     .iter()
                     .any(|v| !v.is_null() && !value_to_string(v).is_empty())
+            } else if rhs.contains('*') {
+                // Support gcloud HAS wildcards like `name:def*`, `name:*fault`, `name:d*t`
+                let pat = format!("(?i)^{}$", regex::escape(rhs).replace(r"\*", ".*"));
+                Regex::new(&pat)
+                    .map(|re| values.iter().any(|v| re.is_match(&value_to_string(v))))
+                    .unwrap_or(false)
             } else {
                 let needle = rhs.to_ascii_lowercase();
                 values

@@ -67,16 +67,75 @@ impl AuthManager {
     }
 
     /// Resolve an OAuth2 access token using Python gcloud's exact precedence order.
+    /// Returns an empty string when `auth/disable_credentials=true` so HTTP clients send
+    /// anonymous/unauthenticated requests (required for GCS/Spanner/PubSub emulators).
     pub fn get_access_token(ctx: &RuntimeContext, http: &HttpClient) -> Result<String> {
         if ctx
             .config
             .get_bool("auth", "disable_credentials", &ctx.flags)
         {
-            return Err(GcloudError::AuthError(
-                "Credentials are disabled via auth/disable_credentials.".into(),
-            ));
+            return Ok(String::new());
         }
 
+        let base_token = Self::get_base_access_token(ctx, http)?;
+
+        // Service account impersonation via IAM Credentials API (`--impersonate-service-account`)
+        // Supports comma-separated delegation chains (`sa1,sa2` -> delegates=[sa1], target=sa2).
+        if let Some(target_sa_chain) =
+            ctx.config
+                .get_explicit_property("auth", "impersonate_service_account", &ctx.flags)
+            && !target_sa_chain.is_empty()
+        {
+            let parts: Vec<&str> = target_sa_chain
+                .split(',')
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if let Some(&final_sa) = parts.last() {
+                let base = ctx.resolve_api_base_url(
+                    "iamcredentials",
+                    "https://iamcredentials.googleapis.com/",
+                );
+                let url = format!(
+                    "{}v1/projects/-/serviceAccounts/{}:generateAccessToken?alt=json",
+                    base, final_sa
+                );
+                let mut body_obj = serde_json::Map::new();
+                body_obj.insert(
+                    "scope".into(),
+                    serde_json::json!(["https://www.googleapis.com/auth/cloud-platform"]),
+                );
+                if parts.len() > 1 {
+                    let delegates: Vec<String> = parts[..parts.len() - 1]
+                        .iter()
+                        .map(|d| format!("projects/-/serviceAccounts/{d}"))
+                        .collect();
+                    body_obj.insert("delegates".into(), serde_json::json!(delegates));
+                }
+                let body = serde_json::Value::Object(body_obj);
+                let resp =
+                    http.api_request(ctx, "POST", &url, Some(&base_token), Some(&body), None)?;
+                if !resp.is_success() {
+                    return Err(gcloud_http::format_api_error(&ctx.command_dot_path, &resp));
+                }
+                let val = resp.json()?;
+                let imp_tok = val
+                    .get("accessToken")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| {
+                        GcloudError::AuthError(
+                            "IAM Credentials generateAccessToken response missing accessToken"
+                                .into(),
+                        )
+                    })?;
+                return Ok(imp_tok.to_string());
+            }
+        }
+
+        Ok(base_token)
+    }
+
+    fn get_base_access_token(ctx: &RuntimeContext, http: &HttpClient) -> Result<String> {
         // 1. auth/access_token_file (CLOUDSDK_AUTH_ACCESS_TOKEN_FILE)
         if let Some(tok_file) = ctx
             .config
@@ -256,6 +315,32 @@ impl AuthManager {
                 command: "gcloud.auth.activate-service-account".into(),
                 message: format!("Failed to parse service account key file: {e}"),
             })?;
+        if key.key_type != "service_account" {
+            return Err(GcloudError::CommandError {
+                command: "gcloud.auth.activate-service-account".into(),
+                message: format!(
+                    "The .json key file is not in a valid format (expected type 'service_account', got '{}').",
+                    key.key_type
+                ),
+            });
+        }
+        if RsaPrivateKey::from_pkcs8_pem(&key.private_key).is_err() {
+            return Err(GcloudError::CommandError {
+                command: "gcloud.auth.activate-service-account".into(),
+                message: "The private key in the service account key file is not a valid PKCS8 PEM RSA key.".into(),
+            });
+        }
+        if let Some(acc) = account_override
+            && acc != key.client_email
+        {
+            return Err(GcloudError::CommandError {
+                command: "gcloud.auth.activate-service-account".into(),
+                message: format!(
+                    "The given account name [{acc}] does not match the client_email [{}] in the key file.",
+                    key.client_email
+                ),
+            });
+        }
         let account = account_override.unwrap_or(&key.client_email);
         let db_path = Self::credentials_db_path(ctx);
         let conn = Self::init_credentials_db(&db_path)?;

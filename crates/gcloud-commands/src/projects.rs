@@ -60,7 +60,11 @@ fn projects_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
     let server_filter = if push_filter_to_server {
         let f = ctx.flags.filter.as_deref().unwrap();
         let rewritten = f.replace("projectId", "id");
-        format!("lifecycleState:ACTIVE AND ({rewritten})")
+        if rewritten.contains("lifecycleState") {
+            rewritten
+        } else {
+            format!("lifecycleState:ACTIVE AND ({rewritten})")
+        }
     } else {
         "lifecycleState:ACTIVE".to_string()
     };
