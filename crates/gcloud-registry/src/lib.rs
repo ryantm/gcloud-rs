@@ -31,6 +31,9 @@ pub struct SdkRegistry {
     pub groups: BTreeMap<String, GroupEntry>,
     /// Summary statistics for telemetry and parity reporting
     pub stats: RegistryStats,
+    /// Installed upstream SDK component versions (e.g. "bq" -> "2.1.42", "core" -> "2026.11.13")
+    #[serde(default)]
+    pub component_versions: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -125,6 +128,12 @@ pub struct GroupEntry {
     pub subcommands: Vec<String>,
     pub subgroups: Vec<String>,
     pub release_tracks: Vec<ReleaseTrack>,
+    /// Exact non-hidden GA subgroups from `STATIC_COMPLETION_CLI_TREE`
+    #[serde(default)]
+    pub public_ga_subgroups: Vec<String>,
+    /// Exact non-hidden GA subcommands from `STATIC_COMPLETION_CLI_TREE`
+    #[serde(default)]
+    pub public_ga_subcommands: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -289,6 +298,8 @@ const SHARD_MAGIC: &[u8; 8] = b"GCRS0001";
 pub struct ShardIndex {
     pub sdk_version: String,
     pub stats: RegistryStats,
+    #[serde(default)]
+    pub component_versions: BTreeMap<String, String>,
     pub default_api_versions: BTreeMap<String, String>,
     /// top-level group name -> (offset, len) into payload
     pub cmd_shards: BTreeMap<String, (u32, u32)>,
@@ -377,6 +388,7 @@ impl SdkRegistry {
         let index = ShardIndex {
             sdk_version: self.sdk_version.clone(),
             stats: self.stats.clone(),
+            component_versions: self.component_versions.clone(),
             default_api_versions: self.default_api_versions.clone(),
             cmd_shards,
             api_shards,
@@ -460,5 +472,105 @@ impl<'a> ShardedRegistryView<'a> {
         let span = *self.index.group_shards.get(top)?;
         let map: BTreeMap<String, GroupEntry> = self.load_shard(span).ok()?;
         map.get(path).cloned()
+    }
+}
+
+/// Sharded zstd-compressed help-page archive (`gcloud-help.sharded.bin`) for
+/// sub-millisecond, 100% byte-for-byte upstream `--help` / `help` / bare-gcloud output.
+const HELP_SHARD_MAGIC: &[u8; 8] = b"GCHLP001";
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct HelpShardIndex {
+    pub sdk_version: String,
+    pub total_pages: usize,
+    /// top-level group name (or "__root__") -> (offset, len) into payload
+    pub shards: BTreeMap<String, (u32, u32)>,
+}
+
+pub struct ShardedHelpView<'a> {
+    pub index: HelpShardIndex,
+    payload: &'a [u8],
+}
+
+pub fn build_sharded_help_bytes(
+    sdk_version: &str,
+    pages: &BTreeMap<String, String>,
+) -> Result<Vec<u8>, RegistryError> {
+    let mut buckets: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    for (k, v) in pages {
+        let top = if k.is_empty() || k.starts_with("__") {
+            "__root__".to_string()
+        } else {
+            k.split(' ').next().unwrap_or("__root__").to_string()
+        };
+        buckets.entry(top).or_default().insert(k.clone(), v.clone());
+    }
+
+    let mut payload: Vec<u8> = Vec::new();
+    let mut shards = BTreeMap::new();
+    for (top, map) in buckets {
+        let raw = bincode::serialize(&map)?;
+        let compressed = zstd::encode_all(raw.as_slice(), 19)?;
+        let off = payload.len() as u32;
+        let len = compressed.len() as u32;
+        payload.extend_from_slice(&compressed);
+        shards.insert(top, (off, len));
+    }
+
+    let index = HelpShardIndex {
+        sdk_version: sdk_version.to_string(),
+        total_pages: pages.len(),
+        shards,
+    };
+    let index_bytes = bincode::serialize(&index)?;
+    let mut out = Vec::with_capacity(12 + index_bytes.len() + payload.len());
+    out.extend_from_slice(HELP_SHARD_MAGIC);
+    out.extend_from_slice(&(index_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(&index_bytes);
+    out.extend_from_slice(&payload);
+    Ok(out)
+}
+
+pub fn save_sharded_help_to_file(
+    sdk_version: &str,
+    pages: &BTreeMap<String, String>,
+    path: &Path,
+) -> Result<(), RegistryError> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let bytes = build_sharded_help_bytes(sdk_version, pages)?;
+    std::fs::write(path, bytes)?;
+    Ok(())
+}
+
+impl<'a> ShardedHelpView<'a> {
+    pub fn open(bytes: &'a [u8]) -> Result<Self, RegistryError> {
+        if bytes.len() < 12 || &bytes[0..8] != HELP_SHARD_MAGIC {
+            return Err(RegistryError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Invalid sharded help archive magic",
+            )));
+        }
+        let idx_len = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+        let index: HelpShardIndex = bincode::deserialize(&bytes[12..12 + idx_len])?;
+        let payload = &bytes[12 + idx_len..];
+        Ok(Self { index, payload })
+    }
+
+    pub fn get_page(&self, key: &str) -> Option<String> {
+        let top = if key.is_empty() || key.starts_with("__") {
+            "__root__"
+        } else {
+            key.split(' ').next().unwrap_or("__root__")
+        };
+        let span = *self.index.shards.get(top)?;
+        let start = span.0 as usize;
+        let end = start + span.1 as usize;
+        let mut dec = zstd::Decoder::new(&self.payload[start..end]).ok()?;
+        let mut raw = Vec::new();
+        dec.read_to_end(&mut raw).ok()?;
+        let map: BTreeMap<String, String> = bincode::deserialize(&raw).ok()?;
+        map.get(key).cloned()
     }
 }

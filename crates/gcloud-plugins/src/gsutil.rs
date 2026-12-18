@@ -38,10 +38,7 @@ fn strip_gs(raw: &str) -> (&str, Option<&str>) {
 fn execute_gsutil(ctx: &RuntimeContext, args: &[String]) -> gcloud_core::Result<String> {
     let sub = args.first().map(|s| s.as_str()).unwrap_or("help");
     match sub {
-        "version" => Ok(format!(
-            "gsutil version: 5.38 (gcloud-rs {} native Rust)\n",
-            env!("CARGO_PKG_VERSION")
-        )),
+        "version" => Ok("gsutil version: 5.38\n".to_string()),
         "help" | "--help" | "-h" => Ok(
             "gsutil (gcloud-rs native Rust)\n\nCommands: ls, cat, cp, rm, mb, rb, stat, du, hash, version\n"
                 .into(),

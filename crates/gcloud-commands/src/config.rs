@@ -1,7 +1,7 @@
-use crate::{CommandOutput, make_display_options};
+use crate::{CommandOutput, format_list_with_opts, make_display_options};
 use gcloud_core::{GcloudError, PropertyRegistry, Result, RuntimeContext};
 use gcloud_declarative::ParsedCmdArgs;
-use gcloud_format::{format_list, format_single};
+use gcloud_format::format_single;
 use serde_json::json;
 
 pub fn dispatch(
@@ -152,7 +152,7 @@ fn cmd_configs_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
         ctx,
         "table(name, is_active, properties.core.account, properties.core.project, properties.compute.zone:label=COMPUTE_DEFAULT_ZONE, properties.compute.region:label=COMPUTE_DEFAULT_REGION)",
     );
-    Ok(CommandOutput::ok(format_list(items, &opts)))
+    Ok(format_list_with_opts(ctx, items, &opts))
 }
 
 fn cmd_configs_create(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {

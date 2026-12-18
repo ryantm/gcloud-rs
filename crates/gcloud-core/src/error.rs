@@ -10,8 +10,24 @@ pub enum GcloudError {
     #[error("ERROR: ({command}) {message}")]
     CommandError { command: String, message: String },
 
-    #[error("ERROR: ({command}) unrecognized arguments: {args}")]
+    #[error(
+        "ERROR: ({command}) unrecognized arguments: {args} \n\nTo search the help text of gcloud commands, run:\n  gcloud help -- SEARCH_TERMS"
+    )]
     UnrecognizedArguments { command: String, args: String },
+
+    #[error("ERROR: ({command}) Invalid choice: '{choice}'.{detail}")]
+    InvalidChoice {
+        command: String,
+        choice: String,
+        detail: String,
+    },
+
+    #[error("ERROR: ({command}) argument {arg}: Must be specified.\n{usage}")]
+    MissingRequiredArg {
+        command: String,
+        arg: String,
+        usage: String,
+    },
 
     #[error("ERROR: ({command}) argument {flag}: {message}")]
     InvalidArgument {
@@ -37,7 +53,10 @@ pub enum GcloudError {
 impl GcloudError {
     pub fn exit_code(&self) -> i32 {
         match self {
-            GcloudError::UnrecognizedArguments { .. } | GcloudError::InvalidArgument { .. } => 2,
+            GcloudError::UnrecognizedArguments { .. }
+            | GcloudError::InvalidChoice { .. }
+            | GcloudError::MissingRequiredArg { .. }
+            | GcloudError::InvalidArgument { .. } => 2,
             _ => 1,
         }
     }

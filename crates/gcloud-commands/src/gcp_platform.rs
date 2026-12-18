@@ -1,4 +1,6 @@
-use crate::{CommandOutput, api_get, api_list_paginated, make_display_options};
+use crate::{
+    CommandOutput, api_get, api_list_paginated, format_list_with_opts, make_display_options,
+};
 use gcloud_core::{GcloudError, Result, RuntimeContext};
 use gcloud_declarative::ParsedCmdArgs;
 use gcloud_format::{format_list, format_single};
@@ -37,7 +39,7 @@ pub fn dispatch_tasks(
                 "pageToken",
             )?;
             let opts = make_display_options(ctx, "table(name.basename():label=QUEUE_NAME, state)");
-            Ok(Some(CommandOutput::ok(format_list(items, &opts))))
+            Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         ["queues", "describe"] => {
             let project = ctx.require_project()?;
@@ -75,16 +77,16 @@ pub fn dispatch_monitoring(
                 "pageToken",
             )?;
             let opts = make_display_options(ctx, "yaml");
-            Ok(Some(CommandOutput::ok(format_list(items, &opts))))
+            Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         ["channels", "list"] => {
             if !ctx.command_dot_path.starts_with("gcloud.alpha.")
                 && !ctx.command_dot_path.starts_with("gcloud.beta.")
             {
-                return Err(GcloudError::InvalidArgument {
+                return Err(GcloudError::InvalidChoice {
                     command: "gcloud.monitoring".into(),
-                    flag: "command".into(),
-                    message: "Invalid choice: 'channels'.\nThis command is available in the alpha and beta release tracks.".into(),
+                    choice: "channels".into(),
+                    detail: "\nThis command is available in one or more alternate release tracks.  Try:\n  gcloud alpha monitoring channels\n  gcloud beta monitoring channels".into(),
                 });
             }
             let project = ctx.require_project()?;
@@ -98,7 +100,7 @@ pub fn dispatch_monitoring(
                 "pageToken",
             )?;
             let opts = make_display_options(ctx, "yaml");
-            Ok(Some(CommandOutput::ok(format_list(items, &opts))))
+            Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         ["dashboards", "list"] => {
             let project = ctx.require_project()?;
@@ -112,7 +114,7 @@ pub fn dispatch_monitoring(
                 "pageToken",
             )?;
             let opts = make_display_options(ctx, "yaml");
-            Ok(Some(CommandOutput::ok(format_list(items, &opts))))
+            Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         ["uptime", "list-configs"] => {
             let project = ctx.require_project()?;
@@ -127,7 +129,7 @@ pub fn dispatch_monitoring(
                 "pageToken",
             )?;
             let opts = make_display_options(ctx, "yaml");
-            Ok(Some(CommandOutput::ok(format_list(items, &opts))))
+            Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         _ => Ok(None),
     }
@@ -152,7 +154,7 @@ pub fn dispatch_deploy(
                 "pageToken",
             )?;
             let opts = make_display_options(ctx, "yaml");
-            Ok(Some(CommandOutput::ok(format_list(items, &opts))))
+            Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         ["targets", "list"] => {
             let project = ctx.require_project()?;
@@ -167,7 +169,7 @@ pub fn dispatch_deploy(
                 "pageToken",
             )?;
             let opts = make_display_options(ctx, "yaml");
-            Ok(Some(CommandOutput::ok(format_list(items, &opts))))
+            Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         _ => Ok(None),
     }
@@ -195,7 +197,7 @@ pub fn dispatch_eventarc(
                 ctx,
                 "table(name.basename():label=NAME, eventFilters.filter(attribute:type).value:label=TYPE, name.segment(3):label=LOCATION)",
             );
-            Ok(Some(CommandOutput::ok(format_list(items, &opts))))
+            Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         ["channels", "list"] => {
             let project = ctx.require_project()?;
@@ -210,7 +212,7 @@ pub fn dispatch_eventarc(
                 "pageToken",
             )?;
             let opts = make_display_options(ctx, "table(name.basename():label=NAME, state)");
-            Ok(Some(CommandOutput::ok(format_list(items, &opts))))
+            Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         _ => Ok(None),
     }
@@ -238,7 +240,7 @@ pub fn dispatch_redis(
                 ctx,
                 "table(name.basename():label=INSTANCE_NAME, name.segment(3):label=REGION, redisVersion:label=VERSION, tier, memorySizeGb:label=SIZE_GB, host, port, state:label=STATUS)",
             );
-            Ok(Some(CommandOutput::ok(format_list(items, &opts))))
+            Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         ["instances", "describe"] => {
             let project = ctx.require_project()?;
@@ -277,7 +279,7 @@ pub fn dispatch_memcache(
                 "pageToken",
             )?;
             let opts = make_display_options(ctx, "table(name.basename():label=NAME, state)");
-            Ok(Some(CommandOutput::ok(format_list(items, &opts))))
+            Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         _ => Ok(None),
     }
@@ -308,7 +310,7 @@ pub fn dispatch_filestore(
                 ctx,
                 "table(name.basename():label=INSTANCE_NAME, name.segment(3):label=LOCATION, tier, state)",
             );
-            Ok(Some(CommandOutput::ok(format_list(items, &opts))))
+            Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         ["instances", "describe"] => {
             let project = ctx.require_project()?;
@@ -361,7 +363,7 @@ pub fn dispatch_app(
                 "pageToken",
             )?;
             let opts = make_display_options(ctx, "table(id:label=SERVICE)");
-            Ok(Some(CommandOutput::ok(format_list(items, &opts))))
+            Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         ["versions", "list"] => {
             let project = ctx.require_project()?;
@@ -378,7 +380,7 @@ pub fn dispatch_app(
                 ctx,
                 "table(id:label=VERSION.ID, servingStatus:label=SERVING_STATUS)",
             );
-            Ok(Some(CommandOutput::ok(format_list(items, &opts))))
+            Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         _ => Ok(None),
     }
@@ -497,7 +499,7 @@ pub fn dispatch_security_and_apis(
                 "pageToken",
             )?;
             let opts = make_display_options(ctx, "yaml");
-            Ok(Some(CommandOutput::ok(format_list(items, &opts))))
+            Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         ("org-policies", ["list"]) => {
             let parent = if let Some(p) = args.flag("project").or(ctx.flags.project.as_deref()) {
@@ -548,7 +550,7 @@ pub fn dispatch_security_and_apis(
                 })
                 .collect();
             let opts = make_display_options(ctx, "table(constraint:label=CONSTRAINT)");
-            Ok(Some(CommandOutput::ok(format_list(items, &opts))))
+            Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         ("privateca", ["pools", "list"]) => {
             let project = ctx.require_project()?;
@@ -563,7 +565,7 @@ pub fn dispatch_security_and_apis(
                 "pageToken",
             )?;
             let opts = make_display_options(ctx, "table(name.basename():label=NAME, tier)");
-            Ok(Some(CommandOutput::ok(format_list(items, &opts))))
+            Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         ("endpoints", ["services", "list"]) => {
             let project = ctx.require_project()?;
@@ -577,7 +579,7 @@ pub fn dispatch_security_and_apis(
                 "pageToken",
             )?;
             let opts = make_display_options(ctx, "table(serviceName:label=NAME)");
-            Ok(Some(CommandOutput::ok(format_list(items, &opts))))
+            Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         ("api-gateway", ["apis", "list"]) => {
             let project = ctx.require_project()?;
@@ -594,7 +596,7 @@ pub fn dispatch_security_and_apis(
                 ctx,
                 "table(name.basename():label=API_ID, displayName, state)",
             );
-            Ok(Some(CommandOutput::ok(format_list(items, &opts))))
+            Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         _ => Ok(None),
     }

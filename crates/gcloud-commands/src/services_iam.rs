@@ -1,7 +1,10 @@
-use crate::{CommandOutput, api_get, api_list_paginated, api_mutate, make_display_options};
+use crate::{
+    CommandOutput, api_get, api_list_paginated, api_mutate, format_list_with_opts,
+    make_display_options,
+};
 use gcloud_core::{GcloudError, Result, RuntimeContext};
 use gcloud_declarative::ParsedCmdArgs;
-use gcloud_format::{format_list, format_single};
+use gcloud_format::format_single;
 use serde_json::json;
 
 const IAM_V1: &str = "https://iam.googleapis.com/";
@@ -74,7 +77,7 @@ fn sa_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
         ctx,
         "table(displayName:label=DISPLAY NAME, email, disabled)",
     );
-    Ok(CommandOutput::ok(format_list(items, &opts)))
+    Ok(format_list_with_opts(ctx, items, &opts))
 }
 
 fn sa_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
@@ -193,7 +196,7 @@ fn sa_keys_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
         ctx,
         "table(name.scope(keys):label=KEY_ID, validAfterTime:label=CREATED_AT, validBeforeTime:label=EXPIRES_AT, disabled:label=DISABLED, disableReason:label=DISABLE_REASON, extendedStatus:label=EXTENDED_STATUS)",
     );
-    Ok(CommandOutput::ok(format_list(items, &opts)))
+    Ok(format_list_with_opts(ctx, items, &opts))
 }
 
 fn roles_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
@@ -214,7 +217,7 @@ fn roles_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
         "pageToken",
     )?;
     let opts = make_display_options(ctx, "yaml");
-    Ok(CommandOutput::ok(format_list(items, &opts)))
+    Ok(format_list_with_opts(ctx, items, &opts))
 }
 
 fn roles_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
@@ -256,7 +259,7 @@ fn services_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOu
         ctx,
         "table(config.name:label=NAME:sort=1, config.title:label=TITLE)",
     );
-    Ok(CommandOutput::ok(format_list(items, &opts)))
+    Ok(format_list_with_opts(ctx, items, &opts))
 }
 
 fn services_toggle(
@@ -300,7 +303,7 @@ fn billing_accounts_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
         ctx,
         "table(name.basename():label=ACCOUNT_ID, displayName:label=NAME, open, masterBillingAccount.basename():label=MASTER_ACCOUNT_ID)",
     );
-    Ok(CommandOutput::ok(format_list(items, &opts)))
+    Ok(format_list_with_opts(ctx, items, &opts))
 }
 
 fn billing_accounts_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
@@ -361,5 +364,5 @@ fn billing_projects_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<C
         ctx,
         "table(projectId, billingAccountName.basename():label=BILLING_ACCOUNT_ID, billingEnabled)",
     );
-    Ok(CommandOutput::ok(format_list(items, &opts)))
+    Ok(format_list_with_opts(ctx, items, &opts))
 }

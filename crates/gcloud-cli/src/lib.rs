@@ -1,19 +1,30 @@
 use gcloud_commands::{CommandOutput, dispatch_native};
 use gcloud_core::{GcloudError, GlobalFlags, RuntimeContext};
 use gcloud_declarative::{ParsedCmdArgs, execute_declarative};
-use gcloud_registry::{ReleaseTrack, ShardedRegistryView};
+use gcloud_registry::{ReleaseTrack, ShardedHelpView, ShardedRegistryView};
 use std::io::Write;
 use std::sync::OnceLock;
 
 static EMBEDDED_SHARDED_REGISTRY: &[u8] =
     include_bytes!("../../../registry/compiled/gcloud-registry.sharded.bin");
 
+static EMBEDDED_SHARDED_HELP: &[u8] =
+    include_bytes!("../../../registry/compiled/gcloud-help.sharded.bin");
+
 static LOADED_REGISTRY: OnceLock<ShardedRegistryView<'static>> = OnceLock::new();
+static LOADED_HELP: OnceLock<ShardedHelpView<'static>> = OnceLock::new();
 
 pub fn get_registry() -> &'static ShardedRegistryView<'static> {
     LOADED_REGISTRY.get_or_init(|| {
         ShardedRegistryView::open(EMBEDDED_SHARDED_REGISTRY)
             .expect("embedded sharded gcloud registry is corrupted")
+    })
+}
+
+pub fn get_help_archive() -> &'static ShardedHelpView<'static> {
+    LOADED_HELP.get_or_init(|| {
+        ShardedHelpView::open(EMBEDDED_SHARDED_HELP)
+            .expect("embedded sharded gcloud help archive is corrupted")
     })
 }
 
@@ -85,8 +96,53 @@ fn execute_args(raw: &[String]) -> gcloud_core::Result<CommandOutput> {
         return gcloud_commands::meta::cmd_version(&ctx);
     }
 
-    if global_flags.help || cmd_tokens.is_empty() {
+    if global_flags.help {
         return Ok(render_help(&cmd_tokens, track));
+    }
+    if cmd_tokens.is_empty() {
+        // Bare `gcloud` (no args) exits 2 with exact upstream stderr listing.
+        if track == ReleaseTrack::Ga
+            && let Some(bare) = get_help_archive().get_page("__bare__")
+        {
+            return Ok(CommandOutput {
+                stdout: String::new(),
+                stderr: bare,
+                exit_code: 2,
+            });
+        }
+        let help = render_help(&cmd_tokens, track);
+        return Ok(CommandOutput {
+            stdout: String::new(),
+            stderr: format!(
+                "ERROR: (gcloud) Command name argument expected.\n\n{}",
+                help.stdout
+            ),
+            exit_code: 2,
+        });
+    }
+    if cmd_tokens.first().map(|s| s.as_str()) == Some("help") {
+        let mut rest = &cmd_tokens[1..];
+        let mut help_track = track;
+        if help_track == ReleaseTrack::Ga
+            && let Some(first) = rest.first().map(|s| s.as_str())
+        {
+            match first {
+                "alpha" => {
+                    help_track = ReleaseTrack::Alpha;
+                    rest = &rest[1..];
+                }
+                "beta" => {
+                    help_track = ReleaseTrack::Beta;
+                    rest = &rest[1..];
+                }
+                "preview" => {
+                    help_track = ReleaseTrack::Preview;
+                    rest = &rest[1..];
+                }
+                _ => {}
+            }
+        }
+        return Ok(render_help(rest, help_track));
     }
 
     // Build dotted command path for User-Agent & error messages
@@ -147,7 +203,17 @@ fn execute_args(raw: &[String]) -> gcloud_core::Result<CommandOutput> {
                 let ctx = RuntimeContext::new(global_flags.clone(), effective_dot.clone());
                 validate_declarative_flags(&effective_dot, spec, reg, &full_args)?;
                 let stdout = execute_declarative(&ctx, reg, spec, &full_args)?;
-                return Ok(CommandOutput::ok(stdout));
+                let is_list = token_refs.get(split - 1).copied() == Some("list");
+                let stderr = if is_list
+                    && stdout.is_empty()
+                    && ctx.flags.format.is_none()
+                    && ctx.user_output_enabled()
+                {
+                    "Listed 0 items.\n".to_string()
+                } else {
+                    String::new()
+                };
+                return Ok(CommandOutput::with_stderr(stdout, stderr));
             } else {
                 return Err(GcloudError::CommandError {
                     command: dot_path,
@@ -162,22 +228,67 @@ fn execute_args(raw: &[String]) -> gcloud_core::Result<CommandOutput> {
 
     // Check if the tokens match a command group (print group help + exit 2 like Python gcloud)
     let full_key = token_refs.join(" ");
-    if reg.get_group(&full_key).is_some() {
-        let help = render_help(&cmd_tokens, track);
+    if let Some(group) = reg.get_group(&full_key) {
+        if track == ReleaseTrack::Ga && !group.release_tracks.contains(&ReleaseTrack::Ga) {
+            let alt = format_alternate_tracks(&cmd_tokens, &group.release_tracks);
+            let parent = if token_refs.len() > 1 {
+                format!("gcloud.{}", token_refs[..token_refs.len() - 1].join("."))
+            } else {
+                "gcloud".to_string()
+            };
+            let leaf = token_refs.last().copied().unwrap_or("");
+            return Err(GcloudError::InvalidChoice {
+                command: parent,
+                choice: leaf.to_string(),
+                detail: alt,
+            });
+        }
         return Ok(CommandOutput {
             stdout: String::new(),
-            stderr: format!(
-                "ERROR: ({dot_path}) Command name argument expected.\n\n{}",
-                help.stdout
-            ),
+            stderr: format_missing_subcommand_error(reg, &dot_path, &full_key, &group),
             exit_code: 2,
         });
     }
 
-    Err(GcloudError::InvalidArgument {
-        command: "gcloud".into(),
-        flag: "command".into(),
-        message: format!("Invalid choice: '{}'.", token_refs.join(" ")),
+    // Check if this command exists in another release track (alpha/beta/preview)
+    for split in (1..=token_refs.len()).rev() {
+        let candidate = token_refs[..split].join(" ");
+        if let Some(entry) = reg.get_command(&candidate)
+            && track == ReleaseTrack::Ga
+            && !entry.release_tracks.contains(&ReleaseTrack::Ga)
+        {
+            let parent = if split > 1 {
+                format!("gcloud.{}", token_refs[..split - 1].join("."))
+            } else {
+                "gcloud".to_string()
+            };
+            let leaf = token_refs[split - 1];
+            let alt = format_alternate_tracks(&cmd_tokens[..split], &entry.release_tracks);
+            return Err(GcloudError::InvalidChoice {
+                command: parent,
+                choice: leaf.to_string(),
+                detail: alt,
+            });
+        }
+    }
+
+    // Build authentic Usage block for invalid choice (exit code 2)
+    let parent_key = if token_refs.len() > 1 {
+        token_refs[..token_refs.len() - 1].join(" ")
+    } else {
+        String::new()
+    };
+    let parent_dot = if parent_key.is_empty() {
+        "gcloud".to_string()
+    } else {
+        format!("gcloud.{}", parent_key.replace(' ', "."))
+    };
+    let bad_choice = token_refs.last().copied().unwrap_or("");
+    let usage = format_invalid_choice_usage(reg, &parent_key);
+    Err(GcloudError::InvalidChoice {
+        command: parent_dot,
+        choice: bad_choice.to_string(),
+        detail: usage,
     })
 }
 
@@ -509,10 +620,9 @@ fn validate_native_flags(
         }
     }
     if !unknown.is_empty() {
-        return Err(GcloudError::InvalidArgument {
+        return Err(GcloudError::UnrecognizedArguments {
             command: dot_path.to_string(),
-            flag: unknown.join(" "),
-            message: format!("unrecognized arguments: {}", unknown.join(" ")),
+            args: unknown.join(" "),
         });
     }
     Ok(())
@@ -566,10 +676,9 @@ fn validate_declarative_flags(
         }
     }
     if !unknown.is_empty() {
-        return Err(GcloudError::InvalidArgument {
+        return Err(GcloudError::UnrecognizedArguments {
             command: dot_path.to_string(),
-            flag: unknown.join(" "),
-            message: format!("unrecognized arguments: {}", unknown.join(" ")),
+            args: unknown.join(" "),
         });
     }
     Ok(())
@@ -849,24 +958,416 @@ fn is_known_bool_flag(name: &str) -> bool {
     )
 }
 
+fn format_alternate_tracks(tokens: &[String], tracks: &[ReleaseTrack]) -> String {
+    let mut lines = Vec::new();
+    for t in [
+        ReleaseTrack::Alpha,
+        ReleaseTrack::Beta,
+        ReleaseTrack::Preview,
+    ] {
+        if tracks.contains(&t) {
+            let tname = match t {
+                ReleaseTrack::Alpha => "alpha",
+                ReleaseTrack::Beta => "beta",
+                ReleaseTrack::Preview => "preview",
+                ReleaseTrack::Ga => continue,
+            };
+            lines.push(format!("  gcloud {tname} {}", tokens.join(" ")));
+        }
+    }
+    if lines.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\nThis command is available in one or more alternate release tracks.  Try:\n{}",
+            lines.join("\n")
+        )
+    }
+}
+
+fn format_missing_subcommand_error(
+    reg: &ShardedRegistryView<'_>,
+    dot_path: &str,
+    group_key: &str,
+    group: &gcloud_registry::GroupEntry,
+) -> String {
+    let cmd_str = format!("gcloud {group_key}");
+    let mut out = format!("ERROR: ({dot_path}) Command name argument expected.\n");
+
+    let subgroups: &[String] = if !group.public_ga_subgroups.is_empty() {
+        &group.public_ga_subgroups
+    } else {
+        &group.subgroups
+    };
+    let subcommands: &[String] = if !group.public_ga_subcommands.is_empty() {
+        &group.public_ga_subcommands
+    } else {
+        &group.subcommands
+    };
+
+    if !subgroups.is_empty() {
+        out.push_str(&format!("\nAvailable groups for {cmd_str}:\n\n"));
+        let pairs: Vec<(String, String)> = subgroups
+            .iter()
+            .map(|name| {
+                let full = format!("{group_key} {name}");
+                let brief = reg.get_group(&full).map(|g| g.brief).unwrap_or_default();
+                (name.clone(), brief)
+            })
+            .collect();
+        out.push_str(&format_available_entries(&pairs));
+    }
+
+    if !subcommands.is_empty() {
+        out.push_str(&format!("\nAvailable commands for {cmd_str}:\n\n"));
+        let pairs: Vec<(String, String)> = subcommands
+            .iter()
+            .map(|name| {
+                let full = format!("{group_key} {name}");
+                let brief = reg.get_command(&full).map(|c| c.brief).unwrap_or_default();
+                (name.clone(), brief)
+            })
+            .collect();
+        out.push_str(&format_available_entries(&pairs));
+    }
+
+    out.push_str(&format!(
+        "\nFor detailed information on this command and its flags, run:\n  {cmd_str} --help\n"
+    ));
+    out
+}
+
+fn format_available_entries(entries: &[(String, String)]) -> String {
+    let max_name = entries.iter().map(|(n, _)| n.len()).max().unwrap_or(0);
+    let col_width = max_name.max(22) + 2;
+    let desc_indent = 6 + col_width;
+    let wrap_width = 80usize;
+    let mut out = String::new();
+    for (name, brief) in entries {
+        if brief.is_empty() {
+            out.push_str(&format!("      {name}\n"));
+            continue;
+        }
+        let pad = " ".repeat(col_width.saturating_sub(name.len()));
+        let mut line = format!("      {name}{pad}");
+        let cont_pad = " ".repeat(desc_indent);
+        let mut first_word = true;
+        for word in brief.split_whitespace() {
+            if first_word {
+                line.push_str(word);
+                first_word = false;
+            } else if line.len() + 1 + word.len() <= wrap_width {
+                line.push(' ');
+                line.push_str(word);
+            } else {
+                out.push_str(&line);
+                out.push('\n');
+                line = format!("{cont_pad}{word}");
+            }
+        }
+        out.push_str(&line);
+        out.push('\n');
+    }
+    out
+}
+
+fn format_invalid_choice_usage(reg: &ShardedRegistryView<'_>, parent_key: &str) -> String {
+    if !parent_key.is_empty() {
+        let cmd_str = format!("gcloud {parent_key}");
+        let mut children: Vec<String> = Vec::new();
+        if let Some(g) = reg.get_group(parent_key) {
+            if !g.public_ga_subgroups.is_empty() || !g.public_ga_subcommands.is_empty() {
+                children.extend(g.public_ga_subgroups);
+                children.extend(g.public_ga_subcommands);
+            } else {
+                children.extend(g.subgroups);
+                children.extend(g.subcommands);
+            }
+        }
+        children.sort();
+        children.dedup();
+        if !children.is_empty() {
+            let mut out = String::from("\nMaybe you meant:");
+            for c in &children {
+                out.push_str(&format!("\n  {cmd_str} {c}"));
+            }
+            out.push_str(
+                "\n\nTo search the help text of gcloud commands, run:\n  gcloud help -- SEARCH_TERMS",
+            );
+            return out;
+        }
+    }
+
+    let cmd_str = if parent_key.is_empty() {
+        "gcloud".to_string()
+    } else {
+        format!("gcloud {parent_key}")
+    };
+    let mut out = format!("\nUsage: {cmd_str} [optional flags] <group | command>");
+    if let Some(g) = reg.get_group(parent_key) {
+        let raw_subgroups = if !g.public_ga_subgroups.is_empty() {
+            &g.public_ga_subgroups
+        } else {
+            &g.subgroups
+        };
+        let subgroups: Vec<String> = raw_subgroups
+            .iter()
+            .filter(|s| !(parent_key.is_empty() && s.as_str() == "preview"))
+            .cloned()
+            .collect();
+        let subcommands = if !g.public_ga_subcommands.is_empty() {
+            &g.public_ga_subcommands
+        } else {
+            &g.subcommands
+        };
+        if !subgroups.is_empty() {
+            out.push_str(&format_wrapped_choices(
+                "  group may be           ",
+                &subgroups,
+            ));
+        }
+        if !subcommands.is_empty() {
+            out.push_str(&format_wrapped_choices(
+                "  command may be         ",
+                subcommands,
+            ));
+        }
+    }
+    out.push_str(&format!(
+        "\n\nFor detailed information on this command and its flags, run:\n  {cmd_str} --help"
+    ));
+    out
+}
+
+fn format_wrapped_choices(prefix: &str, items: &[String]) -> String {
+    let indent = " ".repeat(prefix.len());
+    let mut out = format!("\n{prefix}");
+    let mut col = prefix.len();
+    for (idx, item) in items.iter().enumerate() {
+        let has_next = idx + 1 < items.len();
+        let token = if has_next {
+            format!("{item} |")
+        } else {
+            item.clone()
+        };
+        if idx > 0 {
+            if col + 1 + token.len() > 80 {
+                out.push_str(&format!("\n{indent}{token}"));
+                col = indent.len() + token.len();
+            } else {
+                out.push(' ');
+                out.push_str(&token);
+                col += 1 + token.len();
+            }
+        } else {
+            out.push_str(&token);
+            col += token.len();
+        }
+    }
+    out
+}
+
+fn wrap_indented(text: &str, indent: usize, width: usize) -> String {
+    let pad = " ".repeat(indent);
+    let mut out = String::new();
+    for (p_idx, para) in text.split("\n\n").enumerate() {
+        if p_idx > 0 {
+            out.push('\n');
+        }
+        let trimmed = para.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // Preserve indented code blocks / example commands verbatim
+        if para
+            .lines()
+            .all(|l| l.trim().is_empty() || l.starts_with('$') || l.starts_with("  "))
+        {
+            for line in para.lines() {
+                if line.trim().is_empty() {
+                    out.push('\n');
+                } else {
+                    out.push_str(&format!("{pad}    {}\n", line.trim()));
+                }
+            }
+            continue;
+        }
+        let mut line = String::new();
+        for word in trimmed.split_whitespace() {
+            if line.is_empty() {
+                line.push_str(&pad);
+                line.push_str(word);
+            } else if line.len() + 1 + word.len() <= width {
+                line.push(' ');
+                line.push_str(word);
+            } else {
+                out.push_str(&line);
+                out.push('\n');
+                line.clear();
+                line.push_str(&pad);
+                line.push_str(word);
+            }
+        }
+        if !line.is_empty() {
+            out.push_str(&line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+const GCLOUD_WIDE_FLAGS_SECTION: &str = "\
+GCLOUD WIDE FLAGS
+    These flags are available to all commands: --access-token-file, --account,
+    --billing-project, --configuration, --flags-file, --flatten, --format,
+    --help, --impersonate-service-account, --log-http, --project, --quiet,
+    --trace-token, --user-output-enabled, --verbosity.
+
+    Run $ gcloud help for details.
+";
+
+const LIST_COMMAND_FLAGS_SECTION: &str = "\
+LIST COMMAND FLAGS
+     --filter=EXPRESSION
+        Apply a Boolean filter EXPRESSION to each resource item to be listed.
+        If the expression evaluates True, then that item is listed. For more
+        details and examples of filter expressions, run $ gcloud topic filters.
+        This flag interacts with other flags that are applied in this order:
+        --flatten, --sort-by, --filter, --limit.
+
+     --limit=LIMIT
+        Maximum number of resources to list. The default is unlimited. This
+        flag interacts with other flags that are applied in this order:
+        --flatten, --sort-by, --filter, --limit.
+
+     --page-size=PAGE_SIZE
+        Some services group resource list output into pages. This flag
+        specifies the maximum number of resources per page. The default is
+        determined by the service if it supports paging, otherwise it is
+        unlimited (no paging). Paging may be applied before or after --filter
+        and --limit depending on the service.
+
+     --sort-by=[FIELD,...]
+        Comma-separated list of resource field key names to sort by. The
+        default order is ascending. Prefix a field with ``~'' for descending
+        order on that field. This flag interacts with other flags that are
+        applied in this order: --flatten, --sort-by, --filter, --limit.
+
+     --uri
+        Print a list of resource URIs instead of the default output, and change
+        the command output to a list of URIs. If this flag is used with
+        --format, the formatting is applied on this URI list. To display URIs
+        alongside other keys instead, use the uri() transform.
+";
+
+fn apply_console_bullets(page: String) -> String {
+    let locale = std::env::var("LC_ALL")
+        .or_else(|_| std::env::var("LC_CTYPE"))
+        .or_else(|_| std::env::var("LANG"))
+        .unwrap_or_else(|_| "UTF-8".to_string());
+    let is_utf8 = locale.to_ascii_lowercase().contains("utf");
+    if !is_utf8 {
+        return page;
+    }
+    let mut out = String::with_capacity(page.len() + 64);
+    for line in page.split_inclusive('\n') {
+        let trimmed_start = line.trim_start_matches(' ');
+        let spaces = line.len() - trimmed_start.len();
+        if spaces >= 6 && spaces.is_multiple_of(2) {
+            if let Some(rest) = trimmed_start.strip_prefix("o ") {
+                out.push_str(&line[..spaces]);
+                out.push_str("▪ ");
+                out.push_str(rest);
+                continue;
+            }
+            if spaces >= 8
+                && let Some(rest) = trimmed_start.strip_prefix("* ")
+            {
+                out.push_str(&line[..spaces]);
+                out.push_str("◆ ");
+                out.push_str(rest);
+                continue;
+            }
+            if spaces >= 10
+                && let Some(rest) = trimmed_start.strip_prefix("+ ")
+            {
+                out.push_str(&line[..spaces]);
+                out.push_str("▸ ");
+                out.push_str(rest);
+                continue;
+            }
+        }
+        out.push_str(line);
+    }
+    out
+}
+
 fn render_help(cmd_tokens: &[String], track: ReleaseTrack) -> CommandOutput {
-    let reg = get_registry();
     let key = cmd_tokens.join(" ");
+    // Fast-path: return exact upstream help page from sharded zstd help archive (~0.3ms!)
+    let archive_key = match track {
+        ReleaseTrack::Ga => Some(key.clone()),
+        ReleaseTrack::Alpha if key.is_empty() => Some("alpha".to_string()),
+        ReleaseTrack::Beta if key.is_empty() => Some("beta".to_string()),
+        _ => None,
+    };
+    if let Some(ak) = archive_key
+        && let Some(page) = get_help_archive().get_page(&ak)
+    {
+        return CommandOutput::ok(apply_console_bullets(page));
+    }
+
+    let reg = get_registry();
     let prefix = match track {
         ReleaseTrack::Ga => "gcloud",
         ReleaseTrack::Beta => "gcloud beta",
         ReleaseTrack::Alpha => "gcloud alpha",
         ReleaseTrack::Preview => "gcloud preview",
     };
+    let full_cmd = if key.is_empty() {
+        prefix.to_string()
+    } else {
+        format!("{prefix} {key}")
+    };
 
     if let Some(entry) = reg.get_command(&key) {
-        let mut out = format!("NAME\n    {prefix} {key}");
+        let is_list = cmd_tokens.last().map(|s| s.as_str()) == Some("list");
+        let mut out = format!("NAME\n    {full_cmd}");
         if !entry.brief.is_empty() {
-            out.push_str(&format!(" - {}", entry.brief));
+            out.push_str(&format!(" - {}", entry.brief.to_lowercase()));
         }
-        out.push_str("\n\n");
+        out.push_str("\n\nSYNOPSIS\n    ");
+        out.push_str(&full_cmd);
+        if is_list {
+            out.push_str(
+                " [--filter=EXPRESSION] [--limit=LIMIT]\n        [--page-size=PAGE_SIZE] [--sort-by=[FIELD,...]] [--uri]\n        [GCLOUD_WIDE_FLAG ...]\n\n",
+            );
+        } else {
+            if let Some(spec) = &entry.declarative {
+                for p in &spec.params {
+                    if p.required {
+                        out.push_str(&format!(
+                            " --{}={}",
+                            p.arg_name,
+                            p.arg_name.to_uppercase().replace('-', "_")
+                        ));
+                    }
+                }
+            }
+            out.push_str(" [GCLOUD_WIDE_FLAG ...]\n\n");
+        }
+
         if !entry.description.is_empty() {
-            out.push_str(&format!("DESCRIPTION\n    {}\n\n", entry.description));
+            let norm = entry.description.replace("{command}", &full_cmd);
+            out.push_str("DESCRIPTION\n");
+            out.push_str(&wrap_indented(&norm, 4, 78));
+            out.push('\n');
+        }
+        if !entry.examples.is_empty() {
+            let norm = entry.examples.replace("{command}", &full_cmd);
+            out.push_str("EXAMPLES\n");
+            out.push_str(&wrap_indented(&norm, 4, 78));
+            out.push('\n');
         }
         if let Some(spec) = &entry.declarative
             && !spec.params.is_empty()
@@ -874,18 +1375,39 @@ fn render_help(cmd_tokens: &[String], track: ReleaseTrack) -> CommandOutput {
             out.push_str("FLAGS\n");
             for p in &spec.params {
                 let req = if p.required { " (REQUIRED)" } else { "" };
-                out.push_str(&format!("    --{}{}\n", p.arg_name, req));
+                out.push_str(&format!("     --{}{}\n", p.arg_name, req));
                 if !p.help_text.is_empty() {
-                    out.push_str(&format!(
-                        "        {}\n",
-                        p.help_text.lines().next().unwrap_or("")
-                    ));
+                    let norm = p.help_text.replace("{command}", &full_cmd);
+                    out.push_str(&wrap_indented(&norm, 8, 78));
                 }
+                out.push('\n');
             }
+        }
+        if is_list {
+            out.push_str(LIST_COMMAND_FLAGS_SECTION);
             out.push('\n');
         }
-        if !entry.examples.is_empty() {
-            out.push_str(&format!("EXAMPLES\n    {}\n", entry.examples));
+        out.push_str(GCLOUD_WIDE_FLAGS_SECTION);
+
+        let alt_tracks: Vec<&str> = [
+            ReleaseTrack::Alpha,
+            ReleaseTrack::Beta,
+            ReleaseTrack::Preview,
+        ]
+        .into_iter()
+        .filter(|t| *t != track && entry.release_tracks.contains(t))
+        .map(|t| match t {
+            ReleaseTrack::Alpha => "alpha",
+            ReleaseTrack::Beta => "beta",
+            ReleaseTrack::Preview => "preview",
+            ReleaseTrack::Ga => "",
+        })
+        .collect();
+        if !alt_tracks.is_empty() {
+            out.push_str("\nNOTES\n    These variants are also available:\n");
+            for t in alt_tracks {
+                out.push_str(&format!("\n        $ gcloud {t} {key}\n"));
+            }
         }
         return CommandOutput::ok(out);
     }
@@ -893,46 +1415,51 @@ fn render_help(cmd_tokens: &[String], track: ReleaseTrack) -> CommandOutput {
     if let Some(group) = reg.get_group(&key) {
         let title = if key.is_empty() {
             format!("{prefix} - manage Google Cloud Platform resources and developer workflow")
+        } else if !group.brief.is_empty() {
+            format!("{full_cmd} - {}", group.brief)
         } else {
-            format!("{prefix} {key}")
+            full_cmd.clone()
         };
         let mut out = format!(
-            "NAME\n    {title}\n\nSYNOPSIS\n    {prefix}{} GROUP | COMMAND [GCLOUD_WIDE_FLAG ...]\n\n",
-            if key.is_empty() {
-                String::new()
-            } else {
-                format!(" {key}")
-            }
+            "NAME\n    {title}\n\nSYNOPSIS\n    {full_cmd} GROUP | COMMAND [GCLOUD_WIDE_FLAG ...]\n\n"
         );
         if !group.subgroups.is_empty() {
-            out.push_str("GROUPS\n");
+            out.push_str("GROUPS\n    GROUP is one of the following:\n\n");
             for g in &group.subgroups {
-                out.push_str(&format!("    {g}\n"));
+                out.push_str(&format!("     {g}\n"));
+                let sub_key = if key.is_empty() {
+                    g.clone()
+                } else {
+                    format!("{key} {g}")
+                };
+                if let Some(sub_g) = reg.get_group(&sub_key)
+                    && !sub_g.brief.is_empty()
+                {
+                    out.push_str(&format!("        {}\n", sub_g.brief));
+                }
+                out.push('\n');
             }
-            out.push('\n');
         }
         if !group.subcommands.is_empty() {
-            out.push_str("COMMANDS\n");
+            out.push_str("COMMANDS\n    COMMAND is one of the following:\n\n");
             for c in &group.subcommands {
-                out.push_str(&format!("    {c}\n"));
+                out.push_str(&format!("     {c}\n"));
+                let sub_key = if key.is_empty() {
+                    c.clone()
+                } else {
+                    format!("{key} {c}")
+                };
+                if let Some(sub_c) = reg.get_command(&sub_key)
+                    && !sub_c.brief.is_empty()
+                {
+                    out.push_str(&format!("        {}\n", sub_c.brief));
+                }
+                out.push('\n');
             }
-            out.push('\n');
         }
-        out.push_str(&format!(
-            "GCLOUD-RS REGISTRY\n    Compiled from Google Cloud SDK {} ({} APIs, {} API methods, {} declarative + {} synthesized = {} executable commands, {} total commands)\n",
-            reg.index.sdk_version,
-            reg.index.stats.total_apis,
-            reg.index.stats.total_api_methods,
-            reg.index.stats.total_declarative_commands,
-            reg.index.stats.total_synthesized_python_commands,
-            reg.index.stats.total_declarative_commands
-                + reg.index.stats.total_synthesized_python_commands,
-            reg.index.stats.total_declarative_commands
-                + reg.index.stats.total_synthesized_python_commands
-                + reg.index.stats.total_python_commands
-        ));
+        out.push_str(GCLOUD_WIDE_FLAGS_SECTION);
         return CommandOutput::ok(out);
     }
 
-    CommandOutput::ok(format!("No help available for `{prefix} {key}`.\n"))
+    CommandOutput::ok(format!("No help available for `{full_cmd}`.\n"))
 }

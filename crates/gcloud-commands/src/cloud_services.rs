@@ -1,6 +1,6 @@
 use crate::{
     CommandOutput, api_get, api_list_paginated, api_list_paginated_with_headers, api_mutate,
-    make_display_options,
+    format_list_output, format_list_with_opts, make_display_options,
 };
 use base64::Engine;
 use gcloud_core::{GcloudError, Result, RuntimeContext};
@@ -47,7 +47,7 @@ pub fn dispatch_run(
                 ctx,
                 "table(metadata.name:label=SERVICE, metadata.labels.cloud\\.googleapis\\.com/location:label=REGION, status.url:label=URL)",
             );
-            Ok(Some(CommandOutput::ok(format_list(items, &opts))))
+            Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         ["services", "describe"] => {
             let project = ctx.require_project()?;
@@ -82,7 +82,7 @@ pub fn dispatch_run(
                 ctx,
                 "table(name.basename():label=JOB, updateTime:label=UPDATED)",
             );
-            Ok(Some(CommandOutput::ok(format_list(items, &opts))))
+            Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         _ => Ok(None),
     }
@@ -117,7 +117,7 @@ pub fn dispatch_container(
                 ctx,
                 "table(name, zone:label=LOCATION, currentMasterVersion:label=MASTER_VERSION, endpoint:label=MASTER_IP, nodeConfig.machineType:label=MACHINE_TYPE, currentNodeVersion:label=NODE_VERSION, currentNodeCount:label=NUM_NODES, status, firstof(networkConfig.stackType, 'IPV4'):label=STACK_TYPE)",
             );
-            Ok(Some(CommandOutput::ok(format_list(items, &opts))))
+            Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         ["clusters", "describe"] => {
             let project = ctx.require_project()?;
@@ -215,8 +215,7 @@ pub fn dispatch_pubsub(
                 "topics",
                 "pageToken",
             )?;
-            let opts = make_display_options(ctx, "yaml");
-            Ok(Some(CommandOutput::ok(format_list(items, &opts))))
+            Ok(Some(format_list_output(ctx, items, "yaml")))
         }
         ["topics", "describe"] => {
             let project = ctx.require_project()?;
@@ -296,7 +295,7 @@ pub fn dispatch_pubsub(
                 "pageToken",
             )?;
             let opts = make_display_options(ctx, "yaml");
-            Ok(Some(CommandOutput::ok(format_list(items, &opts))))
+            Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         _ => Ok(None),
     }
@@ -319,11 +318,11 @@ pub fn dispatch_secrets(
                 "secrets",
                 "pageToken",
             )?;
-            let opts = make_display_options(
+            Ok(Some(format_list_output(
                 ctx,
+                items,
                 "table(name.basename():label=NAME, createTime.date():label=CREATED, replication.automatic.yesno(yes=automatic, no=user-managed):label=REPLICATION_POLICY, firstof(replication.userManaged.replicas.location, '-'):label=LOCATIONS)",
-            );
-            Ok(Some(CommandOutput::ok(format_list(items, &opts))))
+            )))
         }
         ["describe"] => {
             let project = ctx.require_project()?;
@@ -354,7 +353,7 @@ pub fn dispatch_secrets(
                 ctx,
                 "table(name.basename():label=NAME, state.lower():label=STATE, createTime.date():label=CREATED, firstof(destroyTime, '-'):label=DESTROYED)",
             );
-            Ok(Some(CommandOutput::ok(format_list(items, &opts))))
+            Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         ["versions", "access"] => {
             let project = ctx.require_project()?;
@@ -411,7 +410,7 @@ pub fn dispatch_logging(
                 "pageToken",
             )?;
             let opts = make_display_options(ctx, "table(.:label=NAME)");
-            Ok(Some(CommandOutput::ok(format_list(items, &opts))))
+            Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         ["read"] => {
             let project = ctx.require_project()?;
@@ -442,7 +441,7 @@ pub fn dispatch_logging(
                 .cloned()
                 .unwrap_or_default();
             let opts = make_display_options(ctx, "yaml");
-            Ok(Some(CommandOutput::ok(format_list(items, &opts))))
+            Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         ["sinks", "list"] => {
             let project = ctx.require_project()?;
@@ -456,7 +455,7 @@ pub fn dispatch_logging(
                 "pageToken",
             )?;
             let opts = make_display_options(ctx, "table(name, destination, filter)");
-            Ok(Some(CommandOutput::ok(format_list(items, &opts))))
+            Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         _ => Ok(None),
     }
@@ -480,7 +479,7 @@ pub fn dispatch_dns(
                 "pageToken",
             )?;
             let opts = make_display_options(ctx, "table(name, dnsName, description, visibility)");
-            Ok(Some(CommandOutput::ok(format_list(items, &opts))))
+            Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         ["managed-zones", "describe"] => {
             let project = ctx.require_project()?;
@@ -515,7 +514,7 @@ pub fn dispatch_dns(
             )?;
             let opts =
                 make_display_options(ctx, "table(name, type, ttl, rrdatas.list():label=DATA)");
-            Ok(Some(CommandOutput::ok(format_list(items, &opts))))
+            Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         _ => Ok(None),
     }
@@ -546,7 +545,7 @@ pub fn dispatch_kms(
                 "pageToken",
             )?;
             let opts = make_display_options(ctx, "table(name)");
-            Ok(Some(CommandOutput::ok(format_list(items, &opts))))
+            Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         ["keys", "list"] => {
             let project = ctx.require_project()?;
@@ -577,7 +576,7 @@ pub fn dispatch_kms(
                 ctx,
                 "table(name, purpose, versionTemplate.algorithm:label=ALGORITHM, versionTemplate.protectionLevel:label=PROTECTION_LEVEL, labels, primary.name.basename():label=PRIMARY_ID, primary.state:label=PRIMARY_STATE)",
             );
-            Ok(Some(CommandOutput::ok(format_list(items, &opts))))
+            Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         _ => Ok(None),
     }
@@ -620,7 +619,7 @@ pub fn dispatch_sql(
                 ctx,
                 "table(name, databaseVersion:label=DATABASE_VERSION, region:label=LOCATION, settings.tier:label=TIER, ipAddresses[0].ipAddress:label=PRIMARY_ADDRESS, firstof(ipAddresses[1].ipAddress, '-'):label=PRIVATE_ADDRESS, state:label=STATUS)",
             );
-            Ok(Some(CommandOutput::ok(format_list(items, &opts))))
+            Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         ["instances", "describe"] => {
             let project = ctx.require_project()?;
@@ -654,7 +653,7 @@ pub fn dispatch_sql(
                 "pageToken",
             )?;
             let opts = make_display_options(ctx, "table(name, charset, collation)");
-            Ok(Some(CommandOutput::ok(format_list(items, &opts))))
+            Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         _ => Ok(None),
     }
@@ -691,7 +690,7 @@ pub fn dispatch_artifacts(
                 })
                 .collect();
             let opts = make_display_options(ctx, "table(name:label=LOCATIONS)");
-            Ok(Some(CommandOutput::ok(format_list(projected, &opts))))
+            Ok(Some(format_list_with_opts(ctx, projected, &opts)))
         }
         ["repositories", "list"] => {
             let project = ctx.require_project()?;
@@ -785,7 +784,11 @@ pub fn dispatch_artifacts(
                 let pad = first_line_len.saturating_sub(title.len()) / 2;
                 stdout = format!("{}{title}\n{stdout}", " ".repeat(pad));
             }
-            Ok(Some(CommandOutput::with_stderr(stdout, stderr)))
+            let mut final_stderr = stderr;
+            if stdout.is_empty() && ctx.flags.format.is_none() && ctx.user_output_enabled() {
+                final_stderr.push_str("Listed 0 items.\n");
+            }
+            Ok(Some(CommandOutput::with_stderr(stdout, final_stderr)))
         }
         ["repositories", "describe"] => {
             let project = ctx.require_project()?;
@@ -835,7 +838,7 @@ pub fn dispatch_builds(
                 ctx,
                 "table(id, createTime.iso():label=CREATE_TIME, firstof(duration, '-'):label=DURATION, firstof(source, '-'):label=SOURCE, firstof(images, '-'):label=IMAGES, status)",
             );
-            Ok(Some(CommandOutput::ok(format_list(items, &opts))))
+            Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         ["describe"] => {
             let project = ctx.require_project()?;
@@ -877,7 +880,7 @@ pub fn dispatch_functions(
                 ctx,
                 "table(name.basename():label=NAME, state:label=STATE, environment:label=ENVIRONMENT)",
             );
-            Ok(Some(CommandOutput::ok(format_list(items, &opts))))
+            Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         ["describe"] => {
             let project = ctx.require_project()?;

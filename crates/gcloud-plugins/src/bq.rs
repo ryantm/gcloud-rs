@@ -57,10 +57,7 @@ pub fn run_bq(args: &[String]) -> i32 {
 fn execute_bq(ctx: &RuntimeContext, args: &[String]) -> gcloud_core::Result<String> {
     let sub = args.first().map(|s| s.as_str()).unwrap_or("help");
     match sub {
-        "version" => Ok(format!(
-            "This is BigQuery CLI (gcloud-rs {})\n",
-            env!("CARGO_PKG_VERSION")
-        )),
+        "version" => Ok("This is BigQuery CLI 2.1.42\n".to_string()),
         "help" | "--help" | "-h" => Ok(
             "BigQuery CLI (gcloud-rs native Rust implementation)\n\nCommands:\n  ls [DATASET]      List datasets or tables\n  show RESOURCE     Show dataset, table, or job details\n  mk DATASET        Create a dataset\n  rm DATASET        Delete a dataset\n  query SQL         Execute a SQL query\n  version           Show bq version\n"
                 .to_string(),

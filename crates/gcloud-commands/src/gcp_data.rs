@@ -1,7 +1,10 @@
-use crate::{CommandOutput, api_get, api_list_paginated, api_mutate, make_display_options};
+use crate::{
+    CommandOutput, api_get, api_list_paginated, api_mutate, format_list_with_opts,
+    make_display_options,
+};
 use gcloud_core::{GcloudError, Result, RuntimeContext};
 use gcloud_declarative::ParsedCmdArgs;
-use gcloud_format::{format_list, format_single};
+use gcloud_format::format_single;
 use serde_json::json;
 
 const SPANNER_V1: &str = "https://spanner.googleapis.com/";
@@ -41,7 +44,7 @@ pub fn dispatch_spanner(
                 ctx,
                 "table(name.basename(), displayName, config.basename(), nodeCount, processingUnits, state)",
             );
-            Ok(Some(CommandOutput::ok(format_list(items, &opts))))
+            Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         ["instances", "describe"] => {
             let project = ctx.require_project()?;
@@ -72,7 +75,7 @@ pub fn dispatch_spanner(
                 ctx,
                 "table(name.basename(), state, versionRetentionPeriod, earliestVersionTime, kmsKeyName, enableDropProtection, databaseDialect)",
             );
-            Ok(Some(CommandOutput::ok(format_list(items, &opts))))
+            Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         ["databases", "describe"] => {
             let project = ctx.require_project()?;
@@ -103,7 +106,7 @@ pub fn dispatch_spanner(
                 ctx,
                 "table(name.basename(), displayName, leaderOptions.list():label=FREE_INSTANCE_AVAILABILITY)",
             );
-            Ok(Some(CommandOutput::ok(format_list(items, &opts))))
+            Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         _ => Ok(None),
     }
@@ -128,7 +131,7 @@ pub fn dispatch_bigtable(
             )?;
             let opts =
                 make_display_options(ctx, "table(name.basename():sort=1, displayName, state)");
-            Ok(Some(CommandOutput::ok(format_list(items, &opts))))
+            Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         ["instances", "describe"] => {
             let project = ctx.require_project()?;
@@ -159,7 +162,7 @@ pub fn dispatch_bigtable(
                 ctx,
                 "table(name.segment(3):label=INSTANCE, name.basename():label=NAME, location.basename():label=ZONE, serveNodes:label=NODES, defaultStorageType:label=STORAGE, state)",
             );
-            Ok(Some(CommandOutput::ok(format_list(items, &opts))))
+            Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         _ => Ok(None),
     }
@@ -186,7 +189,7 @@ pub fn dispatch_firestore(
                 .cloned()
                 .unwrap_or_default();
             let opts = make_display_options(ctx, "yaml");
-            Ok(Some(CommandOutput::ok(format_list(items, &opts))))
+            Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         ["databases", "describe"] => {
             let project = ctx.require_project()?;
@@ -217,7 +220,7 @@ pub fn dispatch_firestore(
                 "pageToken",
             )?;
             let opts = make_display_options(ctx, "yaml");
-            Ok(Some(CommandOutput::ok(format_list(items, &opts))))
+            Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         _ => Ok(None),
     }
@@ -241,7 +244,7 @@ pub fn dispatch_datastore(
                 "pageToken",
             )?;
             let opts = make_display_options(ctx, "yaml");
-            Ok(Some(CommandOutput::ok(format_list(items, &opts))))
+            Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         ["operations", "list"] => {
             let project = ctx.require_project()?;
@@ -255,7 +258,7 @@ pub fn dispatch_datastore(
                 "pageToken",
             )?;
             let opts = make_display_options(ctx, "yaml");
-            Ok(Some(CommandOutput::ok(format_list(items, &opts))))
+            Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         _ => Ok(None),
     }
@@ -281,7 +284,7 @@ pub fn dispatch_alloydb(
             )?;
             let opts =
                 make_display_options(ctx, "table(name, state, clusterType:label=CLUSTER_TYPE)");
-            Ok(Some(CommandOutput::ok(format_list(items, &opts))))
+            Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         ["clusters", "describe"] => {
             let project = ctx.require_project()?;
@@ -311,7 +314,7 @@ pub fn dispatch_alloydb(
                 "pageToken",
             )?;
             let opts = make_display_options(ctx, "table(name, instanceType, state)");
-            Ok(Some(CommandOutput::ok(format_list(items, &opts))))
+            Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         _ => Ok(None),
     }
@@ -343,7 +346,7 @@ pub fn dispatch_dataproc(
                 ctx,
                 "table(clusterName:label=NAME, config.workerConfig.numInstances:label=WORKER_COUNT, status.state:label=STATUS)",
             );
-            Ok(Some(CommandOutput::ok(format_list(items, &opts))))
+            Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         ["clusters", "describe"] => {
             let project = ctx.require_project()?;
@@ -383,7 +386,7 @@ pub fn dispatch_dataproc(
                 ctx,
                 "table(reference.jobId:label=JOB_ID, status.state:label=STATUS)",
             );
-            Ok(Some(CommandOutput::ok(format_list(items, &opts))))
+            Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         _ => Ok(None),
     }
@@ -411,7 +414,7 @@ pub fn dispatch_dataflow(
                 ctx,
                 "table(id:label=JOB_ID, name, type:label=TYPE, createTime:label=CREATION_TIME, currentState:label=STATE, location:label=REGION)",
             );
-            Ok(Some(CommandOutput::ok(format_list(items, &opts))))
+            Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         ["jobs", "show"] | ["jobs", "describe"] => {
             let project = ctx.require_project()?;
@@ -453,7 +456,7 @@ pub fn dispatch_composer(
                 ctx,
                 "table(name.basename():label=NAME, name.segment(3):label=LOCATION, state, createTime)",
             );
-            Ok(Some(CommandOutput::ok(format_list(items, &opts))))
+            Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         ["environments", "describe"] => {
             let project = ctx.require_project()?;
@@ -496,7 +499,7 @@ pub fn dispatch_scheduler(
                 ctx,
                 "table(name.basename():label=ID, name.segment(3):label=LOCATION, schedule, state)",
             );
-            Ok(Some(CommandOutput::ok(format_list(items, &opts))))
+            Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         ["jobs", "describe"] => {
             let project = ctx.require_project()?;

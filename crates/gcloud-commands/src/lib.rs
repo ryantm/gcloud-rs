@@ -116,6 +116,34 @@ pub fn make_display_options(ctx: &RuntimeContext, default_format: &str) -> Displ
     }
 }
 
+/// Format a list command result using pre-built `DisplayOptions` and emit
+/// `Listed 0 items.\n` on stderr when the default table output is empty and
+/// user output is enabled (matches Python `base.ListCommand`).
+pub fn format_list_with_opts(
+    ctx: &RuntimeContext,
+    items: Vec<Value>,
+    opts: &DisplayOptions,
+) -> CommandOutput {
+    let stdout = gcloud_format::format_list(items, opts);
+    let stderr = if stdout.is_empty() && ctx.flags.format.is_none() && ctx.user_output_enabled() {
+        "Listed 0 items.\n".to_string()
+    } else {
+        String::new()
+    };
+    CommandOutput::with_stderr(stdout, stderr)
+}
+
+/// Format a list command result and emit `Listed 0 items.\n` on stderr when the default
+/// table output is empty and user output is enabled (matches Python `base.ListCommand`).
+pub fn format_list_output(
+    ctx: &RuntimeContext,
+    items: Vec<Value>,
+    default_format: &str,
+) -> CommandOutput {
+    let opts = make_display_options(ctx, default_format);
+    format_list_with_opts(ctx, items, &opts)
+}
+
 /// Shared authenticated GET helper with query parameters and optional extra headers.
 pub fn api_get_with_headers(
     ctx: &RuntimeContext,

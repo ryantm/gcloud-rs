@@ -1,7 +1,10 @@
-use crate::{CommandOutput, api_get, api_list_paginated, api_mutate, make_display_options};
+use crate::{
+    CommandOutput, api_get, api_list_paginated, api_mutate, format_list_with_opts,
+    make_display_options,
+};
 use gcloud_core::{GcloudError, Result, RuntimeContext};
 use gcloud_declarative::ParsedCmdArgs;
-use gcloud_format::{format_list, format_single};
+use gcloud_format::format_single;
 use serde_json::{Value, json};
 
 const CRM_V1: &str = "https://cloudresourcemanager.googleapis.com/";
@@ -81,17 +84,17 @@ fn projects_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
         opts.default_format =
             "table(projectId, name, projectNumber, tags.environment:label=ENVIRONMENT)".to_string();
     }
-    Ok(CommandOutput::ok(format_list(items, &opts)))
+    Ok(format_list_with_opts(ctx, items, &opts))
 }
 
 fn projects_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
     let project_id = args
         .positionals
         .first()
-        .ok_or_else(|| GcloudError::InvalidArgument {
+        .ok_or_else(|| GcloudError::MissingRequiredArg {
             command: ctx.command_dot_path.clone(),
-            flag: "PROJECT_ID".into(),
-            message: "Must be specified.".into(),
+            arg: "PROJECT_ID_OR_NUMBER".into(),
+            usage: "Usage: gcloud projects describe PROJECT_ID_OR_NUMBER [optional flags]\n  optional flags may be  --help\n\nFor detailed information on this command and its flags, run:\n  gcloud projects describe --help".into(),
         })?;
     let val = api_get(
         ctx,
@@ -237,7 +240,7 @@ fn orgs_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
         ctx,
         "table(displayName:sort=1, name.segment():label=ID:align=right, owner.directoryCustomerId:label=DIRECTORY_CUSTOMER_ID:align=right)",
     );
-    Ok(CommandOutput::ok(format_list(items, &opts)))
+    Ok(format_list_with_opts(ctx, items, &opts))
 }
 
 fn orgs_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
@@ -290,7 +293,7 @@ fn folders_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
         ctx,
         "table(displayName:sort=1, parent:label=PARENT_NAME, name.segment():label=ID:align=right)",
     );
-    Ok(CommandOutput::ok(format_list(items, &opts)))
+    Ok(format_list_with_opts(ctx, items, &opts))
 }
 
 fn folders_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
@@ -331,5 +334,5 @@ fn liens_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
         "pageToken",
     )?;
     let opts = make_display_options(ctx, "table(name.segment():label=NAME, origin, reason)");
-    Ok(CommandOutput::ok(format_list(items, &opts)))
+    Ok(format_list_with_opts(ctx, items, &opts))
 }

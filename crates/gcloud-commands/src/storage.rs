@@ -1,8 +1,11 @@
-use crate::{CommandOutput, api_get, api_list_paginated, api_mutate, make_display_options};
+use crate::{
+    CommandOutput, api_get, api_list_paginated, api_mutate, format_list_output,
+    make_display_options,
+};
 use gcloud_auth::AuthManager;
 use gcloud_core::{GcloudError, Result, RuntimeContext};
 use gcloud_declarative::ParsedCmdArgs;
-use gcloud_format::{format_list, format_single};
+use gcloud_format::format_single;
 use gcloud_http::{HttpClient, build_query_string, format_api_error};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde_json::json;
@@ -112,14 +115,14 @@ fn buckets_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
         "storage/v1/b",
         &[
             ("alt", "json"),
+            ("maxResults", "1000"),
             ("project", project.as_str()),
             ("projection", "full"),
         ],
         "items",
         "pageToken",
     )?;
-    let opts = make_display_options(ctx, "yaml");
-    Ok(CommandOutput::ok(format_list(items, &opts)))
+    Ok(format_list_output(ctx, items, "yaml"))
 }
 
 fn buckets_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
@@ -229,8 +232,7 @@ fn objects_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
         "items",
         "pageToken",
     )?;
-    let opts = make_display_options(ctx, "yaml");
-    Ok(CommandOutput::ok(format_list(items, &opts)))
+    Ok(format_list_output(ctx, items, "yaml"))
 }
 
 fn objects_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {

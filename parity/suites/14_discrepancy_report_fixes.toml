@@ -1,12 +1,12 @@
 suite = "discrepancy_report_fixes"
 
-# 1.1 Unrecognized flags must fail with exit code 2 (not silently run!)
+# 1.1 Unrecognized flags must fail with exit code 2 and exact Python stderr
 [[cases]]
 name = "unrecognized_flag_rejected_exit_2"
 args = ["projects", "list", "--not-a-real-flag"]
 seed_project = "demo-proj"
 use_token_file = true
-check_stderr = false
+check_stderr = true
 
 # 1.3 compute routers list works without --region via aggregatedList
 [[cases]]
@@ -22,28 +22,28 @@ args = ["artifacts", "repositories", "list", "--format=json"]
 seed_project = "demo-proj"
 use_token_file = true
 
-# 1.5 storage ls exits 1 when 0 buckets exist
+# 1.5 storage ls exits 1 when 0 buckets exist with exact Python stderr
 [[cases]]
 name = "storage_ls_empty_project_exits_1"
 args = ["storage", "ls", "--project=empty-storage-proj"]
 seed_project = "demo-proj"
 use_token_file = true
-check_stderr = false
+check_stderr = true
 
-# 1.6 monitoring channels list rejected on GA track with exit code 2
+# 1.6 monitoring channels list rejected on GA track with exit code 2 and exact Python stderr
 [[cases]]
 name = "monitoring_channels_ga_rejected_exit_2"
 args = ["monitoring", "channels", "list", "--format=json"]
 seed_project = "demo-proj"
 use_token_file = true
-check_stderr = false
+check_stderr = true
 
-# 1.7 config get-value rejects unknown property names with exit code 1
+# 1.7 config get-value rejects unknown property names with exit code 1 and exact Python stderr
 [[cases]]
 name = "config_get_value_unknown_prop_exit_1"
 args = ["config", "get-value", "core/nonexistent_prop"]
 seed_project = "demo-proj"
-check_stderr = false
+check_stderr = true
 
 # 2.1 projects get-iam-policy converts etag to URL-safe base64
 [[cases]]

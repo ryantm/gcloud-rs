@@ -1,16 +1,16 @@
 {
   "sdk_version": "594.0.0",
   "python_version": "3.14.10",
-  "total_cases": 152,
-  "passed_cases": 152,
+  "total_cases": 168,
+  "passed_cases": 168,
   "failed_cases": 0,
-  "wire_tested_cases": 136,
-  "wire_byte_exact_cases": 136,
-  "median_py_ms": 503.054,
-  "median_rs_ms": 4.873,
-  "median_speedup": 111.4258115597783,
-  "mean_speedup": 128.57247426029485,
-  "max_speedup": 435.54485363550526,
+  "wire_tested_cases": 137,
+  "wire_byte_exact_cases": 137,
+  "median_py_ms": 508.138,
+  "median_rs_ms": 4.722,
+  "median_speedup": 109.80335636722606,
+  "mean_speedup": 143.4657321205137,
+  "max_speedup": 616.0899763220206,
   "results": [
     {
       "suite": "config",
@@ -28,9 +28,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 0,
-      "py_ms": 469.938,
-      "rs_ms": 1.355,
-      "speedup": 346.8177121771218,
+      "py_ms": 476.493,
+      "rs_ms": 2.29,
+      "speedup": 208.07554585152837,
       "diffs": []
     },
     {
@@ -48,9 +48,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 0,
-      "py_ms": 407.248,
-      "rs_ms": 1.42,
-      "speedup": 286.7943661971831,
+      "py_ms": 407.948,
+      "rs_ms": 1.047,
+      "speedup": 389.63514804202487,
       "diffs": []
     },
     {
@@ -68,9 +68,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 0,
-      "py_ms": 410.598,
-      "rs_ms": 1.237,
-      "speedup": 331.93047696038803,
+      "py_ms": 415.056,
+      "rs_ms": 2.183,
+      "speedup": 190.1310123683005,
       "diffs": []
     },
     {
@@ -88,9 +88,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 0,
-      "py_ms": 404.249,
-      "rs_ms": 1.388,
-      "speedup": 291.24567723342943,
+      "py_ms": 405.008,
+      "rs_ms": 1.05,
+      "speedup": 385.72190476190474,
       "diffs": []
     },
     {
@@ -108,9 +108,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 0,
-      "py_ms": 418.475,
-      "rs_ms": 1.472,
-      "speedup": 284.2900815217391,
+      "py_ms": 400.628,
+      "rs_ms": 1.334,
+      "speedup": 300.32083958020985,
       "diffs": []
     },
     {
@@ -127,9 +127,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 0,
-      "py_ms": 466.128,
-      "rs_ms": 1.118,
-      "speedup": 416.9302325581395,
+      "py_ms": 464.455,
+      "rs_ms": 1.144,
+      "speedup": 405.9921328671329,
       "diffs": []
     },
     {
@@ -147,9 +147,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 0,
-      "py_ms": 461.242,
-      "rs_ms": 1.059,
-      "speedup": 435.54485363550526,
+      "py_ms": 456.117,
+      "rs_ms": 1.195,
+      "speedup": 381.6878661087866,
       "diffs": []
     },
     {
@@ -167,9 +167,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 0,
-      "py_ms": 446.338,
-      "rs_ms": 1.795,
-      "speedup": 248.6562674094708,
+      "py_ms": 430.923,
+      "rs_ms": 1.03,
+      "speedup": 418.37184466019414,
       "diffs": []
     },
     {
@@ -188,9 +188,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 0,
-      "py_ms": 465.339,
-      "rs_ms": 1.812,
-      "speedup": 256.8096026490066,
+      "py_ms": 448.72,
+      "rs_ms": 2.3,
+      "speedup": 195.09565217391307,
       "diffs": []
     },
     {
@@ -210,9 +210,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 0,
-      "py_ms": 461.902,
-      "rs_ms": 2.495,
-      "speedup": 185.13106212424847,
+      "py_ms": 441.994,
+      "rs_ms": 1.413,
+      "speedup": 312.8053786270347,
       "diffs": []
     },
     {
@@ -229,9 +229,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 0,
-      "py_ms": 481.613,
-      "rs_ms": 1.183,
-      "speedup": 407.1115807269653,
+      "py_ms": 464.39,
+      "rs_ms": 1.127,
+      "speedup": 412.05856255545694,
       "diffs": []
     },
     {
@@ -248,9 +248,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 0,
-      "py_ms": 432.983,
-      "rs_ms": 2.158,
-      "speedup": 200.64087117701575,
+      "py_ms": 429.176,
+      "rs_ms": 1.144,
+      "speedup": 375.1538461538462,
       "diffs": []
     },
     {
@@ -267,9 +267,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 499.666,
-      "rs_ms": 4.459,
-      "speedup": 112.0578605068401,
+      "py_ms": 499.009,
+      "rs_ms": 4.49,
+      "speedup": 111.13786191536748,
       "diffs": []
     },
     {
@@ -287,9 +287,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 486.867,
-      "rs_ms": 4.352,
-      "speedup": 111.87201286764706,
+      "py_ms": 503.792,
+      "rs_ms": 4.35,
+      "speedup": 115.81425287356322,
       "diffs": []
     },
     {
@@ -307,9 +307,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 491.774,
-      "rs_ms": 4.161,
-      "speedup": 118.18649363133864,
+      "py_ms": 494.639,
+      "rs_ms": 4.65,
+      "speedup": 106.37397849462366,
       "diffs": []
     },
     {
@@ -327,9 +327,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 492.488,
-      "rs_ms": 5.075,
-      "speedup": 97.04197044334975,
+      "py_ms": 507.296,
+      "rs_ms": 4.518,
+      "speedup": 112.28331119964587,
       "diffs": []
     },
     {
@@ -348,9 +348,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 502.71,
-      "rs_ms": 4.231,
-      "speedup": 118.81588277003073,
+      "py_ms": 509.178,
+      "rs_ms": 5.756,
+      "speedup": 88.46038915913829,
       "diffs": []
     },
     {
@@ -368,9 +368,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 505.449,
-      "rs_ms": 4.833,
-      "speedup": 104.5828677839851,
+      "py_ms": 491.652,
+      "rs_ms": 4.272,
+      "speedup": 115.08707865168539,
       "diffs": []
     },
     {
@@ -388,9 +388,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 496.963,
-      "rs_ms": 5.233,
-      "speedup": 94.96713166443723,
+      "py_ms": 505.946,
+      "rs_ms": 6.375,
+      "speedup": 79.36407843137255,
       "diffs": []
     },
     {
@@ -409,9 +409,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 494.467,
-      "rs_ms": 5.313,
-      "speedup": 93.06738189346885,
+      "py_ms": 494.73,
+      "rs_ms": 4.014,
+      "speedup": 123.25112107623318,
       "diffs": []
     },
     {
@@ -429,9 +429,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 540.971,
-      "rs_ms": 4.985,
-      "speedup": 108.5197592778335,
+      "py_ms": 534.529,
+      "rs_ms": 7.54,
+      "speedup": 70.89244031830239,
       "diffs": []
     },
     {
@@ -448,9 +448,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 525.54,
-      "rs_ms": 4.94,
-      "speedup": 106.38461538461537,
+      "py_ms": 537.867,
+      "rs_ms": 5.171,
+      "speedup": 104.01605105395474,
       "diffs": []
     },
     {
@@ -468,9 +468,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 492.771,
-      "rs_ms": 5.276,
-      "speedup": 93.39859742228963,
+      "py_ms": 483.587,
+      "rs_ms": 8.717,
+      "speedup": 55.476310657336235,
       "diffs": []
     },
     {
@@ -489,9 +489,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 493.266,
-      "rs_ms": 4.468,
-      "speedup": 110.39973142345569,
+      "py_ms": 497.215,
+      "rs_ms": 4.298,
+      "speedup": 115.6852024197301,
       "diffs": []
     },
     {
@@ -510,9 +510,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 502.855,
-      "rs_ms": 5.995,
-      "speedup": 83.8790658882402,
+      "py_ms": 508.299,
+      "rs_ms": 5.095,
+      "speedup": 99.76427870461237,
       "diffs": []
     },
     {
@@ -530,9 +530,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 745.722,
-      "rs_ms": 3.733,
-      "speedup": 199.76480042860968,
+      "py_ms": 742.159,
+      "rs_ms": 4.458,
+      "speedup": 166.47801704800358,
       "diffs": []
     },
     {
@@ -551,9 +551,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 702.563,
-      "rs_ms": 4.607,
-      "speedup": 152.49902322552637,
+      "py_ms": 691.543,
+      "rs_ms": 4.39,
+      "speedup": 157.52687927107064,
       "diffs": []
     },
     {
@@ -573,9 +573,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 699.836,
-      "rs_ms": 5.061,
-      "speedup": 138.28018178225648,
+      "py_ms": 696.028,
+      "rs_ms": 6.065,
+      "speedup": 114.76141797197032,
       "diffs": []
     },
     {
@@ -593,9 +593,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 730.261,
-      "rs_ms": 5.173,
-      "speedup": 141.16779431664412,
+      "py_ms": 748.77,
+      "rs_ms": 6.401,
+      "speedup": 116.97703483830651,
       "diffs": []
     },
     {
@@ -614,9 +614,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 710.556,
-      "rs_ms": 5.598,
-      "speedup": 126.93033226152198,
+      "py_ms": 730.167,
+      "rs_ms": 4.958,
+      "speedup": 147.2704719645018,
       "diffs": []
     },
     {
@@ -634,9 +634,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 761.904,
-      "rs_ms": 4.873,
-      "speedup": 156.35214446952594,
+      "py_ms": 757.695,
+      "rs_ms": 4.658,
+      "speedup": 162.66530699871188,
       "diffs": []
     },
     {
@@ -654,9 +654,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 800.03,
-      "rs_ms": 3.792,
-      "speedup": 210.97837552742615,
+      "py_ms": 759.094,
+      "rs_ms": 5.97,
+      "speedup": 127.15142378559466,
       "diffs": []
     },
     {
@@ -675,9 +675,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 729.701,
-      "rs_ms": 6.003,
-      "speedup": 121.55605530568049,
+      "py_ms": 710.41,
+      "rs_ms": 7.454,
+      "speedup": 95.30587603971023,
       "diffs": []
     },
     {
@@ -696,9 +696,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 682.129,
-      "rs_ms": 6.784,
-      "speedup": 100.54967570754718,
+      "py_ms": 679.933,
+      "rs_ms": 7.531,
+      "speedup": 90.28455716372328,
       "diffs": []
     },
     {
@@ -716,9 +716,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 719.786,
-      "rs_ms": 4.231,
-      "speedup": 170.12195698416448,
+      "py_ms": 690.001,
+      "rs_ms": 4.296,
+      "speedup": 160.6147579143389,
       "diffs": []
     },
     {
@@ -736,9 +736,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 491.504,
-      "rs_ms": 5.258,
-      "speedup": 93.47736782046405,
+      "py_ms": 498.686,
+      "rs_ms": 4.609,
+      "speedup": 108.19830765892819,
       "diffs": []
     },
     {
@@ -757,9 +757,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 486.571,
-      "rs_ms": 5.812,
-      "speedup": 83.71834136269787,
+      "py_ms": 516.83,
+      "rs_ms": 7.111,
+      "speedup": 72.68035438053721,
       "diffs": []
     },
     {
@@ -779,9 +779,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 488.35,
-      "rs_ms": 5.897,
-      "speedup": 82.81329489570969,
+      "py_ms": 487.154,
+      "rs_ms": 5.118,
+      "speedup": 95.18444704962876,
       "diffs": []
     },
     {
@@ -800,9 +800,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 488.08,
-      "rs_ms": 7.015,
-      "speedup": 69.57662152530293,
+      "py_ms": 502.768,
+      "rs_ms": 8.073,
+      "speedup": 62.277715842933226,
       "diffs": []
     },
     {
@@ -819,9 +819,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 492.418,
-      "rs_ms": 4.769,
-      "speedup": 103.25393164185364,
+      "py_ms": 480.845,
+      "rs_ms": 6.907,
+      "speedup": 69.61705516143044,
       "diffs": []
     },
     {
@@ -839,9 +839,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 488.74,
-      "rs_ms": 4.409,
-      "speedup": 110.85053300068043,
+      "py_ms": 485.023,
+      "rs_ms": 5.949,
+      "speedup": 81.53017313834259,
       "diffs": []
     },
     {
@@ -860,9 +860,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 486.76,
-      "rs_ms": 6.651,
-      "speedup": 73.18598706961359,
+      "py_ms": 492.337,
+      "rs_ms": 5.833,
+      "speedup": 84.40545174009942,
       "diffs": []
     },
     {
@@ -881,9 +881,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 476.956,
-      "rs_ms": 6.252,
-      "speedup": 76.28854766474728,
+      "py_ms": 514.596,
+      "rs_ms": 5.685,
+      "speedup": 90.51820580474934,
       "diffs": []
     },
     {
@@ -901,9 +901,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 502.227,
-      "rs_ms": 5.257,
-      "speedup": 95.5349058398326,
+      "py_ms": 513.862,
+      "rs_ms": 5.432,
+      "speedup": 94.59904270986743,
       "diffs": []
     },
     {
@@ -922,9 +922,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 520.922,
-      "rs_ms": 5.056,
-      "speedup": 103.0304588607595,
+      "py_ms": 491.271,
+      "rs_ms": 6.712,
+      "speedup": 73.19293802145411,
       "diffs": []
     },
     {
@@ -942,9 +942,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 518.637,
-      "rs_ms": 5.404,
-      "speedup": 95.97279792746113,
+      "py_ms": 505.65,
+      "rs_ms": 6.378,
+      "speedup": 79.28033866415804,
       "diffs": []
     },
     {
@@ -961,9 +961,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 495.628,
-      "rs_ms": 4.231,
-      "speedup": 117.1420467974474,
+      "py_ms": 498.23,
+      "rs_ms": 3.842,
+      "speedup": 129.679854242582,
       "diffs": []
     },
     {
@@ -981,9 +981,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 506.926,
-      "rs_ms": 6.447,
-      "speedup": 78.62975027144408,
+      "py_ms": 511.271,
+      "rs_ms": 5.236,
+      "speedup": 97.64533995416349,
       "diffs": []
     },
     {
@@ -1002,9 +1002,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 501.317,
-      "rs_ms": 4.114,
-      "speedup": 121.85634419056879,
+      "py_ms": 491.898,
+      "rs_ms": 4.33,
+      "speedup": 113.60230946882217,
       "diffs": []
     },
     {
@@ -1024,9 +1024,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 517.461,
-      "rs_ms": 4.073,
-      "speedup": 127.04664866191995,
+      "py_ms": 506.879,
+      "rs_ms": 4.587,
+      "speedup": 110.50337911488991,
       "diffs": []
     },
     {
@@ -1044,9 +1044,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 487.573,
-      "rs_ms": 4.529,
-      "speedup": 107.65577390152352,
+      "py_ms": 475.481,
+      "rs_ms": 5.723,
+      "speedup": 83.08247422680412,
       "diffs": []
     },
     {
@@ -1065,9 +1065,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 489.233,
-      "rs_ms": 5.856,
-      "speedup": 83.54388661202186,
+      "py_ms": 495.064,
+      "rs_ms": 5.098,
+      "speedup": 97.10945468811299,
       "diffs": []
     },
     {
@@ -1086,9 +1086,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 484.02,
-      "rs_ms": 6.256,
-      "speedup": 77.36892583120203,
+      "py_ms": 491.521,
+      "rs_ms": 4.712,
+      "speedup": 104.31260611205434,
       "diffs": []
     },
     {
@@ -1108,9 +1108,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 501.612,
-      "rs_ms": 4.235,
-      "speedup": 118.4443919716647,
+      "py_ms": 511.793,
+      "rs_ms": 4.204,
+      "speedup": 121.73953377735491,
       "diffs": []
     },
     {
@@ -1128,9 +1128,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 515.494,
-      "rs_ms": 4.428,
-      "speedup": 116.41689250225836,
+      "py_ms": 510.37,
+      "rs_ms": 4.524,
+      "speedup": 112.81388152077807,
       "diffs": []
     },
     {
@@ -1149,9 +1149,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 503.054,
-      "rs_ms": 6.788,
-      "speedup": 74.10931054802592,
+      "py_ms": 523.649,
+      "rs_ms": 4.886,
+      "speedup": 107.17335243553008,
       "diffs": []
     },
     {
@@ -1170,9 +1170,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 520.129,
-      "rs_ms": 4.636,
-      "speedup": 112.19348576358931,
+      "py_ms": 505.298,
+      "rs_ms": 5.177,
+      "speedup": 97.60440409503575,
       "diffs": []
     },
     {
@@ -1191,9 +1191,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 594.973,
-      "rs_ms": 4.316,
-      "speedup": 137.85287303058388,
+      "py_ms": 575.073,
+      "rs_ms": 7.589,
+      "speedup": 75.77717749374094,
       "diffs": []
     },
     {
@@ -1210,9 +1210,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 615.78,
-      "rs_ms": 4.224,
-      "speedup": 145.78125,
+      "py_ms": 606.177,
+      "rs_ms": 6.222,
+      "speedup": 97.42478302796528,
       "diffs": []
     },
     {
@@ -1230,9 +1230,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 612.212,
-      "rs_ms": 5.077,
-      "speedup": 120.58538506992318,
+      "py_ms": 571.671,
+      "rs_ms": 5.342,
+      "speedup": 107.01441407712468,
       "diffs": []
     },
     {
@@ -1250,9 +1250,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 703.654,
-      "rs_ms": 6.315,
-      "speedup": 111.4258115597783,
+      "py_ms": 710.793,
+      "rs_ms": 4.414,
+      "speedup": 161.03149071137292,
       "diffs": []
     },
     {
@@ -1272,9 +1272,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 705.779,
-      "rs_ms": 7.201,
-      "speedup": 98.01124843771699,
+      "py_ms": 721.878,
+      "rs_ms": 5.21,
+      "speedup": 138.55623800383879,
       "diffs": []
     },
     {
@@ -1292,9 +1292,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 490.462,
-      "rs_ms": 4.478,
-      "speedup": 109.52702099151408,
+      "py_ms": 487.524,
+      "rs_ms": 4.697,
+      "speedup": 103.79476261443475,
       "diffs": []
     },
     {
@@ -1312,9 +1312,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 504.3,
-      "rs_ms": 6.198,
-      "speedup": 81.3649564375605,
+      "py_ms": 521.607,
+      "rs_ms": 7.055,
+      "speedup": 73.93437278525867,
       "diffs": []
     },
     {
@@ -1332,9 +1332,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 495.304,
-      "rs_ms": 4.346,
-      "speedup": 113.96778647031752,
+      "py_ms": 512.383,
+      "rs_ms": 5.477,
+      "speedup": 93.55176191345628,
       "diffs": []
     },
     {
@@ -1352,9 +1352,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 505.009,
-      "rs_ms": 7.577,
-      "speedup": 66.65025735779332,
+      "py_ms": 500.472,
+      "rs_ms": 6.506,
+      "speedup": 76.92468490624039,
       "diffs": []
     },
     {
@@ -1372,9 +1372,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 520.335,
-      "rs_ms": 4.652,
-      "speedup": 111.85189165950129,
+      "py_ms": 492.455,
+      "rs_ms": 5.193,
+      "speedup": 94.83054111303679,
       "diffs": []
     },
     {
@@ -1393,9 +1393,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 703.021,
-      "rs_ms": 5.932,
-      "speedup": 118.51331759946054,
+      "py_ms": 732.859,
+      "rs_ms": 6.963,
+      "speedup": 105.25046675283643,
       "diffs": []
     },
     {
@@ -1414,9 +1414,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 712.103,
-      "rs_ms": 4.521,
-      "speedup": 157.51006414510064,
+      "py_ms": 691.094,
+      "rs_ms": 6.553,
+      "speedup": 105.4622310392187,
       "diffs": []
     },
     {
@@ -1435,9 +1435,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 759.014,
-      "rs_ms": 5.44,
-      "speedup": 139.52463235294118,
+      "py_ms": 776.43,
+      "rs_ms": 4.58,
+      "speedup": 169.52620087336243,
       "diffs": []
     },
     {
@@ -1456,9 +1456,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 587.159,
-      "rs_ms": 5.331,
-      "speedup": 110.14049896829862,
+      "py_ms": 579.707,
+      "rs_ms": 5.471,
+      "speedup": 105.95997075488941,
       "diffs": []
     },
     {
@@ -1477,9 +1477,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 517.468,
-      "rs_ms": 4.303,
-      "speedup": 120.25749477108992,
+      "py_ms": 510.211,
+      "rs_ms": 4.319,
+      "speedup": 118.13174345913406,
       "diffs": []
     },
     {
@@ -1499,9 +1499,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 551.324,
-      "rs_ms": 4.754,
-      "speedup": 115.97055111485065,
+      "py_ms": 548.214,
+      "rs_ms": 5.064,
+      "speedup": 108.25710900473935,
       "diffs": []
     },
     {
@@ -1521,9 +1521,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 530.488,
-      "rs_ms": 6.5,
-      "speedup": 81.61353846153847,
+      "py_ms": 551.468,
+      "rs_ms": 4.13,
+      "speedup": 133.5273607748184,
       "diffs": []
     },
     {
@@ -1543,9 +1543,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 476.173,
-      "rs_ms": 3.947,
-      "speedup": 120.64175323030149,
+      "py_ms": 490.842,
+      "rs_ms": 4.256,
+      "speedup": 115.32941729323308,
       "diffs": []
     },
     {
@@ -1564,9 +1564,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 540.292,
-      "rs_ms": 4.001,
-      "speedup": 135.0392401899525,
+      "py_ms": 512.535,
+      "rs_ms": 4.359,
+      "speedup": 117.58086717136958,
       "diffs": []
     },
     {
@@ -1584,9 +1584,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 487.027,
-      "rs_ms": 4.37,
-      "speedup": 111.44782608695651,
+      "py_ms": 536.823,
+      "rs_ms": 6.292,
+      "speedup": 85.31834075015892,
       "diffs": []
     },
     {
@@ -1604,9 +1604,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 444.834,
-      "rs_ms": 4.595,
-      "speedup": 96.8082698585419,
+      "py_ms": 470.287,
+      "rs_ms": 4.103,
+      "speedup": 114.62027784547892,
       "diffs": []
     },
     {
@@ -1625,9 +1625,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 467.865,
-      "rs_ms": 4.996,
-      "speedup": 93.64791833466772,
+      "py_ms": 484.597,
+      "rs_ms": 4.67,
+      "speedup": 103.76809421841541,
       "diffs": []
     },
     {
@@ -1647,9 +1647,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 501.622,
-      "rs_ms": 4.687,
-      "speedup": 107.02410923831876,
+      "py_ms": 528.149,
+      "rs_ms": 7.03,
+      "speedup": 75.12788051209104,
       "diffs": []
     },
     {
@@ -1668,9 +1668,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 469.286,
-      "rs_ms": 7.036,
-      "speedup": 66.6978396816373,
+      "py_ms": 492.364,
+      "rs_ms": 4.853,
+      "speedup": 101.45559447764269,
       "diffs": []
     },
     {
@@ -1689,9 +1689,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 550.172,
-      "rs_ms": 5.609,
-      "speedup": 98.08735960064183,
+      "py_ms": 517.202,
+      "rs_ms": 4.419,
+      "speedup": 117.04050690201404,
       "diffs": []
     },
     {
@@ -1710,9 +1710,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 527.196,
-      "rs_ms": 6.633,
-      "speedup": 79.48077792853913,
+      "py_ms": 527.929,
+      "rs_ms": 5.887,
+      "speedup": 89.67708510276881,
       "diffs": []
     },
     {
@@ -1732,9 +1732,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 501.752,
-      "rs_ms": 4.232,
-      "speedup": 118.56143667296786,
+      "py_ms": 508.464,
+      "rs_ms": 4.535,
+      "speedup": 112.1199558985667,
       "diffs": []
     },
     {
@@ -1754,9 +1754,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 528.807,
-      "rs_ms": 5.034,
-      "speedup": 105.04707985697259,
+      "py_ms": 520.583,
+      "rs_ms": 6.775,
+      "speedup": 76.83881918819188,
       "diffs": []
     },
     {
@@ -1775,9 +1775,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 494.528,
-      "rs_ms": 5.493,
-      "speedup": 90.02876388130348,
+      "py_ms": 500.89,
+      "rs_ms": 4.404,
+      "speedup": 113.73524069028156,
       "diffs": []
     },
     {
@@ -1796,9 +1796,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 510.449,
-      "rs_ms": 7.177,
-      "speedup": 71.12289257349869,
+      "py_ms": 508.138,
+      "rs_ms": 5.148,
+      "speedup": 98.70590520590521,
       "diffs": []
     },
     {
@@ -1817,9 +1817,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 519.307,
-      "rs_ms": 4.233,
-      "speedup": 122.68060477202931,
+      "py_ms": 502.015,
+      "rs_ms": 6.238,
+      "speedup": 80.47691567810195,
       "diffs": []
     },
     {
@@ -1838,9 +1838,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 497.58,
-      "rs_ms": 4.173,
-      "speedup": 119.23795830337886,
+      "py_ms": 473.627,
+      "rs_ms": 4.162,
+      "speedup": 113.79793368572803,
       "diffs": []
     },
     {
@@ -1859,9 +1859,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 490.113,
-      "rs_ms": 7.194,
-      "speedup": 68.12802335279399,
+      "py_ms": 475.962,
+      "rs_ms": 4.516,
+      "speedup": 105.39459698848539,
       "diffs": []
     },
     {
@@ -1881,9 +1881,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 495.404,
-      "rs_ms": 4.642,
-      "speedup": 106.72210254200775,
+      "py_ms": 499.239,
+      "rs_ms": 5.955,
+      "speedup": 83.8352644836272,
       "diffs": []
     },
     {
@@ -1903,9 +1903,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 493.818,
-      "rs_ms": 6.298,
-      "speedup": 78.40870117497617,
+      "py_ms": 495.185,
+      "rs_ms": 5.283,
+      "speedup": 93.7317811849328,
       "diffs": []
     },
     {
@@ -1925,9 +1925,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 550.118,
-      "rs_ms": 5.042,
-      "speedup": 109.1071003570012,
+      "py_ms": 537.96,
+      "rs_ms": 5.904,
+      "speedup": 91.1178861788618,
       "diffs": []
     },
     {
@@ -1947,9 +1947,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 508.049,
-      "rs_ms": 5.411,
-      "speedup": 93.89188689706154,
+      "py_ms": 499.16,
+      "rs_ms": 5.122,
+      "speedup": 97.45411948457634,
       "diffs": []
     },
     {
@@ -1969,9 +1969,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 528.187,
-      "rs_ms": 4.323,
-      "speedup": 122.18066157760813,
+      "py_ms": 522.081,
+      "rs_ms": 4.614,
+      "speedup": 113.15149544863459,
       "diffs": []
     },
     {
@@ -1991,9 +1991,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 530.651,
-      "rs_ms": 3.978,
-      "speedup": 133.39643036701858,
+      "py_ms": 533.262,
+      "rs_ms": 4.355,
+      "speedup": 122.44822043628011,
       "diffs": []
     },
     {
@@ -2013,9 +2013,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 532.025,
-      "rs_ms": 7.416,
-      "speedup": 71.74015641855448,
+      "py_ms": 556.154,
+      "rs_ms": 5.065,
+      "speedup": 109.80335636722606,
       "diffs": []
     },
     {
@@ -2035,9 +2035,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 529.519,
-      "rs_ms": 4.582,
-      "speedup": 115.56503710170232,
+      "py_ms": 519.199,
+      "rs_ms": 4.381,
+      "speedup": 118.51152704861902,
       "diffs": []
     },
     {
@@ -2057,9 +2057,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 509.221,
-      "rs_ms": 5.149,
-      "speedup": 98.89706739172655,
+      "py_ms": 541.766,
+      "rs_ms": 6.591,
+      "speedup": 82.19784554695796,
       "diffs": []
     },
     {
@@ -2078,9 +2078,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 513.158,
-      "rs_ms": 5.55,
-      "speedup": 92.46090090090091,
+      "py_ms": 503.582,
+      "rs_ms": 5.94,
+      "speedup": 84.77811447811447,
       "diffs": []
     },
     {
@@ -2100,9 +2100,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 502.427,
-      "rs_ms": 5.122,
-      "speedup": 98.09195626708318,
+      "py_ms": 502.822,
+      "rs_ms": 4.593,
+      "speedup": 109.47572392771609,
       "diffs": []
     },
     {
@@ -2122,9 +2122,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 534.113,
-      "rs_ms": 4.762,
-      "speedup": 112.16148677026462,
+      "py_ms": 519.24,
+      "rs_ms": 4.599,
+      "speedup": 112.90280495759947,
       "diffs": []
     },
     {
@@ -2144,9 +2144,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 483.04,
-      "rs_ms": 5.213,
-      "speedup": 92.66065605217725,
+      "py_ms": 503.886,
+      "rs_ms": 4.406,
+      "speedup": 114.3635950975942,
       "diffs": []
     },
     {
@@ -2166,9 +2166,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 516.479,
-      "rs_ms": 4.181,
-      "speedup": 123.53001674240613,
+      "py_ms": 528.916,
+      "rs_ms": 4.851,
+      "speedup": 109.0323644609359,
       "diffs": []
     },
     {
@@ -2188,9 +2188,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 525.828,
-      "rs_ms": 5.246,
-      "speedup": 100.23408311094165,
+      "py_ms": 508.2,
+      "rs_ms": 5.251,
+      "speedup": 96.7815654161112,
       "diffs": []
     },
     {
@@ -2210,9 +2210,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 503.5,
-      "rs_ms": 5.526,
-      "speedup": 91.1147303655447,
+      "py_ms": 508.271,
+      "rs_ms": 5.301,
+      "speedup": 95.88209771741181,
       "diffs": []
     },
     {
@@ -2232,9 +2232,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 509.55,
-      "rs_ms": 5.244,
-      "speedup": 97.16819221967964,
+      "py_ms": 493.077,
+      "rs_ms": 5.012,
+      "speedup": 98.37928970470871,
       "diffs": []
     },
     {
@@ -2251,9 +2251,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 515.107,
-      "rs_ms": 5.513,
-      "speedup": 93.43497188463631,
+      "py_ms": 531.841,
+      "rs_ms": 7.056,
+      "speedup": 75.37429138321995,
       "diffs": []
     },
     {
@@ -2273,9 +2273,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 592.173,
-      "rs_ms": 4.217,
-      "speedup": 140.42518377993835,
+      "py_ms": 582.806,
+      "rs_ms": 4.71,
+      "speedup": 123.7380042462845,
       "diffs": []
     },
     {
@@ -2295,9 +2295,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 585.192,
-      "rs_ms": 4.39,
-      "speedup": 133.30113895216402,
+      "py_ms": 576.189,
+      "rs_ms": 5.489,
+      "speedup": 104.97157952268172,
       "diffs": []
     },
     {
@@ -2317,9 +2317,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 586.25,
-      "rs_ms": 4.311,
-      "speedup": 135.98932962189747,
+      "py_ms": 614.149,
+      "rs_ms": 5.694,
+      "speedup": 107.85897435897436,
       "diffs": []
     },
     {
@@ -2338,9 +2338,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 472.37,
-      "rs_ms": 5.299,
-      "speedup": 89.14323457256086,
+      "py_ms": 474.822,
+      "rs_ms": 4.97,
+      "speedup": 95.53762575452717,
       "diffs": []
     },
     {
@@ -2360,9 +2360,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 486.143,
-      "rs_ms": 4.358,
-      "speedup": 111.55185865075723,
+      "py_ms": 500.705,
+      "rs_ms": 4.695,
+      "speedup": 106.64643237486688,
       "diffs": []
     },
     {
@@ -2381,9 +2381,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 510.604,
-      "rs_ms": 5.302,
-      "speedup": 96.3040362127499,
+      "py_ms": 508.691,
+      "rs_ms": 6.782,
+      "speedup": 75.00604541433205,
       "diffs": []
     },
     {
@@ -2401,9 +2401,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 493.986,
-      "rs_ms": 5.379,
-      "speedup": 91.83602900167318,
+      "py_ms": 499.832,
+      "rs_ms": 4.628,
+      "speedup": 108.00172860847017,
       "diffs": []
     },
     {
@@ -2422,9 +2422,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 502.114,
-      "rs_ms": 7.575,
-      "speedup": 66.28567656765676,
+      "py_ms": 488.656,
+      "rs_ms": 5.847,
+      "speedup": 83.57379852916024,
       "diffs": []
     },
     {
@@ -2443,9 +2443,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 753.248,
-      "rs_ms": 4.314,
-      "speedup": 174.6054705609643,
+      "py_ms": 755.967,
+      "rs_ms": 5.956,
+      "speedup": 126.9252854264607,
       "diffs": []
     },
     {
@@ -2465,9 +2465,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 672.948,
-      "rs_ms": 5.31,
-      "speedup": 126.73220338983052,
+      "py_ms": 708.753,
+      "rs_ms": 6.582,
+      "speedup": 107.68049225159527,
       "diffs": []
     },
     {
@@ -2486,9 +2486,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 488.886,
-      "rs_ms": 5.008,
-      "speedup": 97.62100638977637,
+      "py_ms": 474.592,
+      "rs_ms": 4.194,
+      "speedup": 113.15975202670481,
       "diffs": []
     },
     {
@@ -2506,9 +2506,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 485.887,
-      "rs_ms": 4.425,
-      "speedup": 109.80497175141244,
+      "py_ms": 494.483,
+      "rs_ms": 5.79,
+      "speedup": 85.40293609671848,
       "diffs": []
     },
     {
@@ -2527,9 +2527,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 485.771,
-      "rs_ms": 4.793,
-      "speedup": 101.35009388691843,
+      "py_ms": 479.374,
+      "rs_ms": 5.617,
+      "speedup": 85.34342175538544,
       "diffs": []
     },
     {
@@ -2547,9 +2547,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 0,
-      "py_ms": 367.23,
-      "rs_ms": 1.085,
-      "speedup": 338.4608294930876,
+      "py_ms": 366.128,
+      "rs_ms": 1.104,
+      "speedup": 331.63768115942025,
       "diffs": []
     },
     {
@@ -2568,9 +2568,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 2,
-      "py_ms": 1510.692,
-      "rs_ms": 1007.125,
-      "speedup": 1.5000044681643292,
+      "py_ms": 1495.288,
+      "rs_ms": 1004.508,
+      "speedup": 1.4885774926630748,
       "diffs": []
     },
     {
@@ -2589,9 +2589,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 2,
-      "py_ms": 2141.111,
-      "rs_ms": 1004.376,
-      "speedup": 2.1317823205652067,
+      "py_ms": 2470.08,
+      "rs_ms": 1005.098,
+      "speedup": 2.457551402947772,
       "diffs": []
     },
     {
@@ -2611,9 +2611,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 479.616,
-      "rs_ms": 4.976,
-      "speedup": 96.38585209003215,
+      "py_ms": 500.918,
+      "rs_ms": 6.011,
+      "speedup": 83.3335551488937,
       "diffs": []
     },
     {
@@ -2634,9 +2634,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 512.24,
-      "rs_ms": 5.61,
-      "speedup": 91.30837789661318,
+      "py_ms": 500.809,
+      "rs_ms": 4.573,
+      "speedup": 109.51432320139952,
       "diffs": []
     },
     {
@@ -2657,9 +2657,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 467.86,
-      "rs_ms": 4.827,
-      "speedup": 96.92562668324011,
+      "py_ms": 608.876,
+      "rs_ms": 4.725,
+      "speedup": 128.8626455026455,
       "diffs": []
     },
     {
@@ -2678,9 +2678,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 2,
-      "py_ms": 463.475,
-      "rs_ms": 5.326,
-      "speedup": 87.02121667292528,
+      "py_ms": 552.085,
+      "rs_ms": 5.38,
+      "speedup": 102.61802973977696,
       "diffs": []
     },
     {
@@ -2700,9 +2700,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 478.47,
-      "rs_ms": 5.852,
-      "speedup": 81.76179084073821,
+      "py_ms": 540.099,
+      "rs_ms": 4.241,
+      "speedup": 127.35180381985383,
       "diffs": []
     },
     {
@@ -2721,9 +2721,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 559.993,
-      "rs_ms": 4.307,
-      "speedup": 130.01927095426052,
+      "py_ms": 575.386,
+      "rs_ms": 4.722,
+      "speedup": 121.852181279119,
       "diffs": []
     },
     {
@@ -2743,9 +2743,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 533.915,
-      "rs_ms": 6.635,
-      "speedup": 80.46948003014317,
+      "py_ms": 526.06,
+      "rs_ms": 3.981,
+      "speedup": 132.14267771916602,
       "diffs": []
     },
     {
@@ -2764,9 +2764,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 532.794,
-      "rs_ms": 4.35,
-      "speedup": 122.48137931034483,
+      "py_ms": 510.024,
+      "rs_ms": 4.777,
+      "speedup": 106.76658990998534,
       "diffs": []
     },
     {
@@ -2784,9 +2784,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 510.944,
-      "rs_ms": 4.405,
-      "speedup": 115.99182746878547,
+      "py_ms": 498.586,
+      "rs_ms": 4.436,
+      "speedup": 112.39540126239856,
       "diffs": []
     },
     {
@@ -2804,9 +2804,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 494.98,
-      "rs_ms": 5.223,
-      "speedup": 94.7692896802604,
+      "py_ms": 508.646,
+      "rs_ms": 5.258,
+      "speedup": 96.7375427919361,
       "diffs": []
     },
     {
@@ -2824,9 +2824,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 500.481,
-      "rs_ms": 4.345,
-      "speedup": 115.185500575374,
+      "py_ms": 496.153,
+      "rs_ms": 6.579,
+      "speedup": 75.41465268277854,
       "diffs": []
     },
     {
@@ -2845,9 +2845,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 487.511,
-      "rs_ms": 4.281,
-      "speedup": 113.87783228217708,
+      "py_ms": 506.555,
+      "rs_ms": 4.637,
+      "speedup": 109.24196678887213,
       "diffs": []
     },
     {
@@ -2866,9 +2866,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 491.566,
-      "rs_ms": 4.282,
-      "speedup": 114.79822512844464,
+      "py_ms": 491.336,
+      "rs_ms": 7.459,
+      "speedup": 65.87156455288913,
       "diffs": []
     },
     {
@@ -2887,9 +2887,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 489.36,
-      "rs_ms": 4.468,
-      "speedup": 109.52551477170994,
+      "py_ms": 505.103,
+      "rs_ms": 5.783,
+      "speedup": 87.34272868753241,
       "diffs": []
     },
     {
@@ -2908,9 +2908,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 492.491,
-      "rs_ms": 6.51,
-      "speedup": 75.65145929339478,
+      "py_ms": 506.952,
+      "rs_ms": 4.493,
+      "speedup": 112.831515691075,
       "diffs": []
     },
     {
@@ -2929,9 +2929,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 500.197,
-      "rs_ms": 4.306,
-      "speedup": 116.16279609846725,
+      "py_ms": 499.069,
+      "rs_ms": 5.458,
+      "speedup": 91.4380725540491,
       "diffs": []
     },
     {
@@ -2951,9 +2951,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 754.69,
-      "rs_ms": 4.787,
-      "speedup": 157.65406308752873,
+      "py_ms": 745.663,
+      "rs_ms": 4.822,
+      "speedup": 154.63770219825798,
       "diffs": []
     },
     {
@@ -2971,9 +2971,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 0,
-      "py_ms": 374.076,
-      "rs_ms": 1.58,
-      "speedup": 236.75696202531645,
+      "py_ms": 378.516,
+      "rs_ms": 1.952,
+      "speedup": 193.91188524590166,
       "diffs": []
     },
     {
@@ -2992,9 +2992,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 693.598,
-      "rs_ms": 4.397,
-      "speedup": 157.7434614509893,
+      "py_ms": 698.811,
+      "rs_ms": 5.85,
+      "speedup": 119.4548717948718,
       "diffs": []
     },
     {
@@ -3013,9 +3013,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 2,
-      "py_ms": 602.169,
-      "rs_ms": 10.002,
-      "speedup": 60.204859028194356,
+      "py_ms": 645.039,
+      "rs_ms": 7.057,
+      "speedup": 91.40413773558168,
       "diffs": []
     },
     {
@@ -3033,9 +3033,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 651.319,
-      "rs_ms": 4.903,
-      "speedup": 132.84091372629004,
+      "py_ms": 655.441,
+      "rs_ms": 4.497,
+      "speedup": 145.75072270402492,
       "diffs": []
     },
     {
@@ -3054,9 +3054,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 0,
-      "py_ms": 367.079,
-      "rs_ms": 0.987,
-      "speedup": 371.91388044579537,
+      "py_ms": 379.928,
+      "rs_ms": 1.124,
+      "speedup": 338.0142348754448,
       "diffs": []
     },
     {
@@ -3074,9 +3074,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 0,
-      "py_ms": 396.625,
-      "rs_ms": 1.174,
-      "speedup": 337.8407155025554,
+      "py_ms": 375.858,
+      "rs_ms": 1.235,
+      "speedup": 304.3384615384615,
       "diffs": []
     },
     {
@@ -3095,9 +3095,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 541.677,
-      "rs_ms": 5.924,
-      "speedup": 91.43771100607697,
+      "py_ms": 546.741,
+      "rs_ms": 4.256,
+      "speedup": 128.46358082706766,
       "diffs": []
     },
     {
@@ -3116,9 +3116,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 562.693,
-      "rs_ms": 4.35,
-      "speedup": 129.35471264367817,
+      "py_ms": 562.425,
+      "rs_ms": 6.506,
+      "speedup": 86.44712573009528,
       "diffs": []
     },
     {
@@ -3137,9 +3137,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 726.265,
-      "rs_ms": 5.447,
-      "speedup": 133.33302735450707,
+      "py_ms": 715.075,
+      "rs_ms": 5.783,
+      "speedup": 123.6512190904375,
       "diffs": []
     },
     {
@@ -3158,9 +3158,9 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 718.283,
-      "rs_ms": 6.06,
-      "speedup": 118.52854785478549,
+      "py_ms": 722.65,
+      "rs_ms": 4.622,
+      "speedup": 156.35006490696668,
       "diffs": []
     },
     {
@@ -3179,9 +3179,314 @@
       "wire_byte_parity": true,
       "config_parity": true,
       "wire_exchanges": 1,
-      "py_ms": 489.61,
-      "rs_ms": 5.119,
-      "speedup": 95.64563391287362,
+      "py_ms": 501.574,
+      "rs_ms": 4.686,
+      "speedup": 107.0367050789586,
+      "diffs": []
+    },
+    {
+      "suite": "version_help_errors",
+      "name": "version_flag_exact",
+      "args": [
+        "--version"
+      ],
+      "passed": true,
+      "exit_parity": true,
+      "stdout_parity": true,
+      "stderr_parity": true,
+      "wire_byte_parity": true,
+      "config_parity": true,
+      "wire_exchanges": 0,
+      "py_ms": 428.647,
+      "rs_ms": 2.159,
+      "speedup": 198.53960166743863,
+      "diffs": []
+    },
+    {
+      "suite": "version_help_errors",
+      "name": "version_cmd_exact",
+      "args": [
+        "version"
+      ],
+      "passed": true,
+      "exit_parity": true,
+      "stdout_parity": true,
+      "stderr_parity": true,
+      "wire_byte_parity": true,
+      "config_parity": true,
+      "wire_exchanges": 0,
+      "py_ms": 424.518,
+      "rs_ms": 1.96,
+      "speedup": 216.59081632653061,
+      "diffs": []
+    },
+    {
+      "suite": "version_help_errors",
+      "name": "version_json_exact",
+      "args": [
+        "version",
+        "--format=json"
+      ],
+      "passed": true,
+      "exit_parity": true,
+      "stdout_parity": true,
+      "stderr_parity": true,
+      "wire_byte_parity": true,
+      "config_parity": true,
+      "wire_exchanges": 0,
+      "py_ms": 425.284,
+      "rs_ms": 2.729,
+      "speedup": 155.8387687797728,
+      "diffs": []
+    },
+    {
+      "suite": "version_help_errors",
+      "name": "projects_list_help_exact",
+      "args": [
+        "projects",
+        "list",
+        "--help"
+      ],
+      "passed": true,
+      "exit_parity": true,
+      "stdout_parity": true,
+      "stderr_parity": true,
+      "wire_byte_parity": true,
+      "config_parity": true,
+      "wire_exchanges": 0,
+      "py_ms": 443.815,
+      "rs_ms": 1.352,
+      "speedup": 328.2655325443787,
+      "diffs": []
+    },
+    {
+      "suite": "version_help_errors",
+      "name": "projects_describe_help_exact",
+      "args": [
+        "projects",
+        "describe",
+        "--help"
+      ],
+      "passed": true,
+      "exit_parity": true,
+      "stdout_parity": true,
+      "stderr_parity": true,
+      "wire_byte_parity": true,
+      "config_parity": true,
+      "wire_exchanges": 0,
+      "py_ms": 438.289,
+      "rs_ms": 1.992,
+      "speedup": 220.02459839357428,
+      "diffs": []
+    },
+    {
+      "suite": "version_help_errors",
+      "name": "projects_group_help_exact",
+      "args": [
+        "projects",
+        "--help"
+      ],
+      "passed": true,
+      "exit_parity": true,
+      "stdout_parity": true,
+      "stderr_parity": true,
+      "wire_byte_parity": true,
+      "config_parity": true,
+      "wire_exchanges": 0,
+      "py_ms": 510.749,
+      "rs_ms": 1.175,
+      "speedup": 434.68,
+      "diffs": []
+    },
+    {
+      "suite": "version_help_errors",
+      "name": "help_subcommand_projects_list_exact",
+      "args": [
+        "help",
+        "projects",
+        "list"
+      ],
+      "passed": true,
+      "exit_parity": true,
+      "stdout_parity": true,
+      "stderr_parity": true,
+      "wire_byte_parity": true,
+      "config_parity": true,
+      "wire_exchanges": 0,
+      "py_ms": 449.604,
+      "rs_ms": 1.569,
+      "speedup": 286.5544933078394,
+      "diffs": []
+    },
+    {
+      "suite": "version_help_errors",
+      "name": "storage_buckets_list_help_exact",
+      "args": [
+        "storage",
+        "buckets",
+        "list",
+        "--help"
+      ],
+      "passed": true,
+      "exit_parity": true,
+      "stdout_parity": true,
+      "stderr_parity": true,
+      "wire_byte_parity": true,
+      "config_parity": true,
+      "wire_exchanges": 0,
+      "py_ms": 649.493,
+      "rs_ms": 2.896,
+      "speedup": 224.27244475138124,
+      "diffs": []
+    },
+    {
+      "suite": "version_help_errors",
+      "name": "bare_gcloud_exit_2",
+      "args": [],
+      "passed": true,
+      "exit_parity": true,
+      "stdout_parity": true,
+      "stderr_parity": true,
+      "wire_byte_parity": true,
+      "config_parity": true,
+      "wire_exchanges": 0,
+      "py_ms": 780.586,
+      "rs_ms": 1.267,
+      "speedup": 616.0899763220206,
+      "diffs": []
+    },
+    {
+      "suite": "version_help_errors",
+      "name": "invalid_top_level_command_exit_2",
+      "args": [
+        "not-a-real-command"
+      ],
+      "passed": true,
+      "exit_parity": true,
+      "stdout_parity": true,
+      "stderr_parity": true,
+      "wire_byte_parity": true,
+      "config_parity": true,
+      "wire_exchanges": 0,
+      "py_ms": 845.872,
+      "rs_ms": 2.22,
+      "speedup": 381.02342342342337,
+      "diffs": []
+    },
+    {
+      "suite": "version_help_errors",
+      "name": "projects_describe_missing_arg_exit_2_exact",
+      "args": [
+        "projects",
+        "describe"
+      ],
+      "passed": true,
+      "exit_parity": true,
+      "stdout_parity": true,
+      "stderr_parity": true,
+      "wire_byte_parity": true,
+      "config_parity": true,
+      "wire_exchanges": 0,
+      "py_ms": 406.129,
+      "rs_ms": 1.067,
+      "speedup": 380.62699156513594,
+      "diffs": []
+    },
+    {
+      "suite": "version_help_errors",
+      "name": "projects_missing_subcmd_exit_2_exact",
+      "args": [
+        "projects"
+      ],
+      "passed": true,
+      "exit_parity": true,
+      "stdout_parity": true,
+      "stderr_parity": true,
+      "wire_byte_parity": true,
+      "config_parity": true,
+      "wire_exchanges": 0,
+      "py_ms": 518.954,
+      "rs_ms": 1.675,
+      "speedup": 309.8232835820895,
+      "diffs": []
+    },
+    {
+      "suite": "version_help_errors",
+      "name": "config_missing_subcmd_exit_2_exact",
+      "args": [
+        "config"
+      ],
+      "passed": true,
+      "exit_parity": true,
+      "stdout_parity": true,
+      "stderr_parity": true,
+      "wire_byte_parity": true,
+      "config_parity": true,
+      "wire_exchanges": 0,
+      "py_ms": 475.199,
+      "rs_ms": 1.719,
+      "speedup": 276.4392088423502,
+      "diffs": []
+    },
+    {
+      "suite": "version_help_errors",
+      "name": "projects_invalid_subcmd_exit_2_exact",
+      "args": [
+        "projects",
+        "not-a-real-subcmd"
+      ],
+      "passed": true,
+      "exit_parity": true,
+      "stdout_parity": true,
+      "stderr_parity": true,
+      "wire_byte_parity": true,
+      "config_parity": true,
+      "wire_exchanges": 0,
+      "py_ms": 549.268,
+      "rs_ms": 1.484,
+      "speedup": 370.1266846361186,
+      "diffs": []
+    },
+    {
+      "suite": "version_help_errors",
+      "name": "empty_list_stderr_storage_buckets",
+      "args": [
+        "storage",
+        "buckets",
+        "list",
+        "--project=empty-storage-proj"
+      ],
+      "passed": true,
+      "exit_parity": true,
+      "stdout_parity": true,
+      "stderr_parity": true,
+      "wire_byte_parity": true,
+      "config_parity": true,
+      "wire_exchanges": 1,
+      "py_ms": 649.804,
+      "rs_ms": 4.43,
+      "speedup": 146.68261851015802,
+      "diffs": []
+    },
+    {
+      "suite": "version_help_errors",
+      "name": "empty_list_stderr_config_configurations_filtered",
+      "args": [
+        "config",
+        "configurations",
+        "list",
+        "--filter=name=nonexistent-xyz"
+      ],
+      "passed": true,
+      "exit_parity": true,
+      "stdout_parity": true,
+      "stderr_parity": true,
+      "wire_byte_parity": true,
+      "config_parity": true,
+      "wire_exchanges": 0,
+      "py_ms": 449.157,
+      "rs_ms": 1.568,
+      "speedup": 286.4521683673469,
       "diffs": []
     }
   ]

@@ -111,12 +111,27 @@ fn test_multicall_single_binary_dispatches_all_plugins_via_symlinks() {
     }
 
     // 8. Test symlink dispatch: bq, gsutil, cbt, cloud-run-proxy version/help
-    for (bin, arg) in [
-        ("bq", "version"),
-        ("gsutil", "version"),
-        ("cbt", "version"),
-        ("cloud-run-proxy", "-help"),
-    ] {
+    let bq_ver = Command::new(bin_dir.join("bq"))
+        .arg("version")
+        .output()
+        .unwrap();
+    assert!(bq_ver.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&bq_ver.stdout),
+        "This is BigQuery CLI 2.1.42\n"
+    );
+
+    let gsutil_ver = Command::new(bin_dir.join("gsutil"))
+        .arg("version")
+        .output()
+        .unwrap();
+    assert!(gsutil_ver.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&gsutil_ver.stdout),
+        "gsutil version: 5.38\n"
+    );
+
+    for (bin, arg) in [("cbt", "version"), ("cloud-run-proxy", "-help")] {
         let out = Command::new(bin_dir.join(bin)).arg(arg).output().unwrap();
         assert!(
             out.status.success(),

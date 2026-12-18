@@ -167,7 +167,8 @@ fn main() -> Result<()> {
         );
     }
 
-    let (sdk_version, python_version) = detect_python_gcloud_versions(&py_bin)?;
+    let (sdk_version, python_version, component_versions_env) =
+        detect_python_gcloud_versions(&py_bin)?;
     println!("==========================================================================");
     println!("  gcloud-rs Byte-for-Byte Differential Parity & Benchmark Harness");
     println!("  Python gcloud: {sdk_version} (python/{python_version})");
@@ -242,6 +243,7 @@ fn main() -> Result<()> {
             &ca_path,
             &sdk_version,
             &python_version,
+            &component_versions_env,
             &inv_re,
             rs_iters,
         )?;
@@ -359,6 +361,7 @@ fn run_parity_case(
     ca_path: &Path,
     sdk_version: &str,
     python_version: &str,
+    component_versions_env: &str,
     inv_re: &Regex,
     rs_iters: usize,
 ) -> Result<CaseResult> {
@@ -378,6 +381,7 @@ fn run_parity_case(
             case,
             None,
             None,
+            None,
         )?;
         let _ = run_single_client(
             &rs_bin.to_string_lossy(),
@@ -388,6 +392,7 @@ fn run_parity_case(
             case,
             Some(sdk_version),
             Some(python_version),
+            Some(component_versions_env),
         )?;
     }
 
@@ -400,6 +405,7 @@ fn run_parity_case(
         mock,
         ca_path,
         case,
+        None,
         None,
         None,
     )?;
@@ -415,6 +421,7 @@ fn run_parity_case(
         case,
         Some(sdk_version),
         Some(python_version),
+        Some(component_versions_env),
     )?;
 
     // Measure median Rust execution time across rs_iters for clean timing
@@ -433,6 +440,7 @@ fn run_parity_case(
                 case,
                 Some(sdk_version),
                 Some(python_version),
+                Some(component_versions_env),
             )?;
             rs_durs.push(c.duration_us);
         }
@@ -581,6 +589,7 @@ fn run_single_client(
     case: &ParityCase,
     compat_sdk_version: Option<&str>,
     compat_python_version: Option<&str>,
+    compat_comp_versions: Option<&str>,
 ) -> Result<RunCapture> {
     let cfg_dir = work_root.join("gcloud_config");
     let mut cmd = Command::new(bin);
@@ -606,6 +615,11 @@ fn run_single_client(
     }
     if let Some(pv) = compat_python_version {
         cmd.env("GCLOUD_RS_COMPAT_PYTHON_VERSION", pv);
+    }
+    if let Some(cv) = compat_comp_versions
+        && !cv.is_empty()
+    {
+        cmd.env("GCLOUD_RS_COMPONENT_VERSIONS", cv);
     }
     for (k, v) in &case.extra_env {
         cmd.env(k, v);
@@ -706,7 +720,7 @@ fn compare_wire_exchanges(
     all_ok
 }
 
-fn detect_python_gcloud_versions(py_bin: &str) -> Result<(String, String)> {
+fn detect_python_gcloud_versions(py_bin: &str) -> Result<(String, String, String)> {
     let out = Command::new(py_bin)
         .args(["info", "--format=value(basic.version,basic.python_version)"])
         .env("CLOUDSDK_CORE_DISABLE_USAGE_REPORTING", "true")
@@ -716,7 +730,21 @@ fn detect_python_gcloud_versions(py_bin: &str) -> Result<(String, String)> {
     let mut parts = s.split_whitespace();
     let sdk = parts.next().unwrap_or("594.0.0").to_string();
     let py = parts.next().unwrap_or("3.14.10").to_string();
-    Ok((sdk, py))
+
+    let vout = Command::new(py_bin)
+        .args(["--version"])
+        .env("CLOUDSDK_CORE_DISABLE_USAGE_REPORTING", "true")
+        .output()
+        .context("Failed to query Python gcloud --version")?;
+    let vstr = String::from_utf8_lossy(&vout.stdout);
+    let mut comps = Vec::new();
+    for line in vstr.lines().skip(1) {
+        let mut p = line.split_whitespace();
+        if let (Some(k), Some(v)) = (p.next(), p.next()) {
+            comps.push(format!("{k}={v}"));
+        }
+    }
+    Ok((sdk, py, comps.join(",")))
 }
 
 fn render_markdown_report(r: &ParityReport) -> String {

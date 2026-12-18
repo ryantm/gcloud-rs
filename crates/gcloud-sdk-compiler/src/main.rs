@@ -21,6 +21,7 @@ fn main() -> Result<()> {
             let mut sdk_root: Option<PathBuf> = None;
             let mut out_path: Option<PathBuf> = None;
             let mut summary_path: Option<PathBuf> = None;
+            let mut skip_help = false;
             let mut i = 2;
             while i < args.len() {
                 match args[i].as_str() {
@@ -36,6 +37,9 @@ fn main() -> Result<()> {
                         i += 1;
                         summary_path = Some(PathBuf::from(&args[i]));
                     }
+                    "--skip-help" => {
+                        skip_help = true;
+                    }
                     other => anyhow::bail!("Unknown flag: {other}"),
                 }
                 i += 1;
@@ -45,7 +49,23 @@ fn main() -> Result<()> {
                 .context("Missing --sdk-root or GCLOUD_SDK_ROOT")?;
             let out_path = out_path.context("Missing --out")?;
 
-            let registry = compile_sdk(&sdk_root)?;
+            let mut registry = compile_sdk(&sdk_root)?;
+            if !skip_help {
+                let help_path = out_path.with_file_name("gcloud-help.sharded.bin");
+                match compile_help_archive(&sdk_root, &mut registry, &help_path) {
+                    Ok((pages, bytes)) => {
+                        println!(
+                            "Compiled {} exact upstream help pages -> {} ({:.2} MiB sharded)",
+                            pages,
+                            help_path.display(),
+                            bytes as f64 / (1024.0 * 1024.0)
+                        );
+                    }
+                    Err(e) => {
+                        eprintln!("Warning: help archive generation skipped ({e})");
+                    }
+                }
+            }
             registry.save_to_file(&out_path)?;
             let sharded_path = out_path.with_file_name("gcloud-registry.sharded.bin");
             registry.save_sharded_to_file(&sharded_path)?;
@@ -108,6 +128,9 @@ fn compile_sdk(sdk_root: &Path) -> Result<SdkRegistry> {
         ..Default::default()
     };
 
+    // 0. Parse installed upstream component versions (.install/*.snapshot.json)
+    parse_installed_component_versions(sdk_root, &mut reg.component_versions);
+
     // 1. Parse all generated API clients & collections
     let apis_dir = sdk_root.join("lib/googlecloudsdk/generated_clients/apis");
     if apis_dir.exists() {
@@ -127,8 +150,9 @@ fn compile_sdk(sdk_root: &Path) -> Result<SdkRegistry> {
         parse_surface(&surface_dir, &mut reg)?;
     }
 
-    // 4. Build command group tree
+    // 4. Build command group tree & overlay exact public GA tree from STATIC_COMPLETION_CLI_TREE
     build_groups(&mut reg);
+    parse_static_completion_cli_tree(sdk_root, &mut reg);
 
     // 5. Compute stats
     let unique_apis: BTreeSet<&str> = reg.apis.values().map(|a| a.name.as_str()).collect();
@@ -163,6 +187,141 @@ fn compile_sdk(sdk_root: &Path) -> Result<SdkRegistry> {
     };
 
     Ok(reg)
+}
+
+fn parse_installed_component_versions(sdk_root: &Path, out: &mut BTreeMap<String, String>) {
+    let install_dir = sdk_root.join(".install");
+    let Ok(rd) = fs::read_dir(&install_dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let fname = entry.file_name().to_string_lossy().to_string();
+        let Some(comp_id) = fname.strip_suffix(".snapshot.json") else {
+            continue;
+        };
+        if let Ok(raw) = fs::read_to_string(entry.path())
+            && let Ok(doc) = serde_json::from_str::<serde_json::Value>(&raw)
+            && let Some(comps) = doc.get("components").and_then(|c| c.as_array())
+        {
+            for c in comps {
+                let id = c.get("id").and_then(|s| s.as_str()).unwrap_or("");
+                let hidden = c
+                    .get("is_hidden")
+                    .and_then(|b| b.as_bool())
+                    .unwrap_or(false);
+                if id == comp_id
+                    && !hidden
+                    && let Some(ver) = c
+                        .get("version")
+                        .and_then(|v| v.get("version_string"))
+                        .and_then(|s| s.as_str())
+                {
+                    out.insert(id.to_string(), ver.to_string());
+                }
+            }
+        }
+    }
+}
+
+fn dedent_block(raw: &str) -> String {
+    let lines: Vec<&str> = raw.lines().collect();
+    let min_indent = lines
+        .iter()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| l.len() - l.trim_start().len())
+        .min()
+        .unwrap_or(0);
+    lines
+        .into_iter()
+        .map(|l| {
+            if l.len() >= min_indent {
+                l[min_indent..].trim_end()
+            } else {
+                l.trim()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string()
+}
+
+fn extract_python_detailed_help(src: &str) -> (String, String, String) {
+    let mut brief = String::new();
+    let mut desc = String::new();
+    let mut examples = String::new();
+
+    // Match `'brief': '...'` or `'brief': """..."""`
+    let brief_re = Regex::new(
+        r#"(?s)['"]brief['"]\s*:\s*(?:"""(.*?)"""|'''(.*?)'''|'([^'\n]+)'|"([^"\n]+)")"#,
+    )
+    .unwrap();
+    if let Some(c) = brief_re.captures(src) {
+        let s = c
+            .get(1)
+            .or_else(|| c.get(2))
+            .or_else(|| c.get(3))
+            .or_else(|| c.get(4))
+            .map(|m| m.as_str())
+            .unwrap_or("");
+        brief = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    }
+
+    let desc_re =
+        Regex::new(r#"(?s)['"]DESCRIPTION['"]\s*:\s*(?:"""(.*?)"""|'''(.*?)''')"#).unwrap();
+    if let Some(c) = desc_re.captures(src) {
+        let s = c
+            .get(1)
+            .or_else(|| c.get(2))
+            .map(|m| m.as_str())
+            .unwrap_or("");
+        desc = dedent_block(s);
+    }
+
+    let ex_re = Regex::new(r#"(?s)['"]EXAMPLES['"]\s*:\s*(?:"""(.*?)"""|'''(.*?)''')"#).unwrap();
+    if let Some(c) = ex_re.captures(src) {
+        let s = c
+            .get(1)
+            .or_else(|| c.get(2))
+            .map(|m| m.as_str())
+            .unwrap_or("");
+        examples = dedent_block(s);
+    }
+
+    // Fallback: extract class docstring (`class Foo(base.Command):\n  """brief.\n\n  desc"""`)
+    if brief.is_empty() || desc.is_empty() {
+        let cls_re = Regex::new(r#"(?s)class\s+\w+\([^)]*base\.\w+Command[^)]*\):\s*\n\s*(?:r?"""(.*?)"""|r?'''(.*?)''')"#).unwrap();
+        if let Some(c) = cls_re.captures(src) {
+            let raw_doc = dedent_block(
+                c.get(1)
+                    .or_else(|| c.get(2))
+                    .map(|m| m.as_str())
+                    .unwrap_or(""),
+            );
+            if let Some((first, rest)) = raw_doc.split_once("\n\n") {
+                if brief.is_empty() {
+                    brief = first
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .trim_end_matches('.')
+                        .to_string();
+                }
+                if desc.is_empty() {
+                    desc = rest.trim().to_string();
+                }
+            } else if brief.is_empty() && !raw_doc.is_empty() {
+                brief = raw_doc
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .trim_end_matches('.')
+                    .to_string();
+            }
+        }
+    }
+
+    (brief, desc, examples)
 }
 
 fn parse_apis_map(path: &Path, defaults: &mut BTreeMap<String, String>) {
@@ -651,6 +810,12 @@ fn parse_surface(surface_dir: &Path, reg: &mut SdkRegistry) -> Result<()> {
             let py_src = fs::read_to_string(path).unwrap_or_default();
             let (py_brief, py_format, py_params, py_decl) =
                 synthesize_python_command(cmd_parts, &py_src, reg);
+            let (dh_brief, py_desc, py_examples) = extract_python_detailed_help(&py_src);
+            let py_brief = if !dh_brief.is_empty() {
+                dh_brief
+            } else {
+                py_brief
+            };
 
             let tracks = match forced_track {
                 Some(t) => vec![t],
@@ -679,6 +844,12 @@ fn parse_surface(surface_dir: &Path, reg: &mut SdkRegistry) -> Result<()> {
                     if existing.brief.is_empty() && !py_brief.is_empty() {
                         existing.brief = py_brief.clone();
                     }
+                    if existing.description.is_empty() && !py_desc.is_empty() {
+                        existing.description = py_desc.clone();
+                    }
+                    if existing.examples.is_empty() && !py_examples.is_empty() {
+                        existing.examples = py_examples.clone();
+                    }
                 })
                 .or_insert_with(|| {
                     let mut decl = py_decl;
@@ -695,8 +866,8 @@ fn parse_surface(surface_dir: &Path, reg: &mut SdkRegistry) -> Result<()> {
                         release_tracks: tracks,
                         kind,
                         brief: py_brief,
-                        description: String::new(),
-                        examples: String::new(),
+                        description: py_desc,
+                        examples: py_examples,
                         read_only: None,
                         declarative: decl,
                     }
@@ -989,9 +1160,275 @@ fn build_groups(reg: &mut SdkRegistry) {
                 subcommands,
                 subgroups,
                 release_tracks,
+                public_ga_subgroups: Vec::new(),
+                public_ga_subcommands: Vec::new(),
             },
         );
     }
+}
+
+/// Parse `$SDK_ROOT/data/cli/gcloud_completions.py` (`STATIC_COMPLETION_CLI_TREE`)
+/// to populate exact non-hidden GA subgroups and subcommands on every `GroupEntry`.
+fn parse_static_completion_cli_tree(sdk_root: &Path, reg: &mut SdkRegistry) {
+    let comp_path = sdk_root.join("data/cli/gcloud_completions.py");
+    let Ok(text) = fs::read_to_string(&comp_path) else {
+        return;
+    };
+    let marker = "STATIC_COMPLETION_CLI_TREE = ";
+    let Some(idx) = text.find(marker) else {
+        return;
+    };
+    let Ok(root_val) = serde_json::from_str::<serde_json::Value>(&text[idx + marker.len()..])
+    else {
+        return;
+    };
+
+    fn walk_node(prefix: &str, node: &serde_json::Value, reg: &mut SdkRegistry) {
+        let Some(cmds) = node.get("commands").and_then(|v| v.as_object()) else {
+            return;
+        };
+        let mut subgroups = Vec::new();
+        let mut subcommands = Vec::new();
+        for (name, child) in cmds {
+            let child_cmds = child.get("commands").and_then(|v| v.as_object());
+            let is_group = child_cmds.map(|m| !m.is_empty()).unwrap_or(false)
+                || (prefix.is_empty() && matches!(name.as_str(), "alpha" | "beta" | "preview"));
+            if is_group {
+                subgroups.push(name.clone());
+                if !matches!(name.as_str(), "alpha" | "beta" | "preview") {
+                    let child_path = if prefix.is_empty() {
+                        name.clone()
+                    } else {
+                        format!("{prefix} {name}")
+                    };
+                    walk_node(&child_path, child, reg);
+                }
+            } else {
+                subcommands.push(name.clone());
+            }
+        }
+        subgroups.sort();
+        subcommands.sort();
+
+        let entry = reg
+            .groups
+            .entry(prefix.to_string())
+            .or_insert_with(|| GroupEntry {
+                path: prefix.to_string(),
+                brief: String::new(),
+                subcommands: subcommands.clone(),
+                subgroups: subgroups.clone(),
+                release_tracks: vec![ReleaseTrack::Ga],
+                public_ga_subgroups: Vec::new(),
+                public_ga_subcommands: Vec::new(),
+            });
+        entry.public_ga_subgroups = subgroups;
+        entry.public_ga_subcommands = subcommands;
+    }
+
+    walk_node("", &root_val, reg);
+}
+
+/// Generate exact upstream `--help` text for all GA groups & commands via parallel
+/// `gcloud meta generate-help-docs --help-text-dir`, harvest exact upstream briefs
+/// into `SdkRegistry`, and write `gcloud-help.sharded.bin`.
+fn compile_help_archive(
+    sdk_root: &Path,
+    reg: &mut SdkRegistry,
+    help_out: &Path,
+) -> Result<(usize, u64)> {
+    let gcloud_bin = {
+        let candidate = sdk_root.join("bin/gcloud");
+        if candidate.exists() {
+            candidate
+        } else {
+            PathBuf::from("gcloud")
+        }
+    };
+
+    let tmp_dir =
+        std::env::temp_dir().join(format!("gcloud-rs-help-compile-{}", std::process::id()));
+    if tmp_dir.exists() {
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+    fs::create_dir_all(&tmp_dir)?;
+
+    let mut pages: BTreeMap<String, String> = BTreeMap::new();
+
+    // 1. Capture root `--help`, bare `gcloud` stderr, and alpha/beta root `--help`
+    if let Ok(out) = std::process::Command::new(&gcloud_bin)
+        .arg("--help")
+        .output()
+        && out.status.success()
+    {
+        pages.insert(
+            String::new(),
+            String::from_utf8_lossy(&out.stdout).to_string(),
+        );
+    }
+    if let Ok(out) = std::process::Command::new(&gcloud_bin).output() {
+        let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+        if !stderr.is_empty() {
+            pages.insert("__bare__".to_string(), stderr);
+        }
+    }
+    for track_name in ["alpha", "beta"] {
+        if let Ok(out) = std::process::Command::new(&gcloud_bin)
+            .args([track_name, "--help"])
+            .output()
+            && out.status.success()
+        {
+            pages.insert(
+                track_name.to_string(),
+                String::from_utf8_lossy(&out.stdout).to_string(),
+            );
+        }
+    }
+
+    // 2. Collect all GA top-level targets from public_ga_subgroups + public_ga_subcommands
+    let mut targets: Vec<String> = Vec::new();
+    if let Some(root) = reg.groups.get("") {
+        for g in &root.public_ga_subgroups {
+            if !matches!(g.as_str(), "alpha" | "beta" | "preview") {
+                targets.push(format!("gcloud.{g}"));
+            }
+        }
+        for c in &root.public_ga_subcommands {
+            targets.push(format!("gcloud.{c}"));
+        }
+    }
+    targets.sort();
+    targets.dedup();
+
+    // 3. Fan out across parallel chunks calling `gcloud meta generate-help-docs --help-text-dir`
+    let chunk_size = 12;
+    let chunks: Vec<Vec<String>> = targets.chunks(chunk_size).map(|c| c.to_vec()).collect();
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get().min(8))
+        .unwrap_or(4);
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            let chunks = &chunks;
+            let next_idx = &next_idx;
+            let gcloud_bin = &gcloud_bin;
+            let tmp_dir = &tmp_dir;
+            s.spawn(move || {
+                loop {
+                    let i = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if i >= chunks.len() {
+                        break;
+                    }
+                    let _ = std::process::Command::new(gcloud_bin)
+                        .arg("meta")
+                        .arg("generate-help-docs")
+                        .arg(format!("--help-text-dir={}", tmp_dir.display()))
+                        .args(&chunks[i])
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status();
+                }
+            });
+        }
+    });
+
+    // 4. Walk generated help text directory and load pages + harvest exact upstream briefs
+    for entry in WalkDir::new(&tmp_dir).into_iter().filter_map(|e| e.ok()) {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let Ok(rel) = entry.path().strip_prefix(&tmp_dir) else {
+            continue;
+        };
+        let parts: Vec<String> = rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().to_string())
+            .collect();
+        if parts.is_empty() {
+            continue;
+        }
+        let is_group = parts.last().map(|s| s.as_str()) == Some("GROUP");
+        let key = if is_group {
+            parts[..parts.len() - 1].join(" ")
+        } else {
+            parts.join(" ")
+        };
+        if let Ok(content) = fs::read_to_string(entry.path()) {
+            if is_group {
+                harvest_briefs_from_group_help(&key, &content, reg);
+            }
+            pages.insert(key, content);
+        }
+    }
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+    save_sharded_help_to_file(&reg.sdk_version, &pages, help_out)?;
+    let size = fs::metadata(help_out)?.len();
+    Ok((pages.len(), size))
+}
+
+/// Extract exact 1-line upstream brief strings from a generated GROUP help page's
+/// `GROUPS` and `COMMANDS` sections into `reg.groups` / `reg.commands`.
+fn harvest_briefs_from_group_help(group_key: &str, help_text: &str, reg: &mut SdkRegistry) {
+    let mut section = "";
+    let mut current_item: Option<String> = None;
+    let mut current_desc: Vec<String> = Vec::new();
+
+    let flush =
+        |sec: &str, item: &mut Option<String>, desc: &mut Vec<String>, reg: &mut SdkRegistry| {
+            if let Some(name) = item.take() {
+                let full = if group_key.is_empty() {
+                    name
+                } else {
+                    format!("{group_key} {name}")
+                };
+                let joined = desc.join(" ").trim().to_string();
+                desc.clear();
+                if joined.is_empty() {
+                    return;
+                }
+                if sec == "GROUPS" {
+                    if let Some(g) = reg.groups.get_mut(&full) {
+                        g.brief = joined;
+                    }
+                } else if sec == "COMMANDS"
+                    && let Some(c) = reg.commands.get_mut(&full)
+                {
+                    c.brief = joined;
+                }
+            }
+        };
+
+    for line in help_text.lines() {
+        if !line.starts_with(' ') && !line.is_empty() {
+            flush(section, &mut current_item, &mut current_desc, reg);
+            section = line.trim();
+            continue;
+        }
+        if section != "GROUPS" && section != "COMMANDS" {
+            continue;
+        }
+        if line.starts_with("     ") && !line.starts_with("      ") {
+            let name = line.trim();
+            if !name.is_empty() && !name.contains(' ') {
+                flush(section, &mut current_item, &mut current_desc, reg);
+                current_item = Some(name.to_string());
+                continue;
+            }
+        }
+        if current_item.is_some() {
+            if line.starts_with("        ") {
+                let text = line.trim();
+                if !text.is_empty() {
+                    current_desc.push(text.to_string());
+                }
+            } else if line.trim().is_empty() {
+                flush(section, &mut current_item, &mut current_desc, reg);
+            }
+        }
+    }
+    flush(section, &mut current_item, &mut current_desc, reg);
 }
 
 /// Static Python Surface Synthesizer:

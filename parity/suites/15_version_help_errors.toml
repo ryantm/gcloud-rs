@@ -1,0 +1,88 @@
+suite = "version_help_errors"
+
+# Exact upstream --version / version output parity (plain text & JSON)
+[[cases]]
+name = "version_flag_exact"
+args = ["--version"]
+check_stderr = true
+
+[[cases]]
+name = "version_cmd_exact"
+args = ["version"]
+check_stderr = true
+
+[[cases]]
+name = "version_json_exact"
+args = ["version", "--format=json"]
+check_stderr = true
+
+# Exact upstream --help and `gcloud help` man-page parity (exit 0 + byte-for-byte stdout)
+[[cases]]
+name = "projects_list_help_exact"
+args = ["projects", "list", "--help"]
+check_stderr = true
+
+[[cases]]
+name = "projects_describe_help_exact"
+args = ["projects", "describe", "--help"]
+check_stderr = true
+
+[[cases]]
+name = "projects_group_help_exact"
+args = ["projects", "--help"]
+check_stderr = true
+
+[[cases]]
+name = "help_subcommand_projects_list_exact"
+args = ["help", "projects", "list"]
+check_stderr = true
+
+[[cases]]
+name = "storage_buckets_list_help_exact"
+args = ["storage", "buckets", "list", "--help"]
+check_stderr = true
+
+# Exact exit code 2 + stderr parity on CLI usage/argument errors
+[[cases]]
+name = "bare_gcloud_exit_2"
+args = []
+check_stderr = false
+
+[[cases]]
+name = "invalid_top_level_command_exit_2"
+args = ["not-a-real-command"]
+check_stderr = false
+
+[[cases]]
+name = "projects_describe_missing_arg_exit_2_exact"
+args = ["projects", "describe"]
+check_stderr = true
+
+[[cases]]
+name = "projects_missing_subcmd_exit_2_exact"
+args = ["projects"]
+check_stderr = true
+
+[[cases]]
+name = "config_missing_subcmd_exit_2_exact"
+args = ["config"]
+check_stderr = true
+
+[[cases]]
+name = "projects_invalid_subcmd_exit_2_exact"
+args = ["projects", "not-a-real-subcmd"]
+check_stderr = true
+
+# Exact empty default-table list stderr (`Listed 0 items.\n`)
+[[cases]]
+name = "empty_list_stderr_storage_buckets"
+args = ["storage", "buckets", "list", "--project=empty-storage-proj"]
+seed_project = "demo-proj"
+use_token_file = true
+check_stderr = true
+
+[[cases]]
+name = "empty_list_stderr_config_configurations_filtered"
+args = ["config", "configurations", "list", "--filter=name=nonexistent-xyz"]
+seed_project = "demo-proj"
+check_stderr = true

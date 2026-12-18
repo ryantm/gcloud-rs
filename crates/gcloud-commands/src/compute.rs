@@ -1,10 +1,10 @@
 use crate::{
     CommandOutput, api_get_with_headers, api_list_paginated_with_headers, api_mutate,
-    make_display_options,
+    format_list_with_opts, make_display_options,
 };
 use gcloud_core::{GcloudError, Result, RuntimeContext};
 use gcloud_declarative::ParsedCmdArgs;
-use gcloud_format::{format_list, format_single};
+use gcloud_format::format_single;
 use indexmap::IndexMap;
 use serde_json::{Value, json};
 
@@ -131,7 +131,7 @@ fn instances_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandO
         ctx,
         "table(name, zone.basename(), machineType.basename(), scheduling.preemptible.yesno(yes=true, no=''):label=PREEMPTIBLE, networkInterfaces[0].networkIP:label=INTERNAL_IP, networkInterfaces[0].accessConfigs[0].natIP:label=EXTERNAL_IP, status)",
     );
-    Ok(CommandOutput::ok(format_list(items, &opts)))
+    Ok(format_list_with_opts(ctx, items, &opts))
 }
 
 fn instances_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
@@ -207,7 +207,7 @@ fn zones_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
         ctx,
         "table(name, region.basename(), status, maintenanceWindows.nextWindowTime:label=NEXT_MAINTENANCE, deprecated.deleted:label=TURNDOWN_DATE)",
     );
-    Ok(CommandOutput::ok(format_list(items, &opts)))
+    Ok(format_list_with_opts(ctx, items, &opts))
 }
 
 fn regions_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
@@ -240,7 +240,7 @@ fn regions_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
     } else {
         opts
     };
-    Ok(CommandOutput::ok(format_list(items, &final_opts)))
+    Ok(format_list_with_opts(ctx, items, &final_opts))
 }
 
 fn normalize_compute_quotas_to_float(val: &mut Value) {
@@ -289,7 +289,7 @@ fn routers_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
         flatten_aggregated_items(val, "routers")
     };
     let opts = make_display_options(ctx, "table(name, region.basename(), network.basename())");
-    Ok(CommandOutput::ok(format_list(items, &opts)))
+    Ok(format_list_with_opts(ctx, items, &opts))
 }
 
 fn disks_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
@@ -329,7 +329,7 @@ fn disks_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
         ctx,
         "table(name, zone.basename():label=LOCATION, sizeGb:label=SIZE_GB, type.basename(), status)",
     );
-    Ok(CommandOutput::ok(format_list(items, &opts)))
+    Ok(format_list_with_opts(ctx, items, &opts))
 }
 
 fn networks_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
@@ -371,7 +371,7 @@ fn networks_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
         ctx,
         "table(name, autoCreateSubnetworks.yesno(yes=AUTO, no=CUSTOM):label=SUBNET_MODE, routingConfig.routingMode:label=BGP_ROUTING_MODE, IPv4Range:label=IPV4_RANGE, gatewayIPv4:label=GATEWAY_IPV4, internalIpv6Range:label=INTERNAL_IPV6_RANGE)",
     );
-    Ok(CommandOutput::ok(format_list(items, &opts)))
+    Ok(format_list_with_opts(ctx, items, &opts))
 }
 
 fn networks_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
@@ -457,7 +457,7 @@ fn subnets_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
         ctx,
         "table(name, region.basename(), network.basename(), ipCidrRange:label=RANGE, stackType:label=STACK_TYPE)",
     );
-    Ok(CommandOutput::ok(format_list(items, &opts)))
+    Ok(format_list_with_opts(ctx, items, &opts))
 }
 
 fn firewalls_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
@@ -477,7 +477,7 @@ fn firewalls_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
         ctx,
         "table(name, network.basename(), direction, priority, sourceRanges.list():label=SRC_RANGES, disabled)",
     );
-    Ok(CommandOutput::ok(format_list(items, &opts)))
+    Ok(format_list_with_opts(ctx, items, &opts))
 }
 
 fn addresses_list(ctx: &RuntimeContext, _args: &ParsedCmdArgs) -> Result<CommandOutput> {
@@ -497,7 +497,7 @@ fn addresses_list(ctx: &RuntimeContext, _args: &ParsedCmdArgs) -> Result<Command
     )?;
     let items = flatten_aggregated_items(val, "addresses");
     let opts = make_display_options(ctx, "table(name, address, region.basename(), status)");
-    Ok(CommandOutput::ok(format_list(items, &opts)))
+    Ok(format_list_with_opts(ctx, items, &opts))
 }
 
 fn machine_types_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
@@ -540,7 +540,7 @@ fn machine_types_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comm
         ctx,
         "table(name, zone.basename(), guestCpus:label=CPUS, memoryMb:label=MEMORY_GB)",
     );
-    Ok(CommandOutput::ok(format_list(items, &opts)))
+    Ok(format_list_with_opts(ctx, items, &opts))
 }
 
 fn project_info_describe(ctx: &RuntimeContext) -> Result<CommandOutput> {
@@ -579,7 +579,7 @@ fn operations_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
         ctx,
         "table(name, operationType:label=TYPE, targetLink.basename():label=TARGET, status, insertTime:label=TIMESTAMP)",
     );
-    Ok(CommandOutput::ok(format_list(items, &opts)))
+    Ok(format_list_with_opts(ctx, items, &opts))
 }
 
 fn simple_get(ctx: &RuntimeContext, args: &ParsedCmdArgs, resource: &str) -> Result<CommandOutput> {
