@@ -1,6 +1,6 @@
 # Real-API Agent Test Plans & Mock Coverage Gap Matrix (`gcloud-rs` vs Upstream Python `gcloud`)
 
-This document is designed so you can **hand any individual plan (Plans A, B, C, or D) directly to an autonomous testing agent** to execute head-to-head differential tests between upstream Python `gcloud` and `gcloud-rs` against live Google Cloud APIs or independent third-party GCP emulators.
+This document is designed so you can **hand any individual plan (Plans A, B, C, or D) directly to an autonomous testing agent** to execute head-to-head differential tests between upstream Python `gcloud` and `gcloud-rs` against live Google Cloud APIs or independent third-party GCP emulators. For a standalone ready-to-paste agent prompt enforcing a dedicated sandbox project, brief cheap resources, LIFO cleanup, and post-run zero-resource verification, see [LIVE_AGENT_TEST_PROMPT.md](./LIVE_AGENT_TEST_PROMPT.md).
 
 Every plan specifies:
 - **Exact cost tier & safety guardrails** (`$0.00` No-Billing, `$0.00` Always-Free Tier, or penny-capped Ephemeral Billed Sandbox)
