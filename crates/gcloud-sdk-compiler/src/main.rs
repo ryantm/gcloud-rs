@@ -971,12 +971,20 @@ fn extract_declarative(
     let mut resource_ref = None;
     let mut resource_inline = None;
     let mut resource_is_positional = true;
+    let mut removed_flags: Vec<String> = Vec::new();
     let mut params = Vec::new();
 
     if let Some(args) = map.get("arguments").and_then(|v| v.as_mapping()) {
         if let Some(res) = args.get("resource").and_then(|v| v.as_mapping()) {
             if let Some(pos) = res.get("is_positional").and_then(|v| v.as_bool()) {
                 resource_is_positional = pos;
+            }
+            if let Some(rseq) = res.get("removed_flags").and_then(|v| v.as_sequence()) {
+                for rf in rseq {
+                    if let Some(s) = rf.as_str() {
+                        removed_flags.push(s.replace('_', "-"));
+                    }
+                }
             }
             if let Some(spec) = res.get("spec") {
                 if let Some(s) = spec.as_str() {
@@ -989,24 +997,36 @@ fn extract_declarative(
             }
         }
         if let Some(pseq) = args.get("params").and_then(|v| v.as_sequence()) {
-            // Check for autogen primary resource inside params
+            // Check for autogen primary resource (or parent resource_spec) inside params
             for p in pseq {
-                if let Some(pmap) = p.as_mapping()
-                    && pmap
+                if let Some(pmap) = p.as_mapping() {
+                    let is_primary = pmap
                         .get("is_primary_resource")
                         .and_then(|v| v.as_bool())
-                        .unwrap_or(false)
-                {
-                    if let Some(pos) = pmap.get("is_positional").and_then(|v| v.as_bool()) {
-                        resource_is_positional = pos;
-                    }
-                    if let Some(spec) = pmap.get("resource_spec") {
-                        if let Some(s) = spec.as_str() {
-                            if let Some(stripped) = s.strip_prefix("__REF__:") {
-                                resource_ref = Some(stripped.to_string());
+                        .unwrap_or(false);
+                    let has_res_spec = pmap.get("resource_spec").is_some();
+                    if is_primary
+                        || (has_res_spec && resource_ref.is_none() && resource_inline.is_none())
+                    {
+                        if let Some(pos) = pmap.get("is_positional").and_then(|v| v.as_bool()) {
+                            resource_is_positional = pos;
+                        }
+                        if let Some(rseq) = pmap.get("removed_flags").and_then(|v| v.as_sequence())
+                        {
+                            for rf in rseq {
+                                if let Some(s) = rf.as_str() {
+                                    removed_flags.push(s.replace('_', "-"));
+                                }
                             }
-                        } else {
-                            resource_inline = extract_resource_spec(spec);
+                        }
+                        if let Some(spec) = pmap.get("resource_spec") {
+                            if let Some(s) = spec.as_str() {
+                                if let Some(stripped) = s.strip_prefix("__REF__:") {
+                                    resource_ref = Some(stripped.to_string());
+                                }
+                            } else {
+                                resource_inline = extract_resource_spec(spec);
+                            }
                         }
                     }
                 }
@@ -1048,6 +1068,7 @@ fn extract_declarative(
         output_format,
         response_id_field,
         async_collection,
+        removed_flags,
     })
 }
 
@@ -1664,6 +1685,7 @@ fn synthesize_python_command(
         output_format: output_format.clone(),
         response_id_field: None,
         async_collection: None,
+        removed_flags: Vec::new(),
     });
 
     (brief, output_format, params, decl)

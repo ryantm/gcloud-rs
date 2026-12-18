@@ -141,15 +141,73 @@ pub fn execute_declarative(
             path_vars.insert(format!("{camel}sId"), v.clone());
         }
     }
-    // Only default location when the resource spec does NOT explicitly require a location/region attribute
-    if !res_has_loc_or_region {
-        let default_loc = if api_name == "file" { "-" } else { "global" };
+    // Only default location when the command explicitly removes `--location` (e.g. edge-cache)
+    // or for Filestore (`-` wildcard). Commands with required `--location` must fail with exit 2.
+    if spec.removed_flags.iter().any(|f| f == "location") {
         path_vars
             .entry("locationsId".into())
-            .or_insert_with(|| default_loc.to_string());
+            .or_insert_with(|| "global".to_string());
         path_vars
             .entry("location".into())
-            .or_insert_with(|| default_loc.to_string());
+            .or_insert_with(|| "global".to_string());
+    } else if !res_has_loc_or_region && api_name == "file" {
+        path_vars
+            .entry("locationsId".into())
+            .or_insert_with(|| "-".to_string());
+        path_vars
+            .entry("location".into())
+            .or_insert_with(|| "-".to_string());
+    }
+
+    // Upstream `compute.hosts.list` (`CreateAssociationHook`): `association` is empty when
+    // `--reservation` is omitted, or `reservations/<res>` when provided.
+    if spec.collection == "compute.hosts" {
+        let assoc = args
+            .flag("reservation")
+            .map(|r| {
+                if r.starts_with("reservations/") {
+                    r.to_string()
+                } else {
+                    format!("reservations/{r}")
+                }
+            })
+            .unwrap_or_default();
+        path_vars.entry("association".into()).or_insert(assoc);
+    }
+
+    // Upstream `osconfig` inventories: `--instance` defaults to `-` (all instances) and
+    // `--location` must be a Compute zone (e.g. `us-central1-a`), not a region (`us-central1`).
+    if api_name == "osconfig"
+        && (method.relative_path.contains("/inventories")
+            || method
+                .flat_path
+                .as_deref()
+                .is_some_and(|p| p.contains("/inventories")))
+    {
+        if let Some(loc) = path_vars
+            .get("locationsId")
+            .or_else(|| path_vars.get("location"))
+        {
+            let parts: Vec<&str> = loc.split('-').collect();
+            let is_zone = parts.len() >= 3
+                && parts
+                    .last()
+                    .is_some_and(|z| z.len() == 1 && z.chars().all(|c| c.is_ascii_lowercase()));
+            if !is_zone {
+                return Err(GcloudError::CommandError {
+                    command: ctx.command_dot_path.clone(),
+                    message: format!(
+                        "Invalid value `{loc}` for flag --location. For valid values, see https://cloud.google.com/compute/docs/regions-zones"
+                    ),
+                });
+            }
+        }
+        path_vars
+            .entry("instancesId".into())
+            .or_insert_with(|| "-".to_string());
+        path_vars
+            .entry("instance".into())
+            .or_insert_with(|| "-".to_string());
     }
 
     if let Some(rs) = &res_spec {
@@ -180,6 +238,52 @@ pub fn execute_declarative(
         }
     }
 
+    // Upstream `securitycenter` (`AppendParentArg`): missing parent returns exit code 1 (CommandError)
+    if api_name == "securitycenter"
+        && !path_vars.contains_key("organizationsId")
+        && !path_vars.contains_key("parent")
+        && args.positionals.is_empty()
+    {
+        let template_check = method.flat_path.as_deref().unwrap_or(&method.relative_path);
+        if template_check.contains("{organizationsId}") || template_check.contains("{parent}") {
+            return Err(GcloudError::CommandError {
+                command: ctx.command_dot_path.clone(),
+                message: "Could not find Parent argument. Please provide the parent argument."
+                    .into(),
+            });
+        }
+    }
+
+    let http = HttpClient::from_context(ctx)?;
+    let token = AuthManager::get_access_token(ctx, &http)?;
+
+    // Upstream `pubsublite` resolves project ID -> project number via Cloud Resource Manager v1
+    // and routes admin requests to the regional endpoint `https://<region>-pubsublite.googleapis.com/`.
+    if api_name == "pubsublite"
+        && let Some(proj) = path_vars.get("projectsId").cloned()
+        && !proj.is_empty()
+        && !proj.chars().all(|c| c.is_ascii_digit())
+    {
+        let crm_base = ctx.resolve_api_base_url(
+            "cloudresourcemanager",
+            "https://cloudresourcemanager.googleapis.com/",
+        );
+        let crm_url = format!(
+            "{}?alt=json",
+            join_declarative_url(&crm_base, &format!("v1/projects/{proj}"))
+        );
+        let crm_resp = http.api_request(ctx, "GET", &crm_url, Some(&token), None, None)?;
+        if !crm_resp.is_success() {
+            return Err(format_api_error(&ctx.command_dot_path, &crm_resp));
+        }
+        let crm_json = crm_resp.json()?;
+        if let Some(pnum) = crm_json.get("projectNumber").and_then(|v| v.as_str()) {
+            path_vars.insert("projectsId".into(), pnum.to_string());
+            path_vars.insert("project".into(), pnum.to_string());
+            path_vars.insert("projectId".into(), pnum.to_string());
+        }
+    }
+
     // If the user passed a full resource name (`projects/p/locations/l/...`) as the positional
     // resource argument, extract its path segments or use it directly on `relative_path`
     // so `flat_path` never double-prefixes it.
@@ -202,6 +306,12 @@ pub fn execute_declarative(
 
     // Build query parameters & JSON body
     let mut query_pairs: Vec<(String, String)> = vec![("alt".into(), "json".into())];
+    if api_name == "compute"
+        && spec.method == "list"
+        && method.query_params.iter().any(|q| q == "maxResults")
+    {
+        query_pairs.push(("maxResults".into(), "500".into()));
+    }
     let mut body_root = Value::Object(Map::new());
 
     // Bind positional resource ID to `request_id_field` on AIP-133 create/insert mutations
@@ -380,6 +490,28 @@ pub fn execute_declarative(
         } else {
             api.base_url.clone()
         }
+    } else if api_name == "pubsublite" {
+        if let Some(loc) = path_vars
+            .get("locationsId")
+            .or_else(|| path_vars.get("location"))
+            .or_else(|| path_vars.get("region"))
+            .filter(|l| !l.is_empty() && *l != "global")
+        {
+            // Strip zone suffix if a zone like `us-central1-a` was provided
+            let parts: Vec<&str> = loc.split('-').collect();
+            let region = if parts.len() >= 3
+                && parts
+                    .last()
+                    .is_some_and(|z| z.len() == 1 && z.chars().all(|c| c.is_ascii_lowercase()))
+            {
+                parts[..parts.len() - 1].join("-")
+            } else {
+                loc.clone()
+            };
+            format!("https://{region}-pubsublite.googleapis.com/")
+        } else {
+            api.base_url.clone()
+        }
     } else {
         api.base_url.clone()
     };
@@ -390,9 +522,6 @@ pub fn execute_declarative(
         .collect();
     let qs = build_query_string(&qrefs);
     let url = format!("{}?{}", join_declarative_url(&base, &resolved_path), qs);
-
-    let http = HttpClient::from_context(ctx)?;
-    let token = AuthManager::get_access_token(ctx, &http)?;
 
     let body_to_send = if matches!(method.http_method.as_str(), "POST" | "PUT" | "PATCH") {
         // Unwrap request_field if body_root contains it
@@ -429,6 +558,14 @@ pub fn execute_declarative(
         uri: ctx.flags.uri,
     };
 
+    let extra_headers = if api_name == "compute" && api.version == "v1" {
+        let mut h = indexmap::IndexMap::new();
+        h.insert("X-Goog-Api-Version".to_string(), "2026-11-01".to_string());
+        Some(h)
+    } else {
+        None
+    };
+
     if spec.method == "list" {
         // Full `nextPageToken` pagination loop for declarative list commands
         let mut all_items = Vec::new();
@@ -450,7 +587,7 @@ pub fn execute_declarative(
                 &page_url,
                 Some(&token),
                 body_to_send.as_ref(),
-                None,
+                extra_headers.as_ref(),
             )?;
             if !resp.is_success() {
                 if ctx.flags.format.as_deref() == Some("json") && all_items.is_empty() {
@@ -486,7 +623,7 @@ pub fn execute_declarative(
             &url,
             Some(&token),
             body_to_send.as_ref(),
-            None,
+            extra_headers.as_ref(),
         )?;
         if !resp.is_success() {
             return Err(format_api_error(&ctx.command_dot_path, &resp));

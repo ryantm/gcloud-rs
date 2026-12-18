@@ -205,3 +205,43 @@ seed_project = "demo-proj"
 use_token_file = true
 check_stderr = true
 check_wire = true
+
+[[cases]]
+name = "edge_cache_removed_location_flag_rejected_exit_2"
+args = ["edge-cache", "keysets", "list", "--location=us-central1", "--format=json"]
+seed_project = "demo-proj"
+use_token_file = true
+check_stderr = false
+check_wire = false
+
+[[cases]]
+name = "edge_cache_keysets_list_global_wire_exact"
+args = ["edge-cache", "keysets", "list", "--format=json"]
+seed_project = "demo-proj"
+use_token_file = true
+check_stderr = false
+check_wire = true
+
+[[cases]]
+name = "pubsub_lite_operations_list_regional_and_project_num_wire_exact"
+args = ["pubsub", "lite-operations", "list", "--location=us-central1", "--format=json"]
+seed_project = "demo-proj"
+use_token_file = true
+check_stderr = false
+check_wire = true
+
+[[cases]]
+name = "beyondcorp_operations_list_missing_location_exit_2"
+args = ["beyondcorp", "operations", "list", "--format=json"]
+seed_project = "demo-proj"
+use_token_file = true
+check_stderr = false
+check_wire = false
+
+[[cases]]
+name = "pam_entitlements_list_missing_location_exit_2"
+args = ["pam", "entitlements", "list", "--format=json"]
+seed_project = "demo-proj"
+use_token_file = true
+check_stderr = false
+check_wire = false

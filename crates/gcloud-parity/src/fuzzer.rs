@@ -55,6 +55,10 @@ pub fn generate_fuzz_cases(
                 for attr in &rs.attributes {
                     let pname = attr.parameter_name.as_str();
                     let aname = attr.attribute_name.as_str();
+                    let flag_kebab = aname.replace('_', "-");
+                    if decl.removed_flags.iter().any(|rf| rf == &flag_kebab) {
+                        continue; // flag explicitly removed by upstream YAML
+                    }
                     if matches!(pname, "projectsId" | "project" | "projectId")
                         || matches!(aname, "project")
                     {

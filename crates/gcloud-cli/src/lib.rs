@@ -971,6 +971,10 @@ fn validate_declarative_flags(
         }
     }
 
+    for rf in &spec.removed_flags {
+        allowed.remove(rf.as_str());
+    }
+
     let mut unknown = Vec::new();
     for flag in args.flags.keys() {
         if !allowed.contains(flag.as_str()) {

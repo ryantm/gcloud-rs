@@ -170,6 +170,8 @@ pub struct DeclarativeCommandSpec {
     pub output_format: Option<String>,
     pub response_id_field: Option<String>,
     pub async_collection: Option<String>,
+    #[serde(default)]
+    pub removed_flags: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
