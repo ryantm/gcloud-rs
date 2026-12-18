@@ -28,8 +28,11 @@ TMP_ROOT="$(mktemp -d -t gcloud-rs-emulators.XXXXXX)"
 PIDS=()
 cleanup() {
   for pid in "${PIDS[@]:-}"; do
+    pkill -P "$pid" 2>/dev/null || true
     kill "$pid" 2>/dev/null || true
   done
+  pkill -f "[c]loud_spanner_emulator.*19019" 2>/dev/null || true
+  pkill -f "[c]loud_spanner_emulator.*19029" 2>/dev/null || true
   rm -rf "$TMP_ROOT"
 }
 trap cleanup EXIT

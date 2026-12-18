@@ -1,0 +1,207 @@
+# Round-3 Deep Adversarial Red-Team Parity Regressions
+suite = "round3_adversarial_parity"
+
+[[cases]]
+name = "format_config_ini_exact"
+args = ["projects", "list", "--limit=1", "--format=config(projectId,name)"]
+seed_project = "demo-proj"
+use_token_file = true
+check_stderr = true
+check_wire = true
+
+[[cases]]
+name = "format_value_terminator_exact"
+args = ["projects", "list", "--limit=2", "--format=value[terminator=','](projectId)"]
+seed_project = "demo-proj"
+use_token_file = true
+check_stderr = true
+check_wire = true
+
+[[cases]]
+name = "format_table_no_pad_exact"
+args = ["projects", "list", "--limit=2", "--format=table[no-pad](projectId,name)"]
+seed_project = "demo-proj"
+use_token_file = true
+check_stderr = true
+check_wire = true
+
+[[cases]]
+name = "format_table_space_before_proj_exact"
+args = ["projects", "list", "--limit=2", "--format=table[no-heading] (projectId,name)"]
+seed_project = "demo-proj"
+use_token_file = true
+check_stderr = true
+check_wire = true
+
+[[cases]]
+name = "format_json_with_transform_exact"
+args = ["projects", "list", "--limit=1", "--format=json(projectId.upper())"]
+seed_project = "demo-proj"
+use_token_file = true
+check_stderr = true
+check_wire = true
+
+[[cases]]
+name = "format_yesno_positional_exact"
+args = ["services", "list", "--limit=2", "--format=value(config.name.yesno('Y','N'))"]
+seed_project = "demo-proj"
+use_token_file = true
+check_stderr = true
+check_wire = true
+
+[[cases]]
+name = "format_slice_string_chars_exact"
+args = ["projects", "list", "--limit=1", "--format=value(projectId.slice(0:4))"]
+seed_project = "demo-proj"
+use_token_file = true
+check_stderr = true
+check_wire = true
+
+[[cases]]
+name = "format_slice_negative_index_exact"
+args = ["projects", "list", "--limit=1", "--format=value(projectId.slice(-4:))"]
+seed_project = "demo-proj"
+use_token_file = true
+check_stderr = true
+check_wire = true
+
+[[cases]]
+name = "format_bare_table_empty_proj_exit_1"
+args = ["projects", "list", "--limit=1", "--format=table"]
+seed_project = "demo-proj"
+use_token_file = true
+check_stderr = false
+check_wire = false
+
+[[cases]]
+name = "format_bare_csv_empty_proj_exit_1"
+args = ["projects", "list", "--limit=1", "--format=csv"]
+seed_project = "demo-proj"
+use_token_file = true
+check_stderr = false
+check_wire = false
+
+[[cases]]
+name = "format_bare_value_empty_proj_exit_1"
+args = ["projects", "list", "--limit=1", "--format=value"]
+seed_project = "demo-proj"
+use_token_file = true
+check_stderr = false
+check_wire = false
+
+[[cases]]
+name = "filter_mixed_and_or_unparenthesized_exit_1"
+args = ["services", "list", "--filter=config.name=a AND config.name=b OR config.name=c"]
+seed_project = "demo-proj"
+use_token_file = true
+check_stderr = false
+check_wire = false
+
+[[cases]]
+name = "filter_double_equals_exit_1"
+args = ["services", "list", "--filter=config.name==compute.googleapis.com"]
+seed_project = "demo-proj"
+use_token_file = true
+check_stderr = false
+check_wire = false
+
+[[cases]]
+name = "filter_not_equal_in_list_exit_1"
+args = ["services", "list", "--filter=config.name!=(compute.googleapis.com,iam.googleapis.com)"]
+seed_project = "demo-proj"
+use_token_file = true
+check_stderr = false
+check_wire = false
+
+[[cases]]
+name = "filter_invalid_regex_exit_1"
+args = ["services", "list", "--filter=config.name~[invalid"]
+seed_project = "demo-proj"
+use_token_file = true
+check_stderr = false
+check_wire = false
+
+[[cases]]
+name = "filter_equals_no_wildcard_glob_exact"
+args = ["services", "list", "--filter=config.name=comp*", "--format=value(config.name)"]
+seed_project = "demo-proj"
+use_token_file = true
+check_stderr = true
+check_wire = true
+
+[[cases]]
+name = "unknown_command_help_flag_exit_2"
+args = ["definitely-not-a-command", "--help"]
+check_stderr = false
+check_wire = false
+
+[[cases]]
+name = "unknown_command_short_help_exit_2"
+args = ["definitely-not-a-command", "-h"]
+check_stderr = false
+check_wire = false
+
+[[cases]]
+name = "unknown_topic_exit_2"
+args = ["topic", "definitely-not-a-topic"]
+check_stderr = false
+check_wire = false
+
+[[cases]]
+name = "bare_beta_track_exit_2"
+args = ["beta"]
+check_stderr = false
+check_wire = false
+
+[[cases]]
+name = "missing_flag_value_before_next_flag_exit_2"
+args = ["projects", "list", "--project", "--format=json"]
+seed_project = "demo-proj"
+use_token_file = true
+check_stderr = false
+check_wire = false
+
+[[cases]]
+name = "config_set_none_configuration_exit_1"
+args = ["config", "set", "core/project", "demo-proj", "--configuration=NONE"]
+check_stderr = false
+check_wire = false
+
+[[cases]]
+name = "config_list_page_size_rejected_exit_2"
+args = ["config", "list", "--page-size=5"]
+seed_project = "demo-proj"
+check_stderr = false
+check_wire = false
+
+[[cases]]
+name = "auth_list_uri_rejected_exit_2"
+args = ["auth", "list", "--uri"]
+check_stderr = false
+check_wire = false
+
+[[cases]]
+name = "auth_list_filter_account_exact"
+args = ["auth", "list", "--filter-account=nonexistent@example.com", "--format=json"]
+check_stderr = true
+check_wire = false
+
+[[cases]]
+name = "topic_configurations_bullets_exact"
+args = ["topic", "configurations"]
+check_stderr = true
+check_wire = false
+
+[[cases]]
+name = "help_config_set_bullets_exact"
+args = ["help", "config", "set"]
+check_stderr = true
+check_wire = false
+
+[[cases]]
+name = "projects_list_client_side_number_filter_exact"
+args = ["projects", "list", "--filter=projectNumber>200000000000", "--format=value(projectId)"]
+seed_project = "demo-proj"
+use_token_file = true
+check_stderr = true
+check_wire = true

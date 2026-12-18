@@ -143,7 +143,11 @@ pub fn dispatch_deploy(
     match sub {
         ["delivery-pipelines", "list"] => {
             let project = ctx.require_project()?;
-            let region = args.flag("region").unwrap_or("-");
+            let region = args
+                .flag("region")
+                .map(|s| s.to_string())
+                .or_else(|| ctx.config.get_property("deploy", "region", &ctx.flags))
+                .unwrap_or_else(|| "-".to_string());
             let items = api_list_paginated(
                 ctx,
                 "clouddeploy",
@@ -158,7 +162,11 @@ pub fn dispatch_deploy(
         }
         ["targets", "list"] => {
             let project = ctx.require_project()?;
-            let region = args.flag("region").unwrap_or("-");
+            let region = args
+                .flag("region")
+                .map(|s| s.to_string())
+                .or_else(|| ctx.config.get_property("deploy", "region", &ctx.flags))
+                .unwrap_or_else(|| "-".to_string());
             let items = api_list_paginated(
                 ctx,
                 "clouddeploy",
@@ -183,7 +191,11 @@ pub fn dispatch_eventarc(
     match sub {
         ["triggers", "list"] => {
             let project = ctx.require_project()?;
-            let loc = args.flag("location").unwrap_or("-");
+            let loc = args
+                .flag("location")
+                .map(|s| s.to_string())
+                .or_else(|| ctx.config.get_property("eventarc", "location", &ctx.flags))
+                .unwrap_or_else(|| "-".to_string());
             let items = api_list_paginated(
                 ctx,
                 "eventarc",
@@ -201,7 +213,11 @@ pub fn dispatch_eventarc(
         }
         ["channels", "list"] => {
             let project = ctx.require_project()?;
-            let loc = args.flag("location").unwrap_or("-");
+            let loc = args
+                .flag("location")
+                .map(|s| s.to_string())
+                .or_else(|| ctx.config.get_property("eventarc", "location", &ctx.flags))
+                .unwrap_or_else(|| "-".to_string());
             let items = api_list_paginated(
                 ctx,
                 "eventarc",
@@ -226,7 +242,11 @@ pub fn dispatch_redis(
     match sub {
         ["instances", "list"] => {
             let project = ctx.require_project()?;
-            let region = args.flag("region").unwrap_or("-");
+            let region = args
+                .flag("region")
+                .map(|s| s.to_string())
+                .or_else(|| ctx.config.get_property("redis", "region", &ctx.flags))
+                .unwrap_or_else(|| "-".to_string());
             let items = api_list_paginated(
                 ctx,
                 "redis",
@@ -245,7 +265,15 @@ pub fn dispatch_redis(
         ["instances", "describe"] => {
             let project = ctx.require_project()?;
             let name = req_pos(ctx, args, "INSTANCE")?;
-            let region = req_flag(ctx, args, "region")?;
+            let region = args
+                .flag("region")
+                .map(|s| s.to_string())
+                .or_else(|| ctx.config.get_property("redis", "region", &ctx.flags))
+                .ok_or_else(|| GcloudError::InvalidArgument {
+                    command: ctx.command_dot_path.clone(),
+                    flag: "--region".into(),
+                    message: "Must be specified.".into(),
+                })?;
             let val = api_get(
                 ctx,
                 "redis",
@@ -296,7 +324,12 @@ pub fn dispatch_filestore(
             let loc = args
                 .flag("zone")
                 .or_else(|| args.flag("location"))
-                .unwrap_or("-");
+                .or_else(|| args.flag("region"))
+                .map(|s| s.to_string())
+                .or_else(|| ctx.config.get_property("filestore", "zone", &ctx.flags))
+                .or_else(|| ctx.config.get_property("filestore", "location", &ctx.flags))
+                .or_else(|| ctx.config.get_property("filestore", "region", &ctx.flags))
+                .unwrap_or_else(|| "-".to_string());
             let items = api_list_paginated(
                 ctx,
                 "file",
@@ -318,7 +351,16 @@ pub fn dispatch_filestore(
             let loc = args
                 .flag("zone")
                 .or_else(|| args.flag("location"))
-                .unwrap_or("-");
+                .or_else(|| args.flag("region"))
+                .map(|s| s.to_string())
+                .or_else(|| ctx.config.get_property("filestore", "zone", &ctx.flags))
+                .or_else(|| ctx.config.get_property("filestore", "location", &ctx.flags))
+                .or_else(|| ctx.config.get_property("filestore", "region", &ctx.flags))
+                .ok_or_else(|| GcloudError::InvalidArgument {
+                    command: ctx.command_dot_path.clone(),
+                    flag: "--location / --zone / --region".into(),
+                    message: "Must be specified.".into(),
+                })?;
             let val = api_get(
                 ctx,
                 "file",
@@ -336,7 +378,7 @@ pub fn dispatch_filestore(
 pub fn dispatch_app(
     ctx: &RuntimeContext,
     sub: &[&str],
-    _args: &ParsedCmdArgs,
+    args: &ParsedCmdArgs,
 ) -> Result<Option<CommandOutput>> {
     match sub {
         ["describe"] => {
@@ -367,11 +409,12 @@ pub fn dispatch_app(
         }
         ["versions", "list"] => {
             let project = ctx.require_project()?;
+            let svc = args.flag("service").unwrap_or("-");
             let items = api_list_paginated(
                 ctx,
                 "appengine",
                 APPENGINE_V1,
-                &format!("v1/apps/{project}/services/-/versions"),
+                &format!("v1/apps/{project}/services/{svc}/versions"),
                 &[("alt", "json")],
                 "versions",
                 "pageToken",
@@ -392,8 +435,16 @@ pub fn dispatch_ai(
     args: &ParsedCmdArgs,
 ) -> Result<Option<CommandOutput>> {
     let project = ctx.require_project()?;
-    let region = args.flag("region").unwrap_or("us-central1");
-    let regional_base = format!("https://{region}-aiplatform.googleapis.com/");
+    let region = args
+        .flag("region")
+        .map(|s| s.to_string())
+        .or_else(|| ctx.config.get_property("ai", "region", &ctx.flags))
+        .unwrap_or_else(|| "us-central1".to_string());
+    let regional_base = if region == "global" {
+        AIPLATFORM_V1.to_string()
+    } else {
+        format!("https://{region}-aiplatform.googleapis.com/")
+    };
     let endpoint_stderr = if ctx.user_output_enabled() {
         format!("Using endpoint [{regional_base}]\n")
     } else {
@@ -481,16 +532,31 @@ pub fn dispatch_security_and_apis(
 ) -> Result<Option<CommandOutput>> {
     match (group, sub) {
         ("asset", ["search-all-resources"]) => {
-            let scope = args
-                .flag("scope")
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| format!("projects/{}", ctx.project().unwrap_or_default()));
+            let scope = if let Some(s) = args.flag("scope") {
+                s.to_string()
+            } else {
+                format!("projects/{}", ctx.require_project()?)
+            };
+            let mut q = vec![("alt", "json")];
+            if let Some(query) = args.flag("query") {
+                q.push(("query", query));
+            }
+            let asset_types = args.flag_values("asset-types");
+            let mut at_entries: Vec<&str> = Vec::new();
+            for raw in &asset_types {
+                for t in raw.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                    at_entries.push(t);
+                }
+            }
+            for t in &at_entries {
+                q.push(("assetTypes", t));
+            }
             let items = api_list_paginated(
                 ctx,
                 "cloudasset",
                 ASSET_V1,
                 &format!("v1/{scope}:searchAllResources"),
-                &[("alt", "json")],
+                &q,
                 "results",
                 "pageToken",
             )?;
@@ -542,11 +608,30 @@ For detailed information on this command and its flags, run:
                         .and_then(|s| s.get("etag"))
                         .cloned()
                         .unwrap_or(serde_json::Value::Null);
+                    let rules = p
+                        .get("spec")
+                        .and_then(|s| s.get("rules"))
+                        .and_then(|r| r.as_array());
+                    let mut bool_policy = "-";
+                    let mut list_policy = "-";
+                    if let Some(rules_arr) = rules {
+                        for rule in rules_arr {
+                            if let Some(enf) = rule.get("enforce").and_then(|v| v.as_bool()) {
+                                bool_policy = if enf { "SET" } else { "NOT_SET" };
+                            }
+                            if rule.get("values").is_some()
+                                || rule.get("allowAll").and_then(|v| v.as_bool()) == Some(true)
+                                || rule.get("denyAll").and_then(|v| v.as_bool()) == Some(true)
+                            {
+                                list_policy = "SET";
+                            }
+                        }
+                    }
                     serde_json::json!({
-                        "booleanPolicy": "-",
+                        "booleanPolicy": bool_policy,
                         "constraint": cname,
                         "etag": etag,
-                        "listPolicy": "-"
+                        "listPolicy": list_policy
                     })
                 })
                 .collect();

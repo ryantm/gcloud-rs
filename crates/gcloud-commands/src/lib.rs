@@ -20,6 +20,9 @@ use serde_json::Value;
 #[derive(Debug, Clone)]
 pub struct CommandOutput {
     pub stdout: String,
+    /// Optional raw binary stdout (used by `storage cat` and `secrets versions access` so
+    /// non-UTF-8 payloads are never corrupted by `String::from_utf8_lossy`).
+    pub stdout_bytes: Option<Vec<u8>>,
     pub stderr: String,
     pub exit_code: i32,
 }
@@ -28,6 +31,16 @@ impl CommandOutput {
     pub fn ok(stdout: String) -> Self {
         Self {
             stdout,
+            stdout_bytes: None,
+            stderr: String::new(),
+            exit_code: 0,
+        }
+    }
+
+    pub fn ok_bytes(bytes: Vec<u8>) -> Self {
+        Self {
+            stdout: String::new(),
+            stdout_bytes: Some(bytes),
             stderr: String::new(),
             exit_code: 0,
         }
@@ -36,6 +49,7 @@ impl CommandOutput {
     pub fn with_stderr(stdout: String, stderr: String) -> Self {
         Self {
             stdout,
+            stdout_bytes: None,
             stderr,
             exit_code: 0,
         }

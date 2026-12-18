@@ -396,6 +396,7 @@ dependencies = [
 name = "gcloud-cli"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "gcloud-auth",
  "gcloud-commands",
  "gcloud-core",
@@ -405,6 +406,7 @@ dependencies = [
  "gcloud-plugins",
  "gcloud-registry",
  "indexmap",
+ "rusqlite",
  "serde_json",
  "serde_yaml_ng",
  "tempfile",

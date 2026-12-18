@@ -79,6 +79,12 @@ pub fn validate_format(fmt: &str) -> Result<(), String> {
     ) {
         return Err(format!("Name expected [{trimmed}]."));
     }
+    let (parsed_name, _, parsed_inner) = parse_format_expr(trimmed);
+    if matches!(parsed_name.as_str(), "table" | "csv" | "value") && parsed_inner.trim().is_empty() {
+        return Err(format!(
+            "Format [{parsed_name}] requires a non-empty projection [{trimmed}]."
+        ));
+    }
     Ok(())
 }
 
@@ -252,6 +258,16 @@ fn render_items(items: &[Value], fmt: &str, is_list: bool, explicit_sort: bool) 
         "csv" => render_csv(items, &attrs, &inner),
         "list" => render_bullet_list(items, &inner),
         "get" => render_value(items, &attrs, &inner),
+        "config" => {
+            if inner.is_empty() {
+                render_config(items)
+            } else {
+                let projected: Vec<Value> =
+                    items.iter().map(|it| project_object(it, &inner)).collect();
+                render_config(&projected)
+            }
+        }
+        "multi" => render_multi(items, &inner),
         "text" | "flattened" => render_flattened_projected(items, &inner, is_list),
         "json" => {
             if inner.is_empty() {
@@ -275,16 +291,86 @@ fn render_items(items: &[Value], fmt: &str, is_list: bool, explicit_sort: bool) 
     }
 }
 
-/// Project a resource JSON object down to only the keys requested in `json(...)` / `yaml(...)`.
+/// Project a resource JSON object down to only the keys requested in `json(...)` / `yaml(...)`,
+/// applying any projection transforms (e.g. `.lower()`, `.yesno(...)`).
 fn project_object(item: &Value, inner: &str) -> Value {
     let cols = projection::parse_columns(inner);
     let mut root = serde_json::Map::new();
     for c in &cols {
-        if let Some(val) = projection::lookup_single(item, &c.key) {
-            insert_projected_path(&mut root, &c.key, val);
+        if c.transforms.is_empty() {
+            if let Some(val) = projection::lookup_single(item, &c.key) {
+                insert_projected_path(&mut root, &c.key, val);
+            }
+        } else {
+            let val = projection::eval_column_value(item, c);
+            if !val.is_null() {
+                insert_projected_path(&mut root, &c.key, val);
+            }
         }
     }
     Value::Object(root)
+}
+
+fn render_config(items: &[Value]) -> String {
+    let mut out = String::new();
+    for item in items {
+        if let Value::Object(map) = item {
+            // Sort top-level keys alphabetically to match Python ConfigPrinter
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            for k in keys {
+                let v = &map[k];
+                match v {
+                    Value::Object(sub) => {
+                        let mut skeys: Vec<&String> = sub.keys().collect();
+                        skeys.sort();
+                        let mut wrote_sec = false;
+                        for sk in skeys {
+                            let sv = &sub[sk];
+                            if !wrote_sec {
+                                out.push_str(&format!("[{k}]\n"));
+                                wrote_sec = true;
+                            }
+                            if sv.is_null() {
+                                out.push_str(&format!("{sk} (unset)\n"));
+                            } else {
+                                out.push_str(&format!(
+                                    "{sk} = {}\n",
+                                    projection::scalar_to_string(sv)
+                                ));
+                            }
+                        }
+                    }
+                    Value::Null => out.push_str(&format!("{k} (unset)\n")),
+                    other => {
+                        out.push_str(&format!("{k} = {}\n", projection::scalar_to_string(other)))
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn render_multi(items: &[Value], inner: &str) -> String {
+    let mut out = String::new();
+    let specs = projection::split_top_level(inner, ',');
+    for item in items {
+        for raw_spec in &specs {
+            let s = raw_spec.trim();
+            if s.is_empty() {
+                continue;
+            }
+            if let Some((key_part, rest)) = s.split_once(":format=") {
+                let key = key_part.trim();
+                let sub_fmt = rest.trim().trim_matches(&['\'', '"'][..]);
+                let val = projection::lookup_single(item, key).unwrap_or(Value::Null);
+                let sub_slice = vec![val];
+                out.push_str(&render_items(&sub_slice, sub_fmt, false, false));
+            }
+        }
+    }
+    out
 }
 
 fn insert_projected_path(map: &mut serde_json::Map<String, Value>, path: &str, val: Value) {
@@ -377,7 +463,7 @@ fn parse_format_expr(fmt: &str) -> (String, Vec<String>, String) {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect();
-        rest = &rest[close + 1..];
+        rest = rest[close + 1..].trim();
     }
 
     if rest.starts_with('(') && rest.ends_with(')') {
@@ -427,6 +513,10 @@ fn render_table(items: &[Value], attrs: &[String], inner: &str, explicit_sort: b
     }
     let no_heading = attrs.iter().any(|a| a == "no-heading");
     let boxed = attrs.iter().any(|a| a == "box");
+    let pad = attrs
+        .iter()
+        .find_map(|a| a.strip_prefix("pad=").and_then(|n| n.parse::<usize>().ok()))
+        .unwrap_or(2);
     let title = attrs
         .iter()
         .find_map(|a| a.strip_prefix("title="))
@@ -469,7 +559,12 @@ fn render_table(items: &[Value], attrs: &[String], inner: &str, explicit_sort: b
         if !sort_cols.is_empty() {
             rows.sort_by(|a, b| {
                 for &(_, idx, rev) in &sort_cols {
-                    let ord = a[idx].cmp(&b[idx]);
+                    let ord = match (a[idx].parse::<f64>(), b[idx].parse::<f64>()) {
+                        (Ok(na), Ok(nb)) => {
+                            na.partial_cmp(&nb).unwrap_or(std::cmp::Ordering::Equal)
+                        }
+                        _ => a[idx].cmp(&b[idx]),
+                    };
                     let ord = if rev { ord.reverse() } else { ord };
                     if ord != std::cmp::Ordering::Equal {
                         return ord;
@@ -602,23 +697,30 @@ fn render_table(items: &[Value], attrs: &[String], inner: &str, explicit_sort: b
             &cols.iter().map(|c| c.label.clone()).collect::<Vec<_>>(),
             &widths,
             &cols,
+            pad,
         );
         out.push_str(header_line.trim_end());
         out.push('\n');
     }
     for row in &rows {
-        let line = format_plain_row(row, &widths, &cols);
+        let line = format_plain_row(row, &widths, &cols, pad);
         out.push_str(line.trim_end());
         out.push('\n');
     }
     out
 }
 
-fn format_plain_row(cells: &[String], widths: &[usize], cols: &[projection::ColumnSpec]) -> String {
+fn format_plain_row(
+    cells: &[String],
+    widths: &[usize],
+    cols: &[projection::ColumnSpec],
+    pad: usize,
+) -> String {
+    let sep = " ".repeat(pad);
     let mut line = String::new();
     for (i, cell) in cells.iter().enumerate() {
         if i > 0 {
-            line.push_str("  ");
+            line.push_str(&sep);
         }
         if i + 1 == cells.len() && !cols[i].align_right {
             line.push_str(cell);
@@ -631,21 +733,68 @@ fn format_plain_row(cells: &[String], widths: &[usize], cols: &[projection::Colu
     line
 }
 
+fn unescape_format_attr(s: &str) -> String {
+    let inner = s.trim_matches(&['\'', '"'][..]);
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some('r') => out.push('\r'),
+                Some('\\') => out.push('\\'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn eval_cell_with_delimiter(item: &Value, col: &projection::ColumnSpec, delimiter: &str) -> String {
+    let val = projection::eval_column_value(item, col);
+    match val {
+        Value::Array(arr) => arr
+            .iter()
+            .map(projection::scalar_to_string)
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(delimiter),
+        other => projection::scalar_to_string(&other),
+    }
+}
+
 fn render_value(items: &[Value], attrs: &[String], inner: &str) -> String {
     let cols = projection::parse_columns(inner);
     let sep = attrs
         .iter()
         .find_map(|a| a.strip_prefix("separator="))
-        .map(|s| s.trim_matches(&['\'', '"'][..]).to_string())
+        .map(unescape_format_attr)
         .unwrap_or_else(|| "\t".to_string());
+    let term = attrs
+        .iter()
+        .find_map(|a| a.strip_prefix("terminator="))
+        .map(unescape_format_attr)
+        .unwrap_or_else(|| "\n".to_string());
+    let delim = attrs
+        .iter()
+        .find_map(|a| a.strip_prefix("delimiter="))
+        .map(unescape_format_attr)
+        .unwrap_or_else(|| ";".to_string());
     let mut out = String::new();
     for item in items {
         let vals: Vec<String> = cols
             .iter()
-            .map(|c| projection::eval_column(item, c))
+            .map(|c| eval_cell_with_delimiter(item, c, &delim))
             .collect();
         out.push_str(&vals.join(&sep));
-        out.push('\n');
+        out.push_str(&term);
     }
     out
 }
@@ -656,28 +805,50 @@ fn render_csv(items: &[Value], attrs: &[String], inner: &str) -> String {
     }
     let cols = projection::parse_columns(inner);
     let no_heading = attrs.iter().any(|a| a == "no-heading");
+    let no_quote = attrs.iter().any(|a| a == "no-quote");
+    let sep = attrs
+        .iter()
+        .find_map(|a| a.strip_prefix("separator="))
+        .map(unescape_format_attr)
+        .unwrap_or_else(|| ",".to_string());
+    let term = attrs
+        .iter()
+        .find_map(|a| a.strip_prefix("terminator="))
+        .map(unescape_format_attr)
+        .unwrap_or_else(|| "\n".to_string());
+    let delim = attrs
+        .iter()
+        .find_map(|a| a.strip_prefix("delimiter="))
+        .map(unescape_format_attr)
+        .unwrap_or_else(|| ";".to_string());
     let mut out = String::new();
     if !no_heading {
         let hdr: Vec<String> = cols
             .iter()
-            .map(|c| csv_escape(&c.label.to_ascii_lowercase()))
+            .map(|c| {
+                let s = c.label.to_ascii_lowercase();
+                if no_quote { s } else { csv_escape(&s, &sep) }
+            })
             .collect();
-        out.push_str(&hdr.join(","));
-        out.push('\n');
+        out.push_str(&hdr.join(&sep));
+        out.push_str(&term);
     }
     for item in items {
         let row: Vec<String> = cols
             .iter()
-            .map(|c| csv_escape(&projection::eval_column(item, c)))
+            .map(|c| {
+                let s = eval_cell_with_delimiter(item, c, &delim);
+                if no_quote { s } else { csv_escape(&s, &sep) }
+            })
             .collect();
-        out.push_str(&row.join(","));
-        out.push('\n');
+        out.push_str(&row.join(&sep));
+        out.push_str(&term);
     }
     out
 }
 
-fn csv_escape(s: &str) -> String {
-    if s.contains(',') || s.contains('"') || s.contains('\n') {
+fn csv_escape(s: &str, sep: &str) -> String {
+    if s.contains(sep) || s.contains('"') || s.contains('\n') {
         format!("\"{}\"", s.replace('"', "\"\""))
     } else {
         s.to_string()

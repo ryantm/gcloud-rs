@@ -106,7 +106,7 @@ pub fn execute_declarative(
         path_vars.insert("namespacesId".into(), proj);
     }
     if let Some(zone) = args.flag("zone").map(|s| s.to_string()).or_else(|| {
-        if !res_has_loc_or_region {
+        if api_name == "compute" && !res_has_loc_or_region {
             ctx.config.get_property("compute", "zone", &ctx.flags)
         } else {
             None
@@ -116,7 +116,7 @@ pub fn execute_declarative(
         path_vars.insert("zonesId".into(), zone);
     }
     if let Some(region) = args.flag("region").map(|s| s.to_string()).or_else(|| {
-        if !res_has_loc_or_region {
+        if api_name == "compute" && !res_has_loc_or_region {
             ctx.config.get_property("compute", "region", &ctx.flags)
         } else {
             None
@@ -180,23 +180,83 @@ pub fn execute_declarative(
         }
     }
 
-    // Substitute path template (prefer relative_path when flat_path is empty)
-    let template = method
-        .flat_path
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&method.relative_path);
-
-    let resolved_path =
-        substitute_path_template(ctx, template, &path_vars, args, res_spec.as_ref())?;
+    // If the user passed a full resource name (`projects/p/locations/l/...`) as the positional
+    // resource argument, extract its path segments or use it directly on `relative_path`
+    // so `flat_path` never double-prefixes it.
+    let first_pos_is_full_resource = args.positionals.first().is_some_and(|p| {
+        p.starts_with("projects/") || p.starts_with("organizations/") || p.starts_with("folders/")
+    });
+    let resolved_path = if first_pos_is_full_resource
+        && method.relative_path.contains("{+name}")
+        && let Some(full_name) = args.positionals.first()
+    {
+        method.relative_path.replace("{+name}", full_name)
+    } else {
+        let template = method
+            .flat_path
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&method.relative_path);
+        substitute_path_template(ctx, template, &path_vars, args, res_spec.as_ref())?
+    };
 
     // Build query parameters & JSON body
     let mut query_pairs: Vec<(String, String)> = vec![("alt".into(), "json".into())];
     let mut body_root = Value::Object(Map::new());
 
+    // Bind positional resource ID to `request_id_field` on AIP-133 create/insert mutations
+    if let Some(rs) = &res_spec
+        && let Some(req_id_field) = &rs.request_id_field
+        && !req_id_field.is_empty()
+        && let Some(pos_id) = args.positionals.first()
+    {
+        let short_id = pos_id.rsplit('/').next().unwrap_or(pos_id);
+        apply_param(
+            req_id_field,
+            short_id,
+            "string",
+            method,
+            &mut query_pairs,
+            &mut body_root,
+        );
+    }
+
+    // Route static_fields to query_pairs when listed in method.query_params (so GET/LIST/DELETE don't drop them!)
     for (k, v) in &spec.static_fields {
         let parsed: Value = serde_json::from_str(v).unwrap_or_else(|_| Value::String(v.clone()));
-        insert_dotted_json(&mut body_root, k, parsed);
+        if method.query_params.iter().any(|q| q == k) {
+            let s = match &parsed {
+                Value::String(st) => st.clone(),
+                Value::Bool(b) => b.to_string(),
+                other => other.to_string(),
+            };
+            query_pairs.push((k.clone(), s));
+        } else {
+            insert_dotted_json(&mut body_root, k, parsed);
+        }
+    }
+
+    fn map_choice_value(param: &gcloud_registry::DeclarativeParam, raw: &str) -> String {
+        if let Some(mapped) = param.choices.get(raw) {
+            return mapped.clone();
+        }
+        // Case-insensitive choice lookup (matches Python ChoiceEnumMapper)
+        if let Some((_, mapped)) = param
+            .choices
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(raw))
+        {
+            return mapped.clone();
+        }
+        // Upstream enum query params like `view=basic` / `accessLevelFormat=as-defined` map to UPPER_SNAKE_CASE
+        if matches!(param.api_field.as_str(), "view" | "accessLevelFormat")
+            && raw
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c == '-' || c == '_')
+        {
+            return raw.replace('-', "_").to_ascii_uppercase();
+        }
+        raw.to_string()
     }
 
     for param in &spec.params {
@@ -205,9 +265,10 @@ pub fn execute_declarative(
         let has_neg = args.has_flag(&neg_arg);
         if pos_vals.is_empty() && !has_neg {
             if let Some(def) = &param.default_value {
+                let mapped = map_choice_value(param, def);
                 apply_param(
                     &param.api_field,
-                    def,
+                    &mapped,
                     &param.param_type,
                     method,
                     &mut query_pairs,
@@ -238,19 +299,31 @@ pub fn execute_declarative(
             }
         }
         if param.repeated {
-            let arr: Vec<Value> = pos_vals
+            let expanded: Vec<String> = pos_vals
                 .iter()
-                .map(|v| {
-                    let mapped = param.choices.get(v).map(|s| s.as_str()).unwrap_or(v);
-                    parse_typed_value(mapped, &param.param_type)
-                })
+                .flat_map(|v| v.split(',').map(|s| s.trim().to_string()))
+                .filter(|s| !s.is_empty())
                 .collect();
-            insert_dotted_json(&mut body_root, &param.api_field, Value::Array(arr));
+            if method.query_params.iter().any(|q| q == &param.api_field) {
+                for v in &expanded {
+                    let mapped = map_choice_value(param, v);
+                    query_pairs.push((param.api_field.clone(), mapped));
+                }
+            } else {
+                let arr: Vec<Value> = expanded
+                    .iter()
+                    .map(|v| {
+                        let mapped = map_choice_value(param, v);
+                        parse_typed_value(&mapped, &param.param_type)
+                    })
+                    .collect();
+                insert_dotted_json(&mut body_root, &param.api_field, Value::Array(arr));
+            }
         } else if let Some(v) = pos_vals.last() {
-            let mapped = param.choices.get(v).map(|s| s.as_str()).unwrap_or(v);
+            let mapped = map_choice_value(param, v);
             apply_param(
                 &param.api_field,
-                mapped,
+                &mapped,
                 &param.param_type,
                 method,
                 &mut query_pairs,
@@ -316,7 +389,7 @@ pub fn execute_declarative(
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
     let qs = build_query_string(&qrefs);
-    let url = format!("{}{}?{}", base, resolved_path.trim_start_matches('/'), qs);
+    let url = format!("{}?{}", join_declarative_url(&base, &resolved_path), qs);
 
     let http = HttpClient::from_context(ctx)?;
     let token = AuthManager::get_access_token(ctx, &http)?;
@@ -370,7 +443,7 @@ pub fn execute_declarative(
                 .map(|(k, v)| (k.as_str(), v.as_str()))
                 .collect();
             let qs = build_query_string(&qrefs);
-            let page_url = format!("{}{}?{}", base, resolved_path.trim_start_matches('/'), qs);
+            let page_url = format!("{}?{}", join_declarative_url(&base, &resolved_path), qs);
             let resp = http.api_request(
                 ctx,
                 &method.http_method,
@@ -418,9 +491,63 @@ pub fn execute_declarative(
         if !resp.is_success() {
             return Err(format_api_error(&ctx.command_dot_path, &resp));
         }
-        let json = resp.json()?;
+        let mut json = resp.json()?;
+        // Poll Long-Running Operation (`async_collection`) until `done: true` unless `--async` was set
+        if spec.async_collection.is_some()
+            && !args.bool_flag("async")
+            && json.get("done").and_then(|v| v.as_bool()) == Some(false)
+            && let Some(op_name) = json
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+        {
+            let poll_path = format!("{}/{}", api.version, op_name.trim_start_matches('/'));
+            let poll_url = format!("{}?alt=json", join_declarative_url(&base, &poll_path));
+            for attempt in 0..120u32 {
+                let wait_ms = if attempt < 5 { 500 } else { 2000 };
+                std::thread::sleep(std::time::Duration::from_millis(wait_ms));
+                let presp = http.api_request(ctx, "GET", &poll_url, Some(&token), None, None)?;
+                if !presp.is_success() {
+                    return Err(format_api_error(&ctx.command_dot_path, &presp));
+                }
+                let pjson = presp.json()?;
+                if pjson.get("done").and_then(|v| v.as_bool()) == Some(true) {
+                    if let Some(err_obj) = pjson.get("error") {
+                        let msg = err_obj
+                            .get("message")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("Operation failed");
+                        return Err(GcloudError::CommandError {
+                            command: ctx.command_dot_path.clone(),
+                            message: msg.to_string(),
+                        });
+                    }
+                    json = pjson.get("response").cloned().unwrap_or(pjson);
+                    break;
+                }
+            }
+        }
         Ok(format_single(&json, &disp))
     }
+}
+
+fn join_declarative_url(base: &str, path: &str) -> String {
+    let base_slash = if base.ends_with('/') {
+        base.to_string()
+    } else {
+        format!("{base}/")
+    };
+    let rel = path.trim_start_matches('/');
+    if let Some(scheme_end) = base_slash.find("://") {
+        let after_scheme = &base_slash[scheme_end + 3..];
+        if let Some(slash_idx) = after_scheme.find('/') {
+            let base_path = after_scheme[slash_idx + 1..].trim_start_matches('/');
+            if !base_path.is_empty() && rel.starts_with(base_path) {
+                return format!("{}{}", base_slash, &rel[base_path.len()..]);
+            }
+        }
+    }
+    format!("{base_slash}{rel}")
 }
 
 fn find_method<'a>(

@@ -12,32 +12,39 @@ pub fn run_gke_auth_plugin(args: &[String]) -> i32 {
 
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
-            "-h" | "--help" => {
+        let a = args[i].as_str();
+        // Support Go-style single-dash and `=true`/`=false` bool flags
+        let norm = a.strip_prefix("--").or_else(|| a.strip_prefix('-'));
+        match norm {
+            Some("h" | "help") => {
                 println!(
                     "Usage: gke-gcloud-auth-plugin [flags]\n  --use_application_default_credentials\n  --impersonate-service-account string\n  --version"
                 );
                 return 0;
             }
-            "--version" => {
+            Some("version") => {
                 println!(
                     "Kubernetes v1.31.0-alpha+gcloud-rs-{}",
                     env!("CARGO_PKG_VERSION")
                 );
                 return 0;
             }
-            "--use_application_default_credentials" => {
+            Some("use_application_default_credentials") => {
                 use_adc = true;
             }
-            "--impersonate-service-account" if i + 1 < args.len() => {
+            Some(s) if s.starts_with("use_application_default_credentials=") => {
+                let v = s.split_once('=').map(|x| x.1).unwrap_or("true");
+                use_adc = matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "t");
+            }
+            Some("impersonate-service-account") if i + 1 < args.len() => {
                 i += 1;
                 impersonate = Some(args[i].clone());
             }
-            other if other.starts_with("--impersonate-service-account=") => {
-                impersonate = other.split_once('=').map(|x| x.1.to_string());
+            Some(s) if s.starts_with("impersonate-service-account=") => {
+                impersonate = s.split_once('=').map(|x| x.1.to_string());
             }
-            other => {
-                eprintln!("flag provided but not defined: {other}");
+            _ => {
+                eprintln!("flag provided but not defined: {a}");
                 return 2;
             }
         }
@@ -55,18 +62,29 @@ pub fn run_gke_auth_plugin(args: &[String]) -> i32 {
     };
 
     let token_res = if use_adc {
-        AuthManager::get_adc_access_token(&ctx, &http)
+        AuthManager::get_adc_access_token_with_expiry(&ctx, &http)
     } else {
-        AuthManager::get_access_token(&ctx, &http)
+        AuthManager::get_access_token_with_expiry(&ctx, &http)
     };
 
+    let api_version = std::env::var("KUBERNETES_EXEC_INFO")
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| {
+            v.get("apiVersion")
+                .and_then(|a| a.as_str())
+                .map(|s| s.to_string())
+        })
+        .unwrap_or_else(|| "client.authentication.k8s.io/v1beta1".to_string());
+
     match token_res {
-        Ok(token) => {
-            let expiry =
-                (Utc::now() + Duration::minutes(55)).to_rfc3339_opts(SecondsFormat::Secs, true);
+        Ok((token, real_exp)) => {
+            let expiry = real_exp
+                .unwrap_or_else(|| Utc::now() + Duration::minutes(55))
+                .to_rfc3339_opts(SecondsFormat::Secs, true);
             let exec_cred = json!({
                 "kind": "ExecCredential",
-                "apiVersion": "client.authentication.k8s.io/v1beta1",
+                "apiVersion": api_version,
                 "spec": {
                     "interactive": false
                 },

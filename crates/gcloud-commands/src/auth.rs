@@ -13,7 +13,7 @@ pub fn dispatch(
     args: &ParsedCmdArgs,
 ) -> Result<Option<CommandOutput>> {
     match sub {
-        ["list"] => Ok(Some(cmd_list(ctx)?)),
+        ["list"] => Ok(Some(cmd_list(ctx, args)?)),
         ["print-access-token"] => Ok(Some(cmd_print_access_token(ctx)?)),
         ["activate-service-account"] => Ok(Some(cmd_activate_sa(ctx, args)?)),
         ["revoke"] => Ok(Some(cmd_revoke(ctx, args)?)),
@@ -23,8 +23,11 @@ pub fn dispatch(
     }
 }
 
-fn cmd_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
-    let accounts = AuthManager::list_accounts(ctx)?;
+fn cmd_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
+    let mut accounts = AuthManager::list_accounts(ctx)?;
+    if let Some(filter_acc) = args.flag("filter-account") {
+        accounts.retain(|a| a.account == filter_acc);
+    }
     if accounts.is_empty() && ctx.flags.format.is_none() {
         return Ok(CommandOutput::with_stderr(
             String::new(),

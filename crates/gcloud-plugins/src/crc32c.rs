@@ -122,7 +122,11 @@ pub fn run_cli(args: &[String]) -> i32 {
         let bytes = data.as_bytes();
         let start = (offset as usize).min(bytes.len());
         let end = length
-            .map(|l| (start + l as usize).min(bytes.len()))
+            .map(|l| {
+                start
+                    .saturating_add(l.min(usize::MAX as u64) as usize)
+                    .min(bytes.len())
+            })
             .unwrap_or(bytes.len());
         crc32c(&bytes[start..end])
     } else if let Some(path) = file_path {

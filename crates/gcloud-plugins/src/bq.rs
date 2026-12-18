@@ -84,6 +84,31 @@ fn resolve_bq_base(ctx: &RuntimeContext, api_override: Option<&str>) -> String {
     ctx.resolve_api_base_url("bigquery", BQ_BASE)
 }
 
+fn bq_positionals<'a>(args: &'a [String], value_flags: &[&str]) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    let mut i = 1;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--" {
+            for r in &args[i + 1..] {
+                out.push(r.as_str());
+            }
+            break;
+        }
+        if value_flags.contains(&a) {
+            i += 2;
+            continue;
+        }
+        if a.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        out.push(a);
+        i += 1;
+    }
+    out
+}
+
 fn split_bq_project_resource<'a>(spec: &'a str, default_proj: &'a str) -> (&'a str, &'a str) {
     if let Some((p, rest)) = spec.split_once(':') {
         let proj = if p.is_empty() { default_proj } else { p };
@@ -111,22 +136,17 @@ fn execute_bq(
             let tok = AuthManager::get_access_token(ctx, &http)?;
             let base = resolve_bq_base(ctx, api_override);
 
-            let (target_proj, target_ds) = match args.get(1) {
+            let pos = bq_positionals(args, &["-n", "--max_results", "--filter"]);
+            let (target_proj, target_ds) = match pos.first().copied() {
                 Some(spec) if spec.ends_with(':') => {
                     let p = spec.trim_end_matches(':');
-                    (
-                        if p.is_empty() { proj.as_str() } else { p },
-                        None,
-                    )
+                    (if p.is_empty() { proj.as_str() } else { p }, None)
                 }
                 Some(spec) => {
                     if let Some((p, d)) = spec.split_once(':') {
-                        (
-                            if p.is_empty() { proj.as_str() } else { p },
-                            Some(d),
-                        )
+                        (if p.is_empty() { proj.as_str() } else { p }, Some(d))
                     } else {
-                        (proj.as_str(), Some(spec.as_str()))
+                        (proj.as_str(), Some(spec))
                     }
                 }
                 None => (proj.as_str(), None),
@@ -203,24 +223,29 @@ fn execute_bq(
         }
         "mk" => {
             let proj = ctx.require_project()?;
-            let raw = args
-                .iter()
-                .skip(1)
-                .rev()
-                .find(|a| !a.starts_with('-'))
-                .map(|s| s.as_str())
-                .unwrap_or("dataset");
-            let (target_proj, ds) = split_bq_project_resource(raw, &proj);
+            let pos = bq_positionals(args, &["--location", "--description", "--default_table_expiration", "--schema"]);
+            let raw = pos.first().copied().unwrap_or("dataset");
+            let (target_proj, res) = split_bq_project_resource(raw, &proj);
             let http = HttpClient::from_context(ctx)?;
             let tok = AuthManager::get_access_token(ctx, &http)?;
             let base = resolve_bq_base(ctx, api_override);
-            let url = format!("{base}bigquery/v2/projects/{target_proj}/datasets?alt=json");
-            let body = json!({"datasetReference": {"datasetId": ds, "projectId": target_proj}});
-            let resp = http.api_request(ctx, "POST", &url, Some(&tok), Some(&body), None)?;
-            if !resp.is_success() {
-                return Err(format_api_error("bq.mk", &resp));
+            if let Some((ds, tbl)) = res.split_once('.') {
+                let url = format!("{base}bigquery/v2/projects/{target_proj}/datasets/{ds}/tables?alt=json");
+                let body = json!({"tableReference": {"projectId": target_proj, "datasetId": ds, "tableId": tbl}});
+                let resp = http.api_request(ctx, "POST", &url, Some(&tok), Some(&body), None)?;
+                if !resp.is_success() {
+                    return Err(format_api_error("bq.mk", &resp));
+                }
+                Ok(format!("Table '{target_proj}:{ds}.{tbl}' successfully created.\n"))
+            } else {
+                let url = format!("{base}bigquery/v2/projects/{target_proj}/datasets?alt=json");
+                let body = json!({"datasetReference": {"datasetId": res, "projectId": target_proj}});
+                let resp = http.api_request(ctx, "POST", &url, Some(&tok), Some(&body), None)?;
+                if !resp.is_success() {
+                    return Err(format_api_error("bq.mk", &resp));
+                }
+                Ok(format!("Dataset '{target_proj}:{res}' successfully created.\n"))
             }
-            Ok(format!("Dataset '{target_proj}:{ds}' successfully created.\n"))
         }
         "rm" => {
             let proj = ctx.require_project()?;
@@ -228,25 +253,28 @@ fn execute_bq(
                 a == "-r"
                     || a == "--recursive"
                     || a == "--recursive=true"
-                    || (a.starts_with('-') && !a.starts_with("--") && a.contains('r'))
+                    || (a.starts_with('-')
+                        && !a.starts_with("--")
+                        && !a.contains('=')
+                        && a[1..].chars().all(|c| matches!(c, 'r' | 'f' | 'd' | 't'))
+                        && a.contains('r'))
             });
-            let raw = args
-                .iter()
-                .skip(1)
-                .rev()
-                .find(|a| !a.starts_with('-'))
-                .map(|s| s.as_str())
-                .unwrap_or("");
-            let (target_proj, ds) = split_bq_project_resource(raw, &proj);
+            let pos = bq_positionals(args, &[]);
+            let raw = pos.last().copied().unwrap_or("");
+            let (target_proj, res) = split_bq_project_resource(raw, &proj);
             let http = HttpClient::from_context(ctx)?;
             let tok = AuthManager::get_access_token(ctx, &http)?;
             let base = resolve_bq_base(ctx, api_override);
-            let mut q = vec![("alt", "json")];
-            if recursive {
-                q.push(("deleteContents", "true"));
-            }
-            let qs = build_query_string(&q);
-            let url = format!("{base}bigquery/v2/projects/{target_proj}/datasets/{ds}?{qs}");
+            let url = if let Some((ds, tbl)) = res.split_once('.') {
+                format!("{base}bigquery/v2/projects/{target_proj}/datasets/{ds}/tables/{tbl}?alt=json")
+            } else {
+                let mut q = vec![("alt", "json")];
+                if recursive {
+                    q.push(("deleteContents", "true"));
+                }
+                let qs = build_query_string(&q);
+                format!("{base}bigquery/v2/projects/{target_proj}/datasets/{res}?{qs}")
+            };
             let resp = http.api_request(ctx, "DELETE", &url, Some(&tok), None, None)?;
             if !resp.is_success() {
                 return Err(format_api_error("bq.rm", &resp));
@@ -255,13 +283,19 @@ fn execute_bq(
         }
         "query" => {
             let proj = ctx.require_project()?;
-            let sql = args
-                .iter()
-                .skip(1)
-                .filter(|a| !a.starts_with('-'))
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(" ");
+            let pos = bq_positionals(
+                args,
+                &[
+                    "-n",
+                    "--max_rows",
+                    "--location",
+                    "--destination_table",
+                    "--parameter",
+                    "--project_id",
+                    "--format",
+                ],
+            );
+            let sql = pos.join(" ");
             let http = HttpClient::from_context(ctx)?;
             let tok = AuthManager::get_access_token(ctx, &http)?;
             let base = resolve_bq_base(ctx, api_override);

@@ -50,7 +50,9 @@ pub struct ConfigStore {
 
 impl ConfigStore {
     pub fn open(config_override: Option<&str>) -> Self {
-        let config_dir = if let Ok(dir) = std::env::var("CLOUDSDK_CONFIG") {
+        let config_dir = if let Ok(dir) = std::env::var("CLOUDSDK_CONFIG")
+            && !dir.trim().is_empty()
+        {
             PathBuf::from(dir)
         } else if let Some(home) = dirs::home_dir() {
             home.join(".config").join("gcloud")
@@ -59,8 +61,13 @@ impl ConfigStore {
         };
 
         let active_config_name = config_override
+            .filter(|s| !s.trim().is_empty())
             .map(|s| s.to_string())
-            .or_else(|| std::env::var("CLOUDSDK_ACTIVE_CONFIG_NAME").ok())
+            .or_else(|| {
+                std::env::var("CLOUDSDK_ACTIVE_CONFIG_NAME")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            })
             .or_else(|| {
                 fs::read_to_string(config_dir.join("active_config"))
                     .ok()
@@ -291,13 +298,55 @@ impl ConfigStore {
     }
 
     pub fn set_property(&self, section: &str, name: &str, value: &str) -> Result<()> {
-        self.ensure_default_config()?;
+        if self.active_config_name.eq_ignore_ascii_case("NONE") {
+            return Err(GcloudError::CommandError {
+                command: "gcloud.config.set".into(),
+                message: "Properties in configuration [NONE] cannot be set.".into(),
+            });
+        }
         let path = self.active_config_file();
+        if self.active_config_name != "default" && !path.exists() {
+            return Err(GcloudError::CommandError {
+                command: "gcloud.config.set".into(),
+                message: format!(
+                    "Cannot set property in configuration [{}], it does not exist.",
+                    self.active_config_name
+                ),
+            });
+        }
+        self.ensure_default_config()?;
         let mut ini = Self::read_ini(&path);
         ini.entry(section.to_string())
             .or_default()
             .insert(name.to_string(), value.to_string());
         Self::write_ini(&path, &ini)
+    }
+
+    pub fn set_installation_property(&self, section: &str, name: &str, value: &str) -> Result<()> {
+        let root = Self::find_sdk_root().ok_or_else(|| GcloudError::CommandError {
+            command: "gcloud.config.set".into(),
+            message: "Unable to locate Google Cloud SDK installation directory.".into(),
+        })?;
+        let path = root.join("properties");
+        let mut ini = Self::read_ini(&path);
+        ini.entry(section.to_string())
+            .or_default()
+            .insert(name.to_string(), value.to_string());
+        Self::write_ini(&path, &ini)
+    }
+
+    pub fn unset_installation_property(&self, section: &str, name: &str) -> Result<bool> {
+        let root = Self::find_sdk_root().ok_or_else(|| GcloudError::CommandError {
+            command: "gcloud.config.unset".into(),
+            message: "Unable to locate Google Cloud SDK installation directory.".into(),
+        })?;
+        let path = root.join("properties");
+        let mut ini = Self::read_ini(&path);
+        let removed = ini.get_mut(section).and_then(|m| m.remove(name)).is_some();
+        if removed {
+            Self::write_ini(&path, &ini)?;
+        }
+        Ok(removed)
     }
 
     pub fn unset_property(&self, section: &str, name: &str) -> Result<bool> {
@@ -372,7 +421,11 @@ impl ConfigStore {
                 continue;
             }
             if let Some(rest) = k.strip_prefix("CLOUDSDK_") {
-                if rest == "CONFIG" || rest == "ACTIVE_CONFIG_NAME" || rest == "PYTHON" {
+                if rest == "CONFIG"
+                    || rest == "ACTIVE_CONFIG_NAME"
+                    || rest == "PYTHON"
+                    || rest == "AUTH_ACCESS_TOKEN"
+                {
                     continue;
                 }
                 if let Some((sec, name)) = split_env_property(rest) {
@@ -528,7 +581,11 @@ impl ConfigStore {
     }
 
     pub fn delete_configuration(&self, name: &str) -> Result<()> {
-        if name == self.active_config_name {
+        let persisted_active = fs::read_to_string(self.config_dir.join("active_config"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if name == self.active_config_name || persisted_active.as_deref() == Some(name) {
             return Err(GcloudError::CommandError {
                 command: "gcloud.config.configurations.delete".into(),
                 message: format!(

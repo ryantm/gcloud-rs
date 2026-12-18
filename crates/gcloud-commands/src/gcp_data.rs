@@ -67,7 +67,7 @@ pub fn dispatch_spanner(
             } else if let Some(n) = args.flag("nodes").and_then(|s| s.parse::<i64>().ok()) {
                 instance_obj.insert("nodeCount".into(), json!(n));
             }
-            let val = api_mutate(
+            let mut val = api_mutate(
                 ctx,
                 "POST",
                 "spanner",
@@ -79,8 +79,15 @@ pub fn dispatch_spanner(
                     "instance": serde_json::Value::Object(instance_obj),
                 })),
             )?;
+            if !args.bool_flag("async") {
+                val = poll_spanner_lro(ctx, val)?;
+            }
             let stderr = if ctx.user_output_enabled() {
-                "Creating instance...done.\n".to_string()
+                if args.bool_flag("async") {
+                    "Create in progress for spanner instance.\n".to_string()
+                } else {
+                    "Creating instance...done.\n".to_string()
+                }
             } else {
                 String::new()
             };
@@ -121,7 +128,7 @@ pub fn dispatch_spanner(
         }
         ["databases", "list"] => {
             let project = ctx.require_project()?;
-            let inst = req_flag(ctx, args, "instance")?;
+            let inst = resolve_spanner_instance(ctx, args)?;
             let items = api_list_paginated(
                 ctx,
                 "spanner",
@@ -140,7 +147,7 @@ pub fn dispatch_spanner(
         ["databases", "create"] => {
             let project = ctx.require_project()?;
             let db = req_pos(ctx, args, "DATABASE")?;
-            let inst = req_flag(ctx, args, "instance")?;
+            let inst = resolve_spanner_instance(ctx, args)?;
             let mut body = serde_json::Map::new();
             let is_pg = args
                 .flag("database-dialect")
@@ -168,7 +175,7 @@ pub fn dispatch_spanner(
             if let Some(dialect) = args.flag("database-dialect") {
                 body.insert("databaseDialect".into(), json!(dialect));
             }
-            let val = api_mutate(
+            let mut val = api_mutate(
                 ctx,
                 "POST",
                 "spanner",
@@ -177,8 +184,15 @@ pub fn dispatch_spanner(
                 &[("alt", "json")],
                 Some(&serde_json::Value::Object(body)),
             )?;
+            if !args.bool_flag("async") {
+                val = poll_spanner_lro(ctx, val)?;
+            }
             let stderr = if ctx.user_output_enabled() {
-                "Creating database...done.\n".to_string()
+                if args.bool_flag("async") {
+                    "Create in progress for spanner database.\n".to_string()
+                } else {
+                    "Creating database...done.\n".to_string()
+                }
             } else {
                 String::new()
             };
@@ -193,7 +207,7 @@ pub fn dispatch_spanner(
         ["databases", "delete"] => {
             let project = ctx.require_project()?;
             let db = req_pos(ctx, args, "DATABASE")?;
-            let inst = req_flag(ctx, args, "instance")?;
+            let inst = resolve_spanner_instance(ctx, args)?;
             let _ = api_mutate(
                 ctx,
                 "DELETE",
@@ -208,7 +222,7 @@ pub fn dispatch_spanner(
         ["databases", "describe"] => {
             let project = ctx.require_project()?;
             let db = req_pos(ctx, args, "DATABASE")?;
-            let inst = req_flag(ctx, args, "instance")?;
+            let inst = resolve_spanner_instance(ctx, args)?;
             let val = api_get(
                 ctx,
                 "spanner",
@@ -331,17 +345,16 @@ pub fn dispatch_firestore(
         }
         ["databases", "describe"] => {
             let project = ctx.require_project()?;
-            let db = args
+            let db_raw = args
                 .flag("database")
                 .or_else(|| args.positionals.first().map(|s| s.as_str()))
                 .unwrap_or("(default)");
-            let val = api_get(
-                ctx,
-                "firestore",
-                FIRESTORE_V1,
-                &format!("v1/projects/{project}/databases/{db}"),
-                &[("alt", "json")],
-            )?;
+            let path = if db_raw.starts_with("projects/") {
+                format!("v1/{db_raw}")
+            } else {
+                format!("v1/projects/{project}/databases/{db_raw}")
+            };
+            let val = api_get(ctx, "firestore", FIRESTORE_V1, &path, &[("alt", "json")])?;
             let opts = make_display_options(ctx, "yaml");
             Ok(Some(CommandOutput::ok(format_single(&val, &opts))))
         }
@@ -584,7 +597,15 @@ pub fn dispatch_composer(
     match sub {
         ["environments", "list"] => {
             let project = ctx.require_project()?;
-            let locs_raw = req_flag(ctx, args, "locations")?;
+            let locs_raw = args
+                .flag("locations")
+                .map(|s| s.to_string())
+                .or_else(|| ctx.config.get_property("composer", "location", &ctx.flags))
+                .ok_or_else(|| GcloudError::InvalidArgument {
+                    command: ctx.command_dot_path.clone(),
+                    flag: "--locations".into(),
+                    message: "Must be specified.".into(),
+                })?;
             let mut items = Vec::new();
             for loc in locs_raw
                 .split(',')
@@ -610,7 +631,15 @@ pub fn dispatch_composer(
         ["environments", "describe"] => {
             let project = ctx.require_project()?;
             let env = req_pos(ctx, args, "ENVIRONMENT")?;
-            let loc = req_flag(ctx, args, "location")?;
+            let loc = args
+                .flag("location")
+                .map(|s| s.to_string())
+                .or_else(|| ctx.config.get_property("composer", "location", &ctx.flags))
+                .ok_or_else(|| GcloudError::InvalidArgument {
+                    command: ctx.command_dot_path.clone(),
+                    flag: "--location".into(),
+                    message: "Must be specified.".into(),
+                })?;
             let val = api_get(
                 ctx,
                 "composer",
@@ -683,6 +712,50 @@ pub fn dispatch_scheduler(
         }
         _ => Ok(None),
     }
+}
+
+fn resolve_spanner_instance(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<String> {
+    args.flag("instance")
+        .map(|s| s.to_string())
+        .or_else(|| ctx.config.get_property("spanner", "instance", &ctx.flags))
+        .ok_or_else(|| GcloudError::InvalidArgument {
+            command: ctx.command_dot_path.clone(),
+            flag: "--instance".into(),
+            message: "Must be specified.".into(),
+        })
+}
+
+fn poll_spanner_lro(ctx: &RuntimeContext, mut op: serde_json::Value) -> Result<serde_json::Value> {
+    let mut polls = 0usize;
+    while op.get("done").and_then(|v| v.as_bool()) == Some(false) && polls < 180 {
+        let Some(op_name) = op
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+        else {
+            break;
+        };
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        op = api_get(
+            ctx,
+            "spanner",
+            SPANNER_V1,
+            &format!("v1/{op_name}"),
+            &[("alt", "json")],
+        )?;
+        polls += 1;
+    }
+    if let Some(err) = op.get("error") {
+        let msg = err
+            .get("message")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Long-running Spanner operation failed");
+        return Err(GcloudError::CommandError {
+            command: ctx.command_dot_path.clone(),
+            message: msg.to_string(),
+        });
+    }
+    Ok(op)
 }
 
 fn req_pos<'a>(ctx: &RuntimeContext, args: &'a ParsedCmdArgs, label: &str) -> Result<&'a str> {

@@ -448,9 +448,26 @@ impl<'a> ShardedRegistryView<'a> {
     }
 
     pub fn get_api(&self, api_name: &str, version: Option<&str>) -> Option<ApiSpec> {
-        let ver = version
-            .map(|v| v.to_string())
-            .or_else(|| self.index.default_api_versions.get(api_name).cloned())?;
+        let ver = if let Some(v) = version {
+            v.to_string()
+        } else {
+            let def = self.index.default_api_versions.get(api_name).cloned()?;
+            // Prefer stable GA version (v1/v2/v3) when the compiler recorded an alpha/beta default
+            // while a stable GA shard exists for the same API.
+            if def.contains("alpha") || def.contains("beta") {
+                ["v1", "v2", "v3"]
+                    .iter()
+                    .find(|ga| {
+                        self.index
+                            .api_shards
+                            .contains_key(&format!("{api_name}/{ga}"))
+                    })
+                    .map(|ga| (*ga).to_string())
+                    .unwrap_or(def)
+            } else {
+                def
+            }
+        };
         let key = format!("{api_name}/{ver}");
         let span = *self.index.api_shards.get(&key)?;
         self.load_shard(span).ok()
@@ -461,6 +478,16 @@ impl<'a> ShardedRegistryView<'a> {
         let span = *self.index.res_shards.get(mod_key)?;
         let map: BTreeMap<String, ResourceSpec> = self.load_shard(span).ok()?;
         map.get(ref_key).cloned()
+    }
+
+    pub fn list_shard_commands(&self, top_group: &str) -> Vec<String> {
+        let Some(&span) = self.index.cmd_shards.get(top_group) else {
+            return Vec::new();
+        };
+        let Ok(map) = self.load_shard::<BTreeMap<String, CommandEntry>>(span) else {
+            return Vec::new();
+        };
+        map.into_keys().collect()
     }
 
     pub fn get_group(&self, path: &str) -> Option<GroupEntry> {

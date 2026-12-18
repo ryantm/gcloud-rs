@@ -13,34 +13,57 @@ pub fn run_cloud_run_proxy(args: &[String]) -> i32 {
 
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
-            "-host" | "--host" if i + 1 < args.len() => {
-                i += 1;
-                host_url = args[i].clone();
+        let a = args[i].as_str();
+        if let Some(v) = a
+            .strip_prefix("-host=")
+            .or_else(|| a.strip_prefix("--host="))
+        {
+            host_url = v.to_string();
+        } else if let Some(v) = a
+            .strip_prefix("-bind=")
+            .or_else(|| a.strip_prefix("--bind="))
+        {
+            bind = v.to_string();
+        } else if let Some(v) = a
+            .strip_prefix("-port=")
+            .or_else(|| a.strip_prefix("--port="))
+        {
+            bind = format!("127.0.0.1:{v}");
+        } else if let Some(v) = a
+            .strip_prefix("-token=")
+            .or_else(|| a.strip_prefix("--token="))
+        {
+            explicit_token = Some(v.to_string());
+        } else {
+            match a {
+                "-host" | "--host" if i + 1 < args.len() => {
+                    i += 1;
+                    host_url = args[i].clone();
+                }
+                "-bind" | "--bind" if i + 1 < args.len() => {
+                    i += 1;
+                    bind = args[i].clone();
+                }
+                "-port" | "--port" if i + 1 < args.len() => {
+                    i += 1;
+                    bind = format!("127.0.0.1:{}", args[i]);
+                }
+                "-token" | "--token" if i + 1 < args.len() => {
+                    i += 1;
+                    explicit_token = Some(args[i].clone());
+                }
+                "--version" | "-version" => {
+                    println!("cloud-run-proxy (gcloud-rs {})", env!("CARGO_PKG_VERSION"));
+                    return 0;
+                }
+                "-h" | "-help" | "--help" => {
+                    println!(
+                        "Usage: cloud-run-proxy -host <URL> [-bind 127.0.0.1:8080] [-token TOKEN]"
+                    );
+                    return 0;
+                }
+                _ => {}
             }
-            "-bind" | "--bind" if i + 1 < args.len() => {
-                i += 1;
-                bind = args[i].clone();
-            }
-            "-port" | "--port" if i + 1 < args.len() => {
-                i += 1;
-                bind = format!("127.0.0.1:{}", args[i]);
-            }
-            "-token" | "--token" if i + 1 < args.len() => {
-                i += 1;
-                explicit_token = Some(args[i].clone());
-            }
-            "--version" | "-version" => {
-                println!("cloud-run-proxy (gcloud-rs {})", env!("CARGO_PKG_VERSION"));
-                return 0;
-            }
-            "-h" | "-help" | "--help" => {
-                println!(
-                    "Usage: cloud-run-proxy -host <URL> [-bind 127.0.0.1:8080] [-token TOKEN]"
-                );
-                return 0;
-            }
-            _ => {}
         }
         i += 1;
     }
@@ -82,6 +105,17 @@ fn handle_proxy_client(
     let mut parts = req_line.trim().splitn(3, ' ');
     let method = parts.next().unwrap_or("GET").to_string();
     let path = parts.next().unwrap_or("/").to_string();
+    // Reject non-origin-form paths (blocks SSRF such as `GET @evil.example/`!)
+    if !path.starts_with('/') {
+        let msg = "Bad Request: request target must start with '/'";
+        let hdr = format!(
+            "HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            msg.len()
+        );
+        stream.write_all(hdr.as_bytes())?;
+        stream.write_all(msg.as_bytes())?;
+        return Ok(());
+    }
 
     let mut headers = IndexMap::new();
     let mut content_len = 0usize;
@@ -106,6 +140,18 @@ fn handle_proxy_client(
         }
     }
 
+    const MAX_PROXY_BODY: usize = 64 * 1024 * 1024;
+    if content_len > MAX_PROXY_BODY {
+        let msg = "Payload Too Large";
+        let hdr = format!(
+            "HTTP/1.1 413 Payload Too Large\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            msg.len()
+        );
+        stream.write_all(hdr.as_bytes())?;
+        stream.write_all(msg.as_bytes())?;
+        return Ok(());
+    }
+
     let mut body = vec![0u8; content_len];
     if content_len > 0 {
         reader.read_exact(&mut body)?;
@@ -117,7 +163,7 @@ fn handle_proxy_client(
     };
     let tok = explicit_token
         .map(|s| s.to_string())
-        .or_else(|| AuthManager::get_access_token(&ctx, &http).ok());
+        .or_else(|| AuthManager::get_identity_token(&ctx, &http, target_base).ok());
     if let Some(t) = tok {
         headers.insert("Authorization".into(), format!("Bearer {t}"));
     }
@@ -130,10 +176,19 @@ fn handle_proxy_client(
         body,
     }) {
         Ok(resp) => {
-            let hdr = format!(
-                "HTTP/1.1 {} {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                resp.status,
-                resp.reason,
+            use std::fmt::Write as _;
+            let mut hdr = format!("HTTP/1.1 {} {}\r\n", resp.status, resp.reason);
+            for (k, v) in &resp.headers {
+                if !matches!(
+                    k.to_ascii_lowercase().as_str(),
+                    "content-length" | "transfer-encoding" | "connection" | "content-encoding"
+                ) {
+                    let _ = write!(hdr, "{k}: {v}\r\n");
+                }
+            }
+            let _ = write!(
+                hdr,
+                "Content-Length: {}\r\nConnection: close\r\n\r\n",
                 resp.body.len()
             );
             stream.write_all(hdr.as_bytes())?;

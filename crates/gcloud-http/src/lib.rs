@@ -57,7 +57,8 @@ pub struct ProxyConfig {
 
 pub struct HttpClient {
     tls_config: Arc<ClientConfig>,
-    proxy: Option<ProxyConfig>,
+    http_proxy: Option<ProxyConfig>,
+    https_proxy: Option<ProxyConfig>,
     log_http: bool,
     timeout: Duration,
     tls_pool: Mutex<HashMap<(String, u16), StreamOwned<ClientConnection, TcpStream>>>,
@@ -69,11 +70,13 @@ impl HttpClient {
             .config
             .get_property("core", "custom_ca_certs_file", &ctx.flags);
         let tls_config = build_tls_config(custom_ca.as_deref())?;
-        let proxy = resolve_proxy_config(ctx);
+        let http_proxy = resolve_proxy_config_for_scheme(ctx, false);
+        let https_proxy = resolve_proxy_config_for_scheme(ctx, true);
         let log_http = ctx.config.get_bool("core", "log_http", &ctx.flags);
         Ok(Self {
             tls_config: Arc::new(tls_config),
-            proxy,
+            http_proxy,
+            https_proxy,
             log_http,
             timeout: Duration::from_secs(60),
             tls_pool: Mutex::new(HashMap::new()),
@@ -84,17 +87,22 @@ impl HttpClient {
         let parsed = Url::parse(&req.url)
             .map_err(|e| GcloudError::Message(format!("Invalid URL '{}': {e}", req.url)))?;
         let scheme = parsed.scheme();
-        let host = parsed
+        let host_raw = parsed
             .host_str()
             .ok_or_else(|| GcloudError::Message(format!("URL missing host: {}", req.url)))?;
+        // Strip IPv6 brackets (`[::1]` -> `::1`) for socket connect, TLS ServerName, and NO_PROXY
+        let host = host_raw
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(host_raw);
         let port = parsed
             .port_or_known_default()
             .ok_or_else(|| GcloudError::Message(format!("Unsupported scheme: {scheme}")))?;
 
         let host_header = if let Some(explicit_port) = parsed.port() {
-            format!("{host}:{explicit_port}")
+            format!("{host_raw}:{explicit_port}")
         } else {
-            host.to_string()
+            host_raw.to_string()
         };
 
         let mut target = parsed.path().to_string();
@@ -117,7 +125,10 @@ impl HttpClient {
             eprintln!("method: {}", req.method);
             eprintln!("== headers start ==");
             for (k, v) in &req.headers {
-                if k.eq_ignore_ascii_case("authorization") {
+                if k.eq_ignore_ascii_case("authorization")
+                    || k.eq_ignore_ascii_case("proxy-authorization")
+                    || k.eq_ignore_ascii_case("x-goog-api-key")
+                {
                     eprintln!("{k}: --- Token Redacted ---");
                 } else {
                     eprintln!("{k}: {v}");
@@ -126,15 +137,18 @@ impl HttpClient {
             eprintln!("== headers end ==");
             if !req.body.is_empty() {
                 eprintln!("== body start ==");
-                eprintln!("{}", String::from_utf8_lossy(&req.body));
+                eprintln!(
+                    "{}",
+                    redact_form_secrets(&String::from_utf8_lossy(&req.body))
+                );
                 eprintln!("== body end ==");
             }
             eprintln!("==== request end ====");
         }
 
         let resp = match scheme {
-            "https" => self.send_https(host, port, &wire_bytes)?,
-            "http" => self.send_http(host, port, &wire_bytes, &req.url)?,
+            "https" => self.send_https(host, host_raw, port, &req.method, &wire_bytes)?,
+            "http" => self.send_http(host, port, &req.method, &wire_bytes, req)?,
             other => {
                 return Err(GcloudError::Message(format!(
                     "Unsupported URL scheme: {other}"
@@ -153,34 +167,7 @@ impl HttpClient {
             if !resp.body.is_empty() {
                 eprintln!("-- body start --");
                 let raw_body = String::from_utf8_lossy(&resp.body);
-                // Redact sensitive OAuth2/IAM access tokens in `--log-http` response bodies
-                let redacted = if raw_body.contains("\"accessToken\"")
-                    || raw_body.contains("\"access_token\"")
-                    || raw_body.contains("\"id_token\"")
-                {
-                    let mut s = raw_body.into_owned();
-                    for key in ["accessToken", "access_token", "id_token"] {
-                        let pat = format!("\"{key}\"");
-                        if let Some(pos) = s.find(&pat) {
-                            let after = &s[pos + pat.len()..];
-                            if let Some(colon) = after.find(':') {
-                                let val_part = &after[colon + 1..];
-                                if let Some(q1) = val_part.find('"') {
-                                    let rest = &val_part[q1 + 1..];
-                                    if let Some(q2) = rest.find('"') {
-                                        let abs_start = pos + pat.len() + colon + 1 + q1 + 1;
-                                        let abs_end = abs_start + q2;
-                                        s.replace_range(abs_start..abs_end, "---");
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    s
-                } else {
-                    raw_body.into_owned()
-                };
-                eprintln!("{redacted}");
+                eprintln!("{}", redact_json_tokens(&raw_body));
                 eprintln!("-- body end --");
             }
             eprintln!("---- response end ----");
@@ -233,7 +220,17 @@ impl HttpClient {
             .get_explicit_property("billing", "quota_project", &ctx.flags)
             && !qp.is_empty()
         {
-            headers.insert("X-Goog-User-Project".to_string(), qp);
+            match qp.as_str() {
+                "NONE" => {}
+                "CURRENT_PROJECT" | "CURRENT_PROJECT_WITH_FALLBACK" => {
+                    if let Some(p) = ctx.project() {
+                        headers.insert("X-Goog-User-Project".to_string(), p);
+                    }
+                }
+                _ => {
+                    headers.insert("X-Goog-User-Project".to_string(), qp);
+                }
+            }
         }
 
         let req = HttpRequest {
@@ -274,47 +271,87 @@ impl HttpClient {
         &self,
         host: &str,
         port: u16,
+        method: &str,
         wire_bytes: &[u8],
-        _full_url: &str,
+        req: &HttpRequest,
     ) -> Result<HttpResponse> {
-        let use_proxy = self.proxy.as_ref().filter(|_| !should_bypass_proxy(host));
-        let mut stream = if let Some(proxy) = use_proxy {
+        let use_proxy = self
+            .http_proxy
+            .as_ref()
+            .filter(|_| !should_bypass_proxy(host));
+        let (mut stream, bytes_to_send) = if let Some(proxy) = use_proxy {
             let s = TcpStream::connect((proxy.host.as_str(), proxy.port))?;
             let _ = s.set_nodelay(true);
             s.set_read_timeout(Some(self.timeout))?;
             s.set_write_timeout(Some(self.timeout))?;
-            s
+            // RFC 9110: plaintext HTTP proxy requests use absolute-form target + optional Proxy-Authorization
+            let mut hdrs = req.headers.clone();
+            if let (Some(u), Some(p)) = (&proxy.username, &proxy.password) {
+                let b64 = base64_encode(format!("{u}:{p}").as_bytes());
+                hdrs.insert("Proxy-Authorization".into(), format!("Basic {b64}"));
+            }
+            let parsed = Url::parse(&req.url).ok();
+            let host_hdr = parsed
+                .as_ref()
+                .and_then(|u| {
+                    u.host_str().map(|h| {
+                        if let Some(p) = u.port() {
+                            format!("{h}:{p}")
+                        } else {
+                            h.to_string()
+                        }
+                    })
+                })
+                .unwrap_or_else(|| host.to_string());
+            let abs_wire =
+                build_http1_request_bytes(&req.method, &req.url, &host_hdr, &hdrs, &req.body);
+            (s, Some(abs_wire))
         } else {
             let s = TcpStream::connect((host, port))?;
             let _ = s.set_nodelay(true);
             s.set_read_timeout(Some(self.timeout))?;
             s.set_write_timeout(Some(self.timeout))?;
-            s
+            (s, None)
         };
-        stream.write_all(wire_bytes)?;
+        stream.write_all(bytes_to_send.as_deref().unwrap_or(wire_bytes))?;
         stream.flush()?;
-        read_http1_response(&mut stream)
+        read_http1_response(&mut stream, method)
     }
 
-    fn send_https(&self, host: &str, port: u16, wire_bytes: &[u8]) -> Result<HttpResponse> {
+    fn send_https(
+        &self,
+        host: &str,
+        host_raw: &str,
+        port: u16,
+        method: &str,
+        wire_bytes: &[u8],
+    ) -> Result<HttpResponse> {
         let key = (host.to_string(), port);
-        // Reuse existing HTTP/1.1 keep-alive TLS tunnel when available (matches Python urllib3 pool)
+        let is_idempotent = matches!(method, "GET" | "HEAD" | "PUT" | "DELETE" | "OPTIONS");
+        // Reuse existing HTTP/1.1 keep-alive TLS tunnel when available (matches Python urllib3 pool).
+        // Only fall back to a fresh socket on read failure for idempotent requests so non-idempotent
+        // POST/PATCH mutations are never silently duplicated.
         let maybe_pooled = self.tls_pool.lock().unwrap().remove(&key);
         if let Some(mut pooled) = maybe_pooled
             && pooled.write_all(wire_bytes).is_ok()
             && pooled.flush().is_ok()
-            && let Ok(resp) = read_http1_response(&mut pooled)
         {
-            let conn_close = resp.headers.iter().any(|(k, v)| {
-                k.eq_ignore_ascii_case("connection") && v.eq_ignore_ascii_case("close")
-            });
-            if !conn_close {
-                self.tls_pool.lock().unwrap().insert(key, pooled);
+            match read_http1_response(&mut pooled, method) {
+                Ok(resp) => {
+                    if !response_requests_close(&resp) {
+                        self.tls_pool.lock().unwrap().insert(key, pooled);
+                    }
+                    return Ok(resp);
+                }
+                Err(e) if !is_idempotent => return Err(e),
+                Err(_) => {}
             }
-            return Ok(resp);
         }
 
-        let use_proxy = self.proxy.as_ref().filter(|_| !should_bypass_proxy(host));
+        let use_proxy = self
+            .https_proxy
+            .as_ref()
+            .filter(|_| !should_bypass_proxy(host));
         let tcp = if let Some(proxy) = use_proxy {
             let mut s = TcpStream::connect((proxy.host.as_str(), proxy.port)).map_err(|e| {
                 GcloudError::Message(format!(
@@ -328,7 +365,7 @@ impl HttpClient {
 
             // Exact Python urllib3 CONNECT framing
             let mut connect_req =
-                format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n");
+                format!("CONNECT {host_raw}:{port} HTTP/1.1\r\nHost: {host_raw}:{port}\r\n");
             if let (Some(u), Some(p)) = (&proxy.username, &proxy.password) {
                 use std::fmt::Write as _;
                 let creds = format!("{u}:{p}");
@@ -354,11 +391,11 @@ impl HttpClient {
                     ));
                 }
             }
-            let status_line = String::from_utf8_lossy(&buf);
-            if !status_line.contains(" 200") {
+            let status_buf = String::from_utf8_lossy(&buf);
+            let first_line = status_buf.lines().next().unwrap_or("");
+            if !first_line.contains(" 200") {
                 return Err(GcloudError::Message(format!(
-                    "Proxy CONNECT failed: {}",
-                    status_line.lines().next().unwrap_or("")
+                    "Proxy CONNECT failed: {first_line}"
                 )));
             }
             s
@@ -379,12 +416,8 @@ impl HttpClient {
         let mut tls = StreamOwned::new(conn, tcp);
         tls.write_all(wire_bytes)?;
         tls.flush()?;
-        let resp = read_http1_response(&mut tls)?;
-        let conn_close = resp
-            .headers
-            .iter()
-            .any(|(k, v)| k.eq_ignore_ascii_case("connection") && v.eq_ignore_ascii_case("close"));
-        if !conn_close {
+        let resp = read_http1_response(&mut tls, method)?;
+        if !response_requests_close(&resp) {
             self.tls_pool.lock().unwrap().insert(key, tls);
         }
         Ok(resp)
@@ -422,33 +455,92 @@ fn build_http1_request_bytes(
     out
 }
 
-fn read_http1_response<R: Read>(stream: &mut R) -> Result<HttpResponse> {
-    let mut reader = BufReader::new(stream);
-    let mut status_line = String::new();
-    reader.read_line(&mut status_line)?;
-    let status_line = status_line.trim_end_matches(&['\r', '\n'][..]);
-    let mut parts = status_line.splitn(3, ' ');
-    let _http_ver = parts.next().unwrap_or("HTTP/1.1");
-    let status: u16 = parts.next().and_then(|s| s.parse().ok()).ok_or_else(|| {
-        GcloudError::Message(format!("Malformed HTTP status line: {status_line}"))
-    })?;
-    let reason = parts.next().unwrap_or("").to_string();
+fn response_requests_close(resp: &HttpResponse) -> bool {
+    resp.headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("connection")
+            && v.split(',').any(|t| t.trim().eq_ignore_ascii_case("close"))
+    })
+}
 
-    let mut headers = IndexMap::new();
-    loop {
-        let mut line = String::new();
-        let n = reader.read_line(&mut line)?;
-        if n == 0 {
-            break;
-        }
-        let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
-        if trimmed.is_empty() {
-            break;
-        }
-        if let Some((k, v)) = trimmed.split_once(':') {
-            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+fn redact_form_secrets(body: &str) -> String {
+    let mut out = Vec::new();
+    for pair in body.split('&') {
+        if let Some((k, _)) = pair.split_once('=')
+            && matches!(
+                k,
+                "client_secret" | "refresh_token" | "assertion" | "password"
+            )
+        {
+            out.push(format!("{k}=---"));
+        } else {
+            out.push(pair.to_string());
         }
     }
+    out.join("&")
+}
+
+fn redact_json_tokens(raw_body: &str) -> String {
+    let mut s = raw_body.to_string();
+    for key in ["accessToken", "access_token", "id_token", "refresh_token"] {
+        let pat = format!("\"{key}\"");
+        let mut search_from = 0usize;
+        while let Some(rel) = s[search_from..].find(&pat) {
+            let pos = search_from + rel;
+            let after_key = pos + pat.len();
+            let after = &s[after_key..];
+            if let Some(colon) = after.find(':') {
+                let val_part = &after[colon + 1..];
+                if let Some(q1) = val_part.find('"') {
+                    let rest = &val_part[q1 + 1..];
+                    if let Some(q2) = rest.find('"') {
+                        let abs_start = after_key + colon + 1 + q1 + 1;
+                        let abs_end = abs_start + q2;
+                        s.replace_range(abs_start..abs_end, "---");
+                        search_from = abs_start + 3;
+                        continue;
+                    }
+                }
+            }
+            search_from = after_key;
+        }
+    }
+    s
+}
+
+fn read_http1_response<R: Read>(stream: &mut R, method: &str) -> Result<HttpResponse> {
+    let mut reader = BufReader::new(stream);
+    let (status, reason, headers) = loop {
+        let mut status_line = String::new();
+        reader.read_line(&mut status_line)?;
+        let status_line = status_line.trim_end_matches(&['\r', '\n'][..]);
+        let mut parts = status_line.splitn(3, ' ');
+        let _http_ver = parts.next().unwrap_or("HTTP/1.1");
+        let status: u16 = parts.next().and_then(|s| s.parse().ok()).ok_or_else(|| {
+            GcloudError::Message(format!("Malformed HTTP status line: {status_line}"))
+        })?;
+        let reason = parts.next().unwrap_or("").to_string();
+
+        let mut headers = IndexMap::new();
+        loop {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line)?;
+            if n == 0 {
+                break;
+            }
+            let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+            if trimmed.is_empty() {
+                break;
+            }
+            if let Some((k, v)) = trimmed.split_once(':') {
+                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+            }
+        }
+        // RFC 9110: skip 1xx interim responses (e.g. `100 Continue`) and read the final response
+        if (100..200).contains(&status) && status != 101 {
+            continue;
+        }
+        break (status, reason, headers);
+    };
 
     let is_chunked = headers
         .get("transfer-encoding")
@@ -458,7 +550,10 @@ fn read_http1_response<R: Read>(stream: &mut R) -> Result<HttpResponse> {
         .get("content-length")
         .and_then(|v| v.parse::<usize>().ok());
 
-    let raw_body = if is_chunked {
+    let no_body = method.eq_ignore_ascii_case("HEAD") || status == 204 || status == 304;
+    let raw_body = if no_body {
+        Vec::new()
+    } else if is_chunked {
         read_chunked_body(&mut reader)?
     } else if let Some(len) = content_length {
         let mut buf = vec![0u8; len];
@@ -466,31 +561,33 @@ fn read_http1_response<R: Read>(stream: &mut R) -> Result<HttpResponse> {
             reader.read_exact(&mut buf)?;
         }
         buf
-    } else if status == 204 || status == 304 {
-        Vec::new()
     } else {
         let mut buf = Vec::new();
         let _ = reader.read_to_end(&mut buf);
         buf
     };
 
-    let body = match headers
-        .get("content-encoding")
-        .map(|s| s.to_ascii_lowercase())
-    {
-        Some(ref enc) if enc.contains("gzip") => {
-            let mut dec = GzDecoder::new(raw_body.as_slice());
-            let mut out = Vec::new();
-            dec.read_to_end(&mut out)?;
-            out
+    let body = if raw_body.is_empty() {
+        raw_body
+    } else {
+        match headers
+            .get("content-encoding")
+            .map(|s| s.to_ascii_lowercase())
+        {
+            Some(ref enc) if enc.contains("gzip") => {
+                let mut dec = GzDecoder::new(raw_body.as_slice());
+                let mut out = Vec::new();
+                dec.read_to_end(&mut out)?;
+                out
+            }
+            Some(ref enc) if enc.contains("deflate") => {
+                let mut dec = ZlibDecoder::new(raw_body.as_slice());
+                let mut out = Vec::new();
+                dec.read_to_end(&mut out)?;
+                out
+            }
+            _ => raw_body,
         }
-        Some(ref enc) if enc.contains("deflate") => {
-            let mut dec = ZlibDecoder::new(raw_body.as_slice());
-            let mut out = Vec::new();
-            dec.read_to_end(&mut out)?;
-            out
-        }
-        _ => raw_body,
     };
 
     Ok(HttpResponse {
@@ -535,8 +632,12 @@ fn build_tls_config(custom_ca_file: Option<&str>) -> Result<ClientConfig> {
     let mut root_store = RootCertStore::empty();
     if let Some(ca_path) = custom_ca_file
         && !ca_path.is_empty()
-        && Path::new(ca_path).exists()
     {
+        if !Path::new(ca_path).exists() {
+            return Err(GcloudError::Message(format!(
+                "Custom CA certificates file not found: {ca_path}"
+            )));
+        }
         let file = File::open(ca_path)?;
         let mut reader = BufReader::new(file);
         for cert in rustls_pemfile::certs(&mut reader) {
@@ -564,7 +665,7 @@ fn build_tls_config(custom_ca_file: Option<&str>) -> Result<ClientConfig> {
     Ok(config)
 }
 
-fn resolve_proxy_config(ctx: &RuntimeContext) -> Option<ProxyConfig> {
+fn resolve_proxy_config_for_scheme(ctx: &RuntimeContext, is_https: bool) -> Option<ProxyConfig> {
     if let (Some(addr), Some(port_str)) = (
         ctx.config.get_property("proxy", "address", &ctx.flags),
         ctx.config.get_property("proxy", "port", &ctx.flags),
@@ -578,34 +679,71 @@ fn resolve_proxy_config(ctx: &RuntimeContext) -> Option<ProxyConfig> {
         });
     }
 
-    for env_var in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"] {
-        if let Ok(val) = std::env::var(env_var)
-            && let Ok(u) = Url::parse(&val)
-            && let (Some(h), Some(p)) = (u.host_str(), u.port_or_known_default())
-        {
-            return Some(ProxyConfig {
-                host: h.to_string(),
-                port: p,
-                username: if u.username().is_empty() {
-                    None
-                } else {
-                    Some(u.username().to_string())
-                },
-                password: u.password().map(|s| s.to_string()),
-            });
+    let env_vars: &[&str] = if is_https {
+        &["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
+    } else {
+        &["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]
+    };
+    for env_var in env_vars {
+        if let Ok(raw) = std::env::var(env_var) {
+            let val = raw.trim();
+            if val.is_empty() {
+                continue;
+            }
+            let normalized = if val.contains("://") {
+                val.to_string()
+            } else {
+                format!("http://{val}")
+            };
+            if let Ok(u) = Url::parse(&normalized)
+                && let (Some(h), Some(p)) = (u.host_str(), u.port_or_known_default())
+            {
+                let clean_h = h
+                    .strip_prefix('[')
+                    .and_then(|s| s.strip_suffix(']'))
+                    .unwrap_or(h);
+                return Some(ProxyConfig {
+                    host: clean_h.to_string(),
+                    port: p,
+                    username: if u.username().is_empty() {
+                        None
+                    } else {
+                        Some(u.username().to_string())
+                    },
+                    password: u.password().map(|s| s.to_string()),
+                });
+            }
         }
     }
     None
 }
 
 fn should_bypass_proxy(host: &str) -> bool {
-    if host == "127.0.0.1" || host == "localhost" || host == "::1" {
+    let clean = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host)
+        .to_ascii_lowercase();
+    if clean == "127.0.0.1" || clean == "localhost" || clean == "::1" {
         return true;
     }
     if let Ok(no_proxy) = std::env::var("NO_PROXY").or_else(|_| std::env::var("no_proxy")) {
         for entry in no_proxy.split(',') {
             let e = entry.trim();
-            if !e.is_empty() && (host == e || host.ends_with(&format!(".{e}"))) {
+            if e.is_empty() {
+                continue;
+            }
+            if e == "*" {
+                return true;
+            }
+            // Strip optional :port and leading dot (`.corp.local` -> `corp.local`)
+            let no_port = if let Some(rest) = e.strip_prefix('[') {
+                rest.split(']').next().unwrap_or("")
+            } else {
+                e.split(':').next().unwrap_or("")
+            };
+            let suffix = no_port.trim_start_matches('.').to_ascii_lowercase();
+            if !suffix.is_empty() && (clean == suffix || clean.ends_with(&format!(".{suffix}"))) {
                 return true;
             }
         }
@@ -645,10 +783,18 @@ pub fn format_api_error(command: &str, resp: &HttpResponse) -> GcloudError {
     if let Ok(val) = resp.json()
         && let Some(err) = val.get("error")
     {
-        let msg = err
-            .get("message")
-            .and_then(|v| v.as_str())
-            .unwrap_or("Unknown API error");
+        let msg = if let Some(s) = err.as_str() {
+            if let Some(desc) = val.get("error_description").and_then(|v| v.as_str()) {
+                format!("{s}: {desc}")
+            } else {
+                s.to_string()
+            }
+        } else {
+            err.get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Unknown API error")
+                .to_string()
+        };
         return GcloudError::HttpError {
             command: command.to_string(),
             status: resp.status,

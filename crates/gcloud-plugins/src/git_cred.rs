@@ -12,16 +12,28 @@ pub fn run_git_credential(args: &[String]) -> i32 {
     let mut input = String::new();
     let _ = std::io::stdin().read_to_string(&mut input);
 
-    // Fail-closed: ONLY emit GCP credentials when host (from `host=` or `url=`) explicitly
-    // matches an authorized Google Cloud Source Repositories / googlesource.com host.
+    // Fail-closed: ONLY emit GCP credentials when protocol is https (never cleartext http!)
+    // AND host (from `host=` or `url=`) matches an authorized Google Cloud Source Repositories host.
+    let mut protocol = String::new();
     let mut host = String::new();
     let mut url_val = String::new();
     for line in input.lines() {
-        if let Some(h) = line.strip_prefix("host=") {
+        if let Some(p) = line.strip_prefix("protocol=") {
+            protocol = p.trim().to_ascii_lowercase();
+        } else if let Some(h) = line.strip_prefix("host=") {
             host = h.trim().to_string();
         } else if let Some(u) = line.strip_prefix("url=") {
             url_val = u.trim().to_string();
         }
+    }
+    if protocol.is_empty()
+        && !url_val.is_empty()
+        && let Some((scheme, _)) = url_val.split_once("://")
+    {
+        protocol = scheme.trim().to_ascii_lowercase();
+    }
+    if !protocol.is_empty() && protocol != "https" {
+        return 0;
     }
     if host.is_empty() && !url_val.is_empty() {
         let after_scheme = url_val

@@ -78,7 +78,8 @@ fn save_installed_extras(ctx: &RuntimeContext, set: &BTreeSet<String>) -> Result
 fn components_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
     let extras = load_installed_extras(ctx);
     let only_local = args.bool_flag("only-local-state");
-    let _ = only_local;
+    let show_versions = args.bool_flag("show-versions");
+    let show_platform = args.bool_flag("show-platform");
 
     let os_name = match std::env::consts::OS {
         "linux" => "Linux",
@@ -90,6 +91,7 @@ fn components_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Command
 
     let items: Vec<Value> = OFFICIAL_COMPONENTS
         .iter()
+        .filter(|c| !only_local || is_native_builtin(c.id) || extras.contains(c.id))
         .map(|c| {
             let installed = is_native_builtin(c.id) || extras.contains(c.id);
             let status = if installed {
@@ -129,10 +131,23 @@ fn components_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Command
         })
         .collect();
 
-    let opts = make_display_options(
-        ctx,
-        "table[box](state.name:label=Status, name:label=Name, id:label=ID, size:label=Size)",
-    );
+    let mut cols: Vec<&str> = Vec::new();
+    if !only_local {
+        cols.push("state.name:label=Status");
+    }
+    cols.push("name:label=Name");
+    cols.push("id:label=ID");
+    if show_versions {
+        cols.push("current_version_string:label=Installed");
+        cols.push("latest_version_string:label=Latest");
+    }
+    if show_platform {
+        cols.push("platform.architecture.name:label=ARCHITECTURE");
+        cols.push("platform.operating_system.name:label=OPERATING_SYSTEM");
+    }
+    cols.push("size:label=Size");
+    let table_fmt = format!("table[box,title='Components']({})", cols.join(", "));
+    let opts = make_display_options(ctx, &table_fmt);
     let stdout = format_list(items, &opts);
     let stderr = if ctx.flags.format.is_none() && ctx.user_output_enabled() {
         format!(

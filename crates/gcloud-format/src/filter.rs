@@ -1,7 +1,9 @@
 use regex::Regex;
 use serde_json::Value;
 
-/// Validate a gcloud `--filter` expression for syntax errors (e.g. unbalanced parentheses).
+/// Validate a gcloud `--filter` expression for syntax errors:
+/// unbalanced parens/quotes, unparenthesized AND+OR mixing, malformed `==` operators,
+/// list operands on `!=`, and invalid regex patterns on `~`/`!~`.
 pub fn validate_filter(expr: &str) -> Result<(), String> {
     let trimmed = expr.trim();
     if trimmed.is_empty() {
@@ -37,6 +39,74 @@ pub fn validate_filter(expr: &str) -> Result<(), String> {
     if depth != 0 {
         return Err(format!("More tokens expected [{trimmed} *HERE*]."));
     }
+
+    let raw_tokens = tokenize(trimmed);
+    for i in 0..raw_tokens.len() {
+        if let Token::Word(w) = &raw_tokens[i] {
+            if w == "==" || w.contains("==") {
+                return Err(format!("Malformed operator in filter [{trimmed}]."));
+            }
+            let is_neq_list = (w.ends_with("!=")
+                && i + 1 < raw_tokens.len()
+                && raw_tokens[i + 1] == Token::LParen)
+                || (w == "!=" && i + 1 < raw_tokens.len() && raw_tokens[i + 1] == Token::LParen);
+            if is_neq_list {
+                return Err(format!("Term operand expected in filter [{trimmed}]."));
+            }
+        }
+    }
+
+    let tokens = merge_spaced_operators(raw_tokens);
+    let mut scope_has_and: Vec<bool> = vec![false];
+    let mut scope_has_or: Vec<bool> = vec![false];
+    for tok in &tokens {
+        match tok {
+            Token::LParen => {
+                scope_has_and.push(false);
+                scope_has_or.push(false);
+            }
+            Token::RParen => {
+                scope_has_and.pop();
+                scope_has_or.pop();
+            }
+            Token::And => {
+                if let Some(has_or) = scope_has_or.last()
+                    && *has_or
+                {
+                    return Err(format!(
+                        "Parenthesis grouping is required when AND and OR are combined [{trimmed}]."
+                    ));
+                }
+                if let Some(has_and) = scope_has_and.last_mut() {
+                    *has_and = true;
+                }
+            }
+            Token::Or => {
+                if let Some(has_and) = scope_has_and.last()
+                    && *has_and
+                {
+                    return Err(format!(
+                        "Parenthesis grouping is required when AND and OR are combined [{trimmed}]."
+                    ));
+                }
+                if let Some(has_or) = scope_has_or.last_mut() {
+                    *has_or = true;
+                }
+            }
+            Token::Word(w) => {
+                for op in ["!~", "~"] {
+                    if let Some(pos) = w.find(op) {
+                        let pat = unquote(&w[pos + op.len()..]);
+                        if let Err(e) = Regex::new(pat) {
+                            return Err(format!("Filter expression RE pattern [{pat}]: {e}"));
+                        }
+                        break;
+                    }
+                }
+            }
+            Token::Not => {}
+        }
+    }
     Ok(())
 }
 
@@ -57,22 +127,22 @@ fn merge_spaced_operators(tokens: Vec<Token>) -> Vec<Token> {
     let mut out = Vec::with_capacity(tokens.len());
     let mut i = 0;
     while i < tokens.len() {
-        // Expand `key=(v1, v2)` or `key = (v1, v2)` or `key:(v1, v2)` into `(key=v1 OR key=v2)`
+        // Expand `key=(v1, v2)` or `key = (v1, v2)` or `key:(v1, v2)` into `(key=v1 OR key=v2)`.
+        // Only `=` and `:` allow list operands (`!=` is NOT expanded into a tautology!).
         let in_list = if i + 1 < tokens.len()
             && let Token::Word(lhs) = &tokens[i]
             && tokens[i + 1] == Token::LParen
-            && ["!=", "!~", "<=", ">=", "=", "~", ":", "<", ">"]
-                .iter()
-                .any(|op| lhs.ends_with(op))
+            && ((lhs.ends_with('=')
+                && !lhs.ends_with("!=")
+                && !lhs.ends_with("<=")
+                && !lhs.ends_with(">="))
+                || lhs.ends_with(':'))
         {
             Some((lhs.clone(), i + 2))
         } else if i + 2 < tokens.len()
             && let Token::Word(lhs) = &tokens[i]
             && let Token::Word(op) = &tokens[i + 1]
-            && matches!(
-                op.as_str(),
-                "=" | "!=" | ":" | "~" | "!~" | "<" | "<=" | ">" | ">="
-            )
+            && matches!(op.as_str(), "=" | ":")
             && tokens[i + 2] == Token::LParen
         {
             Some((format!("{lhs}{op}"), i + 3))
@@ -90,7 +160,7 @@ fn merge_spaced_operators(tokens: Vec<Token>) -> Vec<Token> {
                     break;
                 }
                 if let Token::Word(w) = &tokens[j] {
-                    for part in w.split(',') {
+                    for part in crate::projection::split_top_level(w, ',') {
                         let p = part.trim();
                         if !p.is_empty() {
                             vals.push(p.to_string());
@@ -174,16 +244,21 @@ fn tokenize(input: &str) -> Vec<Token> {
             i += 1;
             continue;
         }
-        // Leading `-` is a logical NOT only when NOT immediately following a comparison operator
-        let prev_is_op = matches!(
-            out.last(),
-            Some(Token::Word(w))
-                if matches!(w.as_str(), "=" | "!=" | ":" | "~" | "!~" | "<" | "<=" | ">" | ">=")
-                    || ["!=", "!~", "<=", ">=", "=", "~", ":", "<", ">"]
-                        .iter()
-                        .any(|op| w.ends_with(op))
-        );
-        if chars[i] == '-' && !prev_is_op && (i + 1 < chars.len() && !chars[i + 1].is_whitespace())
+        // Leading `-` is a logical NOT only when NOT following a comparison operator or inside a value list
+        let prev_is_value_context = matches!(out.last(), Some(Token::LParen))
+            || matches!(
+                out.last(),
+                Some(Token::Word(w))
+                    if matches!(w.as_str(), "=" | "!=" | ":" | "~" | "!~" | "<" | "<=" | ">" | ">=")
+                        || w.ends_with(',')
+                        || ["!=", "!~", "<=", ">=", "=", "~", ":", "<", ">"]
+                            .iter()
+                            .any(|op| w.ends_with(op))
+            );
+        if chars[i] == '-'
+            && !prev_is_value_context
+            && (i + 1 < chars.len() && !chars[i + 1].is_whitespace())
+            && !chars[i + 1].is_ascii_digit()
         {
             out.push(Token::Not);
             i += 1;
@@ -386,10 +461,6 @@ fn eval_comparison(res: &Value, path: &str, op: &str, rhs: &str) -> bool {
 
 fn value_matches_eq(val: &Value, rhs: &str) -> bool {
     let s = value_to_string(val);
-    if rhs.contains('*') {
-        let pat = format!("^{}$", regex::escape(rhs).replace(r"\*", ".*"));
-        return Regex::new(&pat).map(|re| re.is_match(&s)).unwrap_or(false);
-    }
     s.eq_ignore_ascii_case(rhs)
 }
 

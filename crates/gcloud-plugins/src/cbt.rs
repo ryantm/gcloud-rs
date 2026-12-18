@@ -12,16 +12,29 @@ pub fn run_cbt(args: &[String]) -> i32 {
     let mut rest = Vec::new();
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
-            "-project" if i + 1 < args.len() => {
-                i += 1;
-                project = Some(args[i].clone());
+        let a = args[i].as_str();
+        if let Some(p) = a
+            .strip_prefix("-project=")
+            .or_else(|| a.strip_prefix("--project="))
+        {
+            project = Some(p.to_string());
+        } else if let Some(inst) = a
+            .strip_prefix("-instance=")
+            .or_else(|| a.strip_prefix("--instance="))
+        {
+            instance = Some(inst.to_string());
+        } else {
+            match a {
+                "-project" | "--project" if i + 1 < args.len() => {
+                    i += 1;
+                    project = Some(args[i].clone());
+                }
+                "-instance" | "--instance" if i + 1 < args.len() => {
+                    i += 1;
+                    instance = Some(args[i].clone());
+                }
+                other => rest.push(other.to_string()),
             }
-            "-instance" if i + 1 < args.len() => {
-                i += 1;
-                instance = Some(args[i].clone());
-            }
-            other => rest.push(other.to_string()),
         }
         i += 1;
     }
@@ -45,6 +58,20 @@ pub fn run_cbt(args: &[String]) -> i32 {
             1
         }
     }
+}
+
+fn resolve_bt_base(ctx: &RuntimeContext) -> String {
+    if let Ok(emu) = std::env::var("BIGTABLE_EMULATOR_HOST")
+        && !emu.trim().is_empty()
+    {
+        let u = if emu.starts_with("http://") || emu.starts_with("https://") {
+            emu
+        } else {
+            format!("http://{emu}")
+        };
+        return if u.ends_with('/') { u } else { format!("{u}/") };
+    }
+    ctx.resolve_api_base_url("bigtableadmin", BT_BASE)
 }
 
 fn execute_cbt(
@@ -115,10 +142,12 @@ fn execute_cbt(
         "createtable" => {
             let proj = ctx.require_project()?;
             let inst = instance.unwrap_or("default");
-            let tbl = args.get(1).map(|s| s.as_str()).unwrap_or("table1");
+            let tbl = args.get(1).map(|s| s.as_str()).filter(|s| !s.is_empty()).ok_or_else(|| {
+                gcloud_core::GcloudError::Message("Usage: cbt createtable <table>".into())
+            })?;
             let http = HttpClient::from_context(ctx)?;
             let tok = AuthManager::get_access_token(ctx, &http)?;
-            let base = ctx.resolve_api_base_url("bigtableadmin", BT_BASE);
+            let base = resolve_bt_base(ctx);
             let url = format!("{base}v2/projects/{proj}/instances/{inst}/tables?alt=json");
             let body = json!({"tableId": tbl, "table": {}});
             let resp = http.api_request(ctx, "POST", &url, Some(&tok), Some(&body), None)?;
@@ -130,10 +159,12 @@ fn execute_cbt(
         "deletetable" => {
             let proj = ctx.require_project()?;
             let inst = instance.unwrap_or("default");
-            let tbl = args.get(1).map(|s| s.as_str()).unwrap_or("");
+            let tbl = args.get(1).map(|s| s.as_str()).filter(|s| !s.is_empty()).ok_or_else(|| {
+                gcloud_core::GcloudError::Message("Usage: cbt deletetable <table>".into())
+            })?;
             let http = HttpClient::from_context(ctx)?;
             let tok = AuthManager::get_access_token(ctx, &http)?;
-            let base = ctx.resolve_api_base_url("bigtableadmin", BT_BASE);
+            let base = resolve_bt_base(ctx);
             let url = format!("{base}v2/projects/{proj}/instances/{inst}/tables/{tbl}?alt=json");
             let resp = http.api_request(ctx, "DELETE", &url, Some(&tok), None, None)?;
             if !resp.is_success() {

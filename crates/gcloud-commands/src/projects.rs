@@ -51,8 +51,8 @@ pub fn dispatch_resource_manager(
 }
 
 fn projects_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
-    // Python gcloud passes limit as pageSize when set (default 500), and pushes simple filters
-    // to CRM v1 while keeping regex (`~`, `!~`) / unsupported operators client-side.
+    // Python gcloud passes limit as pageSize when set (default 500), and pushes simple `=`/`:`
+    // filters to CRM v1 while keeping regex (`~`, `!~`), `!=`, and ordering (`<`, `>`) client-side.
     let page_size = ctx.flags.limit.unwrap_or(500).min(500).to_string();
     let push_filter_to_server = ctx.flags.filter.as_deref().is_some_and(|f| {
         !f.contains('~') && !f.contains("!=") && !f.contains('<') && !f.contains('>')
@@ -131,9 +131,25 @@ fn projects_create(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Command
     body.insert("name".into(), json!(name));
     body.insert("projectId".into(), json!(project_id));
     if let Some(org) = args.flag("organization") {
-        body.insert("parent".into(), json!({"id": org, "type": "organization"}));
+        let org_id = org.trim_start_matches("organizations/");
+        body.insert(
+            "parent".into(),
+            json!({"id": org_id, "type": "organization"}),
+        );
     } else if let Some(folder) = args.flag("folder") {
-        body.insert("parent".into(), json!({"id": folder, "type": "folder"}));
+        let folder_id = folder.trim_start_matches("folders/");
+        body.insert("parent".into(), json!({"id": folder_id, "type": "folder"}));
+    }
+    if let Some(raw_labels) = args.flag("labels") {
+        let mut lmap = serde_json::Map::new();
+        for pair in raw_labels.split(',') {
+            if let Some((k, v)) = pair.split_once('=') {
+                lmap.insert(k.trim().to_string(), json!(v.trim()));
+            }
+        }
+        if !lmap.is_empty() {
+            body.insert("labels".into(), Value::Object(lmap));
+        }
     }
     let val = api_mutate(
         ctx,
@@ -144,6 +160,9 @@ fn projects_create(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Command
         &[("alt", "json")],
         Some(&Value::Object(body)),
     )?;
+    if args.bool_flag("set-as-default") {
+        let _ = ctx.config.set_property("core", "project", project_id);
+    }
     let opts = make_display_options(ctx, "yaml");
     Ok(CommandOutput::ok(format_single(&val, &opts)))
 }
@@ -232,20 +251,35 @@ fn projects_get_iam_policy(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result
 }
 
 fn orgs_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
-    let val = api_mutate(
-        ctx,
-        "POST",
-        "cloudresourcemanager",
-        CRM_V1,
-        "v1/organizations:search",
-        &[("alt", "json")],
-        Some(&json!({})),
-    )?;
-    let items = val
-        .get("organizations")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
+    let mut items = Vec::new();
+    let mut page_token: Option<String> = None;
+    loop {
+        let mut body = serde_json::Map::new();
+        if let Some(ref pt) = page_token {
+            body.insert("pageToken".into(), json!(pt));
+        }
+        let val = api_mutate(
+            ctx,
+            "POST",
+            "cloudresourcemanager",
+            CRM_V1,
+            "v1/organizations:search",
+            &[("alt", "json")],
+            Some(&Value::Object(body)),
+        )?;
+        if let Some(arr) = val.get("organizations").and_then(|v| v.as_array()) {
+            items.extend(arr.iter().cloned());
+        }
+        if let Some(next) = val
+            .get("nextPageToken")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            page_token = Some(next.to_string());
+        } else {
+            break;
+        }
+    }
     let opts = make_display_options(
         ctx,
         "table(displayName:sort=1, name.segment():label=ID:align=right, owner.directoryCustomerId:label=DIRECTORY_CUSTOMER_ID:align=right)",
@@ -280,9 +314,11 @@ fn orgs_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOu
 
 fn folders_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
     let parent = if let Some(org) = args.flag("organization") {
-        format!("organizations/{org}")
+        let org_id = org.trim_start_matches("organizations/");
+        format!("organizations/{org_id}")
     } else if let Some(f) = args.flag("folder") {
-        format!("folders/{f}")
+        let f_id = f.trim_start_matches("folders/");
+        format!("folders/{f_id}")
     } else {
         return Err(GcloudError::InvalidArgument {
             command: ctx.command_dot_path.clone(),

@@ -483,17 +483,18 @@ fn networks_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comma
 fn subnets_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
     let project = ctx.require_project()?;
     let (ver, hdrs) = compute_version_and_headers(ctx);
-    let items = if let Some(regions) = args.flag("regions") {
+    let mut items = if let Some(regions) = args.flag("regions").or_else(|| args.flag("region")) {
         let mut out = Vec::new();
-        for r in regions.split(',') {
+        for r in regions
+            .split(',')
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
             out.extend(api_list_paginated_with_headers(
                 ctx,
                 "compute",
                 COMPUTE_V1,
-                &format!(
-                    "compute/{ver}/projects/{project}/regions/{}/subnetworks",
-                    r.trim()
-                ),
+                &format!("compute/{ver}/projects/{project}/regions/{r}/subnetworks"),
                 &[("alt", "json"), ("maxResults", "500")],
                 "items",
                 "pageToken",
@@ -509,6 +510,14 @@ fn subnets_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
             hdrs.as_ref(),
         )?
     };
+    if let Some(net) = args.flag("network") {
+        let net_base = net.rsplit('/').next().unwrap_or(net);
+        items.retain(|item| {
+            item.get("network")
+                .and_then(|v| v.as_str())
+                .is_some_and(|n| n == net || n.rsplit('/').next() == Some(net_base))
+        });
+    }
     let opts = make_display_options(
         ctx,
         "table(name, region.basename(), network.basename(), ipCidrRange:label=RANGE, stackType:label=STACK_TYPE)",
@@ -583,17 +592,14 @@ fn addresses_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandO
 fn machine_types_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
     let project = ctx.require_project()?;
     let (ver, hdrs) = compute_version_and_headers(ctx);
-    let items = if let Some(zones) = args.flag("zones") {
+    let items = if let Some(zones) = args.flag("zones").or_else(|| args.flag("zone")) {
         let mut out = Vec::new();
-        for z in zones.split(',') {
+        for z in zones.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
             out.extend(api_list_paginated_with_headers(
                 ctx,
                 "compute",
                 COMPUTE_V1,
-                &format!(
-                    "compute/{ver}/projects/{project}/zones/{}/machineTypes",
-                    z.trim()
-                ),
+                &format!("compute/{ver}/projects/{project}/zones/{z}/machineTypes"),
                 &[("alt", "json"), ("maxResults", "500")],
                 "items",
                 "pageToken",

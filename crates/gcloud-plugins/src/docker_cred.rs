@@ -133,19 +133,34 @@ pub fn configure_docker_config(registries: &[String], helper_name: &str) -> Resu
 
     let mut root: Value = if cfg_path.exists() {
         let raw = std::fs::read_to_string(&cfg_path).map_err(|e| e.to_string())?;
-        serde_json::from_str(&raw).unwrap_or_else(|_| json!({}))
+        if raw.trim().is_empty() {
+            json!({})
+        } else {
+            serde_json::from_str(&raw).map_err(|e| {
+                format!(
+                    "Failed to parse existing Docker config [{}]: {e} (refusing to overwrite)",
+                    cfg_path.display()
+                )
+            })?
+        }
     } else {
         json!({})
     };
 
     if !root.is_object() {
-        root = json!({});
+        return Err(format!(
+            "Existing Docker config [{}] is not a JSON object (refusing to overwrite)",
+            cfg_path.display()
+        ));
     }
     let cred_helpers = root
         .as_object_mut()
         .unwrap()
         .entry("credHelpers".to_string())
         .or_insert_with(|| json!({}));
+    if !cred_helpers.is_object() {
+        *cred_helpers = json!({});
+    }
 
     let target_regs: Vec<String> = if registries.is_empty() {
         vec![
@@ -173,6 +188,11 @@ pub fn configure_docker_config(registries: &[String], helper_name: &str) -> Resu
 
     let formatted = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
     std::fs::write(&cfg_path, format!("{formatted}\n")).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o600));
+    }
     Ok(format!(
         "Docker configuration file updated: {}",
         cfg_path.display()

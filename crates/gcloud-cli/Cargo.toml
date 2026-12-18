@@ -27,3 +27,5 @@ indexmap.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+base64.workspace = true
+rusqlite.workspace = true

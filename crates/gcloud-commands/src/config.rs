@@ -218,9 +218,18 @@ fn cmd_set(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> 
             ),
         });
     }
-    ctx.config.set_property(sec, prop, val)?;
+    let is_installation = args.bool_flag("installation");
+    if is_installation {
+        ctx.config.set_installation_property(sec, prop, val)?;
+    } else {
+        ctx.config.set_property(sec, prop, val)?;
+    }
     let stderr = if ctx.user_output_enabled() {
-        format!("Updated property [{sec}/{prop}].\n")
+        if is_installation {
+            format!("Updated installation property [{sec}/{prop}].\n")
+        } else {
+            format!("Updated property [{sec}/{prop}].\n")
+        }
     } else {
         String::new()
     };
@@ -244,9 +253,18 @@ fn cmd_unset(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput
             message: format!("Section [{sec}] has no property [{prop}]."),
         });
     }
-    let _ = ctx.config.unset_property(sec, prop)?;
+    let is_installation = args.bool_flag("installation");
+    if is_installation {
+        let _ = ctx.config.unset_installation_property(sec, prop)?;
+    } else {
+        let _ = ctx.config.unset_property(sec, prop)?;
+    }
     let stderr = if ctx.user_output_enabled() {
-        format!("Unset property [{sec}/{prop}].\n")
+        if is_installation {
+            format!("Unset installation property [{sec}/{prop}].\n")
+        } else {
+            format!("Unset property [{sec}/{prop}].\n")
+        }
     } else {
         String::new()
     };

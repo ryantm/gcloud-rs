@@ -80,6 +80,14 @@ fn sa_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
     Ok(format_list_with_opts(ctx, items, &opts))
 }
 
+fn sa_resource_path(email_or_name: &str) -> String {
+    if email_or_name.starts_with("projects/") {
+        format!("v1/{email_or_name}")
+    } else {
+        format!("v1/projects/-/serviceAccounts/{email_or_name}")
+    }
+}
+
 fn sa_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
     let email = args
         .positionals
@@ -93,7 +101,7 @@ fn sa_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutp
         ctx,
         "iam",
         IAM_V1,
-        &format!("v1/projects/-/serviceAccounts/{email}"),
+        &sa_resource_path(email),
         &[("alt", "json")],
     )?;
     let opts = make_display_options(ctx, "yaml");
@@ -160,7 +168,7 @@ fn sa_delete(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput
         "DELETE",
         "iam",
         IAM_V1,
-        &format!("v1/projects/-/serviceAccounts/{email}"),
+        &sa_resource_path(email),
         &[("alt", "json")],
         None,
     )?;
@@ -184,7 +192,7 @@ fn sa_keys_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
         ctx,
         "iam",
         IAM_V1,
-        &format!("v1/projects/-/serviceAccounts/{email}/keys"),
+        &format!("{}/keys", sa_resource_path(email)),
         &[("alt", "json")],
     )?;
     let items = val
@@ -238,8 +246,16 @@ fn roles_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandO
             flag: "ROLE_ID".into(),
             message: "Must be specified.".into(),
         })?;
-    let path = if role.starts_with("roles/") {
+    let path = if role.starts_with("projects/")
+        || role.starts_with("organizations/")
+        || role.starts_with("roles/")
+    {
         format!("v1/{role}")
+    } else if let Some(proj) = args.flag("project").or(ctx.flags.project.as_deref()) {
+        format!("v1/projects/{proj}/roles/{role}")
+    } else if let Some(org) = args.flag("organization") {
+        let org_id = org.trim_start_matches("organizations/");
+        format!("v1/organizations/{org_id}/roles/{role}")
     } else {
         format!("v1/roles/{role}")
     };
@@ -250,7 +266,13 @@ fn roles_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandO
 
 fn services_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
     let project = ctx.require_project()?;
-    let page_size = ctx.flags.page_size.unwrap_or(200).to_string();
+    let page_size = ctx
+        .flags
+        .page_size
+        .or(ctx.flags.limit)
+        .unwrap_or(200)
+        .min(200)
+        .to_string();
     let mut query = vec![("alt", "json"), ("pageSize", page_size.as_str())];
     if !args.bool_flag("available") {
         query.push(("filter", "state:ENABLED"));
@@ -299,6 +321,11 @@ fn services_toggle(
     }
     let mut vals = Vec::new();
     for svc in &args.positionals {
+        let req_body = if action == "disable" && args.bool_flag("force") {
+            json!({"disableDependentServices": true})
+        } else {
+            json!({})
+        };
         let val = api_mutate(
             ctx,
             "POST",
@@ -306,7 +333,7 @@ fn services_toggle(
             SU_V1,
             &format!("v1/projects/{project}/services/{svc}:{action}"),
             &[("alt", "json")],
-            Some(&json!({})),
+            Some(&req_body),
         )?;
         vals.push(val);
     }
@@ -380,11 +407,16 @@ fn billing_projects_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<C
             flag: "--billing-account".into(),
             message: "Must be specified.".into(),
         })?;
+    let account_path = if account.starts_with("billingAccounts/") {
+        format!("v1/{account}/projects")
+    } else {
+        format!("v1/billingAccounts/{account}/projects")
+    };
     let items = api_list_paginated(
         ctx,
         "cloudbilling",
         BILLING_V1,
-        &format!("v1/billingAccounts/{account}/projects"),
+        &account_path,
         &[("alt", "json")],
         "projectBillingInfo",
         "pageToken",

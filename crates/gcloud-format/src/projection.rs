@@ -16,14 +16,15 @@ pub struct ColumnSpec {
 pub enum Transform {
     Basename,
     Segment(i32),
-    Scope(Option<String>),
-    YesNo { yes: String, no: String },
+    Scope(Vec<String>),
+    YesNo { yes: Option<String>, no: String },
     List { separator: String },
     Len,
     Date,
     Iso,
     Lower,
-    Slice(Option<usize>, Option<usize>),
+    Upper,
+    Slice(Option<isize>, Option<isize>, Option<isize>),
     Encode(String),
     Decode(String),
     FirstOf(Vec<String>),
@@ -136,22 +137,32 @@ fn parse_transform(s: &str) -> Option<Transform> {
             Some(Transform::Segment(idx))
         }
         "scope" => {
-            let arg = unquote(args_str.trim());
-            Some(Transform::Scope(if arg.is_empty() {
-                None
-            } else {
-                Some(arg.to_string())
-            }))
+            let scopes: Vec<String> = split_top_level(args_str, ',')
+                .into_iter()
+                .map(|a| unquote(a.trim()).to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            Some(Transform::Scope(scopes))
         }
         "yesno" => {
-            let mut yes = "True".to_string();
-            let mut no = "".to_string();
+            let mut yes: Option<String> = None;
+            let mut no = "No".to_string();
+            let mut pos_idx = 0usize;
             for kv in split_top_level(args_str, ',') {
                 let kv = kv.trim();
+                if kv.is_empty() {
+                    continue;
+                }
                 if let Some(v) = kv.strip_prefix("yes=") {
-                    yes = unquote(v).to_string();
+                    yes = Some(unquote(v).to_string());
                 } else if let Some(v) = kv.strip_prefix("no=") {
                     no = unquote(v).to_string();
+                } else if pos_idx == 0 {
+                    yes = Some(unquote(kv).to_string());
+                    pos_idx += 1;
+                } else if pos_idx == 1 {
+                    no = unquote(kv).to_string();
+                    pos_idx += 1;
                 }
             }
             Some(Transform::YesNo { yes, no })
@@ -170,12 +181,14 @@ fn parse_transform(s: &str) -> Option<Transform> {
         "date" => Some(Transform::Date),
         "iso" => Some(Transform::Iso),
         "lower" => Some(Transform::Lower),
+        "upper" => Some(Transform::Upper),
         "encode" => Some(Transform::Encode(unquote(args_str.trim()).to_string())),
         "slice" => {
             let mut parts = args_str.split(':');
-            let start = parts.next().and_then(|x| x.trim().parse().ok());
-            let end = parts.next().and_then(|x| x.trim().parse().ok());
-            Some(Transform::Slice(start, end))
+            let start = parts.next().and_then(|x| x.trim().parse::<isize>().ok());
+            let end = parts.next().and_then(|x| x.trim().parse::<isize>().ok());
+            let step = parts.next().and_then(|x| x.trim().parse::<isize>().ok());
+            Some(Transform::Slice(start, end, step))
         }
         "decode" => Some(Transform::Decode(unquote(args_str.trim()).to_string())),
         "quota" => Some(Transform::Quota),
@@ -183,29 +196,39 @@ fn parse_transform(s: &str) -> Option<Transform> {
     }
 }
 
-pub fn eval_column(res: &Value, col: &ColumnSpec) -> String {
+pub fn eval_column_value(res: &Value, col: &ColumnSpec) -> Value {
     if let Some(Transform::FirstOf(keys)) = col.transforms.first() {
+        let mut chosen = Value::Null;
         for k in keys {
             if (k.starts_with('\'') && k.ends_with('\''))
                 || (k.starts_with('"') && k.ends_with('"'))
             {
-                return unquote(k).to_string();
+                chosen = Value::String(unquote(k).to_string());
+                break;
             }
-            if let Some(v) = lookup_single(res, k) {
-                let s = scalar_to_string(&v);
-                if !s.is_empty() {
-                    return s;
-                }
+            let sub_col = parse_single_column(k);
+            let v = eval_column_value(res, &sub_col);
+            let s = scalar_to_string(&v);
+            if !s.is_empty() {
+                chosen = v;
+                break;
             }
         }
-        return String::new();
+        for t in col.transforms.iter().skip(1) {
+            chosen = apply_transform(chosen, t);
+        }
+        return chosen;
     }
 
     let mut cur = lookup_single(res, &col.key).unwrap_or(Value::Null);
     for t in &col.transforms {
         cur = apply_transform(cur, t);
     }
-    scalar_to_string(&cur)
+    cur
+}
+
+pub fn eval_column(res: &Value, col: &ColumnSpec) -> String {
+    scalar_to_string(&eval_column_value(res, col))
 }
 
 fn apply_transform(val: Value, t: &Transform) -> Value {
@@ -229,9 +252,9 @@ fn apply_transform(val: Value, t: &Transform) -> Value {
             };
             Value::String(resolved.to_string())
         }
-        Transform::Scope(prefix) => {
+        Transform::Scope(prefixes) => {
             let s = scalar_to_string(&val);
-            if let Some(p) = prefix {
+            for p in prefixes {
                 let needle = format!("/{p}/");
                 if let Some(pos) = s.find(&needle) {
                     return Value::String(s[pos + needle.len()..].to_string());
@@ -248,13 +271,26 @@ fn apply_transform(val: Value, t: &Transform) -> Value {
                 Value::Array(a) => !a.is_empty(),
                 Value::Object(_) => true, // Empty JSON object `{}` (e.g. `replication.automatic: {}`) is present/truthy in gcloud!
             };
-            Value::String(if truthy { yes.clone() } else { no.clone() })
+            if truthy {
+                match yes {
+                    Some(y) => Value::String(y.clone()),
+                    None => Value::String(scalar_to_string(&val)),
+                }
+            } else {
+                Value::String(no.clone())
+            }
         }
         Transform::List { separator } => match val {
             Value::Array(arr) => Value::String(
                 arr.iter()
                     .map(scalar_to_string)
                     .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(separator),
+            ),
+            Value::Object(map) => Value::String(
+                map.iter()
+                    .map(|(k, v)| format!("{k}={}", scalar_to_string(v)))
                     .collect::<Vec<_>>()
                     .join(separator),
             ),
@@ -281,28 +317,62 @@ fn apply_transform(val: Value, t: &Transform) -> Value {
             Value::String(formatted)
         }
         Transform::Lower => Value::String(scalar_to_string(&val).to_ascii_lowercase()),
-        Transform::Slice(start, end) => match val {
-            Value::Array(arr) => {
-                let s = start.unwrap_or(0).min(arr.len());
-                let e = end.unwrap_or(arr.len()).min(arr.len());
-                if s <= e {
-                    Value::Array(arr[s..e].to_vec())
-                } else {
-                    Value::Array(vec![])
-                }
+        Transform::Upper => Value::String(scalar_to_string(&val).to_ascii_uppercase()),
+        Transform::Slice(start, end, step) => {
+            let step = step.unwrap_or(1);
+            if step == 0 {
+                return Value::Array(vec![]);
             }
-            Value::String(str_val) => {
-                let chars: Vec<char> = str_val.chars().collect();
-                let s = start.unwrap_or(0).min(chars.len());
-                let e = end.unwrap_or(chars.len()).min(chars.len());
-                if s <= e {
-                    Value::String(chars[s..e].iter().collect())
+            fn slice_indices(
+                len: usize,
+                start: Option<isize>,
+                end: Option<isize>,
+                step: isize,
+            ) -> Vec<usize> {
+                let ilen = len as isize;
+                let norm = |idx: isize| {
+                    let v = if idx < 0 { ilen + idx } else { idx };
+                    v.clamp(0, ilen)
+                };
+                let mut out = Vec::new();
+                if step > 0 {
+                    let mut i = start.map(norm).unwrap_or(0);
+                    let e = end.map(norm).unwrap_or(ilen);
+                    while i < e {
+                        out.push(i as usize);
+                        i += step;
+                    }
                 } else {
-                    Value::String(String::new())
+                    let mut i = start
+                        .map(|x| if x < 0 { ilen + x } else { x })
+                        .unwrap_or(ilen - 1)
+                        .min(ilen - 1);
+                    let e = end.map(|x| if x < 0 { ilen + x } else { x }).unwrap_or(-1);
+                    while i > e && i >= 0 {
+                        out.push(i as usize);
+                        i += step;
+                    }
                 }
+                out
             }
-            other => other,
-        },
+            match val {
+                Value::Array(arr) => {
+                    let idxs = slice_indices(arr.len(), *start, *end, step);
+                    Value::Array(idxs.into_iter().map(|i| arr[i].clone()).collect())
+                }
+                Value::String(str_val) => {
+                    let chars: Vec<char> = str_val.chars().collect();
+                    let idxs = slice_indices(chars.len(), *start, *end, step);
+                    // Python gcloud `slice()` returns a list of characters (rendered with `;` in value())
+                    Value::Array(
+                        idxs.into_iter()
+                            .map(|i| Value::String(chars[i].to_string()))
+                            .collect(),
+                    )
+                }
+                other => other,
+            }
+        }
         Transform::Encode(enc) => {
             let s = scalar_to_string(&val);
             if enc.eq_ignore_ascii_case("base64") {
@@ -346,50 +416,29 @@ pub fn lookup_single(res: &Value, path: &str) -> Option<Value> {
         return Some(res.clone());
     }
     let segs: Vec<&str> = path.split('.').collect();
-    let mut current = res;
-    let mut i = 0;
-    while i < segs.len() {
-        let seg = segs[i];
-        // Support array indexing like `networkInterfaces[0]`
-        if let Some(bracket) = seg.find('[') {
-            let field = &seg[..bracket];
-            let idx_str = seg[bracket + 1..].trim_end_matches(']');
-            if !field.is_empty() {
-                current = current.get(field)?;
-            }
-            if idx_str.is_empty() {
-                // `[]` maps over array
-                if let Value::Array(arr) = current {
-                    return Some(Value::Array(arr.clone()));
-                }
-            } else if let Ok(idx) = idx_str.parse::<usize>() {
-                current = current.get(idx)?;
-            } else {
-                return None;
-            }
-            i += 1;
-        } else {
+    lookup_segments(res, &segs)
+}
+
+fn lookup_segments(current: &Value, segs: &[&str]) -> Option<Value> {
+    if segs.is_empty() {
+        return Some(current.clone());
+    }
+    let seg = segs[0];
+    let rest = &segs[1..];
+    if let Some(bracket) = seg.find('[') {
+        let field = &seg[..bracket];
+        let idx_str = seg[bracket + 1..].trim_end_matches(']');
+        let target = if !field.is_empty() {
             match current {
-                Value::Object(map) => {
-                    current = map.get(seg)?;
-                    i += 1;
-                }
+                Value::Object(map) => map.get(field)?,
                 Value::Array(arr) => {
-                    // Support keyed lookup like `quotas.metric.CPUS` where an array of objects
-                    // is indexed by matching `item[seg] == segs[i + 1]`.
-                    if i + 1 < segs.len()
-                        && let Some(matched) = arr.iter().find(|item| {
-                            item.get(seg).and_then(|v| v.as_str()) == Some(segs[i + 1])
-                        })
-                    {
-                        current = matched;
-                        i += 2;
-                        continue;
+                    // Map field[idx] over array items
+                    let mut collected = Vec::new();
+                    for item in arr {
+                        if let Some(v) = lookup_segments(item, segs) {
+                            collected.push(v);
+                        }
                     }
-                    let collected: Vec<Value> = arr
-                        .iter()
-                        .filter_map(|item| item.get(seg).cloned())
-                        .collect();
                     return if collected.is_empty() {
                         None
                     } else {
@@ -398,16 +447,83 @@ pub fn lookup_single(res: &Value, path: &str) -> Option<Value> {
                 }
                 _ => return None,
             }
+        } else {
+            current
+        };
+        if idx_str.is_empty() {
+            // `[]` maps remaining segments over array elements
+            if let Value::Array(arr) = target {
+                if rest.is_empty() {
+                    return Some(Value::Array(arr.clone()));
+                }
+                let collected: Vec<Value> = arr
+                    .iter()
+                    .filter_map(|elem| lookup_segments(elem, rest))
+                    .collect();
+                return if collected.is_empty() {
+                    None
+                } else {
+                    Some(Value::Array(collected))
+                };
+            }
+            return None;
+        } else if let Ok(idx) = idx_str.parse::<usize>() {
+            let elem = target.get(idx)?;
+            return lookup_segments(elem, rest);
+        } else {
+            return None;
         }
     }
-    Some(current.clone())
+
+    match current {
+        Value::Object(map) => {
+            let next = map.get(seg)?;
+            lookup_segments(next, rest)
+        }
+        Value::Array(arr) => {
+            // Support keyed lookup like `quotas.metric.CPUS` where an array of objects
+            // is indexed by matching `item[seg] == segs[1]`.
+            if segs.len() >= 2
+                && let Some(matched) = arr
+                    .iter()
+                    .find(|item| item.get(seg).and_then(|v| v.as_str()) == Some(segs[1]))
+            {
+                return lookup_segments(matched, &segs[2..]);
+            }
+            // Recursively map ALL remaining segments over every element of the array!
+            let collected: Vec<Value> = arr
+                .iter()
+                .filter_map(|item| lookup_segments(item, segs))
+                .collect();
+            if collected.is_empty() {
+                None
+            } else {
+                Some(Value::Array(collected))
+            }
+        }
+        _ => None,
+    }
+}
+
+fn flatten_nested_values(val: Value, out: &mut Vec<Value>) {
+    match val {
+        Value::Array(arr) => {
+            for elem in arr {
+                flatten_nested_values(elem, out);
+            }
+        }
+        other => out.push(other),
+    }
 }
 
 pub fn lookup_values(res: &Value, path: &str) -> Vec<Value> {
     match lookup_single(res, path) {
         None => vec![],
-        Some(Value::Array(arr)) => arr,
-        Some(v) => vec![v],
+        Some(v) => {
+            let mut out = Vec::new();
+            flatten_nested_values(v, &mut out);
+            out
+        }
     }
 }
 

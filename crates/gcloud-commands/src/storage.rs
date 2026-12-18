@@ -533,6 +533,16 @@ fn objects_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
     Ok(format_list_output(ctx, all_items, "yaml"))
 }
 
+fn split_object_generation(obj: &str) -> (&str, Option<&str>) {
+    if let Some((path, gen_str)) = obj.rsplit_once('#')
+        && !gen_str.is_empty()
+        && gen_str.chars().all(|c| c.is_ascii_digit())
+    {
+        return (path, Some(gen_str));
+    }
+    (obj, None)
+}
+
 fn objects_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
     let raw = args
         .positionals
@@ -548,13 +558,18 @@ fn objects_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comman
         flag: "URL".into(),
         message: "Object URL must include object name (gs://bucket/object).".into(),
     })?;
-    let enc_obj = utf8_percent_encode(obj, GCS_OBJECT_ENCODE_SET).to_string();
+    let (obj_name, generation) = split_object_generation(obj);
+    let enc_obj = utf8_percent_encode(obj_name, GCS_OBJECT_ENCODE_SET).to_string();
+    let mut q = vec![("alt", "json"), ("projection", "full")];
+    if let Some(g) = generation {
+        q.push(("generation", g));
+    }
     let val = api_get(
         ctx,
         "storage",
         STORAGE_V1,
         &format!("storage/v1/b/{bucket}/o/{enc_obj}"),
-        &[("alt", "json"), ("projection", "full")],
+        &q,
     )?;
     let display = transform_object_display(&val);
     let opts = make_display_options(ctx, "yaml");
@@ -562,10 +577,17 @@ fn objects_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comman
 }
 
 fn storage_cat(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
+    if args.positionals.is_empty() {
+        return Err(GcloudError::InvalidArgument {
+            command: ctx.command_dot_path.clone(),
+            flag: "URL".into(),
+            message: "Must be specified.".into(),
+        });
+    }
     let http = HttpClient::from_context(ctx)?;
     let token = AuthManager::get_access_token(ctx, &http)?;
     let base = ctx.resolve_api_base_url("storage", STORAGE_V1);
-    let mut stdout = String::new();
+    let mut out_bytes: Vec<u8> = Vec::new();
     for raw in &args.positionals {
         let (bucket, obj) = strip_gs_bucket(raw);
         let obj = obj.ok_or_else(|| GcloudError::InvalidArgument {
@@ -573,58 +595,92 @@ fn storage_cat(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutp
             flag: "URL".into(),
             message: "Object URL must include object name.".into(),
         })?;
-        let enc_obj = utf8_percent_encode(obj, GCS_OBJECT_ENCODE_SET).to_string();
-        let qs = build_query_string(&[("alt", "media")]);
+        let (obj_name, generation) = split_object_generation(obj);
+        let enc_obj = utf8_percent_encode(obj_name, GCS_OBJECT_ENCODE_SET).to_string();
+        let mut q = vec![("alt", "media")];
+        if let Some(g) = generation {
+            q.push(("generation", g));
+        }
+        let qs = build_query_string(&q);
         let joined = crate::join_api_url(&base, &format!("storage/v1/b/{bucket}/o/{enc_obj}"));
         let url = format!("{joined}?{qs}");
         let resp = http.api_request(ctx, "GET", &url, Some(&token), None, None)?;
         if !resp.is_success() {
             return Err(format_api_error(&ctx.command_dot_path, &resp));
         }
-        stdout.push_str(&resp.text());
+        out_bytes.extend_from_slice(&resp.body);
     }
-    Ok(CommandOutput::ok(stdout))
+    Ok(CommandOutput::ok_bytes(out_bytes))
 }
 
 fn gcs_glob_match(pat: &str, text: &str) -> bool {
+    fn rec(
+        p: &[char],
+        t: &[char],
+        memo: &mut Vec<Vec<Option<bool>>>,
+        pi: usize,
+        ti: usize,
+    ) -> bool {
+        if let Some(cached) = memo[pi][ti] {
+            return cached;
+        }
+        let res = if pi == p.len() {
+            ti == t.len()
+        } else if p[pi] == '*' {
+            // `**` matches any sequence including `/`; single `*` matches any sequence EXCEPT `/`
+            let is_double = pi + 1 < p.len() && p[pi + 1] == '*';
+            if is_double {
+                let mut next_pi = pi + 2;
+                while next_pi < p.len() && p[next_pi] == '*' {
+                    next_pi += 1;
+                }
+                rec(p, t, memo, next_pi, ti) || (ti < t.len() && rec(p, t, memo, pi, ti + 1))
+            } else {
+                rec(p, t, memo, pi + 1, ti)
+                    || (ti < t.len() && t[ti] != '/' && rec(p, t, memo, pi, ti + 1))
+            }
+        } else if ti < t.len() && ((p[pi] == '?' && t[ti] != '/') || p[pi] == t[ti]) {
+            rec(p, t, memo, pi + 1, ti + 1)
+        } else {
+            false
+        };
+        memo[pi][ti] = Some(res);
+        res
+    }
     let p: Vec<char> = pat.chars().collect();
     let t: Vec<char> = text.chars().collect();
-    let (mut pi, mut ti) = (0usize, 0usize);
-    let (mut star_p, mut star_t) = (None, 0usize);
-    while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
-            // Collapse `**` or `*`
-            while pi < p.len() && p[pi] == '*' {
-                pi += 1;
-            }
-            star_p = Some(pi);
-            star_t = ti;
-        } else if let Some(sp) = star_p {
-            star_t += 1;
-            ti = star_t;
-            pi = sp;
-        } else {
-            return false;
-        }
-    }
-    while pi < p.len() && p[pi] == '*' {
-        pi += 1;
-    }
-    pi == p.len()
+    let mut memo = vec![vec![None; t.len() + 1]; p.len() + 1];
+    rec(&p, &t, &mut memo, 0, 0)
 }
 
 fn storage_rm(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
+    if args.positionals.is_empty() {
+        return Err(GcloudError::InvalidArgument {
+            command: ctx.command_dot_path.clone(),
+            flag: "URLS".into(),
+            message: "Must be specified.".into(),
+        });
+    }
     let recursive = args.bool_flag("recursive");
+    let all_versions = args.bool_flag("all-versions");
     let continue_on_error = args.bool_flag("continue-on-error");
     let mut stderr = String::new();
     for raw in &args.positionals {
         let (bucket, obj) = strip_gs_bucket(raw);
-        if recursive || obj.is_some_and(|o| o.contains('*') || o.ends_with('/')) {
-            let prefix_clean = obj.map(|o| o.split('*').next().unwrap_or(""));
+        let is_wildcard = obj.is_some_and(|o| o.contains('*') || o.contains('?'));
+        let has_double_star = obj.is_some_and(|o| o.contains("**"));
+        if recursive || all_versions || is_wildcard || obj.is_some_and(|o| o.ends_with('/')) {
+            let prefix_clean = obj.map(|o| {
+                let before_star = o.split('*').next().unwrap_or(o);
+                before_star.split('?').next().unwrap_or(before_star)
+            });
             let mut q = vec![("alt", "json"), ("projection", "noAcl")];
+            if all_versions {
+                q.push(("versions", "true"));
+            }
+            if !recursive && !has_double_star {
+                q.push(("delimiter", "/"));
+            }
             if let Some(p) = prefix_clean.filter(|s| !s.is_empty()) {
                 q.push(("prefix", p));
             }
@@ -641,24 +697,49 @@ fn storage_rm(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
                 let Some(name) = item.get("name").and_then(|v| v.as_str()) else {
                     continue;
                 };
-                if let Some(pat) = obj.filter(|o| o.contains('*'))
+                if is_wildcard
+                    && let Some(pat) = obj
                     && !gcs_glob_match(pat, name)
                 {
                     continue;
                 }
+                if !is_wildcard
+                    && !recursive
+                    && let Some(exact) = obj.filter(|o| !o.ends_with('/'))
+                    && name != exact
+                {
+                    continue;
+                }
                 let enc_obj = utf8_percent_encode(name, GCS_OBJECT_ENCODE_SET).to_string();
+                let gen_str = if all_versions {
+                    item.get("generation").and_then(|v| {
+                        v.as_str()
+                            .map(|s| s.to_string())
+                            .or_else(|| v.as_i64().map(|n| n.to_string()))
+                    })
+                } else {
+                    None
+                };
+                let mut dq = vec![("alt", "json")];
+                if let Some(ref g) = gen_str {
+                    dq.push(("generation", g.as_str()));
+                }
                 match api_mutate(
                     ctx,
                     "DELETE",
                     "storage",
                     STORAGE_V1,
                     &format!("storage/v1/b/{bucket}/o/{enc_obj}"),
-                    &[("alt", "json")],
+                    &dq,
                     None,
                 ) {
                     Ok(_) => {
                         if ctx.user_output_enabled() {
-                            stderr.push_str(&format!("Removing gs://{bucket}/{name}...\n"));
+                            if let Some(ref g) = gen_str {
+                                stderr.push_str(&format!("Removing gs://{bucket}/{name}#{g}...\n"));
+                            } else {
+                                stderr.push_str(&format!("Removing gs://{bucket}/{name}...\n"));
+                            }
                         }
                     }
                     Err(e) if continue_on_error => {
@@ -682,14 +763,19 @@ fn storage_rm(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
                 }
             }
         } else if let Some(o) = obj {
-            let enc_obj = utf8_percent_encode(o, GCS_OBJECT_ENCODE_SET).to_string();
+            let (obj_name, generation) = split_object_generation(o);
+            let enc_obj = utf8_percent_encode(obj_name, GCS_OBJECT_ENCODE_SET).to_string();
+            let mut dq = vec![("alt", "json")];
+            if let Some(g) = generation {
+                dq.push(("generation", g));
+            }
             match api_mutate(
                 ctx,
                 "DELETE",
                 "storage",
                 STORAGE_V1,
                 &format!("storage/v1/b/{bucket}/o/{enc_obj}"),
-                &[("alt", "json")],
+                &dq,
                 None,
             ) {
                 Ok(_) => {

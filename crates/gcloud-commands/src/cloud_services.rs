@@ -57,11 +57,14 @@ pub fn dispatch_run(
             let region = args
                 .flag("region")
                 .map(|s| s.to_string())
-                .or_else(|| ctx.config.get_property("run", "region", &ctx.flags));
-            let base = match region.as_deref() {
-                Some(r) if !r.is_empty() && r != "-" => format!("https://{r}-run.googleapis.com/"),
-                _ => RUN_V1.to_string(),
-            };
+                .or_else(|| ctx.config.get_property("run", "region", &ctx.flags))
+                .filter(|r| !r.is_empty() && r != "-")
+                .ok_or_else(|| GcloudError::InvalidArgument {
+                    command: ctx.command_dot_path.clone(),
+                    flag: "--region".into(),
+                    message: "Must be specified (or set `run/region` property).".into(),
+                })?;
+            let base = format!("https://{region}-run.googleapis.com/");
             let val = api_get(
                 ctx,
                 "run",
@@ -139,7 +142,11 @@ pub fn dispatch_container(
                 .map(|s| s.to_string())
                 .or_else(|| ctx.config.get_property("compute", "zone", &ctx.flags))
                 .or_else(|| ctx.config.get_property("compute", "region", &ctx.flags))
-                .unwrap_or_else(|| "-".to_string());
+                .ok_or_else(|| GcloudError::InvalidArgument {
+                    command: ctx.command_dot_path.clone(),
+                    flag: "--zone / --region / --location".into(),
+                    message: "One of (--zone | --region | --location) must be specified (or set compute/zone or compute/region).".into(),
+                })?;
             let val = api_get(
                 ctx,
                 "container",
@@ -160,7 +167,11 @@ pub fn dispatch_container(
                 .map(|s| s.to_string())
                 .or_else(|| ctx.config.get_property("compute", "zone", &ctx.flags))
                 .or_else(|| ctx.config.get_property("compute", "region", &ctx.flags))
-                .unwrap_or_else(|| "-".to_string());
+                .ok_or_else(|| GcloudError::InvalidArgument {
+                    command: ctx.command_dot_path.clone(),
+                    flag: "--zone / --region / --location".into(),
+                    message: "One of (--zone | --region | --location) must be specified (or set compute/zone or compute/region).".into(),
+                })?;
             let val = api_get(
                 ctx,
                 "container",
@@ -328,19 +339,34 @@ pub fn dispatch_pubsub(
         }
         ["topics", "create"] => {
             let project = ctx.require_project()?;
-            let topic = req_pos(ctx, args, "TOPIC")?;
-            let full = full_resource(&format!("projects/{project}/topics"), topic);
-            let val = api_mutate(
-                ctx,
-                "PUT",
-                "pubsub",
-                PUBSUB_V1,
-                &format!("v1/{full}"),
-                &[("alt", "json")],
-                Some(&json!({"name": full})),
-            )?;
+            if args.positionals.is_empty() {
+                let _ = req_pos(ctx, args, "TOPIC")?;
+            }
+            let mut created = Vec::new();
+            let mut stderr = String::new();
+            for topic in &args.positionals {
+                let full = full_resource(&format!("projects/{project}/topics"), topic);
+                let val = api_mutate(
+                    ctx,
+                    "PUT",
+                    "pubsub",
+                    PUBSUB_V1,
+                    &format!("v1/{full}"),
+                    &[("alt", "json")],
+                    Some(&json!({"name": full})),
+                )?;
+                if ctx.user_output_enabled() && args.positionals.len() > 1 {
+                    stderr.push_str(&format!("Created topic [{full}].\n"));
+                }
+                created.push(val);
+            }
             let opts = make_display_options(ctx, "yaml");
-            Ok(Some(CommandOutput::ok(format_single(&val, &opts))))
+            let stdout = if created.len() == 1 {
+                format_single(&created[0], &opts)
+            } else {
+                format_list_with_opts(ctx, created, &opts).stdout
+            };
+            Ok(Some(CommandOutput::with_stderr(stdout, stderr)))
         }
         ["topics", "delete"] => {
             let project = ctx.require_project()?;
@@ -451,6 +477,42 @@ pub fn dispatch_pubsub(
                     .and_then(|s| s.parse::<i64>().ok())
                 {
                     body.insert("ackDeadlineSeconds".into(), json!(ack));
+                }
+                if let Some(ep) = args.flag("push-endpoint") {
+                    body.insert("pushConfig".into(), json!({"pushEndpoint": ep}));
+                }
+                if args.bool_flag("enable-message-ordering") {
+                    body.insert("enableMessageOrdering".into(), json!(true));
+                }
+                if args.bool_flag("retain-acked-messages") {
+                    body.insert("retainAckedMessages".into(), json!(true));
+                }
+                if let Some(dur) = args.flag("message-retention-duration") {
+                    body.insert(
+                        "messageRetentionDuration".into(),
+                        json!(parse_duration_to_proto_seconds(dur)),
+                    );
+                }
+                if let Some(exp) = args.flag("expiration-period") {
+                    if exp.eq_ignore_ascii_case("never") {
+                        body.insert("expirationPolicy".into(), json!({}));
+                    } else {
+                        body.insert(
+                            "expirationPolicy".into(),
+                            json!({"ttl": parse_duration_to_proto_seconds(exp)}),
+                        );
+                    }
+                }
+                if let Some(raw_labels) = args.flag("labels") {
+                    let mut lmap = serde_json::Map::new();
+                    for pair in raw_labels.split(',') {
+                        if let Some((k, v)) = pair.split_once('=') {
+                            lmap.insert(k.trim().to_string(), json!(v.trim()));
+                        }
+                    }
+                    if !lmap.is_empty() {
+                        body.insert("labels".into(), serde_json::Value::Object(lmap));
+                    }
                 }
                 let val = api_mutate(
                     ctx,
@@ -619,20 +681,24 @@ pub fn dispatch_secrets(
         ["versions", "access"] => {
             let project = ctx.require_project()?;
             let ver = req_pos(ctx, args, "VERSION")?;
-            let secret = args
-                .flag("secret")
-                .ok_or_else(|| GcloudError::InvalidArgument {
-                    command: ctx.command_dot_path.clone(),
-                    flag: "--secret".into(),
-                    message: "Must be specified.".into(),
-                })?;
-            let val = api_get(
-                ctx,
-                "secretmanager",
-                SECRETS_V1,
-                &format!("v1/projects/{project}/secrets/{secret}/versions/{ver}:access"),
-                &[("alt", "json")],
-            )?;
+            let path = if ver.starts_with("projects/") {
+                format!("v1/{ver}:access")
+            } else {
+                let secret = args
+                    .flag("secret")
+                    .ok_or_else(|| GcloudError::InvalidArgument {
+                        command: ctx.command_dot_path.clone(),
+                        flag: "--secret".into(),
+                        message: "Must be specified.".into(),
+                    })?;
+                let secret_path = if secret.starts_with("projects/") {
+                    secret.to_string()
+                } else {
+                    format!("projects/{project}/secrets/{secret}")
+                };
+                format!("v1/{secret_path}/versions/{ver}:access")
+            };
+            let val = api_get(ctx, "secretmanager", SECRETS_V1, &path, &[("alt", "json")])?;
             if ctx.flags.format.is_some() {
                 let opts = make_display_options(ctx, "yaml");
                 return Ok(Some(CommandOutput::ok(format_single(&val, &opts))));
@@ -644,10 +710,12 @@ pub fn dispatch_secrets(
                 .unwrap_or("");
             let decoded = base64::engine::general_purpose::STANDARD
                 .decode(b64)
-                .unwrap_or_default();
-            Ok(Some(CommandOutput::ok(
-                String::from_utf8_lossy(&decoded).into_owned(),
-            )))
+                .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(b64))
+                .map_err(|e| GcloudError::CommandError {
+                    command: ctx.command_dot_path.clone(),
+                    message: format!("Failed to base64-decode secret payload: {e}"),
+                })?;
+            Ok(Some(CommandOutput::ok_bytes(decoded)))
         }
         _ => Ok(None),
     }
@@ -674,33 +742,85 @@ pub fn dispatch_logging(
             Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         ["read"] => {
-            let project = ctx.require_project()?;
-            let filter = args.positionals.first().map(|s| s.as_str()).unwrap_or("");
-            let page_size = ctx.flags.limit.unwrap_or(50);
-            let mut body = serde_json::Map::new();
-            body.insert("orderBy".into(), json!("timestamp desc"));
-            body.insert("pageSize".into(), json!(page_size));
-            body.insert(
-                "resourceNames".into(),
-                json!([format!("projects/{project}")]),
-            );
-            if !filter.is_empty() {
-                body.insert("filter".into(), json!(filter));
+            let user_filter = args.positionals.first().map(|s| s.as_str()).unwrap_or("");
+            let order = match args.flag("order").unwrap_or("desc") {
+                "asc" => "timestamp asc",
+                _ => "timestamp desc",
+            };
+            let resource_names: Vec<String> = if let Some(raw_rns) = args.flag("resource-names") {
+                raw_rns
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            } else if let Some(org) = args.flag("organization") {
+                vec![format!(
+                    "organizations/{}",
+                    org.trim_start_matches("organizations/")
+                )]
+            } else if let Some(folder) = args.flag("folder") {
+                vec![format!("folders/{}", folder.trim_start_matches("folders/"))]
+            } else {
+                let project = ctx.require_project()?;
+                vec![format!("projects/{project}")]
+            };
+
+            let mut filter_parts: Vec<String> = Vec::new();
+            if !user_filter.is_empty() {
+                filter_parts.push(user_filter.to_string());
             }
-            let val = api_mutate(
-                ctx,
-                "POST",
-                "logging",
-                LOGGING_V2,
-                "v2/entries:list",
-                &[("alt", "json")],
-                Some(&serde_json::Value::Object(body)),
-            )?;
-            let items = val
-                .get("entries")
-                .and_then(|v| v.as_array())
-                .cloned()
-                .unwrap_or_default();
+            if let Some(freshness) = args.flag("freshness")
+                && let Some(secs) = parse_duration_secs(freshness)
+            {
+                let since = (chrono::Utc::now() - chrono::Duration::seconds(secs))
+                    .format("%Y-%m-%dT%H:%M:%SZ")
+                    .to_string();
+                filter_parts.push(format!("timestamp>=\"{since}\""));
+            }
+            let combined_filter = filter_parts.join(" AND ");
+
+            let limit = ctx.flags.limit;
+            let req_page_size = ctx.flags.page_size.or(limit).unwrap_or(50).clamp(1, 1000);
+            let mut items: Vec<serde_json::Value> = Vec::new();
+            let mut page_token: Option<String> = None;
+            loop {
+                let mut body = serde_json::Map::new();
+                body.insert("orderBy".into(), json!(order));
+                body.insert("pageSize".into(), json!(req_page_size));
+                body.insert("resourceNames".into(), json!(resource_names));
+                if !combined_filter.is_empty() {
+                    body.insert("filter".into(), json!(combined_filter));
+                }
+                if let Some(ref pt) = page_token {
+                    body.insert("pageToken".into(), json!(pt));
+                }
+                let val = api_mutate(
+                    ctx,
+                    "POST",
+                    "logging",
+                    LOGGING_V2,
+                    "v2/entries:list",
+                    &[("alt", "json")],
+                    Some(&serde_json::Value::Object(body)),
+                )?;
+                if let Some(entries) = val.get("entries").and_then(|v| v.as_array()) {
+                    items.extend(entries.iter().cloned());
+                }
+                if let Some(lim) = limit
+                    && items.len() >= lim
+                {
+                    break;
+                }
+                if let Some(next) = val
+                    .get("nextPageToken")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    page_token = Some(next.to_string());
+                } else {
+                    break;
+                }
+            }
             let opts = make_display_options(ctx, "yaml");
             Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
@@ -764,12 +884,19 @@ pub fn dispatch_dns(
                     flag: "--zone".into(),
                     message: "Must be specified.".into(),
                 })?;
+            let mut q = vec![("alt", "json")];
+            if let Some(name) = args.flag("name") {
+                q.push(("name", name));
+            }
+            if let Some(rtype) = args.flag("type") {
+                q.push(("type", rtype));
+            }
             let items = api_list_paginated(
                 ctx,
                 "dns",
                 DNS_V1,
                 &format!("dns/v1/projects/{project}/managedZones/{zone}/rrsets"),
-                &[("alt", "json")],
+                &q,
                 "rrsets",
                 "pageToken",
             )?;
@@ -1085,7 +1212,11 @@ pub fn dispatch_builds(
     match sub {
         ["list"] => {
             let project = ctx.require_project()?;
-            let region = args.flag("region").unwrap_or("global");
+            let region = args
+                .flag("region")
+                .map(|s| s.to_string())
+                .or_else(|| ctx.config.get_property("builds", "region", &ctx.flags))
+                .unwrap_or_else(|| "global".to_string());
             let items = api_list_paginated(
                 ctx,
                 "cloudbuild",
@@ -1103,7 +1234,11 @@ pub fn dispatch_builds(
         }
         ["describe"] => {
             let project = ctx.require_project()?;
-            let region = args.flag("region").unwrap_or("global");
+            let region = args
+                .flag("region")
+                .map(|s| s.to_string())
+                .or_else(|| ctx.config.get_property("builds", "region", &ctx.flags))
+                .unwrap_or_else(|| "global".to_string());
             let id = req_pos(ctx, args, "BUILD")?;
             let val = api_get(
                 ctx,
@@ -1127,7 +1262,12 @@ pub fn dispatch_functions(
     match sub {
         ["list"] => {
             let project = ctx.require_project()?;
-            let loc = args.flag("region").unwrap_or("-");
+            let loc = args
+                .flag("region")
+                .or_else(|| args.flag("regions"))
+                .map(|s| s.to_string())
+                .or_else(|| ctx.config.get_property("functions", "region", &ctx.flags))
+                .unwrap_or_else(|| "-".to_string());
             let items = api_list_paginated(
                 ctx,
                 "cloudfunctions",
@@ -1146,7 +1286,11 @@ pub fn dispatch_functions(
         ["describe"] => {
             let project = ctx.require_project()?;
             let name = req_pos(ctx, args, "NAME")?;
-            let loc = args.flag("region").unwrap_or("us-central1");
+            let loc = args
+                .flag("region")
+                .map(|s| s.to_string())
+                .or_else(|| ctx.config.get_property("functions", "region", &ctx.flags))
+                .unwrap_or_else(|| "us-central1".to_string());
             let val = api_get(
                 ctx,
                 "cloudfunctions",
@@ -1158,6 +1302,35 @@ pub fn dispatch_functions(
             Ok(Some(CommandOutput::ok(format_single(&val, &opts))))
         }
         _ => Ok(None),
+    }
+}
+
+fn parse_duration_secs(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Ok(n) = s.parse::<i64>() {
+        return Some(n);
+    }
+    let (num_str, mult) = if let Some(n) = s.strip_suffix('d') {
+        (n, 86400)
+    } else if let Some(n) = s.strip_suffix('h') {
+        (n, 3600)
+    } else if let Some(n) = s.strip_suffix('m') {
+        (n, 60)
+    } else {
+        let n = s.strip_suffix('s')?;
+        (n, 1)
+    };
+    num_str.parse::<i64>().ok().map(|v| v * mult)
+}
+
+fn parse_duration_to_proto_seconds(raw: &str) -> String {
+    if let Some(secs) = parse_duration_secs(raw) {
+        format!("{secs}s")
+    } else {
+        raw.to_string()
     }
 }
 
