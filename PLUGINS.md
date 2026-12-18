@@ -1,6 +1,20 @@
 # gcloud-rs Plugins & Companion Binaries
 
-`gcloud-rs` catalogs and supports **all 38 official Google Cloud SDK components and plugins** (synchronized with `dl.google.com/dl/cloudsdk/channels/rapid/components-2.json`), providing **9 ultra-fast native Rust companion binaries**, **5 native Rust local emulators**, built-in `alpha`/`beta`/`preview` tracks, and the `gcloud components` manager.
+`gcloud-rs` catalogs and supports **all 38 official Google Cloud SDK components and plugins** (synchronized with `dl.google.com/dl/cloudsdk/channels/rapid/components-2.json`), compiled into a **single BusyBox-style multicall binary (`gcloud`, ~9.5 MB)** that dispatches all **10 companion plugin applets** in O(1) via `argv[0]` symlinks (shrinking total distribution size ~5x from ~48 MB to ~9.5 MB), plus **5 native Rust local emulators**, built-in `alpha`/`beta`/`preview` tracks, and the `gcloud components` manager.
+
+## Single Multicall Binary Usage
+
+```bash
+# List all compiled-in plugin applets:
+gcloud --list-applets
+
+# Install symlinks for Docker, Git, kubectl, bq, gsutil, cbt, crc32c, cloud-run-proxy:
+gcloud components install-links --dir ~/.local/bin
+
+# Or invoke any plugin directly without symlinks:
+gcloud --multicall gke-gcloud-auth-plugin
+gcloud --multicall gcloud-crc32c -d 123456789
+```
 
 ## Native Rust Companion Binaries (`crates/gcloud-plugins`)
 

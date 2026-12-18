@@ -510,7 +510,7 @@ fn handle_aiplatform(_method: &str, path: &str) -> MockHttpResponse {
                 "displayName": "transactions"
             }]}),
         )
-    } else {
+    } else if path.ends_with("/customJobs") {
         MockHttpResponse::json(
             200,
             &json!({"customJobs": [{
@@ -519,6 +519,8 @@ fn handle_aiplatform(_method: &str, path: &str) -> MockHttpResponse {
                 "state": "JOB_STATE_SUCCEEDED"
             }]}),
         )
+    } else {
+        MockHttpResponse::json(200, &json!({}))
     }
 }
 

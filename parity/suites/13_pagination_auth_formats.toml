@@ -1,0 +1,89 @@
+suite = "pagination_auth_formats"
+
+# 1. Multi-page pagination over HTTP/1.1 Keep-Alive TLS
+[[cases]]
+name = "services_list_paginated_2req_keepalive"
+args = ["services", "list", "--page-size=1", "--format=json"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "services_list_paginated_early_limit"
+args = ["services", "list", "--page-size=1", "--limit=1", "--format=json"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "projects_list_paginated_all"
+args = ["projects", "list", "--page-size=2", "--format=json"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "projects_list_paginated_early_limit"
+args = ["projects", "list", "--page-size=2", "--limit=2", "--format=json"]
+seed_project = "demo-proj"
+use_token_file = true
+
+# 2. Quota-project wire header (X-Goog-User-Project)
+[[cases]]
+name = "pubsub_list_with_quota_project_header"
+args = ["pubsub", "topics", "list", "--format=json"]
+seed_project = "demo-proj"
+use_token_file = true
+extra_env = { CLOUDSDK_BILLING_QUOTA_PROJECT = "demo-proj" }
+
+# 3. Output formatter torture matrix: value, csv, list, text, flattened, get, reverse sort, compound filter, uri
+[[cases]]
+name = "format_value_multi_col"
+args = ["projects", "list", "--format=value(projectId,name)"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "format_csv_multi_col"
+args = ["projects", "list", "--format=csv(projectId,name)"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "format_list_bullet"
+args = ["projects", "list", "--format=list(projectId)"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "format_text_key_val"
+args = ["projects", "describe", "demo-proj", "--format=text(projectId,name)"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "format_flattened"
+args = ["projects", "describe", "demo-proj", "--format=flattened(projectId,name)"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "format_get_single"
+args = ["projects", "describe", "demo-proj", "--format=get(projectId)"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "sort_by_reverse_project_id"
+args = ["projects", "list", "--sort-by=~projectId", "--format=value(projectId)"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "filter_compound_or"
+args = ["projects", "list", "--filter=projectId=alpha-proj OR projectId=beta-proj", "--format=value(projectId)"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "compute_instances_flatten_nics"
+args = ["compute", "instances", "list", "--flatten=networkInterfaces[]", "--format=value(name,networkInterfaces.networkIP)"]
+seed_project = "demo-proj"
+use_token_file = true

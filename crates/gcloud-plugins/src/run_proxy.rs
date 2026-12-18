@@ -34,7 +34,7 @@ pub fn run_cloud_run_proxy(args: &[String]) -> i32 {
                 println!("cloud-run-proxy (gcloud-rs {})", env!("CARGO_PKG_VERSION"));
                 return 0;
             }
-            "-h" | "--help" => {
+            "-h" | "-help" | "--help" => {
                 println!(
                     "Usage: cloud-run-proxy -host <URL> [-bind 127.0.0.1:8080] [-token TOKEN]"
                 );

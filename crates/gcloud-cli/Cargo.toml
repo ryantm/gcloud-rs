@@ -20,6 +20,10 @@ gcloud-format = { path = "../gcloud-format" }
 gcloud-registry = { path = "../gcloud-registry" }
 gcloud-declarative = { path = "../gcloud-declarative" }
 gcloud-commands = { path = "../gcloud-commands" }
+gcloud-plugins = { path = "../gcloud-plugins" }
 serde_json.workspace = true
 serde_yaml_ng.workspace = true
 indexmap.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

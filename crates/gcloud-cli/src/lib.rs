@@ -17,6 +17,41 @@ pub fn get_registry() -> &'static ShardedRegistryView<'static> {
     })
 }
 
+/// BusyBox-style multicall entrypoint: checks `argv[0]` basename (or `--multicall <applet>`)
+/// to dispatch any of the 10 compiled-in companion plugin applets in O(1) without touching the
+/// SDK registry; falls back to normal `gcloud` CLI execution otherwise.
+pub fn run_multicall_cli<I, S>(argv0: &str, raw_args: I) -> i32
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    let args_vec: Vec<String> = raw_args.into_iter().map(Into::into).collect();
+    if let Some(code) = gcloud_plugins::dispatch_multicall(argv0, &args_vec) {
+        return code;
+    }
+    if let Some(first) = args_vec.first() {
+        if first == "--list-applets" {
+            for a in gcloud_plugins::MULTICALL_APPLETS {
+                println!("{a}");
+            }
+            return 0;
+        }
+        if first == "--multicall"
+            && let Some(applet) = args_vec.get(1)
+        {
+            if let Some(code) = gcloud_plugins::dispatch_multicall(applet, &args_vec[2..]) {
+                return code;
+            }
+            eprintln!(
+                "ERROR: Unknown multicall applet '{applet}'. Available: {}",
+                gcloud_plugins::MULTICALL_APPLETS.join(", ")
+            );
+            return 2;
+        }
+    }
+    run_cli(args_vec)
+}
+
 pub fn run_cli<I, S>(raw_args: I) -> i32
 where
     I: IntoIterator<Item = S>,
@@ -173,6 +208,7 @@ fn match_native_prefix(tokens: &[&str], track: ReleaseTrack) -> Option<(usize, S
         &["auth", "configure-docker"],
         &["auth", "revoke"],
         &["components", "repositories", "list"],
+        &["components", "install-links"],
         &["components", "list"],
         &["components", "install"],
         &["components", "remove"],

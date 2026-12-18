@@ -495,34 +495,45 @@ fn parse_surface(surface_dir: &Path, reg: &mut SdkRegistry) -> Result<()> {
                 continue;
             };
             let mut docs_to_process: Vec<serde_yaml_ng::Value> = Vec::new();
+            let parse_all_yaml_docs = |raw_yaml: &str, out: &mut Vec<serde_yaml_ng::Value>| {
+                use serde::Deserialize;
+                let cleaned = preprocess_gcloud_yaml(raw_yaml);
+                for de in serde_yaml_ng::Deserializer::from_str(&cleaned) {
+                    if let Ok(doc) = serde_yaml_ng::Value::deserialize(de)
+                        && !doc.is_null()
+                    {
+                        out.push(doc);
+                    }
+                }
+            };
             if raw.contains("_PARTIALS_: true") {
                 if let Some(parent_dir) = path.parent() {
                     let partials_dir = parent_dir.join("_partials");
                     if partials_dir.is_dir() {
                         let prefix = format!("_{}_", fname);
                         if let Ok(rd) = fs::read_dir(&partials_dir) {
-                            for pe in rd.flatten() {
-                                let pn = pe.file_name().to_string_lossy().to_string();
-                                if pn.starts_with(&prefix)
-                                    && pn.ends_with(".yaml")
-                                    && let Ok(praw) = fs::read_to_string(pe.path())
-                                {
-                                    let pcleaned = preprocess_gcloud_yaml(&praw);
-                                    if let Ok(pdoc) =
-                                        serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&pcleaned)
-                                    {
-                                        docs_to_process.push(pdoc);
-                                    }
+                            let mut partial_paths: Vec<PathBuf> = rd
+                                .flatten()
+                                .map(|pe| pe.path())
+                                .filter(|p| {
+                                    let pn = p
+                                        .file_name()
+                                        .map(|s| s.to_string_lossy().into_owned())
+                                        .unwrap_or_default();
+                                    pn.starts_with(&prefix) && pn.ends_with(".yaml")
+                                })
+                                .collect();
+                            partial_paths.sort();
+                            for pp in partial_paths {
+                                if let Ok(praw) = fs::read_to_string(&pp) {
+                                    parse_all_yaml_docs(&praw, &mut docs_to_process);
                                 }
                             }
                         }
                     }
                 }
             } else {
-                let cleaned = preprocess_gcloud_yaml(&raw);
-                if let Ok(doc) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&cleaned) {
-                    docs_to_process.push(doc);
-                }
+                parse_all_yaml_docs(&raw, &mut docs_to_process);
             }
 
             let mut items: Vec<serde_yaml_ng::Value> = Vec::new();
@@ -600,15 +611,24 @@ fn parse_surface(surface_dir: &Path, reg: &mut SdkRegistry) -> Result<()> {
                 };
 
                 seen_yaml_cmds.insert(cmd_path.clone());
+                let new_is_ga = tracks.contains(&ReleaseTrack::Ga);
+                let new_is_beta = tracks.contains(&ReleaseTrack::Beta);
                 reg.commands
                     .entry(cmd_path.clone())
                     .and_modify(|existing| {
+                        let existing_had_ga = existing.release_tracks.contains(&ReleaseTrack::Ga);
                         for t in &tracks {
                             if !existing.release_tracks.contains(t) {
                                 existing.release_tracks.push(*t);
                             }
                         }
-                        if existing.declarative.is_none() && declarative.is_some() {
+                        // Prefer GA > BETA > ALPHA/PREVIEW declarative spec so GA commands never
+                        // accidentally inherit v1alpha/v1beta paths from _partials or multi-doc YAML.
+                        let should_replace_decl = declarative.is_some()
+                            && (existing.declarative.is_none()
+                                || new_is_ga
+                                || (new_is_beta && !existing_had_ga));
+                        if should_replace_decl {
                             existing.declarative = declarative.clone();
                             existing.kind = CommandKind::DeclarativeYaml;
                         }
@@ -731,6 +751,14 @@ fn extract_declarative(
     let api_version = req
         .get("api_version")
         .and_then(|v| v.as_str())
+        .or_else(|| {
+            ["GA", "BETA", "ALPHA", "PREVIEW"].iter().find_map(|tk| {
+                req.get(*tk)
+                    .and_then(|m| m.as_mapping())
+                    .and_then(|m| m.get("api_version"))
+                    .and_then(|v| v.as_str())
+            })
+        })
         .map(|s| s.to_string());
     let method = req
         .get("method")

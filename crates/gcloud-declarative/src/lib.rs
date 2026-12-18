@@ -214,7 +214,21 @@ pub fn execute_declarative(
         query_pairs.push(("pageSize".into(), ps.to_string()));
     }
 
-    let base = ctx.resolve_api_base_url(api_name, &api.base_url);
+    let default_base = if api_name == "aiplatform" {
+        if let Some(loc) = path_vars
+            .get("locationsId")
+            .or_else(|| path_vars.get("location"))
+            .or_else(|| path_vars.get("region"))
+            .filter(|l| !l.is_empty() && *l != "global")
+        {
+            format!("https://{loc}-aiplatform.googleapis.com/")
+        } else {
+            api.base_url.clone()
+        }
+    } else {
+        api.base_url.clone()
+    };
+    let base = ctx.resolve_api_base_url(api_name, &default_base);
     let qrefs: Vec<(&str, &str)> = query_pairs
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))

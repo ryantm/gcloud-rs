@@ -21,9 +21,13 @@ pub struct MockGCloudInternet {
 
 impl MockGCloudInternet {
     pub fn start(bind_addr: &str) -> Result<Self> {
+        Self::start_with_backend(bind_addr, MockGcpBackend::new())
+    }
+
+    pub fn start_with_backend(bind_addr: &str, backend: MockGcpBackend) -> Result<Self> {
         let ca = Arc::new(MockCa::generate()?);
         let recorder = Arc::new(WireRecorder::new());
-        let backend = Arc::new(MockGcpBackend::new());
+        let backend = Arc::new(backend);
         let shutdown = Arc::new(AtomicBool::new(false));
 
         let listener = TcpListener::bind(bind_addr)?;

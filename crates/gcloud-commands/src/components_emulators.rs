@@ -17,6 +17,7 @@ pub fn dispatch_components(
     match sub {
         ["list"] => Ok(Some(components_list(ctx, args)?)),
         ["install"] => Ok(Some(components_install(ctx, args)?)),
+        ["install-links"] => Ok(Some(components_install_links(args)?)),
         ["remove"] => Ok(Some(components_remove(ctx, args)?)),
         ["update"] => Ok(Some(components_update(ctx)?)),
         ["repositories", "list"] => Ok(Some(CommandOutput::ok(
@@ -167,6 +168,35 @@ fn components_update(ctx: &RuntimeContext) -> Result<CommandOutput> {
             "All gcloud-rs components are up to date (SDK {}, gcloud-rs {}).\n",
             ctx.sdk_version,
             env!("CARGO_PKG_VERSION")
+        ),
+    ))
+}
+
+fn components_install_links(args: &ParsedCmdArgs) -> Result<CommandOutput> {
+    let exe = std::env::current_exe().map_err(|e| {
+        GcloudError::Message(format!("Failed to locate current gcloud executable: {e}"))
+    })?;
+    let dest = args
+        .flag("dir")
+        .map(PathBuf::from)
+        .or_else(|| exe.parent().map(|p| p.to_path_buf()))
+        .unwrap_or_else(|| PathBuf::from("."));
+    let links = gcloud_plugins::install_multicall_links(&exe, &dest).map_err(|e| {
+        GcloudError::Message(format!(
+            "Failed to install multicall symlinks in {}: {e}",
+            dest.display()
+        ))
+    })?;
+    let mut out = String::new();
+    for l in &links {
+        out.push_str(&format!("{} -> {}\n", l.display(), exe.display()));
+    }
+    Ok(CommandOutput::with_stderr(
+        out,
+        format!(
+            "Installed {} multicall plugin symlinks in {}.\n",
+            links.len(),
+            dest.display()
         ),
     ))
 }

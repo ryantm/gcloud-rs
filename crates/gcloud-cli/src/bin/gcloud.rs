@@ -1,4 +1,6 @@
 fn main() {
-    let code = gcloud_cli::run_cli(std::env::args().skip(1));
+    let mut args = std::env::args();
+    let argv0 = args.next().unwrap_or_else(|| "gcloud".to_string());
+    let code = gcloud_cli::run_multicall_cli(&argv0, args);
     std::process::exit(code);
 }

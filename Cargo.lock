@@ -402,10 +402,12 @@ dependencies = [
  "gcloud-declarative",
  "gcloud-format",
  "gcloud-http",
+ "gcloud-plugins",
  "gcloud-registry",
  "indexmap",
  "serde_json",
  "serde_yaml_ng",
+ "tempfile",
 ]
 
 [[package]]
@@ -521,6 +523,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "url",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]

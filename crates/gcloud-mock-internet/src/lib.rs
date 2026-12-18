@@ -1,9 +1,11 @@
 pub mod extra_services;
+pub mod fixtures;
 pub mod recorder;
 pub mod server;
 pub mod state;
 pub mod tls;
 
+pub use fixtures::{FixtureStore, RecordModeConfig, RecordedFixture, RedactionConfig};
 pub use recorder::{RecordedExchange, WireRecorder};
 pub use server::MockGCloudInternet;
 pub use state::{MockGcpBackend, MockGcpState, MockHttpResponse};

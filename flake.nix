@@ -36,9 +36,26 @@
           version = "0.1.0";
           src = ./.;
           cargoLock.lockFile = ./Cargo.lock;
+          cargoBuildFlags = [ "-p" "gcloud-cli" "--bin" "gcloud" ];
           nativeBuildInputs = with pkgs; [ pkg-config ];
           buildInputs = with pkgs; [ openssl sqlite ];
           doCheck = false;
+          postInstall = ''
+            ln -s gcloud $out/bin/gcloud-rs
+            for applet in \
+              docker-credential-gcloud \
+              docker-credential-gcr \
+              git-credential-gcloud \
+              git-credential-gcloud.sh \
+              gke-gcloud-auth-plugin \
+              gcloud-crc32c \
+              bq \
+              gsutil \
+              cbt \
+              cloud-run-proxy; do
+              ln -s gcloud "$out/bin/$applet"
+            done
+          '';
         };
       });
 }

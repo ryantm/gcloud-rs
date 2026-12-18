@@ -1,3 +1,5 @@
+mod fuzzer;
+
 use anyhow::{Context, Result};
 use gcloud_mock_internet::{MockGCloudInternet, RecordedExchange};
 use regex::Regex;
@@ -17,35 +19,35 @@ struct SuiteFile {
 }
 
 #[derive(Debug, Deserialize)]
-struct ParityCase {
-    name: String,
-    args: Vec<String>,
+pub(crate) struct ParityCase {
+    pub name: String,
+    pub args: Vec<String>,
     #[serde(default)]
-    seed_project: Option<String>,
+    pub seed_project: Option<String>,
     #[serde(default)]
-    seed_account: Option<String>,
+    pub seed_account: Option<String>,
     #[serde(default)]
-    seed_zone: Option<String>,
+    pub seed_zone: Option<String>,
     #[serde(default)]
-    seed_config: BTreeMap<String, BTreeMap<String, String>>,
+    pub seed_config: BTreeMap<String, BTreeMap<String, String>>,
     #[serde(default)]
-    use_token_file: bool,
+    pub use_token_file: bool,
     #[serde(default)]
-    extra_env: BTreeMap<String, String>,
+    pub extra_env: BTreeMap<String, String>,
     #[serde(default = "default_true")]
-    check_stdout: bool,
+    pub check_stdout: bool,
     #[serde(default = "default_true")]
-    check_stderr: bool,
+    pub check_stderr: bool,
     #[serde(default = "default_true")]
-    check_wire_bytes: bool,
+    pub check_wire_bytes: bool,
     #[serde(default)]
-    check_config_files: bool,
+    pub check_config_files: bool,
     /// Optional multi-step setup commands executed before the tested command on both clients
     #[serde(default)]
-    setup_cmds: Vec<Vec<String>>,
+    pub setup_cmds: Vec<Vec<String>>,
     /// Run Rust only once (used for fault-injection retry tests that intentionally sleep on backoff)
     #[serde(default)]
-    single_iter: bool,
+    pub single_iter: bool,
 }
 
 fn default_true() -> bool {
@@ -106,6 +108,9 @@ fn main() -> Result<()> {
     let mut report_json: Option<PathBuf> = None;
     let mut report_md: Option<PathBuf> = None;
     let mut rs_iters: usize = 5;
+    let mut fuzz_registry: Option<usize> = None;
+    let mut fuzz_mode = "list".to_string();
+    let mut registry_path = PathBuf::from("registry/compiled/gcloud-registry.bin.zst");
 
     let mut i = 1;
     while i < args.len() {
@@ -138,6 +143,18 @@ fn main() -> Result<()> {
                 i += 1;
                 rs_iters = args[i].parse().unwrap_or(5);
             }
+            "--fuzz-registry" => {
+                i += 1;
+                fuzz_registry = Some(args[i].parse().unwrap_or(20));
+            }
+            "--fuzz-mode" => {
+                i += 1;
+                fuzz_mode = args[i].clone();
+            }
+            "--registry" => {
+                i += 1;
+                registry_path = PathBuf::from(&args[i]);
+            }
             other => anyhow::bail!("Unknown flag: {other}"),
         }
         i += 1;
@@ -168,70 +185,90 @@ fn main() -> Result<()> {
         ca_path.display()
     );
 
-    // Load all TOML suites
-    let mut suite_paths: Vec<PathBuf> = WalkDir::new(&suites_dir)
-        .into_iter()
-        .filter_map(|e| e.ok())
-        .filter(|e| {
-            e.file_type().is_file() && e.path().extension().and_then(|s| s.to_str()) == Some("toml")
-        })
-        .map(|e| e.into_path())
-        .collect();
-    suite_paths.sort();
-
     let inv_re = Regex::new(r"invocation-id/[0-9a-f]{32}").unwrap();
     let mut results: Vec<CaseResult> = Vec::new();
 
-    for sp in suite_paths {
-        let raw = fs::read_to_string(&sp).with_context(|| format!("Reading {}", sp.display()))?;
-        let suite: SuiteFile =
-            toml::from_str(&raw).with_context(|| format!("Parsing {}", sp.display()))?;
-
-        for case in &suite.cases {
-            if let Some(ref flt) = filter_name
-                && !case.name.contains(flt)
-                && !suite.suite.contains(flt)
-            {
-                continue;
-            }
-
-            let res = run_parity_case(
-                &suite.suite,
-                case,
-                &py_bin,
-                &rs_bin,
-                &mock,
-                &ca_path,
-                &sdk_version,
-                &python_version,
-                &inv_re,
-                rs_iters,
-            )?;
-
-            let status_tag = if res.passed { "PASS" } else { "FAIL" };
-            let wire_tag = if res.wire_exchanges > 0 {
-                if res.wire_byte_parity {
-                    format!("wire:{}req EXACT", res.wire_exchanges)
-                } else {
-                    format!("wire:{}req DIFF", res.wire_exchanges)
-                }
+    let mut all_cases: Vec<(String, ParityCase)> = Vec::new();
+    if let Some(fuzz_n) = fuzz_registry {
+        println!(
+            "  Registry Fuzzer Mode: {} (limit: {}, registry: {})\n",
+            fuzz_mode,
+            if fuzz_n == 0 {
+                "ALL".to_string()
             } else {
-                "local".to_string()
-            };
-            println!(
-                "[{status_tag}] {:<36} py={:>7.2}ms  rs={:>6.2}ms  speedup={:>7.1}x  ({wire_tag})",
-                format!("{}/{}", res.suite, res.name),
-                res.py_ms,
-                res.rs_ms,
-                res.speedup
-            );
-            if !res.passed {
-                for d in &res.diffs {
-                    println!("       -> {d}");
-                }
+                fuzz_n.to_string()
+            },
+            registry_path.display()
+        );
+        all_cases = fuzzer::generate_fuzz_cases(&registry_path, &fuzz_mode, fuzz_n)?;
+    } else {
+        // Load all TOML suites
+        let mut suite_paths: Vec<PathBuf> = WalkDir::new(&suites_dir)
+            .into_iter()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_type().is_file()
+                    && e.path().extension().and_then(|s| s.to_str()) == Some("toml")
+            })
+            .map(|e| e.into_path())
+            .collect();
+        suite_paths.sort();
+
+        for sp in suite_paths {
+            let raw =
+                fs::read_to_string(&sp).with_context(|| format!("Reading {}", sp.display()))?;
+            let suite: SuiteFile =
+                toml::from_str(&raw).with_context(|| format!("Parsing {}", sp.display()))?;
+            for case in suite.cases {
+                all_cases.push((suite.suite.clone(), case));
             }
-            results.push(res);
         }
+    }
+
+    for (suite_name, case) in &all_cases {
+        if let Some(ref flt) = filter_name
+            && !case.name.contains(flt)
+            && !suite_name.contains(flt)
+        {
+            continue;
+        }
+
+        let res = run_parity_case(
+            suite_name,
+            case,
+            &py_bin,
+            &rs_bin,
+            &mock,
+            &ca_path,
+            &sdk_version,
+            &python_version,
+            &inv_re,
+            rs_iters,
+        )?;
+
+        let status_tag = if res.passed { "PASS" } else { "FAIL" };
+        let wire_tag = if res.wire_exchanges > 0 {
+            if res.wire_byte_parity {
+                format!("wire:{}req EXACT", res.wire_exchanges)
+            } else {
+                format!("wire:{}req DIFF", res.wire_exchanges)
+            }
+        } else {
+            "local".to_string()
+        };
+        println!(
+            "[{status_tag}] {:<36} py={:>7.2}ms  rs={:>6.2}ms  speedup={:>7.1}x  ({wire_tag})",
+            format!("{}/{}", res.suite, res.name),
+            res.py_ms,
+            res.rs_ms,
+            res.speedup
+        );
+        if !res.passed {
+            for d in &res.diffs {
+                println!("       -> {d}");
+            }
+        }
+        results.push(res);
     }
 
     let total = results.len();

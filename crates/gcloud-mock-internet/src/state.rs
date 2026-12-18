@@ -696,6 +696,7 @@ impl MockGcpState {
 
 pub struct MockGcpBackend {
     state: Mutex<MockGcpState>,
+    fixtures: crate::fixtures::FixtureStore,
 }
 
 impl Default for MockGcpBackend {
@@ -708,7 +709,19 @@ impl MockGcpBackend {
     pub fn new() -> Self {
         Self {
             state: Mutex::new(MockGcpState::seeded()),
+            fixtures: crate::fixtures::FixtureStore::empty(),
         }
+    }
+
+    pub fn with_fixture_store(fixtures: crate::fixtures::FixtureStore) -> Self {
+        Self {
+            state: Mutex::new(MockGcpState::seeded()),
+            fixtures,
+        }
+    }
+
+    pub fn load_fixtures(&self, path: &std::path::Path) -> anyhow::Result<usize> {
+        self.fixtures.load_into(path)
     }
 
     pub fn reset(&self) {
@@ -720,10 +733,28 @@ impl MockGcpBackend {
         host: &str,
         method: &str,
         target: &str,
-        _headers: &IndexMap<String, String>,
+        headers: &IndexMap<String, String>,
         body: &[u8],
     ) -> MockHttpResponse {
+        // 1. Live MITM pass-through recording mode (--record <FILE>)
+        if self.fixtures.is_recording() {
+            return match self
+                .fixtures
+                .forward_and_record(host, method, target, headers, body)
+            {
+                Ok(resp) => resp,
+                Err(e) => MockHttpResponse::json(
+                    502,
+                    &json!({"error": {"code": 502, "message": format!("MITM upstream forward failed: {e}"), "status": "UNAVAILABLE"}}),
+                ),
+            };
+        }
+
         let (path, query_str) = target.split_once('?').unwrap_or((target, ""));
+        // 2. Recorded golden fixture replay (--fixtures <FILE>)
+        if let Some(replayed) = self.fixtures.lookup(host, method, path) {
+            return replayed;
+        }
         let query: BTreeMap<String, String> = url::form_urlencoded::parse(query_str.as_bytes())
             .into_owned()
             .collect();
@@ -759,7 +790,7 @@ impl MockGcpBackend {
             "compute" => handle_compute(&mut st, method, path, &query, body),
             "storage" => handle_storage(&mut st, method, path, &query, body),
             "iam" => handle_iam(&mut st, method, path, &query, body),
-            "serviceusage" => handle_serviceusage(&mut st, method, path),
+            "serviceusage" => handle_serviceusage(&mut st, method, path, &query),
             "cloudbilling" => handle_billing(&st, method, path),
             "run" => handle_run(&st, method, path),
             "container" => handle_container(&st, method, path),
@@ -1179,13 +1210,31 @@ fn handle_iam(
     st: &mut MockGcpState,
     method: &str,
     path: &str,
-    _query: &BTreeMap<String, String>,
+    query: &BTreeMap<String, String>,
     body: &[u8],
 ) -> MockHttpResponse {
     let segs: Vec<&str> = path.trim_start_matches('/').split('/').collect();
     match (method, segs.as_slice()) {
         ("GET", ["v1", "projects", _, "serviceAccounts"]) => {
             let accounts: Vec<Value> = st.service_accounts.values().cloned().collect();
+            if let Some(ps) = query.get("pageSize").and_then(|s| s.parse::<usize>().ok())
+                && ps > 0
+                && ps < accounts.len()
+            {
+                let start = query
+                    .get("pageToken")
+                    .and_then(|s| s.strip_prefix("sa-page-"))
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .unwrap_or(0);
+                let end = (start + ps).min(accounts.len());
+                let slice = accounts[start..end].to_vec();
+                let mut resp = serde_json::Map::new();
+                resp.insert("accounts".into(), Value::Array(slice));
+                if end < accounts.len() {
+                    resp.insert("nextPageToken".into(), json!(format!("sa-page-{end}")));
+                }
+                return MockHttpResponse::json(200, &Value::Object(resp));
+            }
             MockHttpResponse::json(200, &json!({"accounts": accounts}))
         }
         ("POST", ["v1", "projects", proj, "serviceAccounts"]) => {
@@ -1240,9 +1289,32 @@ fn handle_iam(
     }
 }
 
-fn handle_serviceusage(st: &mut MockGcpState, method: &str, path: &str) -> MockHttpResponse {
+fn handle_serviceusage(
+    st: &mut MockGcpState,
+    method: &str,
+    path: &str,
+    query: &BTreeMap<String, String>,
+) -> MockHttpResponse {
     if method == "GET" && path.ends_with("/services") {
         let svcs: Vec<Value> = st.services.values().cloned().collect();
+        if let Some(ps) = query.get("pageSize").and_then(|s| s.parse::<usize>().ok())
+            && ps > 0
+            && ps < svcs.len()
+        {
+            let start = query
+                .get("pageToken")
+                .and_then(|s| s.strip_prefix("svc-page-"))
+                .and_then(|n| n.parse::<usize>().ok())
+                .unwrap_or(0);
+            let end = (start + ps).min(svcs.len());
+            let slice = svcs[start..end].to_vec();
+            let mut resp = serde_json::Map::new();
+            resp.insert("services".into(), Value::Array(slice));
+            if end < svcs.len() {
+                resp.insert("nextPageToken".into(), json!(format!("svc-page-{end}")));
+            }
+            return MockHttpResponse::json(200, &Value::Object(resp));
+        }
         return MockHttpResponse::json(200, &json!({"services": svcs}));
     }
     if method == "POST" && (path.ends_with(":enable") || path.ends_with(":disable")) {

@@ -179,10 +179,64 @@ fn render_items(items: &[Value], fmt: &str, is_list: bool) -> String {
         "csv" => render_csv(items, &attrs, &inner),
         "list" => render_bullet_list(items, &inner),
         "get" => render_value(items, &attrs, &inner),
+        "text" | "flattened" => render_flattened_projected(items, &inner),
         "json" => render_items(items, "json", is_list),
         "yaml" | "default" | "" => render_items(items, "yaml", is_list),
         _ => render_items(items, "yaml", is_list),
     }
+}
+
+fn camel_to_snake_key(k: &str) -> String {
+    let mut out = String::with_capacity(k.len() + 4);
+    for (i, ch) in k.chars().enumerate() {
+        if ch.is_ascii_uppercase() {
+            if i > 0 && !out.ends_with('.') && !out.ends_with('_') {
+                out.push('_');
+            }
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn render_flattened_projected(items: &[Value], inner: &str) -> String {
+    let cols = projection::parse_columns(inner);
+    if cols.is_empty() {
+        let mut out = String::new();
+        for (idx, item) in items.iter().enumerate() {
+            if idx > 0 {
+                out.push_str("---\n");
+            }
+            flatten_text(item, "", &mut out);
+        }
+        return out;
+    }
+    let mut out = String::new();
+    for (idx, item) in items.iter().enumerate() {
+        if idx > 0 {
+            out.push_str("---\n");
+        }
+        let mut pairs: Vec<(String, String)> = cols
+            .iter()
+            .filter_map(|c| {
+                let v = projection::eval_column(item, c);
+                if v.is_empty() {
+                    None
+                } else {
+                    Some((camel_to_snake_key(&c.key), v))
+                }
+            })
+            .collect();
+        pairs.sort_by(|a, b| a.0.cmp(&b.0));
+        let max_k = pairs.iter().map(|(k, _)| k.len()).max().unwrap_or(0);
+        for (k, v) in pairs {
+            let pad = max_k + 1 - k.len();
+            out.push_str(&format!("{k}:{}{v}\n", " ".repeat(pad)));
+        }
+    }
+    out
 }
 
 fn parse_format_expr(fmt: &str) -> (String, Vec<String>, String) {

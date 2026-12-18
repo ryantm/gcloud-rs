@@ -203,7 +203,7 @@ impl HttpClient {
             .get_explicit_property("billing", "quota_project", &ctx.flags)
             && !qp.is_empty()
         {
-            headers.insert("x-goog-user-project".to_string(), qp);
+            headers.insert("X-Goog-User-Project".to_string(), qp);
         }
 
         let req = HttpRequest {

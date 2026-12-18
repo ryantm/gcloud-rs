@@ -54,12 +54,13 @@ pub fn dispatch_billing(
 
 fn sa_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
     let project = ctx.require_project()?;
+    let page_size = ctx.flags.page_size.unwrap_or(100).to_string();
     let mut items = api_list_paginated(
         ctx,
         "iam",
         IAM_V1,
         &format!("v1/projects/{project}/serviceAccounts"),
-        &[("alt", "json"), ("pageSize", "100")],
+        &[("alt", "json"), ("pageSize", page_size.as_str())],
         "accounts",
         "pageToken",
     )?;
@@ -237,7 +238,8 @@ fn roles_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandO
 
 fn services_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
     let project = ctx.require_project()?;
-    let mut query = vec![("alt", "json"), ("pageSize", "200")];
+    let page_size = ctx.flags.page_size.unwrap_or(200).to_string();
+    let mut query = vec![("alt", "json"), ("pageSize", page_size.as_str())];
     if !args.bool_flag("available") {
         query.push(("filter", "state:ENABLED"));
     }
