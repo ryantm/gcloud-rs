@@ -82,7 +82,7 @@ pub struct MethodSpec {
     pub supports_download: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResourceSpec {
     pub name: String,
     pub collection: String,
@@ -90,7 +90,7 @@ pub struct ResourceSpec {
     pub attributes: Vec<ResourceAttribute>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResourceAttribute {
     pub parameter_name: String,
     pub attribute_name: String,
@@ -147,7 +147,7 @@ pub enum CommandKind {
     PythonSurface,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeclarativeCommandSpec {
     pub api_version: Option<String>,
     pub collection: String,
@@ -163,7 +163,7 @@ pub struct DeclarativeCommandSpec {
     pub async_collection: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeclarativeParam {
     pub arg_name: String,
     pub api_field: String,
@@ -230,7 +230,10 @@ impl SdkRegistry {
             match self.commands.get(k) {
                 None => added_commands.push(k.clone()),
                 Some(old) => {
-                    if old.kind != v.kind || old.release_tracks != v.release_tracks {
+                    if old.kind != v.kind
+                        || old.release_tracks != v.release_tracks
+                        || old.declarative != v.declarative
+                    {
                         modified_commands.push(k.clone());
                     }
                 }

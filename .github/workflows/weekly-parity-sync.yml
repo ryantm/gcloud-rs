@@ -1,48 +1,152 @@
-name: Weekly Upstream SDK Parity Sync
+name: Automated Upstream YAML & SDK Sync
 
 on:
   schedule:
-    # Run every Monday at 06:00 UTC to track weekly Google Cloud SDK releases
-    - cron: '0 6 * * 1'
+    # Run Mondays & Thursdays at 06:00 UTC to pick up weekly Google Cloud SDK releases promptly
+    - cron: '0 6 * * 1,4'
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Run sync and parity checks without opening a Pull Request'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: sdk-yaml-sync
+  cancel-in-progress: true
 
 jobs:
-  parity-drift-check:
+  sync-yaml-commands:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
       - uses: dtolnay/rust-toolchain@stable
+
       - uses: Swatinem/rust-cache@v2
-      - name: Install latest Google Cloud SDK
+
+      - name: Install latest Google Cloud SDK (GA + alpha + beta)
         uses: google-github-actions/setup-gcloud@v2
         with:
           install_components: 'alpha,beta'
-      - name: Build compiler and parity tools
-        run: cargo build --release --workspace
-      - name: Detect upstream SDK surface diff
+
+      - name: Compile updated declarative YAML & API registry
+        id: sync
         run: |
-          SDK_ROOT="$(gcloud info --format='value(installation.sdk_root)')"
-          cp registry/compiled/gcloud-registry.bin.zst /tmp/prev-registry.bin.zst
-          ./target/release/gcloud-sdk-compiler compile \
-            --sdk-root "$SDK_ROOT" \
-            --out /tmp/latest-registry.bin.zst \
-            --summary /tmp/latest-summary.json
-          ./target/release/gcloud-sdk-compiler diff \
-            --old /tmp/prev-registry.bin.zst \
-            --new /tmp/latest-registry.bin.zst > /tmp/sdk-diff.json
-          cat /tmp/sdk-diff.json
-      - name: Run byte-for-byte parity against latest upstream Python gcloud
+          chmod +x scripts/sync-sdk-registry.sh
+          ./scripts/sync-sdk-registry.sh --out-dir /tmp/gcloud-sdk-sync
+          NEW_VER="$(jq -r '.new_version' /tmp/gcloud-sdk-sync/sdk-diff.json)"
+          OLD_VER="$(jq -r '.old_version' /tmp/gcloud-sdk-sync/sdk-diff.json)"
+          echo "old_version=${OLD_VER}" >> "$GITHUB_OUTPUT"
+          echo "new_version=${NEW_VER}" >> "$GITHUB_OUTPUT"
+          if git diff --quiet registry/compiled/; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "Registry is already up to date with upstream SDK ${NEW_VER}."
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "Detected upstream SDK update: ${OLD_VER} -> ${NEW_VER}"
+          fi
+
+      - name: Rebuild gcloud-rs with updated registry & run unit tests
         run: |
+          cargo test --workspace
+          cargo build --release -p gcloud-cli -p gcloud-parity
+
+      - name: Run byte-for-byte parity suite against new upstream SDK
+        id: parity
+        continue-on-error: true
+        run: |
+          set -o pipefail
           ./target/release/gcloud-parity --rs-iters 5 \
-            --report-md /tmp/latest-parity-report.md \
-            --report-json /tmp/latest-parity-report.json
-      - name: Upload drift & parity artifacts
+            --report-md parity/PARITY_REPORT.md \
+            --report-json /tmp/gcloud-sdk-sync/parity_report.json \
+            | tee /tmp/gcloud-sdk-sync/parity.log
+
+      - name: Run registry-driven declarative YAML fuzzer (advisory)
+        id: fuzz
+        continue-on-error: true
+        run: |
+          ./target/release/gcloud-parity --fuzz-registry 30 --fuzz-mode all --rs-iters 1 \
+            | tee /tmp/gcloud-sdk-sync/fuzz.log
+
+      - name: Append parity & fuzz verification results to PR body
+        run: |
+          {
+            echo "### Verification Results"
+            echo ""
+            if [[ "${{ steps.parity.outcome }}" == "success" ]]; then
+              echo "- **Byte-for-Byte Parity Suite**: ✅ PASSED"
+            else
+              echo "- **Byte-for-Byte Parity Suite**: ⚠️ NEEDS REVIEW (upstream behavior changed — see log below)"
+            fi
+            echo '```text'
+            tail -n 5 /tmp/gcloud-sdk-sync/parity.log || true
+            echo '```'
+            echo ""
+            echo "#### Registry Fuzzer Snapshot (30 APIs + groups)"
+            echo '```text'
+            tail -n 5 /tmp/gcloud-sdk-sync/fuzz.log || true
+            echo '```'
+          } >> /tmp/gcloud-sdk-sync/pr-body.md
+
+      - name: Open or update Pull Request with synced YAML & API registry
+        if: steps.sync.outputs.changed == 'true' && inputs.dry_run != true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          NEW_VER="${{ steps.sync.outputs.new_version }}"
+          OLD_VER="${{ steps.sync.outputs.old_version }}"
+          BRANCH="automated/sdk-sync-${NEW_VER}"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git checkout -B "$BRANCH"
+          git add registry/compiled/ parity/PARITY_REPORT.md
+          git commit -m "chore(sdk): sync Google Cloud SDK ${NEW_VER} declarative YAML & API registry"
+          git push --force origin "$BRANCH"
+
+          TITLE="chore(sdk): sync Google Cloud SDK ${NEW_VER} declarative YAML & API registry"
+          if [[ "${{ steps.parity.outcome }}" != "success" ]]; then
+            TITLE="[NEEDS REVIEW] ${TITLE}"
+          fi
+
+          gh label create "sdk-sync" --color "0e8a16" --description "Automated Google Cloud SDK YAML & API registry sync" 2>/dev/null || true
+
+          EXISTING_PR="$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number // empty')"
+          if [[ -n "$EXISTING_PR" ]]; then
+            gh pr edit "$EXISTING_PR" --title "$TITLE" --body-file /tmp/gcloud-sdk-sync/pr-body.md
+            echo "Updated existing PR #${EXISTING_PR} for SDK ${NEW_VER} (from ${OLD_VER})"
+          else
+            gh pr create \
+              --base main \
+              --head "$BRANCH" \
+              --title "$TITLE" \
+              --label "sdk-sync" \
+              --body-file /tmp/gcloud-sdk-sync/pr-body.md
+          fi
+
+      - name: Upload sync & parity artifacts
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: weekly-parity-sync
+          name: sdk-yaml-sync-${{ steps.sync.outputs.new_version }}
           path: |
-            /tmp/sdk-diff.json
-            /tmp/latest-summary.json
-            /tmp/latest-parity-report.md
-            /tmp/latest-parity-report.json
+            /tmp/gcloud-sdk-sync/sdk-diff.json
+            /tmp/gcloud-sdk-sync/pr-body.md
+            /tmp/gcloud-sdk-sync/parity.log
+            /tmp/gcloud-sdk-sync/fuzz.log
+            parity/PARITY_REPORT.md
+
+      - name: Fail workflow if parity regressed (after PR opened for visibility)
+        if: steps.parity.outcome != 'success'
+        run: |
+          echo "Byte-for-byte parity detected drift against upstream SDK ${{ steps.sync.outputs.new_version }}."
+          exit 1
