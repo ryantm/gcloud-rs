@@ -891,7 +891,7 @@ fn handle_crm(
                 200,
                 &json!({
                     "version": 1,
-                    "etag": "BwX12345",
+                    "etag": "BwX+/123454=",
                     "bindings": [{"role": "roles/owner", "members": ["user:admin@example.com"]}]
                 }),
             );
@@ -1004,7 +1004,8 @@ fn handle_compute(
             &json!({
                 "name": proj,
                 "defaultServiceAccount": "123456789012-compute@developer.gserviceaccount.com".to_string(),
-                "creationTimestamp": "2025-01-15T10:00:00.000-08:00"
+                "creationTimestamp": "2025-01-15T10:00:00.000-08:00",
+                "quotas": [{"metric": "CPUS", "limit": 5000, "usage": 0}]
             }),
         ),
         ("GET", ["aggregated", "instances"]) => {
@@ -1112,6 +1113,14 @@ fn handle_compute(
             200,
             &json!({"items": {"regions/us-central1": {"addresses": st.addresses}}}),
         ),
+        ("GET", ["aggregated", "routers"]) => MockHttpResponse::json(
+            200,
+            &json!({"items": {"regions/us-central1": {"routers": [{
+                "name": "nat-router",
+                "region": "https://www.googleapis.com/compute/v1/projects/demo-proj/regions/us-central1",
+                "network": "https://www.googleapis.com/compute/v1/projects/demo-proj/global/networks/default"
+            }]}}}),
+        ),
         ("GET", ["aggregated", "machineTypes"]) => MockHttpResponse::json(
             200,
             &json!({"items": {"zones/us-central1-a": {"machineTypes": st.machine_types}}}),
@@ -1131,6 +1140,9 @@ fn handle_storage(
     body: &[u8],
 ) -> MockHttpResponse {
     if method == "GET" && path == "/storage/v1/b" {
+        if query.get("project").map(|s| s.as_str()) == Some("empty-storage-proj") {
+            return MockHttpResponse::json(200, &json!({"kind": "storage#buckets"}));
+        }
         let items: Vec<Value> = st.buckets.values().cloned().collect();
         return MockHttpResponse::json(200, &json!({"kind": "storage#buckets", "items": items}));
     }
@@ -1537,6 +1549,16 @@ fn handle_sql(st: &MockGcpState, _method: &str, path: &str) -> MockHttpResponse 
 }
 
 fn handle_ar(st: &MockGcpState, _method: &str, path: &str) -> MockHttpResponse {
+    if path.ends_with("/locations") {
+        return MockHttpResponse::json(
+            200,
+            &json!({"locations": [{
+                "name": "projects/demo-proj/locations/us-central1",
+                "locationId": "us-central1",
+                "labels": {"cloud.googleapis.com/region": "us-central1"}
+            }]}),
+        );
+    }
     if path.ends_with("/repositories") {
         let list: Vec<Value> = st.ar_repos.values().cloned().collect();
         return MockHttpResponse::json(200, &json!({"repositories": list}));

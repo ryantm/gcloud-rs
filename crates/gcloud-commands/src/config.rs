@@ -74,6 +74,14 @@ fn cmd_get(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> 
             message: "Must be specified.".into(),
         })?;
     let (sec, prop) = PropertyRegistry::parse_property_name(raw);
+    let reg = PropertyRegistry::new();
+    let is_dynamic_section = matches!(sec, "api_endpoint_overrides" | "api_client_overrides");
+    if !is_dynamic_section && reg.get(sec, prop).is_none() {
+        return Err(GcloudError::CommandError {
+            command: ctx.command_dot_path.clone(),
+            message: format!("Section [{sec}] has no property [{prop}]."),
+        });
+    }
     let val = ctx.config.get_property(sec, prop, &ctx.flags);
 
     let mut stderr = String::new();

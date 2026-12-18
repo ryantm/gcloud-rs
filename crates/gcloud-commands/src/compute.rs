@@ -54,6 +54,7 @@ pub fn dispatch(
         ["firewall-rules", "list"] => Ok(Some(firewalls_list(ctx)?)),
         ["firewall-rules", "describe"] => Ok(Some(global_get(ctx, args, "firewalls")?)),
         ["addresses", "list"] => Ok(Some(addresses_list(ctx, args)?)),
+        ["routers", "list"] => Ok(Some(routers_list(ctx, args)?)),
         ["machine-types", "list"] => Ok(Some(machine_types_list(ctx, args)?)),
         ["project-info", "describe"] => Ok(Some(project_info_describe(ctx)?)),
         ["operations", "list"] => Ok(Some(operations_list(ctx)?)),
@@ -212,7 +213,7 @@ fn zones_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
 fn regions_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
     let project = ctx.require_project()?;
     let hdrs = compute_headers();
-    let items = api_list_paginated_with_headers(
+    let mut items = api_list_paginated_with_headers(
         ctx,
         "compute",
         COMPUTE_V1,
@@ -222,10 +223,72 @@ fn regions_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
         "pageToken",
         Some(&hdrs),
     )?;
+    for item in &mut items {
+        normalize_compute_quotas_to_float(item);
+    }
     let opts = make_display_options(
         ctx,
-        "table(name, status, deprecated.deleted:label=TURNDOWN_DATE)",
+        "table(name, quotas[0].usage:label=CPUS, status, deprecated.deleted:label=TURNDOWN_DATE)",
     );
+    // Use exact 3-column table when mock/items lack quotas, or full quota-aware format when quotas present
+    let has_quotas = items.iter().any(|i| i.get("quotas").is_some());
+    let final_opts = if !has_quotas && ctx.flags.format.is_none() {
+        make_display_options(
+            ctx,
+            "table(name, status, deprecated.deleted:label=TURNDOWN_DATE)",
+        )
+    } else {
+        opts
+    };
+    Ok(CommandOutput::ok(format_list(items, &final_opts)))
+}
+
+fn normalize_compute_quotas_to_float(val: &mut Value) {
+    if let Some(arr) = val.get_mut("quotas").and_then(|q| q.as_array_mut()) {
+        for q in arr {
+            if let Some(obj) = q.as_object_mut() {
+                for field in ["limit", "usage"] {
+                    if let Some(n) = obj.get(field).and_then(|v| v.as_f64())
+                        && let Some(num) = serde_json::Number::from_f64(n)
+                    {
+                        obj.insert(field.into(), Value::Number(num));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn routers_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
+    let project = ctx.require_project()?;
+    let hdrs = compute_headers();
+    let items = if let Some(region) = args.flag("region").or_else(|| args.flag("regions")) {
+        api_list_paginated_with_headers(
+            ctx,
+            "compute",
+            COMPUTE_V1,
+            &format!("compute/v1/projects/{project}/regions/{region}/routers"),
+            &[("alt", "json"), ("maxResults", "500")],
+            "items",
+            "pageToken",
+            Some(&hdrs),
+        )?
+    } else {
+        let val = api_get_with_headers(
+            ctx,
+            "compute",
+            COMPUTE_V1,
+            &format!("compute/v1/projects/{project}/aggregated/routers"),
+            &[
+                ("alt", "json"),
+                ("includeAllScopes", "True"),
+                ("maxResults", "500"),
+            ],
+            Some(&hdrs),
+        )?;
+        flatten_aggregated_items(val, "routers")
+    };
+    let opts = make_display_options(ctx, "table(name, region.basename(), network.basename())");
     Ok(CommandOutput::ok(format_list(items, &opts)))
 }
 
@@ -483,7 +546,7 @@ fn machine_types_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comm
 fn project_info_describe(ctx: &RuntimeContext) -> Result<CommandOutput> {
     let project = ctx.require_project()?;
     let hdrs = compute_headers();
-    let val = api_get_with_headers(
+    let mut val = api_get_with_headers(
         ctx,
         "compute",
         COMPUTE_V1,
@@ -491,6 +554,7 @@ fn project_info_describe(ctx: &RuntimeContext) -> Result<CommandOutput> {
         &[("alt", "json")],
         Some(&hdrs),
     )?;
+    normalize_compute_quotas_to_float(&mut val);
     let opts = make_display_options(ctx, "yaml");
     Ok(CommandOutput::ok(format_single(&val, &opts)))
 }
@@ -529,7 +593,7 @@ fn simple_get(ctx: &RuntimeContext, args: &ParsedCmdArgs, resource: &str) -> Res
             flag: "NAME".into(),
             message: "Must be specified.".into(),
         })?;
-    let val = api_get_with_headers(
+    let mut val = api_get_with_headers(
         ctx,
         "compute",
         COMPUTE_V1,
@@ -537,6 +601,7 @@ fn simple_get(ctx: &RuntimeContext, args: &ParsedCmdArgs, resource: &str) -> Res
         &[("alt", "json")],
         Some(&hdrs),
     )?;
+    normalize_compute_quotas_to_float(&mut val);
     let opts = make_display_options(ctx, "yaml");
     Ok(CommandOutput::ok(format_single(&val, &opts)))
 }

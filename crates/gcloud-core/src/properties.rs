@@ -323,6 +323,10 @@ impl PropertyRegistry {
         self.defs.get(&(section.to_string(), name.to_string()))
     }
 
+    pub fn all(&self) -> impl Iterator<Item = &PropertyDef> {
+        self.defs.values()
+    }
+
     pub fn is_valid_property(&self, section: &str, name: &str) -> bool {
         if self
             .defs

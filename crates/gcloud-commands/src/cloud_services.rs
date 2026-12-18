@@ -1,4 +1,7 @@
-use crate::{CommandOutput, api_get, api_list_paginated, api_mutate, make_display_options};
+use crate::{
+    CommandOutput, api_get, api_list_paginated, api_list_paginated_with_headers, api_mutate,
+    make_display_options,
+};
 use base64::Engine;
 use gcloud_core::{GcloudError, Result, RuntimeContext};
 use gcloud_declarative::ParsedCmdArgs;
@@ -588,7 +591,18 @@ pub fn dispatch_sql(
     match sub {
         ["instances", "list"] => {
             let project = ctx.require_project()?;
-            let items = api_list_paginated(
+            // Python gcloud attaches X-Goog-User-Project for user OAuth credentials (`cred-type/u`)
+            // so GCP enforces whether sqladmin.googleapis.com is enabled on the target project.
+            let is_token_file = ctx
+                .config
+                .get_property("auth", "access_token_file", &ctx.flags)
+                .is_some()
+                || std::env::var("CLOUDSDK_AUTH_ACCESS_TOKEN").is_ok();
+            let mut extra_hdrs = indexmap::IndexMap::new();
+            if !is_token_file {
+                extra_hdrs.insert("X-Goog-User-Project".to_string(), project.clone());
+            }
+            let items = api_list_paginated_with_headers(
                 ctx,
                 "sql",
                 SQL_V1,
@@ -596,6 +610,11 @@ pub fn dispatch_sql(
                 &[("alt", "json"), ("maxResults", "1000")],
                 "items",
                 "pageToken",
+                if extra_hdrs.is_empty() {
+                    None
+                } else {
+                    Some(&extra_hdrs)
+                },
             )?;
             let opts = make_display_options(
                 ctx,
@@ -647,18 +666,114 @@ pub fn dispatch_artifacts(
     args: &ParsedCmdArgs,
 ) -> Result<Option<CommandOutput>> {
     match sub {
-        ["repositories", "list"] => {
+        ["locations", "list"] => {
             let project = ctx.require_project()?;
-            let loc = args.flag("location").unwrap_or("-");
-            let items = api_list_paginated(
+            let raw = api_list_paginated(
                 ctx,
                 "artifactregistry",
                 AR_V1,
-                &format!("v1/projects/{project}/locations/{loc}/repositories"),
+                &format!("v1beta2/projects/{project}/locations"),
                 &[("alt", "json")],
-                "repositories",
+                "locations",
                 "pageToken",
             )?;
+            let projected: Vec<serde_json::Value> = raw
+                .into_iter()
+                .filter_map(|v| {
+                    v.get("locationId")
+                        .and_then(|s| s.as_str())
+                        .or_else(|| {
+                            v.get("name")
+                                .and_then(|s| s.as_str())
+                                .and_then(|n| n.rsplit('/').next())
+                        })
+                        .map(|loc| json!({"name": loc}))
+                })
+                .collect();
+            let opts = make_display_options(ctx, "table(name:label=LOCATIONS)");
+            Ok(Some(CommandOutput::ok(format_list(projected, &opts))))
+        }
+        ["repositories", "list"] => {
+            let project = ctx.require_project()?;
+            let explicit_loc = args
+                .flag("location")
+                .map(|s| s.to_string())
+                .or_else(|| ctx.config.get_property("artifacts", "location", &ctx.flags));
+
+            let (items, stderr) = match explicit_loc.as_deref() {
+                Some(loc) if !loc.is_empty() && loc != "all" => {
+                    let list = api_list_paginated(
+                        ctx,
+                        "artifactregistry",
+                        AR_V1,
+                        &format!("v1/projects/{project}/locations/{loc}/repositories"),
+                        &[("alt", "json")],
+                        "repositories",
+                        "pageToken",
+                    )?;
+                    let err = if ctx.user_output_enabled() {
+                        format!("Listing items under project {project}, location {loc}.\n\n")
+                    } else {
+                        String::new()
+                    };
+                    (list, err)
+                }
+                _ => {
+                    // Discover all locations first and fan out in parallel (matches Python gcloud)
+                    let locs_raw = api_list_paginated(
+                        ctx,
+                        "artifactregistry",
+                        AR_V1,
+                        &format!("v1beta2/projects/{project}/locations"),
+                        &[("alt", "json")],
+                        "locations",
+                        "pageToken",
+                    )?;
+                    let loc_ids: Vec<String> = locs_raw
+                        .into_iter()
+                        .filter_map(|v| {
+                            v.get("locationId")
+                                .and_then(|s| s.as_str())
+                                .map(|s| s.to_string())
+                        })
+                        .collect();
+                    let mut all_repos: Vec<serde_json::Value> = Vec::new();
+                    let results: Vec<Result<Vec<serde_json::Value>>> = std::thread::scope(|s| {
+                        let handles: Vec<_> = loc_ids
+                            .iter()
+                            .map(|loc| {
+                                let proj_ref = project.as_str();
+                                s.spawn(move || {
+                                    api_list_paginated(
+                                        ctx,
+                                        "artifactregistry",
+                                        AR_V1,
+                                        &format!(
+                                            "v1/projects/{proj_ref}/locations/{loc}/repositories"
+                                        ),
+                                        &[("alt", "json")],
+                                        "repositories",
+                                        "pageToken",
+                                    )
+                                })
+                            })
+                            .collect();
+                        handles
+                            .into_iter()
+                            .map(|h| h.join().unwrap_or_else(|_| Ok(Vec::new())))
+                            .collect()
+                    });
+                    for mut chunk in results.into_iter().flatten() {
+                        all_repos.append(&mut chunk);
+                    }
+                    let err = if ctx.user_output_enabled() {
+                        format!("Listing items under project {project}, across all locations.\n\n")
+                    } else {
+                        String::new()
+                    };
+                    (all_repos, err)
+                }
+            };
             let opts = make_display_options(
                 ctx,
                 "table(name.basename():label=REPOSITORY, format, mode, description, name.segment(3):label=LOCATION, labels, firstof(kmsKeyName, 'Google-managed key'):label=ENCRYPTION, createTime.date():label=CREATE_TIME, updateTime:label=UPDATE_TIME, firstof(sizeBytes, '0'):label=SIZE (MB))",
@@ -670,11 +785,6 @@ pub fn dispatch_artifacts(
                 let pad = first_line_len.saturating_sub(title.len()) / 2;
                 stdout = format!("{}{title}\n{stdout}", " ".repeat(pad));
             }
-            let stderr = if ctx.user_output_enabled() {
-                format!("Listing items under project {project}, location {loc}.\n\n")
-            } else {
-                String::new()
-            };
             Ok(Some(CommandOutput::with_stderr(stdout, stderr)))
         }
         ["repositories", "describe"] => {

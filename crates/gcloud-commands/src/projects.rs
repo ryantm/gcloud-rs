@@ -200,7 +200,7 @@ fn projects_get_iam_policy(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result
             flag: "PROJECT_ID".into(),
             message: "Must be specified.".into(),
         })?;
-    let val = api_mutate(
+    let mut val = api_mutate(
         ctx,
         "POST",
         "cloudresourcemanager",
@@ -209,6 +209,11 @@ fn projects_get_iam_policy(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result
         &[("alt", "json")],
         Some(&json!({"options": {"requestedPolicyVersion": 3}})),
     )?;
+    // Python gcloud (apitools) encodes protobuf bytes fields like `etag` as URL-safe base64.
+    if let Some(etag) = val.get("etag").and_then(|v| v.as_str()) {
+        let url_safe = etag.replace('+', "-").replace('/', "_");
+        val["etag"] = json!(url_safe);
+    }
     let opts = make_display_options(ctx, "yaml");
     Ok(CommandOutput::ok(format_single(&val, &opts)))
 }

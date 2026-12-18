@@ -48,6 +48,8 @@ fn storage_ls(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
             "storage/v1/b",
             &[
                 ("alt", "json"),
+                ("fields", "items/name,nextPageToken"),
+                ("maxResults", "1000"),
                 ("project", project.as_str()),
                 ("projection", "noAcl"),
             ],
@@ -59,6 +61,12 @@ fn storage_ls(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
             if let Some(name) = b.get("name").and_then(|v| v.as_str()) {
                 stdout.push_str(&format!("gs://{name}/\n"));
             }
+        }
+        if stdout.is_empty() {
+            return Err(GcloudError::CommandError {
+                command: ctx.command_dot_path.clone(),
+                message: "One or more URLs matched no objects.".into(),
+            });
         }
         return Ok(CommandOutput::ok(stdout));
     }

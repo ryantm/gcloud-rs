@@ -162,14 +162,7 @@ fn render_items(items: &[Value], fmt: &str, is_list: bool) -> String {
         return out;
     }
     if fmt == "text" || fmt == "flattened" {
-        let mut out = String::new();
-        for (idx, item) in items.iter().enumerate() {
-            if idx > 0 {
-                out.push_str("---\n");
-            }
-            flatten_text(item, "", &mut out);
-        }
-        return out;
+        return render_flattened_unprojected(items, is_list);
     }
 
     let (kind, attrs, inner) = parse_format_expr(fmt);
@@ -332,35 +325,60 @@ fn render_table(items: &[Value], attrs: &[String], inner: &str) -> String {
     }
 
     if boxed {
-        let sep: String = format!(
-            "+{}+\n",
+        let top: String = format!(
+            "┌{}┐\n",
             widths
                 .iter()
-                .map(|w| "-".repeat(w + 2))
+                .map(|w| "─".repeat(w + 2))
                 .collect::<Vec<_>>()
-                .join("+")
+                .join("┬")
         );
-        out.push_str(&sep);
+        let mid: String = format!(
+            "├{}┤\n",
+            widths
+                .iter()
+                .map(|w| "─".repeat(w + 2))
+                .collect::<Vec<_>>()
+                .join("┼")
+        );
+        let bot: String = format!(
+            "└{}┘\n",
+            widths
+                .iter()
+                .map(|w| "─".repeat(w + 2))
+                .collect::<Vec<_>>()
+                .join("┴")
+        );
+        out.push_str(&top);
         if !no_heading {
-            out.push('|');
+            out.push('│');
             for (i, c) in cols.iter().enumerate() {
-                out.push_str(&format!(" {:width$} |", c.label, width = widths[i]));
+                let w = widths[i];
+                let pad_total = w.saturating_sub(c.label.len());
+                let pad_left = pad_total.div_ceil(2);
+                let pad_right = pad_total - pad_left;
+                out.push_str(&format!(
+                    " {}{}{} │",
+                    " ".repeat(pad_left),
+                    c.label,
+                    " ".repeat(pad_right)
+                ));
             }
             out.push('\n');
-            out.push_str(&sep);
+            out.push_str(&mid);
         }
         for row in &rows {
-            out.push('|');
+            out.push('│');
             for (i, cell) in row.iter().enumerate() {
                 if cols[i].align_right {
-                    out.push_str(&format!(" {:>width$} |", cell, width = widths[i]));
+                    out.push_str(&format!(" {:>width$} │", cell, width = widths[i]));
                 } else {
-                    out.push_str(&format!(" {:width$} |", cell, width = widths[i]));
+                    out.push_str(&format!(" {:width$} │", cell, width = widths[i]));
                 }
             }
             out.push('\n');
         }
-        out.push_str(&sep);
+        out.push_str(&bot);
         return out;
     }
 
@@ -474,7 +492,11 @@ fn format_yaml_single(item: &Value) -> String {
     // PyYAML quotes ISO-8601 timestamp strings (YYYY-MM-DDTHH:MM:SS...)
     let ts_re =
         regex::Regex::new(r"(?m)^(\s*[a-zA-Z0-9_.-]+: )(\d{4}-\d{2}-\d{2}T[0-9:.+\-Z]+)$").unwrap();
-    ts_re.replace_all(&raw, "$1'$2'").into_owned()
+    let step1 = ts_re.replace_all(&raw, "$1'$2'");
+    // PyYAML 1.1 also single-quotes numeric-underscore strings like `0_0_1` so YAML 1.1 parsers
+    // do not interpret them as integers.
+    let num_under_re = regex::Regex::new(r"(?m)^(\s*[a-zA-Z0-9_.-]+: )(\d+(?:_\d+)+)$").unwrap();
+    num_under_re.replace_all(&step1, "$1'$2'").into_owned()
 }
 
 /// Recursively sort all JSON object keys alphabetically to match Python gcloud's canonical output.
@@ -491,6 +513,51 @@ pub fn sort_json_keys(val: &Value) -> Value {
         }
         Value::Array(arr) => Value::Array(arr.iter().map(sort_json_keys).collect()),
         other => other.clone(),
+    }
+}
+
+fn render_flattened_unprojected(items: &[Value], is_list: bool) -> String {
+    let mut out = String::new();
+    for item in items {
+        let mut pairs: Vec<(String, String)> = Vec::new();
+        collect_flattened_pairs(item, "", &mut pairs);
+        pairs.sort_by(|a, b| a.0.cmp(&b.0));
+        if pairs.is_empty() {
+            continue;
+        }
+        if is_list {
+            out.push_str("---\n");
+        }
+        let max_k = pairs.iter().map(|(k, _)| k.len()).max().unwrap_or(0);
+        for (k, v) in pairs {
+            let pad = max_k + 1 - k.len();
+            out.push_str(&format!("{k}:{}{v}\n", " ".repeat(pad)));
+        }
+    }
+    out
+}
+
+fn collect_flattened_pairs(val: &Value, prefix: &str, out: &mut Vec<(String, String)>) {
+    match val {
+        Value::Object(map) => {
+            for (k, v) in map {
+                let next = if prefix.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{prefix}.{k}")
+                };
+                collect_flattened_pairs(v, &next, out);
+            }
+        }
+        Value::Array(arr) => {
+            for (i, v) in arr.iter().enumerate() {
+                let next = format!("{prefix}[{i}]");
+                collect_flattened_pairs(v, &next, out);
+            }
+        }
+        _ => {
+            out.push((prefix.to_string(), projection::scalar_to_string(val)));
+        }
     }
 }
 

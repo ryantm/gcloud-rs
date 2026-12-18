@@ -78,6 +78,15 @@ pub fn dispatch_monitoring(
             Ok(Some(CommandOutput::ok(format_list(items, &opts))))
         }
         ["channels", "list"] => {
+            if !ctx.command_dot_path.starts_with("gcloud.alpha.")
+                && !ctx.command_dot_path.starts_with("gcloud.beta.")
+            {
+                return Err(GcloudError::InvalidArgument {
+                    command: "gcloud.monitoring".into(),
+                    flag: "command".into(),
+                    message: "Invalid choice: 'channels'.\nThis command is available in the alpha and beta release tracks.".into(),
+                });
+            }
             let project = ctx.require_project()?;
             let items = api_list_paginated(
                 ctx,

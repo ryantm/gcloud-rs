@@ -325,6 +325,16 @@ impl ConfigStore {
                 .insert("impersonate_service_account".into(), imp.clone());
         }
 
+        if include_all {
+            for def in self.registry.all() {
+                props
+                    .entry(def.section.to_string())
+                    .or_default()
+                    .entry(def.name.to_string())
+                    .or_insert_with(|| def.default.unwrap_or("(unset)").to_string());
+            }
+        }
+
         props.retain(|_, m| !m.is_empty());
         props
     }

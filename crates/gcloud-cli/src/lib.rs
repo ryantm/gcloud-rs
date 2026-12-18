@@ -109,7 +109,8 @@ fn execute_args(raw: &[String]) -> gcloud_core::Result<CommandOutput> {
         pos.append(&mut full_args.positionals);
         full_args.positionals = pos;
 
-        let ctx = RuntimeContext::new(global_flags.clone(), effective_dot);
+        let ctx = RuntimeContext::new(global_flags.clone(), effective_dot.clone());
+        validate_native_flags(&effective_dot, &token_refs[..native_len], &full_args)?;
         if let Some(out) = dispatch_native(&ctx, &token_refs[..native_len], &full_args)? {
             return Ok(out);
         }
@@ -143,7 +144,8 @@ fn execute_args(raw: &[String]) -> gcloud_core::Result<CommandOutput> {
                         format!("gcloud.preview.{}", token_refs[..split].join("."))
                     }
                 };
-                let ctx = RuntimeContext::new(global_flags.clone(), effective_dot);
+                let ctx = RuntimeContext::new(global_flags.clone(), effective_dot.clone());
+                validate_declarative_flags(&effective_dot, spec, reg, &full_args)?;
                 let stdout = execute_declarative(&ctx, reg, spec, &full_args)?;
                 return Ok(CommandOutput::ok(stdout));
             } else {
@@ -252,6 +254,7 @@ fn match_native_prefix(tokens: &[&str], track: ReleaseTrack) -> Option<(usize, S
         &["compute", "firewall-rules", "list"],
         &["compute", "firewall-rules", "describe"],
         &["compute", "addresses", "list"],
+        &["compute", "routers", "list"],
         &["compute", "machine-types", "list"],
         &["compute", "project-info", "describe"],
         &["compute", "operations", "list"],
@@ -305,6 +308,7 @@ fn match_native_prefix(tokens: &[&str], track: ReleaseTrack) -> Option<(usize, S
         &["sql", "instances", "list"],
         &["sql", "instances", "describe"],
         &["sql", "databases", "list"],
+        &["artifacts", "locations", "list"],
         &["artifacts", "repositories", "list"],
         &["artifacts", "repositories", "describe"],
         &["builds", "list"],
@@ -380,6 +384,195 @@ fn match_native_prefix(tokens: &[&str], track: ReleaseTrack) -> Option<(usize, S
         }
     }
     None
+}
+
+fn validate_native_flags(
+    dot_path: &str,
+    cmd: &[&str],
+    args: &ParsedCmdArgs,
+) -> gcloud_core::Result<()> {
+    if args.flags.is_empty() {
+        return Ok(());
+    }
+    let allowed: &[&str] = match cmd {
+        ["info"] => &["run-diagnostics", "show-log"],
+        ["config", "list"] => &["all"],
+        ["config", "configurations", "create"] => &["activate", "no-activate"],
+        ["auth", "activate-service-account"] => &["key-file"],
+        ["auth", "revoke"] => &["all"],
+        ["components", "list"] => &["only-local-state", "show-platform", "show-versions"],
+        ["components", "install-links"] => &["dir"],
+        ["emulators", _, "env-init" | "start"] => &["host-port", "data-dir"],
+        ["projects", "create"] => &["name", "organization", "folder", "labels", "set-as-default"],
+        ["resource-manager", "folders", "list"] => &["organization", "folder"],
+        ["compute", "instances", "list"] => &["zones", "zone", "regexp"],
+        [
+            "compute",
+            "instances",
+            "describe" | "start" | "stop" | "reset" | "delete",
+        ] => &["zone"],
+        ["compute", "disks", "list"] => &["zones", "zone", "regions", "region", "regexp"],
+        ["compute", "disks", "describe"] => &["zone", "region"],
+        ["compute", "networks", "subnets", "list"] => &["regions", "region", "network", "regexp"],
+        ["compute", "addresses", "list"] => &["regions", "region", "global", "regexp"],
+        ["compute", "routers", "list"] => &["regions", "region", "regexp"],
+        ["compute", "machine-types", "list"] => &["zones", "zone", "regexp"],
+        [
+            "compute",
+            "zones" | "regions" | "networks" | "firewall-rules" | "operations",
+            "list",
+        ] => &["regexp"],
+        ["storage", "buckets", "create"] => &[
+            "location",
+            "default-storage-class",
+            "uniform-bucket-level-access",
+            "public-access-prevention",
+        ],
+        ["storage", "rm"] => &["recursive", "all-versions", "continue-on-error"],
+        ["storage", "ls"] => &[
+            "recursive",
+            "all-versions",
+            "full",
+            "long",
+            "readable-sizes",
+        ],
+        ["iam", "service-accounts", "create"] => &["display-name", "description"],
+        ["iam", "service-accounts", "keys", "list"] => {
+            &["iam-account", "managed-by", "created-before"]
+        }
+        ["iam", "roles", "list"] => &["organization", "show-deleted"],
+        ["services", "list"] => &["enabled", "available"],
+        ["billing", "projects", "list"] => &["billing-account"],
+        ["run", "services", "list" | "describe"] | ["run", "jobs", "list"] => {
+            &["region", "platform", "namespace"]
+        }
+        [
+            "container",
+            "clusters",
+            "list" | "describe" | "get-credentials",
+        ] => &["zone", "region", "location", "internal-ip"],
+        ["pubsub", "topics", "publish"] => &["message", "attribute", "ordering-key"],
+        ["secrets", "versions", "access"] => &["secret"],
+        ["logging", "read"] => &[
+            "order",
+            "freshness",
+            "resource-names",
+            "organization",
+            "folder",
+        ],
+        ["dns", "record-sets", "list"] => &["zone", "name", "type"],
+        ["kms", "keyrings", "list"] => &["location"],
+        ["kms", "keys", "list"] => &["location", "keyring"],
+        ["sql", "instances", "list"] => &[
+            "show-edition",
+            "show-sql-network-architecture",
+            "show-transactional-log-storage-state",
+        ],
+        ["sql", "databases", "list"] => &["instance"],
+        ["artifacts", "repositories", "list" | "describe"] => &["location"],
+        ["builds", "list" | "describe"] => &["region", "ongoing"],
+        ["functions", "list" | "describe"] => &["region", "regions", "gen2", "v2"],
+        ["spanner", "databases", "list" | "describe"] => &["instance"],
+        ["bigtable", "clusters", "list"] => &["instances", "instance"],
+        ["firestore", "databases", "describe"] => &["database"],
+        ["alloydb", "clusters", "list" | "describe"] => &["region"],
+        ["alloydb", "instances", "list"] => &["region", "cluster"],
+        ["dataproc", "clusters" | "jobs", "list" | "describe"] => &["region", "cluster"],
+        ["dataflow", "jobs", "list" | "show" | "describe"] => &["region", "status", "full"],
+        ["composer", "environments", "list" | "describe"] => &["locations", "location"],
+        [
+            "scheduler",
+            "jobs",
+            "list" | "describe" | "pause" | "resume",
+        ] => &["location"],
+        ["tasks", "queues", "list" | "describe"] => &["location"],
+        ["deploy", "delivery-pipelines" | "targets", "list"] => &["region"],
+        ["eventarc", "triggers" | "channels", "list"] => &["location"],
+        ["redis", "instances", "list" | "describe"] => &["region"],
+        ["memcache", "instances", "list"] => &["region"],
+        ["filestore", "instances", "list" | "describe"] => &["location", "zone", "region"],
+        [
+            "ai",
+            "models" | "endpoints" | "datasets" | "custom-jobs",
+            "list",
+        ] => &["region"],
+        ["asset", "search-all-resources"] => &["scope", "asset-types", "query"],
+        ["org-policies", "list"] => &["organization", "folder", "show-unset"],
+        ["privateca", "pools", "list"] => &["location"],
+        _ => &[],
+    };
+
+    let mut unknown = Vec::new();
+    for flag in args.flags.keys() {
+        if !allowed.contains(&flag.as_str()) {
+            unknown.push(format!("--{flag}"));
+        }
+    }
+    if !unknown.is_empty() {
+        return Err(GcloudError::InvalidArgument {
+            command: dot_path.to_string(),
+            flag: unknown.join(" "),
+            message: format!("unrecognized arguments: {}", unknown.join(" ")),
+        });
+    }
+    Ok(())
+}
+
+fn validate_declarative_flags(
+    dot_path: &str,
+    spec: &gcloud_registry::DeclarativeCommandSpec,
+    reg: &ShardedRegistryView<'_>,
+    args: &ParsedCmdArgs,
+) -> gcloud_core::Result<()> {
+    if args.flags.is_empty() {
+        return Ok(());
+    }
+    let mut allowed: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    allowed.insert("async".into());
+    for p in &spec.params {
+        let norm = p.arg_name.trim_start_matches('-').to_string();
+        allowed.insert(norm.clone());
+        allowed.insert(format!("no-{norm}"));
+    }
+    let res_spec = spec.resource_inline.clone().or_else(|| {
+        spec.resource_ref
+            .as_deref()
+            .and_then(|r| reg.get_resource_spec(r))
+    });
+    if let Some(rs) = res_spec {
+        for a in &rs.attributes {
+            allowed.insert(a.attribute_name.replace('_', "-"));
+            allowed.insert(a.parameter_name.replace('_', "-"));
+        }
+        // Standard location/region/zone aliases accepted by concept parsers
+        for k in [
+            "location",
+            "locations",
+            "region",
+            "regions",
+            "zone",
+            "zones",
+        ] {
+            if allowed.iter().any(|x| x.contains(k.trim_end_matches('s'))) {
+                allowed.insert(k.to_string());
+            }
+        }
+    }
+
+    let mut unknown = Vec::new();
+    for flag in args.flags.keys() {
+        if !allowed.contains(flag.as_str()) {
+            unknown.push(format!("--{flag}"));
+        }
+    }
+    if !unknown.is_empty() {
+        return Err(GcloudError::InvalidArgument {
+            command: dot_path.to_string(),
+            flag: unknown.join(" "),
+            message: format!("unrecognized arguments: {}", unknown.join(" ")),
+        });
+    }
+    Ok(())
 }
 
 fn expand_flags_files(raw: &[String]) -> gcloud_core::Result<Vec<String>> {
