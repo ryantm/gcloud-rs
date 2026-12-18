@@ -29,6 +29,7 @@ pub struct GlobalFlags {
     pub log_http: bool,
     pub trace_token: Option<String>,
     pub help: bool,
+    pub short_help: bool,
     pub version: bool,
 }
 
@@ -205,6 +206,16 @@ impl ConfigStore {
             return Some(val.clone());
         }
 
+        // 3b. Installation-level properties file (<sdk_root>/properties)
+        if let Some(sdk_root) = Self::find_sdk_root() {
+            let inst_ini = Self::read_ini(&sdk_root.join("properties"));
+            if let Some(sec_map) = inst_ini.get(section)
+                && let Some(val) = sec_map.get(name)
+            {
+                return Some(val.clone());
+            }
+        }
+
         // 4. Default from registry
         self.registry
             .get(section, name)
@@ -273,14 +284,63 @@ impl ConfigStore {
         Ok(removed)
     }
 
-    pub fn list_effective_properties(
+    /// Locate an installed Google Cloud SDK root directory (for `<sdk_root>/properties`
+    /// and `gcloud info` installation metadata).
+    pub fn find_sdk_root() -> Option<PathBuf> {
+        if let Ok(root) = std::env::var("GCLOUD_SDK_ROOT")
+            && !root.is_empty()
+        {
+            let p = PathBuf::from(root);
+            if p.exists() {
+                return Some(p);
+            }
+        }
+        if let Ok(path_env) = std::env::var("PATH") {
+            for dir in std::env::split_paths(&path_env) {
+                let candidate = dir.join("gcloud");
+                if let Ok(real) = fs::canonicalize(&candidate) {
+                    // Standard layout: <sdk_root>/bin/gcloud -> <sdk_root>/properties
+                    if let Some(sdk) = real.parent().and_then(|b| b.parent()) {
+                        if sdk.join("properties").exists() || sdk.join("VERSION").exists() {
+                            return Some(sdk.to_path_buf());
+                        }
+                        let nested = sdk.join("google-cloud-sdk");
+                        if nested.join("properties").exists() || nested.join("VERSION").exists() {
+                            return Some(nested);
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub fn list_effective_properties_opt(
         &self,
         flags: &GlobalFlags,
         include_all: bool,
-    ) -> BTreeMap<String, BTreeMap<String, String>> {
-        let mut props = Self::read_ini(&self.active_config_file());
+    ) -> BTreeMap<String, BTreeMap<String, Option<String>>> {
+        let mut props: BTreeMap<String, BTreeMap<String, Option<String>>> = BTreeMap::new();
 
-        // Apply CLOUDSDK_* environment overrides for known sections
+        // 1. Installation-level properties (<sdk_root>/properties)
+        if let Some(sdk_root) = Self::find_sdk_root() {
+            for (sec, map) in Self::read_ini(&sdk_root.join("properties")) {
+                let sec_map = props.entry(sec).or_default();
+                for (k, v) in map {
+                    sec_map.insert(k, Some(v));
+                }
+            }
+        }
+
+        // 2. Active configuration INI file
+        for (sec, map) in Self::read_ini(&self.active_config_file()) {
+            let sec_map = props.entry(sec).or_default();
+            for (k, v) in map {
+                sec_map.insert(k, Some(v));
+            }
+        }
+
+        // 3. Apply CLOUDSDK_* environment overrides for known sections
         for (k, v) in std::env::vars() {
             if v.is_empty() {
                 continue;
@@ -290,53 +350,66 @@ impl ConfigStore {
                     continue;
                 }
                 if let Some((sec, name)) = split_env_property(rest) {
-                    if !include_all && sec == "core" && name == "disable_usage_reporting" {
-                        // gcloud config list shows explicitly set env vars too
-                        props.entry(sec).or_default().insert(name, v);
-                    } else {
-                        props.entry(sec).or_default().insert(name, v);
-                    }
+                    props.entry(sec).or_default().insert(name, Some(v));
                 }
             }
         }
 
+        // 4. CLI flags
         if let Some(p) = &flags.project {
             props
                 .entry("core".into())
                 .or_default()
-                .insert("project".into(), p.clone());
+                .insert("project".into(), Some(p.clone()));
         }
         if let Some(a) = &flags.account {
             props
                 .entry("core".into())
                 .or_default()
-                .insert("account".into(), a.clone());
+                .insert("account".into(), Some(a.clone()));
         }
         if let Some(b) = &flags.billing_project {
             props
                 .entry("billing".into())
                 .or_default()
-                .insert("quota_project".into(), b.clone());
+                .insert("quota_project".into(), Some(b.clone()));
         }
         if let Some(imp) = &flags.impersonate_service_account {
             props
                 .entry("auth".into())
                 .or_default()
-                .insert("impersonate_service_account".into(), imp.clone());
+                .insert("impersonate_service_account".into(), Some(imp.clone()));
         }
 
         if include_all {
-            for def in self.registry.all() {
+            for &(sec, name) in crate::upstream_properties::UPSTREAM_ALL_PROPERTIES {
                 props
-                    .entry(def.section.to_string())
+                    .entry(sec.to_string())
                     .or_default()
-                    .entry(def.name.to_string())
-                    .or_insert_with(|| def.default.unwrap_or("(unset)").to_string());
+                    .entry(name.to_string())
+                    .or_insert(None);
             }
         }
 
         props.retain(|_, m| !m.is_empty());
         props
+    }
+
+    pub fn list_effective_properties(
+        &self,
+        flags: &GlobalFlags,
+        include_all: bool,
+    ) -> BTreeMap<String, BTreeMap<String, String>> {
+        self.list_effective_properties_opt(flags, include_all)
+            .into_iter()
+            .map(|(sec, m)| {
+                let inner = m
+                    .into_iter()
+                    .map(|(k, v)| (k, v.unwrap_or_else(|| "(unset)".to_string())))
+                    .collect();
+                (sec, inner)
+            })
+            .collect()
     }
 
     pub fn list_configurations(&self) -> Vec<ConfigurationInfo> {

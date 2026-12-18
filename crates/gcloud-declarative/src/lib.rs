@@ -80,7 +80,16 @@ pub fn execute_declarative(
     });
 
     let mut path_vars: BTreeMap<String, String> = BTreeMap::new();
-    // Default project/location/common-resource fallbacks
+    let res_has_loc_or_region = res_spec.as_ref().is_some_and(|rs| {
+        rs.attributes.iter().any(|a| {
+            matches!(a.attribute_name.as_str(), "location" | "region" | "zone")
+                || matches!(
+                    a.parameter_name.as_str(),
+                    "locationsId" | "location" | "regionsId" | "region" | "zonesId" | "zone"
+                )
+        })
+    });
+    // Default project fallbacks
     if let Some(proj) = ctx.project() {
         path_vars.insert("project".into(), proj.clone());
         path_vars.insert("projectId".into(), proj.clone());
@@ -88,19 +97,23 @@ pub fn execute_declarative(
         path_vars.insert("appsId".into(), proj.clone());
         path_vars.insert("namespacesId".into(), proj);
     }
-    if let Some(zone) = args
-        .flag("zone")
-        .map(|s| s.to_string())
-        .or_else(|| ctx.config.get_property("compute", "zone", &ctx.flags))
-    {
+    if let Some(zone) = args.flag("zone").map(|s| s.to_string()).or_else(|| {
+        if !res_has_loc_or_region {
+            ctx.config.get_property("compute", "zone", &ctx.flags)
+        } else {
+            None
+        }
+    }) {
         path_vars.insert("zone".into(), zone.clone());
         path_vars.insert("zonesId".into(), zone);
     }
-    if let Some(region) = args
-        .flag("region")
-        .map(|s| s.to_string())
-        .or_else(|| ctx.config.get_property("compute", "region", &ctx.flags))
-    {
+    if let Some(region) = args.flag("region").map(|s| s.to_string()).or_else(|| {
+        if !res_has_loc_or_region {
+            ctx.config.get_property("compute", "region", &ctx.flags)
+        } else {
+            None
+        }
+    }) {
         path_vars.insert("region".into(), region.clone());
         path_vars.insert("regionsId".into(), region.clone());
         path_vars.insert("location".into(), region.clone());
@@ -120,12 +133,16 @@ pub fn execute_declarative(
             path_vars.insert(format!("{camel}sId"), v.clone());
         }
     }
-    path_vars
-        .entry("locationsId".into())
-        .or_insert_with(|| "global".to_string());
-    path_vars
-        .entry("location".into())
-        .or_insert_with(|| "global".to_string());
+    // Only default location when the resource spec does NOT explicitly require a location/region attribute
+    if !res_has_loc_or_region {
+        let default_loc = if api_name == "file" { "-" } else { "global" };
+        path_vars
+            .entry("locationsId".into())
+            .or_insert_with(|| default_loc.to_string());
+        path_vars
+            .entry("location".into())
+            .or_insert_with(|| default_loc.to_string());
+    }
 
     if let Some(rs) = &res_spec {
         for (idx, attr) in rs.attributes.iter().enumerate() {
@@ -162,7 +179,8 @@ pub fn execute_declarative(
         .filter(|s| !s.is_empty())
         .unwrap_or(&method.relative_path);
 
-    let resolved_path = substitute_path_template(template, &path_vars, args, res_spec.as_ref())?;
+    let resolved_path =
+        substitute_path_template(ctx, template, &path_vars, args, res_spec.as_ref())?;
 
     // Build query parameters & JSON body
     let mut query_pairs: Vec<(String, String)> = vec![("alt".into(), "json".into())];
@@ -270,6 +288,11 @@ pub fn execute_declarative(
     )?;
 
     if !resp.is_success() {
+        // Python gcloud ListCommand initializes JsonPrinter before iterating, flushing `[]\n` on API error.
+        if spec.method == "list" && ctx.flags.format.as_deref() == Some("json") {
+            use std::io::Write;
+            let _ = std::io::stdout().write_all(b"[]\n");
+        }
         return Err(format_api_error(&ctx.command_dot_path, &resp));
     }
 
@@ -317,6 +340,7 @@ fn find_method<'a>(
 }
 
 fn substitute_path_template(
+    ctx: &RuntimeContext,
     template: &str,
     vars: &BTreeMap<String, String>,
     args: &ParsedCmdArgs,
@@ -335,10 +359,16 @@ fn substitute_path_template(
         } else if var_name == "parent" || var_name == "name" {
             // Construct hierarchical resource path (e.g. projects/{projectsId}/locations/{locationsId}...)
             let proj = vars.get("projectsId").map(|s| s.as_str()).unwrap_or("-");
-            let loc = vars
-                .get("locationsId")
-                .map(|s| s.as_str())
-                .unwrap_or("global");
+            let loc = match vars.get("locationsId") {
+                Some(l) => l.as_str(),
+                None => {
+                    return Err(GcloudError::InvalidArgument {
+                        command: ctx.command_dot_path.clone(),
+                        flag: "--location".into(),
+                        message: "Must be specified.".into(),
+                    });
+                }
+            };
             if var_name == "parent" {
                 out.push_str(&format!("projects/{proj}/locations/{loc}"));
             } else if let Some(pos) = args.positionals.first() {
@@ -356,9 +386,24 @@ fn substitute_path_template(
         } else if let Some(first_pos) = args.positionals.first() {
             out.push_str(first_pos);
         } else {
-            return Err(GcloudError::Message(format!(
-                "Missing required resource parameter '{{{var_name}}}' for path template '{template}'"
-            )));
+            let flag_hint = res_spec
+                .and_then(|rs| {
+                    rs.attributes
+                        .iter()
+                        .find(|a| a.parameter_name == var_name || a.attribute_name == var_name)
+                        .map(|a| a.attribute_name.replace('_', "-"))
+                })
+                .unwrap_or_else(|| {
+                    var_name
+                        .trim_end_matches("Id")
+                        .trim_end_matches('s')
+                        .replace('_', "-")
+                });
+            return Err(GcloudError::InvalidArgument {
+                command: ctx.command_dot_path.clone(),
+                flag: format!("--{flag_hint}"),
+                message: "Must be specified.".into(),
+            });
         }
         rest = if close < after.len() {
             &after[close + 1..]

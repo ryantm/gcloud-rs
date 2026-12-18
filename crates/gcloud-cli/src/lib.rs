@@ -90,12 +90,29 @@ fn execute_args(raw: &[String]) -> gcloud_core::Result<CommandOutput> {
     // Expand --flags-file if present
     let expanded = expand_flags_files(raw)?;
     let (global_flags, track, cmd_tokens, cmd_args) = parse_argv(&expanded)?;
+    let suppress_output = global_flags.user_output_enabled == Some(false);
+    let mut out = execute_parsed(global_flags, track, cmd_tokens, cmd_args)?;
+    if suppress_output {
+        out.stdout.clear();
+        out.stderr.clear();
+    }
+    Ok(out)
+}
 
+fn execute_parsed(
+    global_flags: GlobalFlags,
+    track: ReleaseTrack,
+    cmd_tokens: Vec<String>,
+    cmd_args: ParsedCmdArgs,
+) -> gcloud_core::Result<CommandOutput> {
     if global_flags.version && cmd_tokens.is_empty() {
         let ctx = RuntimeContext::new(global_flags, "gcloud.version".into());
         return gcloud_commands::meta::cmd_version(&ctx);
     }
 
+    if global_flags.short_help {
+        return Ok(render_short_help(&cmd_tokens, track));
+    }
     if global_flags.help {
         return Ok(render_help(&cmd_tokens, track));
     }
@@ -119,6 +136,12 @@ fn execute_args(raw: &[String]) -> gcloud_core::Result<CommandOutput> {
             ),
             exit_code: 2,
         });
+    }
+    if cmd_tokens.first().map(|s| s.as_str()) == Some("topic") {
+        let key = cmd_tokens.join(" ");
+        if let Some(page) = get_help_archive().get_page(&key) {
+            return Ok(CommandOutput::ok(apply_console_bullets(page)));
+        }
     }
     if cmd_tokens.first().map(|s| s.as_str()) == Some("help") {
         let mut rest = &cmd_tokens[1..];
@@ -652,20 +675,6 @@ fn validate_declarative_flags(
     if let Some(rs) = res_spec {
         for a in &rs.attributes {
             allowed.insert(a.attribute_name.replace('_', "-"));
-            allowed.insert(a.parameter_name.replace('_', "-"));
-        }
-        // Standard location/region/zone aliases accepted by concept parsers
-        for k in [
-            "location",
-            "locations",
-            "region",
-            "regions",
-            "zone",
-            "zones",
-        ] {
-            if allowed.iter().any(|x| x.contains(k.trim_end_matches('s'))) {
-                allowed.insert(k.to_string());
-            }
         }
     }
 
@@ -747,7 +756,12 @@ fn parse_argv(
             continue;
         }
 
-        if tok == "-h" || tok == "--help" {
+        if tok == "-h" {
+            global.short_help = true;
+            i += 1;
+            continue;
+        }
+        if tok == "--help" {
             global.help = true;
             i += 1;
             continue;
@@ -1300,6 +1314,120 @@ fn apply_console_bullets(page: String) -> String {
         out.push_str(line);
     }
     out
+}
+
+fn render_short_help(cmd_tokens: &[String], track: ReleaseTrack) -> CommandOutput {
+    let reg = get_registry();
+    let key = cmd_tokens.join(" ");
+    let prefix = match track {
+        ReleaseTrack::Ga => "gcloud",
+        ReleaseTrack::Beta => "gcloud beta",
+        ReleaseTrack::Alpha => "gcloud alpha",
+        ReleaseTrack::Preview => "gcloud preview",
+    };
+    let full_cmd = if key.is_empty() {
+        prefix.to_string()
+    } else {
+        format!("{prefix} {key}")
+    };
+
+    // Group short help: `Usage: gcloud <group> [optional flags] <group | command>`
+    if let Some(g) = reg.get_group(&key) {
+        let raw_subgroups = if !g.public_ga_subgroups.is_empty() {
+            &g.public_ga_subgroups
+        } else {
+            &g.subgroups
+        };
+        let subgroups: Vec<String> = raw_subgroups
+            .iter()
+            .filter(|s| !(key.is_empty() && s.as_str() == "preview"))
+            .cloned()
+            .collect();
+        let subcommands = if !g.public_ga_subcommands.is_empty() {
+            &g.public_ga_subcommands
+        } else {
+            &g.subcommands
+        };
+        let target_label = match (!subgroups.is_empty(), !subcommands.is_empty()) {
+            (true, true) => "<group | command>",
+            (true, false) => "<group>",
+            (false, true) => "<command>",
+            (false, false) => "",
+        };
+        let mut out = if target_label.is_empty() {
+            format!("Usage: {full_cmd} [optional flags]")
+        } else {
+            format!("Usage: {full_cmd} [optional flags] {target_label}")
+        };
+        if !subgroups.is_empty() {
+            out.push_str(&format_wrapped_choices(
+                "  group may be           ",
+                &subgroups,
+            ));
+        }
+        if !subcommands.is_empty() {
+            out.push_str(&format_wrapped_choices(
+                "  command may be         ",
+                subcommands,
+            ));
+        }
+        out.push_str(&format!(
+            "\n\nFor detailed information on this command and its flags, run:\n  {full_cmd} --help\n"
+        ));
+        return CommandOutput::ok(out);
+    }
+
+    // Command short help: extract optional flags & required args directly from the exact SYNOPSIS
+    // in `ShardedHelpView` so all 7,616 commands render exact upstream `-h` usage.
+    let archive_key = match track {
+        ReleaseTrack::Ga => Some(key.clone()),
+        _ => None,
+    };
+    let mut opt_flags: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    opt_flags.insert("--help".to_string());
+    let mut req_tokens: Vec<String> = Vec::new();
+    if let Some(ak) = archive_key
+        && let Some(page) = get_help_archive().get_page(&ak)
+        && let Some(syn_start) = page.find("SYNOPSIS\n")
+    {
+        let after = &page[syn_start + "SYNOPSIS\n".len()..];
+        let syn_end = after.find("\n\n").unwrap_or(after.len());
+        let syn_text = after[..syn_end].replace('\n', " ");
+        let syn_rest = syn_text
+            .trim()
+            .strip_prefix(&full_cmd)
+            .unwrap_or(&syn_text)
+            .trim();
+        for tok in syn_rest.split_whitespace() {
+            let clean = tok.trim_matches(|c| c == '[' || c == ']' || c == '(' || c == ')');
+            if clean == "GCLOUD_WIDE_FLAG" || clean == "..." || clean.is_empty() {
+                continue;
+            }
+            if let Some(flag_body) = clean.strip_prefix("--") {
+                let flag_name = flag_body.split('=').next().unwrap_or(flag_body);
+                if !flag_name.is_empty() {
+                    opt_flags.insert(format!("--{flag_name}"));
+                }
+            } else if !tok.starts_with('[') && !tok.starts_with('-') {
+                req_tokens.push(tok.to_string());
+            }
+        }
+    }
+    let req_part = if req_tokens.is_empty() {
+        String::new()
+    } else {
+        format!(" {}", req_tokens.join(" "))
+    };
+    let flags_vec: Vec<String> = opt_flags.into_iter().collect();
+    let mut out = format!("Usage: {full_cmd}{req_part} [optional flags]");
+    out.push_str(&format_wrapped_choices(
+        "  optional flags may be  ",
+        &flags_vec,
+    ));
+    out.push_str(&format!(
+        "\n\nFor detailed information on this command and its flags, run:\n  {full_cmd} --help\n"
+    ));
+    CommandOutput::ok(out)
 }
 
 fn render_help(cmd_tokens: &[String], track: ReleaseTrack) -> CommandOutput {

@@ -47,7 +47,8 @@ fn cmd_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
     );
     let stdout = format_list(items, &opts);
     let stderr = if ctx.flags.format.is_none() && ctx.user_output_enabled() {
-        "\nTo set the active account, run:\n    $ gcloud config set account `ACCOUNT`\n".to_string()
+        "\nTo set the active account, run:\n    $ gcloud config set account `ACCOUNT`\n\n"
+            .to_string()
     } else {
         String::new()
     };

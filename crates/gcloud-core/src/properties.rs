@@ -316,6 +316,17 @@ impl PropertyRegistry {
                 },
             );
         }
+        // Register all 301 upstream Google Cloud SDK properties so validation & --all match 100%
+        for &(section, name) in crate::upstream_properties::UPSTREAM_ALL_PROPERTIES {
+            defs.entry((section.to_string(), name.to_string()))
+                .or_insert(PropertyDef {
+                    section,
+                    name,
+                    default: None,
+                    is_bool: false,
+                    description: "",
+                });
+        }
         Self { defs }
     }
 

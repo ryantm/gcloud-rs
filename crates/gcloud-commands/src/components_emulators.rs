@@ -80,6 +80,14 @@ fn components_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Command
     let only_local = args.bool_flag("only-local-state");
     let _ = only_local;
 
+    let os_name = match std::env::consts::OS {
+        "linux" => "Linux",
+        "macos" => "macOS",
+        "windows" => "Windows",
+        other => other,
+    };
+    let os_id = std::env::consts::OS.to_ascii_uppercase();
+
     let items: Vec<Value> = OFFICIAL_COMPONENTS
         .iter()
         .map(|c| {
@@ -89,21 +97,52 @@ fn components_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Command
             } else {
                 "Not Installed"
             };
+            let current_ver: Value = if installed {
+                json!(ctx.sdk_version)
+            } else {
+                Value::Null
+            };
             json!({
+                "current_version_string": current_ver,
+                "gdu_only": false,
                 "id": c.id,
+                "is_configuration": false,
+                "is_hidden": false,
+                "latest_version_string": ctx.sdk_version,
                 "name": c.display_name,
-                "state": { "name": status },
-                "category": c.category,
-                "support": c.native_rust_support
+                "platform": {
+                    "architecture": {
+                        "file_name": std::env::consts::ARCH,
+                        "id": std::env::consts::ARCH,
+                        "name": std::env::consts::ARCH,
+                    },
+                    "operating_system": {
+                        "file_name": std::env::consts::OS,
+                        "id": os_id,
+                        "name": os_name,
+                    }
+                },
+                "platform_required": false,
+                "size": Value::Null,
+                "state": { "name": status }
             })
         })
         .collect();
 
     let opts = make_display_options(
         ctx,
-        "table(state.name:label=Status, name:label=Name, id:label=ID, support:label=GCLOUD_RS_SUPPORT)",
+        "table[box](state.name:label=Status, name:label=Name, id:label=ID, size:label=Size)",
     );
-    Ok(CommandOutput::ok(format_list(items, &opts)))
+    let stdout = format_list(items, &opts);
+    let stderr = if ctx.flags.format.is_none() && ctx.user_output_enabled() {
+        format!(
+            "\nYour current Google Cloud CLI version is: {}\nThe latest available version is: {}\n\nTo install or remove components at your current SDK version [{}], run:\n  $ gcloud components install COMPONENT_ID\n  $ gcloud components remove COMPONENT_ID\n\nTo update your SDK installation to the latest version [{}], run:\n  $ gcloud components update\n\n",
+            ctx.sdk_version, ctx.sdk_version, ctx.sdk_version, ctx.sdk_version
+        )
+    } else {
+        String::new()
+    };
+    Ok(CommandOutput::with_stderr(stdout, stderr))
 }
 
 fn components_install(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {

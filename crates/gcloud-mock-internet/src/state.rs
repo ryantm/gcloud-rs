@@ -301,8 +301,28 @@ impl MockGcpState {
         ];
 
         let regions = vec![
-            json!({"name": "us-central1", "status": "UP", "selfLink": "https://www.googleapis.com/compute/v1/projects/demo-proj/regions/us-central1"}),
-            json!({"name": "us-east1", "status": "UP", "selfLink": "https://www.googleapis.com/compute/v1/projects/demo-proj/regions/us-east1"}),
+            json!({
+                "name": "us-central1",
+                "status": "UP",
+                "selfLink": "https://www.googleapis.com/compute/v1/projects/demo-proj/regions/us-central1",
+                "quotas": [
+                    {"metric": "CPUS", "limit": 24.0, "usage": 2.0},
+                    {"metric": "DISKS_TOTAL_GB", "limit": 4096.0, "usage": 50.0},
+                    {"metric": "IN_USE_ADDRESSES", "limit": 8.0, "usage": 1.0},
+                    {"metric": "STATIC_ADDRESSES", "limit": 8.0, "usage": 0.0}
+                ]
+            }),
+            json!({
+                "name": "us-east1",
+                "status": "UP",
+                "selfLink": "https://www.googleapis.com/compute/v1/projects/demo-proj/regions/us-east1",
+                "quotas": [
+                    {"metric": "CPUS", "limit": 24.0, "usage": 0.0},
+                    {"metric": "DISKS_TOTAL_GB", "limit": 4096.0, "usage": 0.0},
+                    {"metric": "IN_USE_ADDRESSES", "limit": 8.0, "usage": 0.0},
+                    {"metric": "STATIC_ADDRESSES", "limit": 8.0, "usage": 0.0}
+                ]
+            }),
         ];
 
         let disks = vec![json!({
@@ -442,6 +462,15 @@ impl MockGcpState {
                 "name": "roles/viewer",
                 "title": "Viewer",
                 "description": "Read-only access to all resources.",
+                "stage": "GA"
+            }),
+        );
+        roles.insert(
+            "roles/editor".into(),
+            json!({
+                "name": "roles/editor",
+                "title": "Editor (Legacy)",
+                "description": "Edit access to most Google Cloud resources. Legacy role: consider using more granular IAM roles instead of basic roles.",
                 "stage": "GA"
             }),
         );

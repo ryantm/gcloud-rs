@@ -172,7 +172,7 @@ fn render_items(items: &[Value], fmt: &str, is_list: bool) -> String {
         "csv" => render_csv(items, &attrs, &inner),
         "list" => render_bullet_list(items, &inner),
         "get" => render_value(items, &attrs, &inner),
-        "text" | "flattened" => render_flattened_projected(items, &inner),
+        "text" | "flattened" => render_flattened_projected(items, &inner, is_list),
         "json" => render_items(items, "json", is_list),
         "yaml" | "default" | "" => render_items(items, "yaml", is_list),
         _ => render_items(items, "yaml", is_list),
@@ -194,12 +194,12 @@ fn camel_to_snake_key(k: &str) -> String {
     out
 }
 
-fn render_flattened_projected(items: &[Value], inner: &str) -> String {
+fn render_flattened_projected(items: &[Value], inner: &str, is_list: bool) -> String {
     let cols = projection::parse_columns(inner);
     if cols.is_empty() {
         let mut out = String::new();
-        for (idx, item) in items.iter().enumerate() {
-            if idx > 0 {
+        for item in items {
+            if is_list {
                 out.push_str("---\n");
             }
             flatten_text(item, "", &mut out);
@@ -207,10 +207,7 @@ fn render_flattened_projected(items: &[Value], inner: &str) -> String {
         return out;
     }
     let mut out = String::new();
-    for (idx, item) in items.iter().enumerate() {
-        if idx > 0 {
-            out.push_str("---\n");
-        }
+    for item in items {
         let mut pairs: Vec<(String, String)> = cols
             .iter()
             .filter_map(|c| {
@@ -223,6 +220,9 @@ fn render_flattened_projected(items: &[Value], inner: &str) -> String {
             })
             .collect();
         pairs.sort_by(|a, b| a.0.cmp(&b.0));
+        if is_list {
+            out.push_str("---\n");
+        }
         let max_k = pairs.iter().map(|(k, _)| k.len()).max().unwrap_or(0);
         for (k, v) in pairs {
             let pad = max_k + 1 - k.len();
@@ -266,7 +266,7 @@ fn render_table(items: &[Value], attrs: &[String], inner: &str) -> String {
     if items.is_empty() {
         return String::new();
     }
-    let cols = projection::parse_columns(inner);
+    let mut cols = projection::parse_columns(inner);
     if cols.is_empty() {
         return String::new();
     }
@@ -284,6 +284,23 @@ fn render_table(items: &[Value], attrs: &[String], inner: &str) -> String {
                 .map(|c| projection::eval_column(item, c))
                 .collect(),
         );
+    }
+
+    // Drop `:optional` columns that are completely empty across all rows (matches Python gcloud)
+    let keep_indices: Vec<usize> = cols
+        .iter()
+        .enumerate()
+        .filter(|(i, c)| !c.optional || rows.iter().any(|r| !r[*i].is_empty()))
+        .map(|(i, _)| i)
+        .collect();
+    if keep_indices.len() < cols.len() {
+        cols = keep_indices.iter().map(|&i| cols[i].clone()).collect();
+        for row in &mut rows {
+            *row = keep_indices.iter().map(|&i| row[i].clone()).collect();
+        }
+    }
+    if cols.is_empty() {
+        return String::new();
     }
 
     // Apply column sort attributes if specified
@@ -320,6 +337,16 @@ fn render_table(items: &[Value], attrs: &[String], inner: &str) -> String {
 
     let mut out = String::new();
     if let Some(t) = title {
+        // Center table[title='...'] over total rendered table width (matching Python table_printer)
+        let table_width = if boxed {
+            widths.iter().map(|w| w + 3).sum::<usize>() + 1
+        } else {
+            widths.iter().sum::<usize>() + widths.len().saturating_sub(1) * 2
+        };
+        let pad = table_width.saturating_sub(t.len()) / 2;
+        if pad > 0 {
+            out.push_str(&" ".repeat(pad));
+        }
         out.push_str(&t);
         out.push('\n');
     }
@@ -496,7 +523,64 @@ fn format_yaml_single(item: &Value) -> String {
     // PyYAML 1.1 also single-quotes numeric-underscore strings like `0_0_1` so YAML 1.1 parsers
     // do not interpret them as integers.
     let num_under_re = regex::Regex::new(r"(?m)^(\s*[a-zA-Z0-9_.-]+: )(\d+(?:_\d+)+)$").unwrap();
-    num_under_re.replace_all(&step1, "$1'$2'").into_owned()
+    let step2 = num_under_re.replace_all(&step1, "$1'$2'");
+    wrap_yaml_long_scalars(&step2)
+}
+
+/// Match PyYAML's `best_width = 80` wrapping on long plain and single-quoted scalar values:
+/// PyYAML breaks at the space *after* column exceeds 80, indenting continuations by `indent + 2`.
+fn wrap_yaml_long_scalars(yaml: &str) -> String {
+    let mut out = String::with_capacity(yaml.len() + 64);
+    for line in yaml.split_inclusive('\n') {
+        let has_nl = line.ends_with('\n');
+        let body = line.strip_suffix('\n').unwrap_or(line);
+        if body.len() <= 80 {
+            out.push_str(line);
+            continue;
+        }
+        let indent = body.len() - body.trim_start_matches(' ').len();
+        let trimmed = &body[indent..];
+        let Some(colon_pos) = trimmed.find(": ") else {
+            out.push_str(line);
+            continue;
+        };
+        let key_part = &trimmed[..colon_pos + 2];
+        let val_part = &trimmed[colon_pos + 2..];
+        // Only wrap plain or single-quoted scalar values containing spaces (skip block/flow/double-quoted)
+        if !val_part.contains(' ')
+            || val_part.starts_with('"')
+            || val_part.starts_with('|')
+            || val_part.starts_with('>')
+            || val_part.starts_with('[')
+            || val_part.starts_with('{')
+        {
+            out.push_str(line);
+            continue;
+        }
+        let cont_indent = " ".repeat(indent + 2);
+        let prefix = format!("{}{}", &body[..indent], key_part);
+        let mut col = prefix.len();
+        out.push_str(&prefix);
+        for (idx, word) in val_part.split(' ').enumerate() {
+            if idx == 0 {
+                out.push_str(word);
+                col += word.len();
+            } else if col > 80 {
+                out.push('\n');
+                out.push_str(&cont_indent);
+                out.push_str(word);
+                col = indent + 2 + word.len();
+            } else {
+                out.push(' ');
+                out.push_str(word);
+                col += 1 + word.len();
+            }
+        }
+        if has_nl {
+            out.push('\n');
+        }
+    }
+    out
 }
 
 /// Recursively sort all JSON object keys alphabetically to match Python gcloud's canonical output.

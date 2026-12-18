@@ -758,7 +758,11 @@ fn parse_surface(surface_dir: &Path, reg: &mut SdkRegistry) -> Result<()> {
                     .to_string();
 
                 let declarative = if !is_py {
-                    extract_declarative(map, cmd_parts.last().map(|s| s.as_str()).unwrap_or(""))
+                    extract_declarative(
+                        map,
+                        cmd_parts.last().map(|s| s.as_str()).unwrap_or(""),
+                        &tracks,
+                    )
                 } else {
                     None
                 };
@@ -909,6 +913,7 @@ fn infer_default_method(cmd_leaf: &str) -> String {
 fn extract_declarative(
     map: &serde_yaml_ng::Mapping,
     cmd_leaf: &str,
+    tracks: &[ReleaseTrack],
 ) -> Option<DeclarativeCommandSpec> {
     let req = map.get("request")?.as_mapping()?;
     let collection = req.get("collection").and_then(|v| {
@@ -919,18 +924,33 @@ fn extract_declarative(
                 .map(|s| s.to_string())
         })
     })?;
-    let api_version = req
-        .get("api_version")
-        .and_then(|v| v.as_str())
-        .or_else(|| {
-            ["GA", "BETA", "ALPHA", "PREVIEW"].iter().find_map(|tk| {
+    // Track-specific api_version overrides top-level api_version (e.g. `api_version: v1beta1`
+    // with `GA: { api_version: v1 }`). Never fall back to BETA/ALPHA versions for a GA command!
+    let api_version = if tracks.contains(&ReleaseTrack::Ga) {
+        req.get("GA")
+            .and_then(|m| m.as_mapping())
+            .and_then(|m| m.get("api_version"))
+            .and_then(|v| v.as_str())
+            .or_else(|| req.get("api_version").and_then(|v| v.as_str()))
+    } else {
+        let track_keys: &[&str] = if tracks.contains(&ReleaseTrack::Beta) {
+            &["BETA", "ALPHA", "PREVIEW"]
+        } else if tracks.contains(&ReleaseTrack::Alpha) {
+            &["ALPHA", "PREVIEW"]
+        } else {
+            &["PREVIEW"]
+        };
+        track_keys
+            .iter()
+            .find_map(|tk| {
                 req.get(*tk)
                     .and_then(|m| m.as_mapping())
                     .and_then(|m| m.get("api_version"))
                     .and_then(|v| v.as_str())
             })
-        })
-        .map(|s| s.to_string());
+            .or_else(|| req.get("api_version").and_then(|v| v.as_str()))
+    }
+    .map(|s| s.to_string());
     let method = req
         .get("method")
         .and_then(|v| v.as_str())
@@ -1227,6 +1247,48 @@ fn parse_static_completion_cli_tree(sdk_root: &Path, reg: &mut SdkRegistry) {
     }
 
     walk_node("", &root_val, reg);
+
+    // Synchronize GA release-track membership against STATIC_COMPLETION_CLI_TREE:
+    // if a command or its top-level group is absent from the public GA tree (e.g. `meridian`),
+    // remove `ReleaseTrack::Ga` so running it on GA produces exact exit-2 track errors.
+    let mut ga_commands: BTreeSet<String> = BTreeSet::new();
+    fn collect_ga_leaves(prefix: &str, node: &serde_json::Value, out: &mut BTreeSet<String>) {
+        let Some(cmds) = node.get("commands").and_then(|v| v.as_object()) else {
+            return;
+        };
+        for (name, child) in cmds {
+            if prefix.is_empty() && matches!(name.as_str(), "alpha" | "beta" | "preview") {
+                continue;
+            }
+            let path = if prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{prefix} {name}")
+            };
+            let has_children = child
+                .get("commands")
+                .and_then(|v| v.as_object())
+                .map(|m| !m.is_empty())
+                .unwrap_or(false);
+            if has_children {
+                collect_ga_leaves(&path, child, out);
+            } else {
+                out.insert(path);
+            }
+        }
+    }
+    collect_ga_leaves("", &root_val, &mut ga_commands);
+
+    if !ga_commands.is_empty() {
+        for (cmd_path, entry) in &mut reg.commands {
+            if !ga_commands.contains(cmd_path) && entry.release_tracks.contains(&ReleaseTrack::Ga) {
+                entry.release_tracks.retain(|t| *t != ReleaseTrack::Ga);
+                if entry.release_tracks.is_empty() {
+                    entry.release_tracks.push(ReleaseTrack::Alpha);
+                }
+            }
+        }
+    }
 }
 
 /// Generate exact upstream `--help` text for all GA groups & commands via parallel

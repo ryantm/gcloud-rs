@@ -161,7 +161,7 @@ impl AuthManager {
         let conn = Connection::open(path)
             .map_err(|e| GcloudError::AuthError(format!("Failed to open access_tokens.db: {e}")))?;
         conn.execute(
-            "CREATE TABLE IF NOT EXISTS access_tokens (account_id TEXT PRIMARY KEY, access_token TEXT, token_expiry TEXT, rapt_token TEXT, id_token TEXT)",
+            "CREATE TABLE IF NOT EXISTS access_tokens (account_id TEXT PRIMARY KEY, access_token TEXT, token_expiry TIMESTAMP, rapt_token TEXT, id_token TEXT, regional_access_boundary TEXT, regional_access_boundary_expiry TIMESTAMP)",
             [],
         )
         .map_err(|e| GcloudError::AuthError(format!("Failed to init access_tokens table: {e}")))?;
@@ -231,7 +231,9 @@ impl AuthManager {
     ) -> Result<()> {
         let db_path = Self::access_tokens_db_path(ctx);
         let conn = Self::init_access_tokens_db(&db_path)?;
-        let exp_str = expiry.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        // Python sqlite3 TIMESTAMP converter splits on ASCII space (`YYYY-MM-DD HH:MM:SS.ffffff`);
+        // writing RFC3339 with 'T' would crash Python `gcloud` with ValueError!
+        let exp_str = expiry.format("%Y-%m-%d %H:%M:%S%.6f").to_string();
         conn.execute(
             "INSERT OR REPLACE INTO access_tokens (account_id, access_token, token_expiry) VALUES (?1, ?2, ?3)",
             params![account, token, exp_str],

@@ -26,11 +26,26 @@ pub fn dispatch(
 
 fn cmd_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
     let include_all = args.bool_flag("all");
+    let raw_target = args.positionals.first().map(|s| s.as_str());
+    let filter_section: Option<&str> = if let Some(target) = raw_target {
+        if let Some(sec) = target.strip_suffix('/') {
+            Some(sec)
+        } else if include_all {
+            return Err(GcloudError::CommandError {
+                command: ctx.command_dot_path.clone(),
+                message: "Commands with the `--all` flag must be in the format `gcloud config list <SECTION>/` without a property specified.".into(),
+            });
+        } else {
+            Some(target)
+        }
+    } else {
+        None
+    };
+
     let props = ctx
         .config
-        .list_effective_properties(&ctx.flags, include_all);
+        .list_effective_properties_opt(&ctx.flags, include_all);
 
-    let filter_section = args.positionals.first().map(|s| s.as_str());
     let mut filtered = props;
     if let Some(sec) = filter_section {
         filtered.retain(|k, _| k == sec);
@@ -46,7 +61,21 @@ fn cmd_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput>
     };
 
     if let Some(ref fmt) = ctx.flags.format {
-        let val = serde_json::to_value(&filtered).unwrap_or_else(|_| json!({}));
+        let mut root_map = serde_json::Map::new();
+        for (sec, map) in &filtered {
+            let mut sec_obj = serde_json::Map::new();
+            for (k, v) in map {
+                sec_obj.insert(
+                    k.clone(),
+                    match v {
+                        Some(s) => json!(s),
+                        None => serde_json::Value::Null,
+                    },
+                );
+            }
+            root_map.insert(sec.clone(), serde_json::Value::Object(sec_obj));
+        }
+        let val = serde_json::Value::Object(root_map);
         let opts = make_display_options(ctx, fmt);
         return Ok(CommandOutput::with_stderr(
             format_single(&val, &opts),
@@ -58,21 +87,30 @@ fn cmd_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput>
     for (sec, map) in &filtered {
         stdout.push_str(&format!("[{sec}]\n"));
         for (k, v) in map {
-            stdout.push_str(&format!("{k} = {v}\n"));
+            match v {
+                Some(val) => stdout.push_str(&format!("{k} = {val}\n")),
+                None => stdout.push_str(&format!("{k} (unset)\n")),
+            }
         }
     }
     Ok(CommandOutput::with_stderr(stdout, stderr))
 }
 
 fn cmd_get(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
-    let raw = args
-        .positionals
-        .first()
-        .ok_or_else(|| GcloudError::InvalidArgument {
+    let raw = args.positionals.first().ok_or_else(|| {
+        let leaf = ctx
+            .command_dot_path
+            .rsplit('.')
+            .next()
+            .unwrap_or("get");
+        GcloudError::MissingRequiredArg {
             command: ctx.command_dot_path.clone(),
-            flag: "SECTION/PROPERTY".into(),
-            message: "Must be specified.".into(),
-        })?;
+            arg: "SECTION/PROPERTY".into(),
+            usage: format!(
+                "Usage: gcloud config {leaf} SECTION/PROPERTY [optional flags]\n  optional flags may be  --help\n\nFor detailed information on this command and its flags, run:\n  gcloud config {leaf} --help"
+            ),
+        }
+    })?;
     let (sec, prop) = PropertyRegistry::parse_property_name(raw);
     let reg = PropertyRegistry::new();
     let is_dynamic_section = matches!(sec, "api_endpoint_overrides" | "api_client_overrides");
@@ -97,13 +135,26 @@ fn cmd_get(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> 
 
 fn cmd_set(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
     if args.positionals.len() < 2 {
-        return Err(GcloudError::InvalidArgument {
+        let missing = if args.positionals.is_empty() {
+            "SECTION/PROPERTY VALUE"
+        } else {
+            "VALUE"
+        };
+        return Err(GcloudError::MissingRequiredArg {
             command: ctx.command_dot_path.clone(),
-            flag: "SECTION/PROPERTY VALUE".into(),
-            message: "Must specify property and value.".into(),
+            arg: missing.into(),
+            usage: "Usage: gcloud config set SECTION/PROPERTY VALUE [optional flags]\n  optional flags may be  --help | --installation\n\nFor detailed information on this command and its flags, run:\n  gcloud config set --help".into(),
         });
     }
     let (sec, prop) = PropertyRegistry::parse_property_name(&args.positionals[0]);
+    let reg = PropertyRegistry::new();
+    let is_dynamic_section = matches!(sec, "api_endpoint_overrides" | "api_client_overrides");
+    if !is_dynamic_section && reg.get(sec, prop).is_none() {
+        return Err(GcloudError::CommandError {
+            command: ctx.command_dot_path.clone(),
+            message: format!("Section [{sec}] has no property [{prop}]."),
+        });
+    }
     let val = &args.positionals[1];
     ctx.config.set_property(sec, prop, val)?;
     let stderr = if ctx.user_output_enabled() {
@@ -115,15 +166,22 @@ fn cmd_set(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> 
 }
 
 fn cmd_unset(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
-    let raw = args
-        .positionals
-        .first()
-        .ok_or_else(|| GcloudError::InvalidArgument {
+    let raw = args.positionals.first().ok_or_else(|| {
+        GcloudError::MissingRequiredArg {
             command: ctx.command_dot_path.clone(),
-            flag: "SECTION/PROPERTY".into(),
-            message: "Must be specified.".into(),
-        })?;
+            arg: "SECTION/PROPERTY".into(),
+            usage: "Usage: gcloud config unset SECTION/PROPERTY [optional flags]\n  optional flags may be  --help | --installation\n\nFor detailed information on this command and its flags, run:\n  gcloud config unset --help".into(),
+        }
+    })?;
     let (sec, prop) = PropertyRegistry::parse_property_name(raw);
+    let reg = PropertyRegistry::new();
+    let is_dynamic_section = matches!(sec, "api_endpoint_overrides" | "api_client_overrides");
+    if !is_dynamic_section && reg.get(sec, prop).is_none() {
+        return Err(GcloudError::CommandError {
+            command: ctx.command_dot_path.clone(),
+            message: format!("Section [{sec}] has no property [{prop}]."),
+        });
+    }
     let _ = ctx.config.unset_property(sec, prop)?;
     let stderr = if ctx.user_output_enabled() {
         format!("Unset property [{sec}/{prop}].\n")
@@ -138,12 +196,30 @@ fn cmd_configs_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
     let items: Vec<serde_json::Value> = configs
         .into_iter()
         .map(|c| {
+            // Python `gcloud config configurations list` populates all known upstream properties
+            // with `null` and overlays the configuration file's own set values.
+            let mut full_props: std::collections::BTreeMap<
+                String,
+                std::collections::BTreeMap<String, serde_json::Value>,
+            > = std::collections::BTreeMap::new();
+            for &(sec, prop) in gcloud_core::UPSTREAM_ALL_PROPERTIES {
+                full_props
+                    .entry(sec.to_string())
+                    .or_default()
+                    .insert(prop.to_string(), serde_json::Value::Null);
+            }
+            for (sec, sec_map) in &c.properties {
+                let entry = full_props.entry(sec.clone()).or_default();
+                for (k, v) in sec_map {
+                    entry.insert(k.clone(), json!(v));
+                }
+            }
             let mut m = serde_json::Map::new();
-            m.insert("name".into(), json!(c.name));
             m.insert("is_active".into(), json!(c.is_active));
+            m.insert("name".into(), json!(c.name));
             m.insert(
                 "properties".into(),
-                serde_json::to_value(&c.properties).unwrap_or(json!({})),
+                serde_json::to_value(&full_props).unwrap_or(json!({})),
             );
             serde_json::Value::Object(m)
         })
@@ -213,7 +289,7 @@ fn cmd_configs_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Co
         .find(|c| &c.name == name)
         .ok_or_else(|| GcloudError::CommandError {
             command: ctx.command_dot_path.clone(),
-            message: format!("Configuration [{name}] does not exist."),
+            message: format!("The configuration [{name}] does not exist."),
         })?;
     let val = serde_json::to_value(&found).unwrap();
     let opts = make_display_options(ctx, "yaml");

@@ -1,0 +1,154 @@
+suite = "deep_parity_extensions"
+
+# 7-column Compute regions default table with `.quota()` transform & `:optional` columns
+[[cases]]
+name = "compute_regions_list_quota_table"
+args = ["compute", "regions", "list"]
+seed_project = "demo-proj"
+use_token_file = true
+check_stderr = true
+
+# PyYAML 80-column scalar line wrapping on long descriptions
+[[cases]]
+name = "iam_roles_describe_long_yaml_wrap"
+args = ["iam", "roles", "describe", "roles/editor"]
+seed_project = "demo-proj"
+use_token_file = true
+check_stderr = true
+
+# `config list --all` section formatting: `(unset)` plain text, `null` JSON, and `<SECTION>/` validation
+[[cases]]
+name = "config_list_all_core_section"
+args = ["config", "list", "--all", "core/"]
+seed_project = "demo-proj"
+check_stderr = true
+
+[[cases]]
+name = "config_list_all_core_json"
+args = ["config", "list", "--all", "core/", "--format=json"]
+seed_project = "demo-proj"
+check_stderr = true
+
+[[cases]]
+name = "config_list_all_compute_section"
+args = ["config", "list", "--all", "compute/"]
+seed_project = "demo-proj"
+check_stderr = true
+
+[[cases]]
+name = "config_list_all_missing_slash_exit_1"
+args = ["config", "list", "--all", "core"]
+seed_project = "demo-proj"
+check_stderr = true
+
+# Config validation & missing-arg exact Usage blocks
+[[cases]]
+name = "config_set_unknown_prop_exit_1"
+args = ["config", "set", "core/nonexistent_prop", "foo"]
+check_stderr = true
+
+[[cases]]
+name = "config_unset_unknown_prop_exit_1"
+args = ["config", "unset", "core/nonexistent_prop"]
+check_stderr = true
+
+[[cases]]
+name = "config_set_missing_args_exit_2"
+args = ["config", "set"]
+check_stderr = true
+
+[[cases]]
+name = "config_unset_missing_args_exit_2"
+args = ["config", "unset"]
+check_stderr = true
+
+[[cases]]
+name = "config_get_missing_args_exit_2"
+args = ["config", "get"]
+check_stderr = true
+
+[[cases]]
+name = "config_configurations_describe_missing_exit_1"
+args = ["config", "configurations", "describe", "nonexistent_cfg"]
+check_stderr = true
+
+# Full upstream `gcloud topic` documentation pages
+[[cases]]
+name = "topic_formats_exact"
+args = ["topic", "formats"]
+check_stderr = true
+
+[[cases]]
+name = "topic_filters_exact"
+args = ["topic", "filters"]
+check_stderr = true
+
+# Short help `-h` exact Usage synopsis parity (distinct from `--help`)
+[[cases]]
+name = "short_help_projects_list"
+args = ["projects", "list", "-h"]
+check_stderr = true
+
+[[cases]]
+name = "short_help_projects_group"
+args = ["projects", "-h"]
+check_stderr = true
+
+[[cases]]
+name = "short_help_projects_describe"
+args = ["projects", "describe", "-h"]
+check_stderr = true
+
+[[cases]]
+name = "short_help_config_set"
+args = ["config", "set", "-h"]
+check_stderr = true
+
+# Client-side regex filter fallback on `projects list` (CRM v1 rejects `~` server-side)
+[[cases]]
+name = "projects_list_regex_filter"
+args = ["projects", "list", "--filter=projectId~^demo-", "--format=value(projectId)"]
+use_token_file = true
+check_stderr = true
+
+# `--no-user-output-enabled` suppresses both stdout and stderr cleanly
+[[cases]]
+name = "projects_list_no_user_output_enabled"
+args = ["projects", "list", "--no-user-output-enabled"]
+use_token_file = true
+check_stderr = true
+
+[[cases]]
+name = "config_list_no_user_output_enabled"
+args = ["config", "list", "--no-user-output-enabled"]
+seed_project = "demo-proj"
+check_stderr = true
+
+# Projected `text(...)` and `flattened(...)` with leading `---` separator on lists
+[[cases]]
+name = "projects_list_text_projected_exact"
+args = ["projects", "list", "--format=text(projectId,name)"]
+use_token_file = true
+check_stderr = true
+
+[[cases]]
+name = "projects_list_flattened_projected_exact"
+args = ["projects", "list", "--format=flattened(projectId,name)"]
+use_token_file = true
+check_stderr = true
+
+# `gcloud info` structured JSON/value projections
+[[cases]]
+name = "info_basic_version_value"
+args = ["info", "--format=value(basic.version)"]
+check_stderr = true
+
+[[cases]]
+name = "info_config_active_name_value"
+args = ["info", "--format=value(config.active_config_name)"]
+check_stderr = true
+
+[[cases]]
+name = "info_config_universe_domain_value"
+args = ["info", "--format=value(config.universe_domain)"]
+check_stderr = true

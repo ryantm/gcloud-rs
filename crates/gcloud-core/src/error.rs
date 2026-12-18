@@ -29,6 +29,9 @@ pub enum GcloudError {
         usage: String,
     },
 
+    #[error("{0}")]
+    UsageError(String),
+
     #[error("ERROR: ({command}) argument {flag}: {message}")]
     InvalidArgument {
         command: String,
@@ -56,6 +59,7 @@ impl GcloudError {
             GcloudError::UnrecognizedArguments { .. }
             | GcloudError::InvalidChoice { .. }
             | GcloudError::MissingRequiredArg { .. }
+            | GcloudError::UsageError(_)
             | GcloudError::InvalidArgument { .. } => 2,
             _ => 1,
         }

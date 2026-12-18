@@ -509,13 +509,18 @@ pub fn dispatch_security_and_apis(
             } else if let Some(f) = args.flag("folder") {
                 format!("folders/{f}")
             } else {
-                return Err(GcloudError::InvalidArgument {
-                    command: ctx.command_dot_path.clone(),
-                    flag: "(--folder | --organization | --project)".into(),
-                    message:
-                        "Exactly one of (--folder | --organization | --project) must be specified."
-                            .into(),
-                });
+                return Err(GcloudError::UsageError(
+                    "\
+ERROR: (gcloud.org-policies.list) Exactly one of (--folder | --organization | --project) must be specified.
+Usage: gcloud org-policies list (--folder=FOLDER_ID | --organization=ORGANIZATION_ID | --project=PROJECT_ID) [optional flags]
+  optional flags may be  --filter | --folder | --help | --limit |
+                         --organization | --page-size | --project |
+                         --show-unset | --sort-by | --uri
+
+For detailed information on this command and its flags, run:
+  gcloud org-policies list --help"
+                        .to_string(),
+                ));
             };
             let raw_items = api_list_paginated(
                 ctx,

@@ -93,22 +93,70 @@ pub fn cmd_version(ctx: &RuntimeContext) -> Result<CommandOutput> {
 }
 
 pub fn cmd_info(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
+    let comps = resolve_component_versions();
     let props = ctx.config.list_effective_properties(&ctx.flags, false);
+    let sdk_root = gcloud_core::ConfigStore::find_sdk_root();
+    let sdk_root_str = sdk_root.as_ref().map(|p| p.display().to_string());
+    let inst_props_path = sdk_root
+        .as_ref()
+        .map(|p| p.join("properties").display().to_string());
+    let active_cfg_path = ctx.config.active_config_file().display().to_string();
+    let logs_dir = ctx.config.config_dir.join("logs").display().to_string();
+    let universe_domain = ctx
+        .config
+        .get_property("core", "universe_domain", &ctx.flags)
+        .unwrap_or_else(|| "googleapis.com".to_string());
+    let os_name = match std::env::consts::OS {
+        "linux" => "Linux",
+        "macos" => "macOS",
+        "windows" => "Windows",
+        other => other,
+    };
+
     if let Some(ref fmt) = ctx.flags.format {
         let val = json!({
             "basic": {
+                "architecture": std::env::consts::ARCH,
+                "default_ca_certs_file": sdk_root.as_ref().map(|p| p.join("lib/third_party/certifi/cacert.pem").display().to_string()),
+                "locale": std::env::var("LANG").unwrap_or_else(|_| "en_US.UTF-8".to_string()),
+                "operating_system": os_name,
+                "python_location": serde_json::Value::Null,
+                "python_version": std::env::var("GCLOUD_RS_COMPAT_PYTHON_VERSION").unwrap_or_else(|_| "3.14.10".to_string()),
+                "site_packages": false,
                 "version": ctx.sdk_version,
-                "runtime": format!("gcloud-rs {}", env!("CARGO_PKG_VERSION")),
             },
             "config": {
                 "account": ctx.account(),
-                "project": ctx.project(),
                 "active_config_name": ctx.config.active_config_name,
                 "paths": {
+                    "active_config_path": active_cfg_path,
                     "global_config_dir": ctx.config.config_dir.display().to_string(),
+                    "installation_properties_path": inst_props_path,
+                    "sdk_root": sdk_root_str,
                 },
+                "project": ctx.project(),
                 "properties": props,
-            }
+                "universe_domain": universe_domain,
+            },
+            "env_proxy": {},
+            "installation": {
+                "additional_repos": [],
+                "components": comps,
+                "duplicate_tool_paths": [],
+                "kubectl": serde_json::Value::Null,
+                "on_path": true,
+                "other_tool_paths": [],
+                "path": std::env::var("PATH").unwrap_or_default(),
+                "python_path": "",
+                "release_channel": "rapid",
+                "repo_url": "https://dl.google.com/dl/cloudsdk/channels/rapid/components-2.json",
+                "sdk_root": sdk_root_str,
+            },
+            "logs": {
+                "last_log_file": serde_json::Value::Null,
+                "logs_dir": logs_dir,
+            },
+            "tools": {},
         });
         let opts = make_display_options(ctx, fmt);
         return Ok(CommandOutput::ok(format_single(&val, &opts)));
@@ -116,17 +164,43 @@ pub fn cmd_info(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
     if args.bool_flag("show-log") {
         return Ok(CommandOutput::ok("No log files found.\n".to_string()));
     }
-    let stdout = format!(
-        "Google Cloud SDK [{}]\n\nPlatform: [{} {}] (gcloud-rs {})\nActive Configuration: [{}]\nConfig Directory: [{}]\nAccount: [{}]\nProject: [{}]\n",
+    let mut stdout = format!(
+        "Google Cloud SDK [{}]\n\nPlatform: [{}, {}]\n",
         ctx.sdk_version,
-        std::env::consts::OS,
+        os_name,
         std::env::consts::ARCH,
-        env!("CARGO_PKG_VERSION"),
-        ctx.config.active_config_name,
+    );
+    if let Some(ref root) = sdk_root_str {
+        stdout.push_str(&format!("\nInstallation Root: [{root}]\n"));
+    }
+    stdout.push_str("Installed Components:\n");
+    for (k, v) in &comps {
+        stdout.push_str(&format!("  {k}: [{v}]\n"));
+    }
+    if let Some(ref ip) = inst_props_path {
+        stdout.push_str(&format!("\nInstallation Properties: [{ip}]\n"));
+    } else {
+        stdout.push('\n');
+    }
+    stdout.push_str(&format!(
+        "User Config Directory: [{}]\nActive Configuration Name: [{}]\nActive Configuration Path: [{}]\n\nAccount: [{}]\nProject: [{}]\nUniverse Domain: [{}]\n",
         ctx.config.config_dir.display(),
+        ctx.config.active_config_name,
+        active_cfg_path,
         ctx.account().as_deref().unwrap_or("None"),
         ctx.project().as_deref().unwrap_or("None"),
-    );
+        universe_domain,
+    ));
+    if !props.is_empty() {
+        stdout.push_str("\nCurrent Properties:\n");
+        for (sec, map) in &props {
+            stdout.push_str(&format!("  [{sec}]\n"));
+            for (k, v) in map {
+                stdout.push_str(&format!("    {k}: [{v}]\n"));
+            }
+        }
+    }
+    stdout.push_str(&format!("\nLogs Directory: [{logs_dir}]\n"));
     Ok(CommandOutput::ok(stdout))
 }
 

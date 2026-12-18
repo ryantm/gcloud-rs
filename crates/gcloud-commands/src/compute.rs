@@ -228,19 +228,9 @@ fn regions_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
     }
     let opts = make_display_options(
         ctx,
-        "table(name, quotas[0].usage:label=CPUS, status, deprecated.deleted:label=TURNDOWN_DATE)",
+        "table(name, quotas.metric.CPUS.quota():optional:label=CPUS, quotas.metric.DISKS_TOTAL_GB.quota():optional:label=DISKS_GB, quotas.metric.IN_USE_ADDRESSES.quota():optional:label=ADDRESSES, quotas.metric.STATIC_ADDRESSES.quota():optional:label=RESERVED_ADDRESSES, status:label=STATUS, deprecated.deleted:label=TURNDOWN_DATE)",
     );
-    // Use exact 3-column table when mock/items lack quotas, or full quota-aware format when quotas present
-    let has_quotas = items.iter().any(|i| i.get("quotas").is_some());
-    let final_opts = if !has_quotas && ctx.flags.format.is_none() {
-        make_display_options(
-            ctx,
-            "table(name, status, deprecated.deleted:label=TURNDOWN_DATE)",
-        )
-    } else {
-        opts
-    };
-    Ok(format_list_with_opts(ctx, items, &final_opts))
+    Ok(format_list_with_opts(ctx, items, &opts))
 }
 
 fn normalize_compute_quotas_to_float(val: &mut Value) {

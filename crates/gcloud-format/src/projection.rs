@@ -9,6 +9,7 @@ pub struct ColumnSpec {
     pub align_right: bool,
     pub sort_order: Option<usize>,
     pub reverse: bool,
+    pub optional: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -25,6 +26,7 @@ pub enum Transform {
     Slice(Option<usize>, Option<usize>),
     Encode(String),
     FirstOf(Vec<String>),
+    Quota,
 }
 
 /// Parse a projection column list like `projectId:label=PROJECT_ID,name,zone.basename():label=ZONE`
@@ -48,6 +50,7 @@ fn parse_single_column(raw: &str) -> ColumnSpec {
     let mut align_right = false;
     let mut sort_order = None;
     let mut reverse = false;
+    let mut optional = false;
 
     for attr in &segments[1..] {
         let attr = attr.trim();
@@ -59,6 +62,8 @@ fn parse_single_column(raw: &str) -> ColumnSpec {
             sort_order = s.parse().ok();
         } else if attr == "reverse" {
             reverse = true;
+        } else if attr == "optional" {
+            optional = true;
         }
     }
 
@@ -80,6 +85,7 @@ fn parse_single_column(raw: &str) -> ColumnSpec {
             align_right,
             sort_order,
             reverse,
+            optional,
         };
     }
 
@@ -94,6 +100,7 @@ fn parse_single_column(raw: &str) -> ColumnSpec {
         align_right,
         sort_order,
         reverse,
+        optional,
     }
 }
 
@@ -169,6 +176,7 @@ fn parse_transform(s: &str) -> Option<Transform> {
             let end = parts.next().and_then(|x| x.trim().parse().ok());
             Some(Transform::Slice(start, end))
         }
+        "quota" => Some(Transform::Quota),
         _ => None,
     }
 }
@@ -302,6 +310,20 @@ fn apply_transform(val: Value, t: &Transform) -> Value {
             }
         }
         Transform::FirstOf(_) => val,
+        Transform::Quota => {
+            let usage = val.get("usage").and_then(|v| v.as_f64());
+            let limit = val.get("limit").and_then(|v| v.as_f64());
+            match (usage, limit) {
+                (Some(u), Some(l)) => {
+                    if u == (u as i64 as f64) && l == (l as i64 as f64) {
+                        Value::String(format!("{}/{}", u as i64, l as i64))
+                    } else {
+                        Value::String(format!("{u:.2}/{l:.2}"))
+                    }
+                }
+                _ => Value::String(String::new()),
+            }
+        }
     }
 }
 
@@ -309,8 +331,11 @@ pub fn lookup_single(res: &Value, path: &str) -> Option<Value> {
     if path.is_empty() || path == "." {
         return Some(res.clone());
     }
+    let segs: Vec<&str> = path.split('.').collect();
     let mut current = res;
-    for seg in path.split('.') {
+    let mut i = 0;
+    while i < segs.len() {
+        let seg = segs[i];
         // Support array indexing like `networkInterfaces[0]`
         if let Some(bracket) = seg.find('[') {
             let field = &seg[..bracket];
@@ -328,10 +353,25 @@ pub fn lookup_single(res: &Value, path: &str) -> Option<Value> {
             } else {
                 return None;
             }
+            i += 1;
         } else {
             match current {
-                Value::Object(map) => current = map.get(seg)?,
+                Value::Object(map) => {
+                    current = map.get(seg)?;
+                    i += 1;
+                }
                 Value::Array(arr) => {
+                    // Support keyed lookup like `quotas.metric.CPUS` where an array of objects
+                    // is indexed by matching `item[seg] == segs[i + 1]`.
+                    if i + 1 < segs.len()
+                        && let Some(matched) = arr.iter().find(|item| {
+                            item.get(seg).and_then(|v| v.as_str()) == Some(segs[i + 1])
+                        })
+                    {
+                        current = matched;
+                        i += 2;
+                        continue;
+                    }
                     let collected: Vec<Value> = arr
                         .iter()
                         .filter_map(|item| item.get(seg).cloned())

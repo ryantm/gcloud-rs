@@ -29,7 +29,7 @@ name = "org_policies_list_missing_scope"
 args = ["org-policies", "list", "--format=json"]
 seed_project = "demo-proj"
 use_token_file = true
-check_stderr = false
+check_stderr = true
 
 # 4. Deterministic MITM transient fault injection: HTTP 429 Quota Exceeded (with Retry-After: 1)
 #    and HTTP 503 Service Unavailable must both transparently retry and succeed with exact 2-request wire parity.

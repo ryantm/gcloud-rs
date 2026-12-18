@@ -51,9 +51,14 @@ pub fn dispatch_resource_manager(
 }
 
 fn projects_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
-    // Python gcloud passes limit as pageSize when set (default 500), and rewrites filter for CRM v1
+    // Python gcloud passes limit as pageSize when set (default 500), and pushes simple filters
+    // to CRM v1 while keeping regex (`~`, `!~`) / unsupported operators client-side.
     let page_size = ctx.flags.limit.unwrap_or(500).min(500).to_string();
-    let server_filter = if let Some(ref f) = ctx.flags.filter {
+    let push_filter_to_server = ctx.flags.filter.as_deref().is_some_and(|f| {
+        !f.contains('~') && !f.contains("!=") && !f.contains('<') && !f.contains('>')
+    });
+    let server_filter = if push_filter_to_server {
+        let f = ctx.flags.filter.as_deref().unwrap();
         let rewritten = f.replace("projectId", "id");
         format!("lifecycleState:ACTIVE AND ({rewritten})")
     } else {
@@ -73,12 +78,13 @@ fn projects_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
         "projects",
         "pageToken",
     )?;
-    // Note: filter was already pushed to server (matching Python gcloud behavior)
     let mut opts = make_display_options(
         ctx,
         "table(projectId:sort=1, name, projectNumber, tags.environment:label=ENVIRONMENT)",
     );
-    opts.filter = None;
+    if push_filter_to_server {
+        opts.filter = None;
+    }
     if !ctx.flags.sort_by.is_empty() {
         // When --sort-by is specified, remove default :sort=1 so --sort-by controls ordering
         opts.default_format =
