@@ -2,7 +2,7 @@
 
 Hand this file directly to an autonomous testing agent (e.g., *"Follow `docs/LIVE_AGENT_TEST_PROMPT.md` using dedicated project `<PROJECT_ID>`"*) to execute a head-to-head differential parity test comparing `gcloud-rs` against upstream Python `gcloud` on live Google Cloud APIs with strict cost guardrails, immediate per-module LIFO teardown, and mandatory zero-resource verification.
 
-For the full 17-service mock-gap matrix and detailed command sequences, see [REAL_API_AGENT_TEST_PLANS.md](./REAL_API_AGENT_TEST_PLANS.md).
+For the full 17-service mock-gap matrix and detailed command sequences, see [REAL_API_AGENT_TEST_PLANS.md](./REAL_API_AGENT_TEST_PLANS.md). For the Round-2 regression-check + billed-services prompt (targeting `main` at or after `30e85f6`), see [LIVE_AGENT_TEST_PROMPT_ROUND2.md](./LIVE_AGENT_TEST_PROMPT_ROUND2.md).
 
 ---
 
