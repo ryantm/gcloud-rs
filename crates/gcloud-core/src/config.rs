@@ -359,9 +359,14 @@ impl ConfigStore {
         Ok(removed)
     }
 
-    /// Locate an installed Google Cloud SDK root directory (for `<sdk_root>/properties`
-    /// and `gcloud info` installation metadata).
+    /// Locate an installed Google Cloud SDK root directory (for `<sdk_root>/properties`,
+    /// `.install/*.snapshot.json`, and `gcloud info` installation metadata).
     pub fn find_sdk_root() -> Option<PathBuf> {
+        let is_sdk_dir = |p: &Path| {
+            p.join("properties").exists()
+                || p.join("VERSION").exists()
+                || p.join(".install").is_dir()
+        };
         if let Ok(root) = std::env::var("GCLOUD_SDK_ROOT")
             && !root.is_empty()
         {
@@ -370,20 +375,58 @@ impl ConfigStore {
                 return Some(p);
             }
         }
+        let mut found_gcloud_on_path = false;
         if let Ok(path_env) = std::env::var("PATH") {
             for dir in std::env::split_paths(&path_env) {
                 let candidate = dir.join("gcloud");
                 if let Ok(real) = fs::canonicalize(&candidate) {
+                    found_gcloud_on_path = true;
                     // Standard layout: <sdk_root>/bin/gcloud -> <sdk_root>/properties
                     if let Some(sdk) = real.parent().and_then(|b| b.parent()) {
-                        if sdk.join("properties").exists() || sdk.join("VERSION").exists() {
+                        if is_sdk_dir(sdk) {
                             return Some(sdk.to_path_buf());
                         }
                         let nested = sdk.join("google-cloud-sdk");
-                        if nested.join("properties").exists() || nested.join("VERSION").exists() {
+                        if is_sdk_dir(&nested) {
                             return Some(nested);
                         }
                     }
+                    // Distro/wrapper script layout (e.g. Debian `/usr/bin/gcloud` -> `/usr/lib/google-cloud-sdk`)
+                    if let Ok(meta) = fs::metadata(&real)
+                        && meta.len() <= 16_384
+                        && let Ok(script) = fs::read_to_string(&real)
+                    {
+                        for line in script.lines() {
+                            for token in line.split(|c: char| {
+                                c.is_whitespace() || matches!(c, '"' | '\'' | '=' | ';')
+                            }) {
+                                if token.starts_with('/') && token.contains("google-cloud-sdk") {
+                                    let mut p = PathBuf::from(token);
+                                    for _ in 0..4 {
+                                        if is_sdk_dir(&p) {
+                                            return Some(p);
+                                        }
+                                        if !p.pop() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if found_gcloud_on_path {
+            for std_dir in [
+                "/usr/lib/google-cloud-sdk",
+                "/usr/share/google-cloud-sdk",
+                "/opt/google-cloud-sdk",
+                "/snap/google-cloud-cli/current",
+            ] {
+                let p = PathBuf::from(std_dir);
+                if is_sdk_dir(&p) {
+                    return Some(p);
                 }
             }
         }

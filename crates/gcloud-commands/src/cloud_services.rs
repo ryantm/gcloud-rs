@@ -1,6 +1,7 @@
 use crate::{
-    CommandOutput, api_get, api_list_paginated, api_list_paginated_with_headers, api_mutate,
-    format_list_output, format_list_with_opts, make_display_options,
+    CommandOutput, api_get, api_list_paginated, api_list_paginated_eager,
+    api_list_paginated_eager_with_headers, api_mutate, format_list_output, format_list_with_opts,
+    make_display_options,
 };
 use base64::Engine;
 use gcloud_core::{GcloudError, Result, RuntimeContext};
@@ -36,7 +37,7 @@ pub fn dispatch_run(
                 Some(r) if !r.is_empty() && r != "-" => format!("https://{r}-run.googleapis.com/"),
                 _ => RUN_V1.to_string(),
             };
-            let items = api_list_paginated(
+            let items = api_list_paginated_eager(
                 ctx,
                 "run",
                 &base,
@@ -436,7 +437,9 @@ pub fn dispatch_pubsub(
                 "pageToken",
             )?;
             let opts = make_display_options(ctx, "yaml");
-            Ok(Some(format_list_with_opts(ctx, items, &opts)))
+            // Upstream `logging read` inherits from `base.Command` (not `base.ListCommand`),
+            // so empty results do NOT emit `Listed 0 items.` on stderr.
+            Ok(Some(CommandOutput::ok(format_list(items, &opts))))
         }
         ["subscriptions", "describe"] => {
             let project = ctx.require_project()?;
@@ -822,7 +825,9 @@ pub fn dispatch_logging(
                 }
             }
             let opts = make_display_options(ctx, "yaml");
-            Ok(Some(format_list_with_opts(ctx, items, &opts)))
+            // Upstream `logging read` inherits from `base.Command` (not `base.ListCommand`),
+            // so empty results do NOT emit `Listed 0 items.` on stderr.
+            Ok(Some(CommandOutput::ok(format_list(items, &opts))))
         }
         ["sinks", "list"] => {
             let project = ctx.require_project()?;
@@ -989,7 +994,7 @@ pub fn dispatch_sql(
             if !is_token_file {
                 extra_hdrs.insert("X-Goog-User-Project".to_string(), project.clone());
             }
-            let items = api_list_paginated_with_headers(
+            let items = api_list_paginated_eager_with_headers(
                 ctx,
                 "sql",
                 SQL_V1,
@@ -1055,7 +1060,7 @@ pub fn dispatch_artifacts(
     match sub {
         ["locations", "list"] => {
             let project = ctx.require_project()?;
-            let raw = api_list_paginated(
+            let raw = api_list_paginated_eager(
                 ctx,
                 "artifactregistry",
                 AR_V1,
@@ -1089,7 +1094,7 @@ pub fn dispatch_artifacts(
 
             let (items, stderr) = match explicit_loc.as_deref() {
                 Some(loc) if !loc.is_empty() && loc != "all" => {
-                    let list = api_list_paginated(
+                    let list = api_list_paginated_eager(
                         ctx,
                         "artifactregistry",
                         AR_V1,
@@ -1107,7 +1112,7 @@ pub fn dispatch_artifacts(
                 }
                 _ => {
                     // Discover all locations first and fan out in parallel (matches Python gcloud)
-                    let locs_raw = api_list_paginated(
+                    let locs_raw = api_list_paginated_eager(
                         ctx,
                         "artifactregistry",
                         AR_V1,

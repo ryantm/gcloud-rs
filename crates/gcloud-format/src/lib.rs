@@ -79,7 +79,17 @@ pub fn validate_format(fmt: &str) -> Result<(), String> {
     ) {
         return Err(format!("Name expected [{trimmed}]."));
     }
-    let (parsed_name, _, parsed_inner) = parse_format_expr(trimmed);
+    let (parsed_name, parsed_attrs, parsed_inner) = parse_format_expr(trimmed);
+    for attr in &parsed_attrs {
+        if let Some((k, v)) = attr.split_once('=')
+            && matches!(k.trim(), "terminator" | "separator" | "delimiter")
+            && v.trim().is_empty()
+        {
+            return Err(format!(
+                "Empty value for format attribute [{k}] in [{trimmed}] (quote literal commas like {k}=',')."
+            ));
+        }
+    }
     if matches!(parsed_name.as_str(), "table" | "csv" | "value") && parsed_inner.trim().is_empty() {
         return Err(format!(
             "Format [{parsed_name}] requires a non-empty projection [{trimmed}]."

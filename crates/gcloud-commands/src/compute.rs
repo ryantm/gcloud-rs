@@ -99,7 +99,17 @@ fn api_list_aggregated_with_headers(
         if let Some(ref pt) = page_token {
             q.push(("pageToken", pt.as_str()));
         }
-        let val = api_get_with_headers(ctx, "compute", COMPUTE_V1, path, &q, hdrs)?;
+        let val = match api_get_with_headers(ctx, "compute", COMPUTE_V1, path, &q, hdrs) {
+            Ok(v) => v,
+            Err(e) => {
+                // Python Compute ListCommand yields lazily after opening JsonPrinter, flushing `[]\n` on error.
+                if ctx.flags.format.as_deref() == Some("json") && all.is_empty() {
+                    use std::io::Write;
+                    let _ = std::io::stdout().write_all(b"[]\n");
+                }
+                return Err(e);
+            }
+        };
         let next = val
             .get("nextPageToken")
             .and_then(|v| v.as_str())

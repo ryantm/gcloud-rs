@@ -563,6 +563,9 @@ fn match_native_prefix(tokens: &[&str], track: ReleaseTrack) -> Option<(usize, S
         &["projects", "delete"],
         &["projects", "undelete"],
         &["projects", "get-iam-policy"],
+        &["projects", "set-iam-policy"],
+        &["projects", "add-iam-policy-binding"],
+        &["projects", "remove-iam-policy-binding"],
         &["organizations", "list"],
         &["organizations", "describe"],
         &["resource-manager", "folders", "list"],
@@ -600,6 +603,12 @@ fn match_native_prefix(tokens: &[&str], track: ReleaseTrack) -> Option<(usize, S
         &["storage", "cat"],
         &["storage", "rm"],
         &["iam", "service-accounts", "keys", "list"],
+        &["iam", "service-accounts", "keys", "create"],
+        &["iam", "service-accounts", "keys", "delete"],
+        &["iam", "service-accounts", "get-iam-policy"],
+        &["iam", "service-accounts", "set-iam-policy"],
+        &["iam", "service-accounts", "add-iam-policy-binding"],
+        &["iam", "service-accounts", "remove-iam-policy-binding"],
         &["iam", "service-accounts", "list"],
         &["iam", "service-accounts", "describe"],
         &["iam", "service-accounts", "create"],
@@ -748,6 +757,12 @@ fn validate_native_flags(
         ["components", "install-links"] => &["dir"],
         ["emulators", _, "env-init" | "start"] => &["host-port", "data-dir"],
         ["projects", "create"] => &["name", "organization", "folder", "labels", "set-as-default"],
+        ["projects", "add-iam-policy-binding"] => {
+            &["member", "role", "condition", "condition-from-file"]
+        }
+        ["projects", "remove-iam-policy-binding"] => {
+            &["member", "role", "condition", "condition-from-file", "all"]
+        }
         ["resource-manager", "folders", "list"] => &["organization", "folder"],
         ["compute", "instances", "list"] => &["zones", "zone", "regexp"],
         [
@@ -781,9 +796,17 @@ fn validate_native_flags(
             "readable-sizes",
         ],
         ["iam", "service-accounts", "create"] => &["display-name", "description"],
+        ["iam", "service-accounts", "add-iam-policy-binding"] => {
+            &["member", "role", "condition", "condition-from-file"]
+        }
+        ["iam", "service-accounts", "remove-iam-policy-binding"] => {
+            &["member", "role", "condition", "condition-from-file", "all"]
+        }
         ["iam", "service-accounts", "keys", "list"] => {
             &["iam-account", "managed-by", "created-before"]
         }
+        ["iam", "service-accounts", "keys", "create"] => &["iam-account", "key-file-type"],
+        ["iam", "service-accounts", "keys", "delete"] => &["iam-account"],
         ["iam", "roles", "list"] => &["organization", "show-deleted"],
         ["iam", "roles", "describe"] => &["organization"],
         ["services", "list"] => &["enabled", "available"],

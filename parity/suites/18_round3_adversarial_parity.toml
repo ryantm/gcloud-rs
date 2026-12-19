@@ -245,3 +245,58 @@ seed_project = "demo-proj"
 use_token_file = true
 check_stderr = false
 check_wire = false
+
+[[cases]]
+name = "iam_sa_keys_list_managed_by_user_exact"
+args = ["iam", "service-accounts", "keys", "list", "--iam-account=runner@demo-proj.iam.gserviceaccount.com", "--managed-by=user", "--format=json"]
+seed_project = "demo-proj"
+use_token_file = true
+check_stderr = true
+check_wire = true
+
+[[cases]]
+name = "iam_sa_keys_delete_exact"
+args = ["iam", "service-accounts", "keys", "delete", "abcdef1234567890", "--iam-account=runner@demo-proj.iam.gserviceaccount.com", "--quiet"]
+seed_project = "demo-proj"
+use_token_file = true
+check_stderr = true
+check_wire = true
+
+[[cases]]
+name = "projects_add_iam_policy_binding_with_condition_exact"
+args = ["projects", "add-iam-policy-binding", "demo-proj", "--member=serviceAccount:runner@demo-proj.iam.gserviceaccount.com", "--role=roles/logging.viewer", "--condition=expression=request.time < timestamp(\"2027-01-01T00:00:00Z\"),title=parity-temp-cond", "--format=json"]
+seed_project = "demo-proj"
+use_token_file = true
+check_stderr = true
+check_wire = true
+
+[[cases]]
+name = "projects_add_iam_policy_binding_basic_role_condition_rejected_exact"
+args = ["projects", "add-iam-policy-binding", "demo-proj", "--member=serviceAccount:runner@demo-proj.iam.gserviceaccount.com", "--role=roles/viewer", "--condition=expression=request.time < timestamp(\"2027-01-01T00:00:00Z\"),title=parity-temp-cond"]
+seed_project = "demo-proj"
+use_token_file = true
+check_stderr = true
+check_wire = false
+
+[[cases]]
+name = "projects_remove_iam_policy_binding_exact"
+args = ["projects", "remove-iam-policy-binding", "demo-proj", "--member=user:admin@example.com", "--role=roles/owner", "--format=json"]
+seed_project = "demo-proj"
+use_token_file = true
+check_stderr = true
+check_wire = true
+
+[[cases]]
+name = "format_unquoted_value_terminator_comma_exit_1"
+args = ["config", "list", "--format=value[terminator=,](core.project)"]
+seed_project = "demo-proj"
+check_stderr = false
+check_wire = false
+
+[[cases]]
+name = "dataflow_jobs_list_no_region_warning_exact"
+args = ["dataflow", "jobs", "list", "--format=json"]
+seed_project = "demo-proj"
+use_token_file = true
+check_stderr = true
+check_wire = true

@@ -412,3 +412,55 @@ fn test_cloud_run_proxy_rejects_ssrf_authority_target() {
         "cloud-run-proxy must reject non-'/' request-target with 400 Bad Request, got: {resp_str:?}"
     );
 }
+
+#[test]
+fn test_iam_sa_keys_create_writes_decoded_key_with_0600_perms() {
+    let resp_json = r#"{
+        "name": "projects/demo-proj/serviceAccounts/sa@demo-proj.iam.gserviceaccount.com/keys/deadbeef1234",
+        "privateKeyType": "TYPE_GOOGLE_CREDENTIALS_FILE",
+        "privateKeyData": "eyJ0eXBlIjoic2VydmljZV9hY2NvdW50In0="
+    }"#;
+    let (base_url, handle) =
+        spawn_one_shot_http("200 OK", "application/json", resp_json.as_bytes().to_vec());
+    let tmp = tempfile::tempdir().unwrap();
+    let tok_path = tmp.path().join("tok.txt");
+    std::fs::write(&tok_path, "ya29.iam-key-test").unwrap();
+    let out_key = tmp.path().join("sa-key.json");
+
+    let out = Command::new(gcloud_bin())
+        .args([
+            "iam",
+            "service-accounts",
+            "keys",
+            "create",
+            out_key.to_str().unwrap(),
+            "--iam-account=sa@demo-proj.iam.gserviceaccount.com",
+        ])
+        .env("CLOUDSDK_CONFIG", tmp.path())
+        .env("CLOUDSDK_AUTH_ACCESS_TOKEN_FILE", &tok_path)
+        .env("CLOUDSDK_API_ENDPOINT_OVERRIDES_IAM", &base_url)
+        .output()
+        .unwrap();
+    let _ = handle.join().unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "keys create stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&out_key).unwrap(),
+        r#"{"type":"service_account"}"#
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("created key [deadbeef1234] of type [json]"),
+        "Unexpected stderr: {stderr}"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&out_key).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "created SA key file must be 0600");
+    }
+}

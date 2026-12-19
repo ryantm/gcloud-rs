@@ -551,17 +551,38 @@ pub fn dispatch_dataflow(
     match sub {
         ["jobs", "list"] => {
             let project = ctx.require_project()?;
+            let mut warn_stderr = String::new();
             let path = if let Some(region) = args.flag("region") {
                 format!("v1b3/projects/{project}/locations/{region}/jobs")
             } else {
+                if ctx.user_output_enabled() {
+                    warn_stderr.push_str(
+                        "`--region` not set; getting jobs from all available regions. Some jobs may be missing in the event of an outage. https://cloud.google.com/dataflow/docs/concepts/regional-endpoints\n",
+                    );
+                }
                 format!("v1b3/projects/{project}/jobs:aggregated")
             };
+            let status_filter = match args
+                .flag("status")
+                .unwrap_or("all")
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "active" => "ACTIVE",
+                "terminated" => "TERMINATED",
+                _ => "ALL",
+            };
+            let page_size = ctx.flags.page_size.unwrap_or(20).to_string();
             let items = api_list_paginated(
                 ctx,
                 "dataflow",
                 DATAFLOW_V1B3,
                 &path,
-                &[("alt", "json")],
+                &[
+                    ("alt", "json"),
+                    ("filter", status_filter),
+                    ("pageSize", page_size.as_str()),
+                ],
                 "jobs",
                 "pageToken",
             )?;
@@ -569,7 +590,9 @@ pub fn dispatch_dataflow(
                 ctx,
                 "table(id:label=JOB_ID, name, type:label=TYPE, createTime:label=CREATION_TIME, currentState:label=STATE, location:label=REGION)",
             );
-            Ok(Some(format_list_with_opts(ctx, items, &opts)))
+            let mut out = format_list_with_opts(ctx, items, &opts);
+            out.stderr = format!("{warn_stderr}{}", out.stderr);
+            Ok(Some(out))
         }
         ["jobs", "show"] | ["jobs", "describe"] => {
             let project = ctx.require_project()?;

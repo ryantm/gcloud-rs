@@ -21,6 +21,9 @@ pub fn dispatch_projects(
         ["delete"] => Ok(Some(projects_delete(ctx, args)?)),
         ["undelete"] => Ok(Some(projects_undelete(ctx, args)?)),
         ["get-iam-policy"] => Ok(Some(projects_get_iam_policy(ctx, args)?)),
+        ["set-iam-policy"] => Ok(Some(projects_set_iam_policy(ctx, args)?)),
+        ["add-iam-policy-binding"] => Ok(Some(projects_add_iam_policy_binding(ctx, args)?)),
+        ["remove-iam-policy-binding"] => Ok(Some(projects_remove_iam_policy_binding(ctx, args)?)),
         _ => Ok(None),
     }
 }
@@ -223,6 +226,388 @@ fn projects_undelete(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comma
     Ok(CommandOutput::with_stderr(String::new(), stderr))
 }
 
+pub(crate) fn normalize_policy_etag(val: &mut Value) {
+    // Python gcloud (apitools) encodes protobuf bytes fields like `etag` as URL-safe base64.
+    if let Some(etag) = val.get("etag").and_then(|v| v.as_str()) {
+        let url_safe = etag.replace('+', "-").replace('/', "_");
+        val["etag"] = json!(url_safe);
+    }
+}
+
+/// Parse `--condition='expression=...,title=...,description=...'` or `--condition-from-file=<path>`.
+pub(crate) fn parse_iam_condition(
+    ctx: &RuntimeContext,
+    args: &ParsedCmdArgs,
+) -> Result<Option<Value>> {
+    if let Some(cond_file) = args.flag("condition-from-file") {
+        let raw = std::fs::read_to_string(cond_file).map_err(|e| GcloudError::CommandError {
+            command: ctx.command_dot_path.clone(),
+            message: format!("Unable to read condition file [{cond_file}]: {e}"),
+        })?;
+        let val: Value = serde_json::from_str(&raw)
+            .or_else(|_| serde_yaml_ng::from_str(&raw))
+            .map_err(|e| GcloudError::CommandError {
+                command: ctx.command_dot_path.clone(),
+                message: format!("Failed to parse condition file [{cond_file}]: {e}"),
+            })?;
+        return Ok(Some(val));
+    }
+    let Some(raw) = args.flag("condition") else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+        return Ok(None);
+    }
+    // Split on top-level commas not inside quotes or parentheses
+    let mut parts: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut paren_depth: usize = 0;
+    let mut escape = false;
+    for ch in trimmed.chars() {
+        if escape {
+            cur.push(ch);
+            escape = false;
+            continue;
+        }
+        if ch == '\\' && (in_single || in_double) {
+            cur.push(ch);
+            escape = true;
+            continue;
+        }
+        match ch {
+            '\'' if !in_double => {
+                in_single = !in_single;
+                cur.push(ch);
+            }
+            '"' if !in_single => {
+                in_double = !in_double;
+                cur.push(ch);
+            }
+            '(' if !in_single && !in_double => {
+                paren_depth += 1;
+                cur.push(ch);
+            }
+            ')' if !in_single && !in_double => {
+                paren_depth = paren_depth.saturating_sub(1);
+                cur.push(ch);
+            }
+            ',' if !in_single && !in_double && paren_depth == 0 => {
+                if !cur.trim().is_empty() {
+                    parts.push(cur.trim().to_string());
+                }
+                cur.clear();
+            }
+            _ => cur.push(ch),
+        }
+    }
+    if !cur.trim().is_empty() {
+        parts.push(cur.trim().to_string());
+    }
+
+    let mut cond_map = serde_json::Map::new();
+    for part in parts {
+        let Some((k, v)) = part.split_once('=') else {
+            return Err(GcloudError::InvalidArgument {
+                command: ctx.command_dot_path.clone(),
+                flag: "--condition".into(),
+                message: format!("Invalid condition key=value pair: [{part}]"),
+            });
+        };
+        let key = k.trim();
+        let val = v.trim();
+        match key {
+            "expression" | "title" | "description" => {
+                cond_map.insert(key.to_string(), json!(val));
+            }
+            _ => {
+                return Err(GcloudError::InvalidArgument {
+                    command: ctx.command_dot_path.clone(),
+                    flag: "--condition".into(),
+                    message: format!(
+                        "Unknown condition key [{key}]; valid keys are expression, title, description."
+                    ),
+                });
+            }
+        }
+    }
+    if !cond_map.contains_key("expression") || !cond_map.contains_key("title") {
+        return Err(GcloudError::InvalidArgument {
+            command: ctx.command_dot_path.clone(),
+            flag: "--condition".into(),
+            message: "Condition must specify both `expression` and `title`.".into(),
+        });
+    }
+    Ok(Some(Value::Object(cond_map)))
+}
+
+fn conditions_equal(a: Option<&Value>, b: Option<&Value>) -> bool {
+    let norm = |v: Option<&Value>| -> Option<(String, String, String)> {
+        let obj = v?.as_object()?;
+        if obj.is_empty() {
+            return None;
+        }
+        Some((
+            obj.get("expression")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string(),
+            obj.get("title")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string(),
+            obj.get("description")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string(),
+        ))
+    };
+    norm(a) == norm(b)
+}
+
+/// Shared read-modify-write helper for `{resource}:getIamPolicy` -> `{resource}:setIamPolicy`
+/// with automatic HTTP 409 ETag conflict retry (matching upstream `http_retry.RetryOnHttpStatus(409)`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn iam_modify_policy_binding(
+    ctx: &RuntimeContext,
+    api_name: &str,
+    default_base: &str,
+    get_path: &str,
+    set_path: &str,
+    resource_kind: &str,
+    resource_id: &str,
+    args: &ParsedCmdArgs,
+    is_add: bool,
+) -> Result<CommandOutput> {
+    let member = args
+        .flag("member")
+        .ok_or_else(|| GcloudError::InvalidArgument {
+            command: ctx.command_dot_path.clone(),
+            flag: "--member".into(),
+            message: "Must be specified.".into(),
+        })?;
+    let role = args
+        .flag("role")
+        .ok_or_else(|| GcloudError::InvalidArgument {
+            command: ctx.command_dot_path.clone(),
+            flag: "--role".into(),
+            message: "Must be specified.".into(),
+        })?;
+    let condition = parse_iam_condition(ctx, args)?;
+    if is_add
+        && condition.is_some()
+        && matches!(role, "roles/editor" | "roles/owner" | "roles/viewer")
+    {
+        return Err(GcloudError::CommandError {
+            command: ctx.command_dot_path.clone(),
+            message: "Binding with a condition and a basic role is not allowed. Basic roles are `roles/editor`, `roles/owner`, and `roles/viewer`.".into(),
+        });
+    }
+    let remove_all = !is_add && args.bool_flag("all");
+
+    let mut last_err = None;
+    for attempt in 0..3 {
+        let mut policy = if api_name == "iam" {
+            api_mutate(
+                ctx,
+                "POST",
+                api_name,
+                default_base,
+                get_path,
+                &[("alt", "json"), ("options.requestedPolicyVersion", "3")],
+                Some(&json!({})),
+            )?
+        } else {
+            api_mutate(
+                ctx,
+                "POST",
+                api_name,
+                default_base,
+                get_path,
+                &[("alt", "json")],
+                Some(&json!({"options": {"requestedPolicyVersion": 3}})),
+            )?
+        };
+
+        let had_existing_conds = policy
+            .get("bindings")
+            .and_then(|b| b.as_array())
+            .is_some_and(|arr| arr.iter().any(|b| b.get("condition").is_some()));
+
+        // Match Python apitools/iam_util: always send version 3 (matching requestedPolicyVersion=3)
+        // and URL-safe base64 etag, and omit empty `bindings` array (proto3 omission).
+        policy["version"] = json!(3);
+        normalize_policy_etag(&mut policy);
+
+        let bindings = policy
+            .as_object_mut()
+            .ok_or_else(|| GcloudError::CommandError {
+                command: ctx.command_dot_path.clone(),
+                message: "Unexpected non-object IAM policy response.".into(),
+            })?
+            .entry("bindings".to_string())
+            .or_insert_with(|| json!([]));
+        if !bindings.is_array() {
+            *bindings = json!([]);
+        }
+        let arr = bindings.as_array_mut().unwrap();
+
+        if is_add {
+            let mut found = false;
+            for b in arr.iter_mut() {
+                if b.get("role").and_then(|v| v.as_str()) == Some(role)
+                    && conditions_equal(b.get("condition"), condition.as_ref())
+                {
+                    let members = b
+                        .as_object_mut()
+                        .unwrap()
+                        .entry("members".to_string())
+                        .or_insert_with(|| json!([]));
+                    if let Some(marr) = members.as_array_mut()
+                        && !marr.iter().any(|m| m.as_str() == Some(member))
+                    {
+                        marr.push(json!(member));
+                    }
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                let mut b_obj = serde_json::Map::new();
+                b_obj.insert("role".into(), json!(role));
+                b_obj.insert("members".into(), json!([member]));
+                if let Some(ref c) = condition {
+                    b_obj.insert("condition".into(), c.clone());
+                }
+                arr.push(Value::Object(b_obj));
+            }
+        } else {
+            let mut removed_any = false;
+            for b in arr.iter_mut() {
+                if b.get("role").and_then(|v| v.as_str()) != Some(role) {
+                    continue;
+                }
+                if !remove_all && !conditions_equal(b.get("condition"), condition.as_ref()) {
+                    continue;
+                }
+                if let Some(marr) = b.get_mut("members").and_then(|m| m.as_array_mut()) {
+                    let before = marr.len();
+                    marr.retain(|m| m.as_str() != Some(member));
+                    if marr.len() < before {
+                        removed_any = true;
+                    }
+                }
+            }
+            arr.retain(|b| {
+                b.get("members")
+                    .and_then(|m| m.as_array())
+                    .is_some_and(|a| !a.is_empty())
+            });
+            if !removed_any {
+                return Err(GcloudError::CommandError {
+                    command: ctx.command_dot_path.clone(),
+                    message:
+                        "Policy binding with the specified member, role, and condition not found!"
+                            .to_string(),
+                });
+            }
+        }
+
+        if policy
+            .get("bindings")
+            .and_then(|b| b.as_array())
+            .is_some_and(|a| a.is_empty())
+            && let Some(obj) = policy.as_object_mut()
+        {
+            obj.remove("bindings");
+        }
+
+        match api_mutate(
+            ctx,
+            "POST",
+            api_name,
+            default_base,
+            set_path,
+            &[("alt", "json")],
+            Some(&json!({"policy": policy})),
+        ) {
+            Ok(mut updated) => {
+                normalize_policy_etag(&mut updated);
+                let mut stderr = String::new();
+                if is_add && condition.is_some() && !had_existing_conds {
+                    stderr.push_str("WARNING: Adding binding with condition to a policy without condition will change the behavior of add-iam-policy-binding and remove-iam-policy-binding commands.\n");
+                }
+                if ctx.user_output_enabled() {
+                    stderr.push_str(&format!(
+                        "Updated IAM policy for {resource_kind} [{resource_id}].\n"
+                    ));
+                }
+                let opts = make_display_options(ctx, "yaml");
+                return Ok(CommandOutput::with_stderr(
+                    format_single(&updated, &opts),
+                    stderr,
+                ));
+            }
+            Err(e) => {
+                let es = e.to_string();
+                if attempt < 2 && (es.contains("409") || es.contains("412")) {
+                    last_err = Some(e);
+                    continue;
+                }
+                return Err(e);
+            }
+        }
+    }
+    Err(last_err.unwrap())
+}
+
+pub(crate) fn iam_set_policy_from_file(
+    ctx: &RuntimeContext,
+    api_name: &str,
+    default_base: &str,
+    set_path: &str,
+    resource_kind: &str,
+    resource_id: &str,
+    policy_file: &str,
+) -> Result<CommandOutput> {
+    let raw = std::fs::read_to_string(policy_file).map_err(|e| GcloudError::CommandError {
+        command: ctx.command_dot_path.clone(),
+        message: format!("Unable to read policy file [{policy_file}]: {e}"),
+    })?;
+    let mut policy: Value = serde_json::from_str(&raw)
+        .or_else(|_| serde_yaml_ng::from_str(&raw))
+        .map_err(|e| GcloudError::CommandError {
+            command: ctx.command_dot_path.clone(),
+            message: format!("Failed to parse policy file [{policy_file}]: {e}"),
+        })?;
+    if let Some(etag) = policy.get("etag").and_then(|v| v.as_str()) {
+        let std_b64 = etag.replace('-', "+").replace('_', "/");
+        policy["etag"] = json!(std_b64);
+    }
+    let mut updated = api_mutate(
+        ctx,
+        "POST",
+        api_name,
+        default_base,
+        set_path,
+        &[("alt", "json")],
+        Some(&json!({"policy": policy})),
+    )?;
+    normalize_policy_etag(&mut updated);
+    let stderr = if ctx.user_output_enabled() {
+        format!("Updated IAM policy for {resource_kind} [{resource_id}].\n")
+    } else {
+        String::new()
+    };
+    let opts = make_display_options(ctx, "yaml");
+    Ok(CommandOutput::with_stderr(
+        format_single(&updated, &opts),
+        stderr,
+    ))
+}
+
 fn projects_get_iam_policy(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
     let project_id = args
         .positionals
@@ -241,13 +626,87 @@ fn projects_get_iam_policy(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result
         &[("alt", "json")],
         Some(&json!({"options": {"requestedPolicyVersion": 3}})),
     )?;
-    // Python gcloud (apitools) encodes protobuf bytes fields like `etag` as URL-safe base64.
-    if let Some(etag) = val.get("etag").and_then(|v| v.as_str()) {
-        let url_safe = etag.replace('+', "-").replace('/', "_");
-        val["etag"] = json!(url_safe);
-    }
+    normalize_policy_etag(&mut val);
     let opts = make_display_options(ctx, "yaml");
     Ok(CommandOutput::ok(format_single(&val, &opts)))
+}
+
+fn projects_set_iam_policy(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
+    let project_id = args
+        .positionals
+        .first()
+        .ok_or_else(|| GcloudError::InvalidArgument {
+            command: ctx.command_dot_path.clone(),
+            flag: "PROJECT_ID_OR_NUMBER".into(),
+            message: "Must be specified.".into(),
+        })?;
+    let policy_file = args
+        .positionals
+        .get(1)
+        .ok_or_else(|| GcloudError::InvalidArgument {
+            command: ctx.command_dot_path.clone(),
+            flag: "POLICY_FILE".into(),
+            message: "Must be specified.".into(),
+        })?;
+    iam_set_policy_from_file(
+        ctx,
+        "cloudresourcemanager",
+        CRM_V1,
+        &format!("v1/projects/{project_id}:setIamPolicy"),
+        "project",
+        project_id,
+        policy_file,
+    )
+}
+
+fn projects_add_iam_policy_binding(
+    ctx: &RuntimeContext,
+    args: &ParsedCmdArgs,
+) -> Result<CommandOutput> {
+    let project_id = args
+        .positionals
+        .first()
+        .ok_or_else(|| GcloudError::InvalidArgument {
+            command: ctx.command_dot_path.clone(),
+            flag: "PROJECT_ID_OR_NUMBER".into(),
+            message: "Must be specified.".into(),
+        })?;
+    iam_modify_policy_binding(
+        ctx,
+        "cloudresourcemanager",
+        CRM_V1,
+        &format!("v1/projects/{project_id}:getIamPolicy"),
+        &format!("v1/projects/{project_id}:setIamPolicy"),
+        "project",
+        project_id,
+        args,
+        true,
+    )
+}
+
+fn projects_remove_iam_policy_binding(
+    ctx: &RuntimeContext,
+    args: &ParsedCmdArgs,
+) -> Result<CommandOutput> {
+    let project_id = args
+        .positionals
+        .first()
+        .ok_or_else(|| GcloudError::InvalidArgument {
+            command: ctx.command_dot_path.clone(),
+            flag: "PROJECT_ID_OR_NUMBER".into(),
+            message: "Must be specified.".into(),
+        })?;
+    iam_modify_policy_binding(
+        ctx,
+        "cloudresourcemanager",
+        CRM_V1,
+        &format!("v1/projects/{project_id}:getIamPolicy"),
+        &format!("v1/projects/{project_id}:setIamPolicy"),
+        "project",
+        project_id,
+        args,
+        false,
+    )
 }
 
 fn orgs_list(ctx: &RuntimeContext) -> Result<CommandOutput> {

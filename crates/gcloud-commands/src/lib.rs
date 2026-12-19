@@ -218,6 +218,7 @@ pub fn api_get(
 }
 
 /// Shared authenticated paginated list helper following `nextPageToken`.
+/// Flushes `[]\n` on API error when `--format=json` to match Python generator `base.ListCommand`.
 #[allow(clippy::too_many_arguments)]
 pub fn api_list_paginated_with_headers(
     ctx: &RuntimeContext,
@@ -228,6 +229,79 @@ pub fn api_list_paginated_with_headers(
     items_field: &str,
     page_token_param: &str,
     extra_headers: Option<&indexmap::IndexMap<String, String>>,
+) -> Result<Vec<Value>> {
+    api_list_paginated_inner(
+        ctx,
+        api_name,
+        default_base,
+        path,
+        base_query,
+        items_field,
+        page_token_param,
+        extra_headers,
+        true,
+    )
+}
+
+/// Paginated list helper for commands where Python makes eager API calls before opening
+/// `JsonPrinter` (e.g., `artifacts`, `run`, `sql`), so API errors do NOT emit `[]\n` to stdout.
+#[allow(clippy::too_many_arguments)]
+pub fn api_list_paginated_eager_with_headers(
+    ctx: &RuntimeContext,
+    api_name: &str,
+    default_base: &str,
+    path: &str,
+    base_query: &[(&str, &str)],
+    items_field: &str,
+    page_token_param: &str,
+    extra_headers: Option<&indexmap::IndexMap<String, String>>,
+) -> Result<Vec<Value>> {
+    api_list_paginated_inner(
+        ctx,
+        api_name,
+        default_base,
+        path,
+        base_query,
+        items_field,
+        page_token_param,
+        extra_headers,
+        false,
+    )
+}
+
+pub fn api_list_paginated_eager(
+    ctx: &RuntimeContext,
+    api_name: &str,
+    default_base: &str,
+    path: &str,
+    base_query: &[(&str, &str)],
+    items_field: &str,
+    page_token_param: &str,
+) -> Result<Vec<Value>> {
+    api_list_paginated_inner(
+        ctx,
+        api_name,
+        default_base,
+        path,
+        base_query,
+        items_field,
+        page_token_param,
+        None,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn api_list_paginated_inner(
+    ctx: &RuntimeContext,
+    api_name: &str,
+    default_base: &str,
+    path: &str,
+    base_query: &[(&str, &str)],
+    items_field: &str,
+    page_token_param: &str,
+    extra_headers: Option<&indexmap::IndexMap<String, String>>,
+    flush_empty_json_on_error: bool,
 ) -> Result<Vec<Value>> {
     let http = HttpClient::from_context(ctx)?;
     let token = AuthManager::get_access_token(ctx, &http)?;
@@ -249,8 +323,10 @@ pub fn api_list_paginated_with_headers(
         };
         let resp = http.api_request(ctx, "GET", &url, Some(&token), None, extra_headers)?;
         if !resp.is_success() {
-            // Python gcloud ListCommand initializes JsonPrinter before iterating, flushing `[]\n` on API error.
-            if ctx.flags.format.as_deref() == Some("json") && all_items.is_empty() {
+            if flush_empty_json_on_error
+                && ctx.flags.format.as_deref() == Some("json")
+                && all_items.is_empty()
+            {
                 use std::io::Write;
                 let _ = std::io::stdout().write_all(b"[]\n");
             }

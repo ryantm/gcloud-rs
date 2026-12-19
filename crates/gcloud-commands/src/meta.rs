@@ -28,8 +28,8 @@ fn resolve_component_versions() -> BTreeMap<String, String> {
         }
     }
 
-    if let Ok(sdk_root) = std::env::var("GCLOUD_SDK_ROOT") {
-        let install_dir = std::path::Path::new(&sdk_root).join(".install");
+    if let Some(sdk_root) = gcloud_core::ConfigStore::find_sdk_root() {
+        let install_dir = sdk_root.join(".install");
         if let Ok(rd) = std::fs::read_dir(&install_dir) {
             let mut map = BTreeMap::new();
             for entry in rd.flatten() {

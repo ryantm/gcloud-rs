@@ -447,12 +447,20 @@ impl MockGcpState {
         let mut sa_keys = BTreeMap::new();
         sa_keys.insert(
             "runner@demo-proj.iam.gserviceaccount.com".into(),
-            vec![json!({
-                "name": "projects/demo-proj/serviceAccounts/runner@demo-proj.iam.gserviceaccount.com/keys/abcdef1234567890",
-                "validAfterTime": "2025-01-01T00:00:00Z",
-                "validBeforeTime": "2035-01-01T00:00:00Z",
-                "keyType": "USER_MANAGED"
-            })],
+            vec![
+                json!({
+                    "name": "projects/demo-proj/serviceAccounts/runner@demo-proj.iam.gserviceaccount.com/keys/abcdef1234567890",
+                    "validAfterTime": "2025-01-01T00:00:00Z",
+                    "validBeforeTime": "2035-01-01T00:00:00Z",
+                    "keyType": "USER_MANAGED"
+                }),
+                json!({
+                    "name": "projects/demo-proj/serviceAccounts/runner@demo-proj.iam.gserviceaccount.com/keys/syskey9999999999",
+                    "validAfterTime": "2025-01-01T00:00:00Z",
+                    "validBeforeTime": "2027-01-01T00:00:00Z",
+                    "keyType": "SYSTEM_MANAGED"
+                }),
+            ],
         );
 
         let mut roles = BTreeMap::new();
@@ -925,6 +933,17 @@ fn handle_crm(
                 }),
             );
         }
+        if let Some(pid) = rest.strip_suffix(":setIamPolicy")
+            && st.projects.contains_key(pid)
+        {
+            let req: Value = serde_json::from_slice(body).unwrap_or_default();
+            let mut pol = req.get("policy").cloned().unwrap_or_else(|| json!({}));
+            if let Some(obj) = pol.as_object_mut() {
+                obj.entry("etag".to_string())
+                    .or_insert_with(|| json!("BwX+/123454="));
+            }
+            return MockHttpResponse::json(200, &pol);
+        }
         if let Some(pid) = rest.strip_suffix(":undelete")
             && let Some(p) = st.projects.get_mut(pid)
         {
@@ -1312,8 +1331,31 @@ fn handle_iam(
             }
         }
         ("GET", ["v1", "projects", _, "serviceAccounts", email, "keys"]) => {
-            let keys = st.sa_keys.get(*email).cloned().unwrap_or_default();
+            let mut keys = st.sa_keys.get(*email).cloned().unwrap_or_default();
+            if let Some(kt) = query.get("keyTypes") {
+                keys.retain(|k| k.get("keyType").and_then(|v| v.as_str()) == Some(kt.as_str()));
+            }
             MockHttpResponse::json(200, &json!({"keys": keys}))
+        }
+        ("POST", ["v1", "projects", _, "serviceAccounts", email, "keys"]) => {
+            let req: Value = serde_json::from_slice(body).unwrap_or_default();
+            let pkt = req
+                .get("privateKeyType")
+                .and_then(|v| v.as_str())
+                .unwrap_or("TYPE_GOOGLE_CREDENTIALS_FILE");
+            let new_key = json!({
+                "name": format!("projects/demo-proj/serviceAccounts/{email}/keys/newkey1122334455"),
+                "privateKeyType": pkt,
+                "keyAlgorithm": "KEY_ALG_RSA_2048",
+                "privateKeyData": "eyJ0eXBlIjoic2VydmljZV9hY2NvdW50In0=",
+                "validAfterTime": "2026-01-01T00:00:00Z",
+                "validBeforeTime": "2036-01-01T00:00:00Z",
+                "keyType": "USER_MANAGED"
+            });
+            MockHttpResponse::json(200, &new_key)
+        }
+        ("DELETE", ["v1", "projects", _, "serviceAccounts", _, "keys", _]) => {
+            MockHttpResponse::json(200, &json!({}))
         }
         ("GET", ["v1", "roles"]) | ("GET", ["v1", "projects", _, "roles"]) => {
             let roles: Vec<Value> = st.roles.values().cloned().collect();

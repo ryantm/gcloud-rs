@@ -21,7 +21,17 @@ pub fn dispatch_iam(
         ["service-accounts", "describe"] => Ok(Some(sa_describe(ctx, args)?)),
         ["service-accounts", "create"] => Ok(Some(sa_create(ctx, args)?)),
         ["service-accounts", "delete"] => Ok(Some(sa_delete(ctx, args)?)),
+        ["service-accounts", "get-iam-policy"] => Ok(Some(sa_get_iam_policy(ctx, args)?)),
+        ["service-accounts", "set-iam-policy"] => Ok(Some(sa_set_iam_policy(ctx, args)?)),
+        ["service-accounts", "add-iam-policy-binding"] => {
+            Ok(Some(sa_add_iam_policy_binding(ctx, args)?))
+        }
+        ["service-accounts", "remove-iam-policy-binding"] => {
+            Ok(Some(sa_remove_iam_policy_binding(ctx, args)?))
+        }
         ["service-accounts", "keys", "list"] => Ok(Some(sa_keys_list(ctx, args)?)),
+        ["service-accounts", "keys", "create"] => Ok(Some(sa_keys_create(ctx, args)?)),
+        ["service-accounts", "keys", "delete"] => Ok(Some(sa_keys_delete(ctx, args)?)),
         ["roles", "list"] => Ok(Some(roles_list(ctx, args)?)),
         ["roles", "describe"] => Ok(Some(roles_describe(ctx, args)?)),
         _ => Ok(None),
@@ -188,23 +198,274 @@ fn sa_keys_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
             flag: "--iam-account".into(),
             message: "Must be specified.".into(),
         })?;
+    let mut query: Vec<(&str, &str)> = vec![("alt", "json")];
+    if let Some(mb) = args.flag("managed-by") {
+        match mb.to_ascii_lowercase().as_str() {
+            "user" => query.push(("keyTypes", "USER_MANAGED")),
+            "system" => query.push(("keyTypes", "SYSTEM_MANAGED")),
+            "any" => {}
+            other => {
+                return Err(GcloudError::InvalidArgument {
+                    command: ctx.command_dot_path.clone(),
+                    flag: "--managed-by".into(),
+                    message: format!(
+                        "Invalid choice: '{other}'. Expected one of: user, system, any."
+                    ),
+                });
+            }
+        }
+    }
     let val = api_get(
         ctx,
         "iam",
         IAM_V1,
         &format!("{}/keys", sa_resource_path(email)),
-        &[("alt", "json")],
+        &query,
     )?;
-    let items = val
+    let mut items = val
         .get("keys")
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
+    if let Some(cb_raw) = args.flag("created-before")
+        && let Ok(cutoff) = chrono::DateTime::parse_from_rfc3339(cb_raw)
+    {
+        items.retain(|k| {
+            k.get("validAfterTime")
+                .and_then(|v| v.as_str())
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .is_some_and(|ts| ts < cutoff)
+        });
+    }
     let opts = make_display_options(
         ctx,
         "table(name.scope(keys):label=KEY_ID, validAfterTime:label=CREATED_AT, validBeforeTime:label=EXPIRES_AT, disabled:label=DISABLED, disableReason:label=DISABLE_REASON, extendedStatus:label=EXTENDED_STATUS)",
     );
     Ok(format_list_with_opts(ctx, items, &opts))
+}
+
+fn sa_keys_create(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
+    use base64::Engine;
+    let output_file = args
+        .positionals
+        .first()
+        .ok_or_else(|| GcloudError::InvalidArgument {
+            command: ctx.command_dot_path.clone(),
+            flag: "OUTPUT-FILE".into(),
+            message: "Must be specified.".into(),
+        })?;
+    let email = args
+        .flag("iam-account")
+        .ok_or_else(|| GcloudError::InvalidArgument {
+            command: ctx.command_dot_path.clone(),
+            flag: "--iam-account".into(),
+            message: "Must be specified.".into(),
+        })?;
+    let key_file_type = args.flag("key-file-type").unwrap_or("json");
+    let (proto_key_type, short_type) = match key_file_type.to_ascii_lowercase().as_str() {
+        "json" => ("TYPE_GOOGLE_CREDENTIALS_FILE", "json"),
+        "p12" => ("TYPE_PKCS12_FILE", "p12"),
+        other => {
+            return Err(GcloudError::InvalidArgument {
+                command: ctx.command_dot_path.clone(),
+                flag: "--key-file-type".into(),
+                message: format!("Invalid choice: '{other}'. Expected one of: json, p12."),
+            });
+        }
+    };
+    // Verify parent directory exists/writable before creating a server-side key
+    if output_file != "-" {
+        let out_path = std::path::Path::new(output_file);
+        if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty())
+            && !parent.exists()
+        {
+            return Err(GcloudError::CommandError {
+                command: ctx.command_dot_path.clone(),
+                message: format!("Parent directory does not exist for [{output_file}]."),
+            });
+        }
+    }
+    let val = api_mutate(
+        ctx,
+        "POST",
+        "iam",
+        IAM_V1,
+        &format!("{}/keys", sa_resource_path(email)),
+        &[("alt", "json")],
+        Some(&json!({
+            "privateKeyType": proto_key_type
+        })),
+    )?;
+    let b64 = val
+        .get("privateKeyData")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let raw_bytes = base64::engine::general_purpose::STANDARD
+        .decode(b64)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(b64))
+        .map_err(|e| GcloudError::CommandError {
+            command: ctx.command_dot_path.clone(),
+            message: format!("Failed to decode privateKeyData: {e}"),
+        })?;
+    let key_id = val
+        .get("name")
+        .and_then(|v| v.as_str())
+        .and_then(|n| n.rsplit('/').next())
+        .unwrap_or("");
+    let stderr = if ctx.user_output_enabled() {
+        format!("created key [{key_id}] of type [{short_type}] as [{output_file}] for [{email}]\n")
+    } else {
+        String::new()
+    };
+    if output_file == "-" {
+        return Ok(CommandOutput {
+            stdout: String::new(),
+            stdout_bytes: Some(raw_bytes),
+            stderr,
+            exit_code: 0,
+        });
+    }
+    std::fs::write(output_file, &raw_bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(output_file, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(CommandOutput::with_stderr(String::new(), stderr))
+}
+
+fn sa_keys_delete(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
+    let key_raw = args
+        .positionals
+        .first()
+        .ok_or_else(|| GcloudError::InvalidArgument {
+            command: ctx.command_dot_path.clone(),
+            flag: "KEY-ID".into(),
+            message: "Must be specified.".into(),
+        })?;
+    let email = args
+        .flag("iam-account")
+        .ok_or_else(|| GcloudError::InvalidArgument {
+            command: ctx.command_dot_path.clone(),
+            flag: "--iam-account".into(),
+            message: "Must be specified.".into(),
+        })?;
+    let key_id = key_raw.rsplit('/').next().unwrap_or(key_raw);
+    let _ = api_mutate(
+        ctx,
+        "DELETE",
+        "iam",
+        IAM_V1,
+        &format!("{}/keys/{key_id}", sa_resource_path(email)),
+        &[("alt", "json")],
+        None,
+    )?;
+    let stderr = if ctx.user_output_enabled() {
+        format!("deleted key [{key_id}] for service account [{email}]\n")
+    } else {
+        String::new()
+    };
+    Ok(CommandOutput::with_stderr(String::new(), stderr))
+}
+
+fn sa_get_iam_policy(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
+    let email = args
+        .positionals
+        .first()
+        .ok_or_else(|| GcloudError::InvalidArgument {
+            command: ctx.command_dot_path.clone(),
+            flag: "SERVICE_ACCOUNT".into(),
+            message: "Must be specified.".into(),
+        })?;
+    let mut val = api_mutate(
+        ctx,
+        "POST",
+        "iam",
+        IAM_V1,
+        &format!("{}:getIamPolicy", sa_resource_path(email)),
+        &[("alt", "json"), ("options.requestedPolicyVersion", "3")],
+        Some(&json!({})),
+    )?;
+    crate::projects::normalize_policy_etag(&mut val);
+    let opts = make_display_options(ctx, "yaml");
+    Ok(CommandOutput::ok(format_single(&val, &opts)))
+}
+
+fn sa_set_iam_policy(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
+    let email = args
+        .positionals
+        .first()
+        .ok_or_else(|| GcloudError::InvalidArgument {
+            command: ctx.command_dot_path.clone(),
+            flag: "SERVICE_ACCOUNT".into(),
+            message: "Must be specified.".into(),
+        })?;
+    let policy_file = args
+        .positionals
+        .get(1)
+        .ok_or_else(|| GcloudError::InvalidArgument {
+            command: ctx.command_dot_path.clone(),
+            flag: "POLICY_FILE".into(),
+            message: "Must be specified.".into(),
+        })?;
+    crate::projects::iam_set_policy_from_file(
+        ctx,
+        "iam",
+        IAM_V1,
+        &format!("{}:setIamPolicy", sa_resource_path(email)),
+        "serviceAccount",
+        email,
+        policy_file,
+    )
+}
+
+fn sa_add_iam_policy_binding(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
+    let email = args
+        .positionals
+        .first()
+        .ok_or_else(|| GcloudError::InvalidArgument {
+            command: ctx.command_dot_path.clone(),
+            flag: "SERVICE_ACCOUNT".into(),
+            message: "Must be specified.".into(),
+        })?;
+    let base_path = sa_resource_path(email);
+    crate::projects::iam_modify_policy_binding(
+        ctx,
+        "iam",
+        IAM_V1,
+        &format!("{base_path}:getIamPolicy"),
+        &format!("{base_path}:setIamPolicy"),
+        "serviceAccount",
+        email,
+        args,
+        true,
+    )
+}
+
+fn sa_remove_iam_policy_binding(
+    ctx: &RuntimeContext,
+    args: &ParsedCmdArgs,
+) -> Result<CommandOutput> {
+    let email = args
+        .positionals
+        .first()
+        .ok_or_else(|| GcloudError::InvalidArgument {
+            command: ctx.command_dot_path.clone(),
+            flag: "SERVICE_ACCOUNT".into(),
+            message: "Must be specified.".into(),
+        })?;
+    let base_path = sa_resource_path(email);
+    crate::projects::iam_modify_policy_binding(
+        ctx,
+        "iam",
+        IAM_V1,
+        &format!("{base_path}:getIamPolicy"),
+        &format!("{base_path}:setIamPolicy"),
+        "serviceAccount",
+        email,
+        args,
+        false,
+    )
 }
 
 fn roles_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
