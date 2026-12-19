@@ -153,9 +153,19 @@ pub fn run_docker_credential(args: &[String], is_gcr: bool) -> i32 {
                 }
             }
         }
-        _ => {
+        "" => {
             eprintln!("Usage: docker-credential-gcloud <get|store|erase|list|version>");
             2
+        }
+        _ => {
+            if is_gcr {
+                eprintln!("Usage: docker-credential-gcr <get|store|erase|list|version>");
+                2
+            } else {
+                // Upstream `lib/surface/auth/docker_helper.py:86-90`: exits 0 with empty output
+                // for unrecognized actions on `docker-credential-gcloud`.
+                0
+            }
         }
     }
 }

@@ -209,16 +209,24 @@ fn test_storage_rm_recursive_never_deletes_sibling_prefix_and_blocks_bare_bucket
 
 #[test]
 fn test_emulators_env_init_shell_quotes_host_port() {
+    let data_dir = std::env::temp_dir().join(format!("gcloud_rs_r4_emu_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&data_dir);
+    std::fs::write(
+        data_dir.join("env.yaml"),
+        "PUBSUB_EMULATOR_HOST: 'localhost:8085;echo PWNED'\n",
+    )
+    .unwrap();
     let out = Command::new(gcloud_bin())
         .args([
             "beta",
             "emulators",
             "pubsub",
             "env-init",
-            "--host-port=localhost:8085;echo PWNED",
+            &format!("--data-dir={}", data_dir.display()),
         ])
         .output()
         .unwrap();
+    let _ = std::fs::remove_dir_all(&data_dir);
     assert_eq!(out.status.code(), Some(0));
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(

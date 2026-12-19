@@ -477,13 +477,13 @@ fn round13_slice4_commands_and_plugins() {
         .unwrap();
     assert_eq!(r_role.status.code(), Some(1));
 
-    // 5. bq query --dry_run & --maximum_bytes_billed + unknown flag rejection
+    // 5. bq query --dry_run & --maximum_bytes_billed + unknown flag rejection (upstream absl.flags exits 1)
     let bq_bad = Command::new(gcloud_bin())
         .args(["--multicall", "bq", "query", "--bogus_flag", "SELECT 1"])
         .env("CLOUDSDK_CONFIG", &cfg)
         .output()
         .unwrap();
-    assert_eq!(bq_bad.status.code(), Some(2));
+    assert_eq!(bq_bad.status.code(), Some(1));
 
     let (base4, cap4, handle4) = spawn_capture_server(vec![(
         200,

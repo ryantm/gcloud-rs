@@ -380,13 +380,17 @@ fn execute_gsutil(
             let mut only_crc = false;
             let mut only_md5 = false;
             for a in args.iter().skip(1).take_while(|a| a.as_str() != "--") {
-                if a.starts_with('-') && !a.starts_with("--") && a.len() > 1 {
+                if a.starts_with("--") {
+                    return Err(gcloud_core::GcloudError::Message(format!(
+                        "CommandException: Incorrect option(s) specified: '{a}' for hash command."
+                    )));
+                }
+                if a.starts_with('-') && a.len() > 1 {
                     for ch in a[1..].chars() {
                         match ch {
                             'h' => use_hex = true,
                             'c' => only_crc = true,
                             'm' => only_md5 = true,
-                            'z' => {}
                             other => {
                                 return Err(gcloud_core::GcloudError::Message(format!(
                                     "CommandException: Unrecognized option '-{other}' for hash command."
@@ -434,29 +438,54 @@ fn execute_gsutil(
             Ok(out.into_bytes())
         }
         "ls" => {
-            let http = HttpClient::from_context(ctx)?;
-            let tok = AuthManager::get_access_token(ctx, &http)?;
-            let base = resolve_storage_base(ctx);
             let mut proj_override: Option<&str> = None;
             let mut idx = 1;
             while idx < args.len() {
                 if args[idx] == "--" {
                     break;
                 }
-                if args[idx] == "-p" && idx + 1 < args.len() {
+                if args[idx] == "-p" {
+                    if idx + 1 >= args.len() {
+                        return Err(gcloud_core::GcloudError::Message(
+                            "CommandException: Option '-p' requires an argument.".into(),
+                        ));
+                    }
                     proj_override = Some(args[idx + 1].as_str());
                     idx += 2;
                     continue;
                 }
+                if args[idx].starts_with("--") {
+                    return Err(gcloud_core::GcloudError::Message(format!(
+                        "CommandException: Incorrect option(s) specified: '{}' for ls command.",
+                        args[idx]
+                    )));
+                }
+                if args[idx].starts_with('-') && args[idx].len() > 1 {
+                    for ch in args[idx][1..].chars() {
+                        if !matches!(ch, 'a' | 'b' | 'd' | 'e' | 'h' | 'l' | 'L' | 'r' | 'R') {
+                            return Err(gcloud_core::GcloudError::Message(format!(
+                                "CommandException: Incorrect option(s) specified: '-{ch}' for ls command."
+                            )));
+                        }
+                    }
+                }
                 idx += 1;
             }
             let targets = collect_positionals_skipping_flags(args, &["-p"]);
-            let mut out = String::new();
-            if targets.is_empty() {
-                let proj = match proj_override {
+            let proj_for_empty = if targets.is_empty() {
+                Some(match proj_override {
                     Some(p) => p.to_string(),
                     None => ctx.require_project()?,
-                };
+                })
+            } else {
+                None
+            };
+            let http = HttpClient::from_context(ctx)?;
+            let tok = AuthManager::get_access_token(ctx, &http)?;
+            let base = resolve_storage_base(ctx);
+            let mut out = String::new();
+            if targets.is_empty() {
+                let proj = proj_for_empty.unwrap();
                 let mut page_token: Option<String> = None;
                 let mut seen_tokens: std::collections::HashSet<String> =
                     std::collections::HashSet::new();
@@ -701,21 +730,47 @@ fn execute_gsutil(
             Ok(out.into_bytes())
         }
         "cat" => {
-            let http = HttpClient::from_context(ctx)?;
-            let tok = AuthManager::get_access_token(ctx, &http)?;
-            let base = resolve_storage_base(ctx);
             let mut range_val: Option<String> = None;
+            let mut show_header = false;
             let mut idx = 1;
             while idx < args.len() {
                 if args[idx] == "--" {
                     break;
                 }
-                if args[idx] == "-r" && idx + 1 < args.len() {
+                let a = args[idx].as_str();
+                if a == "-r" {
+                    if idx + 1 >= args.len() {
+                        return Err(gcloud_core::GcloudError::Message(
+                            "CommandException: Option '-r' requires an argument.".into(),
+                        ));
+                    }
                     range_val = Some(args[idx + 1].clone());
                     idx += 2;
-                } else {
-                    idx += 1;
+                    continue;
                 }
+                if let Some(attached) = a.strip_prefix("-r") {
+                    range_val = Some(attached.to_string());
+                    idx += 1;
+                    continue;
+                }
+                if a.starts_with("--") {
+                    return Err(gcloud_core::GcloudError::Message(format!(
+                        "CommandException: Incorrect option(s) specified: '{a}' for cat command."
+                    )));
+                }
+                if a.starts_with('-') && a.len() > 1 {
+                    for ch in a[1..].chars() {
+                        match ch {
+                            'h' => show_header = true,
+                            other => {
+                                return Err(gcloud_core::GcloudError::Message(format!(
+                                    "CommandException: Incorrect option(s) specified: '-{other}' for cat command."
+                                )));
+                            }
+                        }
+                    }
+                }
+                idx += 1;
             }
             let targets = collect_positionals_skipping_flags(args, &["-r"]);
             if targets.is_empty() {
@@ -732,13 +787,8 @@ fn execute_gsutil(
                 }
                 extra_hdrs.insert("Range".into(), format!("bytes={r}"));
             }
-            let hdrs_opt = if extra_hdrs.is_empty() {
-                None
-            } else {
-                Some(&extra_hdrs)
-            };
-            let mut out: Vec<u8> = Vec::new();
-            for t in targets {
+            let mut parsed_targets = Vec::with_capacity(targets.len());
+            for t in &targets {
                 let (b, obj) = strip_gs_preserve_slash(t);
                 let enc_b = encode_gs_bucket(b)?;
                 let o_raw = obj.filter(|o| !o.is_empty() && !o.ends_with('/')).ok_or_else(|| {
@@ -748,6 +798,18 @@ fn execute_gsutil(
                 })?;
                 let (o, obj_gen) = split_obj_gen(o_raw);
                 let enc = encode_gs_object(o)?;
+                parsed_targets.push((*t, enc_b, enc, obj_gen));
+            }
+            let http = HttpClient::from_context(ctx)?;
+            let tok = AuthManager::get_access_token(ctx, &http)?;
+            let base = resolve_storage_base(ctx);
+            let hdrs_opt = if extra_hdrs.is_empty() {
+                None
+            } else {
+                Some(&extra_hdrs)
+            };
+            let mut out: Vec<u8> = Vec::new();
+            for (t, enc_b, enc, obj_gen) in parsed_targets {
                 let mut q = vec![("alt", "media")];
                 if let Some(g) = obj_gen {
                     q.push(("generation", g));
@@ -757,6 +819,9 @@ fn execute_gsutil(
                 let resp = http.api_request(ctx, "GET", &url, Some(&tok), None, hdrs_opt)?;
                 if !resp.is_success() {
                     return Err(format_api_error("gsutil.cat", &resp));
+                }
+                if show_header {
+                    out.extend_from_slice(format!("==> {t} <==\n").as_bytes());
                 }
                 // Preserve exact raw bytes — never transcode binary payloads through from_utf8_lossy!
                 out.extend_from_slice(&resp.body);
@@ -1171,13 +1236,16 @@ fn execute_gsutil(
                     "CommandException: The mb command requires at least one bucket URL.".into(),
                 ));
             }
-            let proj = match proj_override {
-                Some(p) => p.to_string(),
-                None => ctx.require_project()?,
+            let validated_retention_secs = if let Some(ret) = retention_override {
+                Some(parse_gsutil_retention_secs(ret).ok_or_else(|| {
+                    gcloud_core::GcloudError::Message(format!(
+                        "CommandException: Invalid --retention duration '{ret}'."
+                    ))
+                })?)
+            } else {
+                None
             };
-            let http = HttpClient::from_context(ctx)?;
-            let tok = AuthManager::get_access_token(ctx, &http)?;
-            let base = resolve_storage_base(ctx);
+            let mut validated_buckets = Vec::with_capacity(targets.len());
             for t in targets {
                 let (b, obj) = strip_gs_preserve_slash(t);
                 if obj.is_some() {
@@ -1186,6 +1254,16 @@ fn execute_gsutil(
                     )));
                 }
                 let _ = encode_gs_bucket(b)?;
+                validated_buckets.push(b);
+            }
+            let proj = match proj_override {
+                Some(p) => p.to_string(),
+                None => ctx.require_project()?,
+            };
+            let http = HttpClient::from_context(ctx)?;
+            let tok = AuthManager::get_access_token(ctx, &http)?;
+            let base = resolve_storage_base(ctx);
+            for b in validated_buckets {
                 let qs = build_query_string(&[("alt", "json"), ("project", proj.as_str())]);
                 let url = format!("{}?{qs}", join_gcs_url(&base, "storage/v1/b"));
                 let mut body = serde_json::Map::new();
@@ -1199,12 +1277,7 @@ fn execute_gsutil(
                 if let Some(rpo) = rpo_override {
                     body.insert("rpo".into(), json!(rpo));
                 }
-                if let Some(ret) = retention_override {
-                    let secs = parse_gsutil_retention_secs(ret).ok_or_else(|| {
-                        gcloud_core::GcloudError::Message(format!(
-                            "CommandException: Invalid --retention duration '{ret}'."
-                        ))
-                    })?;
+                if let Some(secs) = validated_retention_secs {
                     body.insert(
                         "retentionPolicy".into(),
                         json!({"retentionPeriod": secs.to_string()}),
@@ -1241,9 +1314,6 @@ fn execute_gsutil(
             Ok(Vec::new())
         }
         "rb" | "rm" => {
-            let http = HttpClient::from_context(ctx)?;
-            let tok = AuthManager::get_access_token(ctx, &http)?;
-            let base = resolve_storage_base(ctx);
             let pre_dash_args: Vec<&String> = args
                 .iter()
                 .skip(1)
@@ -1258,7 +1328,7 @@ fn execute_gsutil(
                 }
                 if a.starts_with("--") {
                     return Err(gcloud_core::GcloudError::Message(format!(
-                        "CommandException: Unrecognized option '{a}' for \"gsutil {sub}\"."
+                        "CommandException: Incorrect option(s) specified: '{a}' for \"gsutil {sub}\"."
                     )));
                 }
                 for ch in a[1..].chars() {
@@ -1268,7 +1338,7 @@ fn execute_gsutil(
                         ("rm" | "rb", 'f') => force = true,
                         _ => {
                             return Err(gcloud_core::GcloudError::Message(format!(
-                                "CommandException: Unrecognized option '-{ch}' for \"gsutil {sub}\"."
+                                "CommandException: Incorrect option(s) specified: '-{ch}' for \"gsutil {sub}\"."
                             )));
                         }
                     }
@@ -1281,6 +1351,28 @@ fn execute_gsutil(
                     sub
                 )));
             }
+            for t in &targets {
+                let (b, obj) = strip_gs_preserve_slash(t);
+                let _ = encode_gs_bucket(b)?;
+                if sub == "rm" && obj.is_none() && !recursive {
+                    return Err(gcloud_core::GcloudError::Message(format!(
+                        "CommandException: Bucket URLs ({t}) require `gsutil rb` or `gsutil rm -r` to delete."
+                    )));
+                }
+                if sub == "rm" && obj.is_some_and(|o| o.ends_with('/')) && !recursive {
+                    return Err(gcloud_core::GcloudError::Message(format!(
+                        "CommandException: Cannot delete directory prefix ({t}) without -r."
+                    )));
+                }
+                if sub == "rb" && obj.is_some() {
+                    return Err(gcloud_core::GcloudError::Message(format!(
+                        "CommandException: \"rb\" command requires a bucket URL (gs://bucket), got {t}."
+                    )));
+                }
+            }
+            let http = HttpClient::from_context(ctx)?;
+            let tok = AuthManager::get_access_token(ctx, &http)?;
+            let base = resolve_storage_base(ctx);
             let mut out = String::new();
             let mut first_err: Option<gcloud_core::GcloudError> = None;
             for t in targets {
@@ -1523,17 +1615,21 @@ fn execute_gsutil(
             Ok(Vec::new())
         }
         "stat" => {
-            let http = HttpClient::from_context(ctx)?;
-            let tok = AuthManager::get_access_token(ctx, &http)?;
-            let base = resolve_storage_base(ctx);
+            for a in args.iter().skip(1).take_while(|a| a.as_str() != "--") {
+                if a.starts_with('-') && a.len() > 1 {
+                    return Err(gcloud_core::GcloudError::Message(format!(
+                        "CommandException: Incorrect option(s) specified: '{a}' for stat command."
+                    )));
+                }
+            }
             let targets = collect_positionals_skipping_flags(args, &[]);
             if targets.is_empty() {
                 return Err(gcloud_core::GcloudError::Message(
                     "CommandException: Wrong number of arguments for \"stat\".".into(),
                 ));
             }
-            let mut out = String::new();
-            for t in targets {
+            let mut parsed_targets = Vec::with_capacity(targets.len());
+            for t in &targets {
                 let (b, obj) = strip_gs_preserve_slash(t);
                 let enc_b = encode_gs_bucket(b)?;
                 let o_raw = obj.filter(|o| !o.is_empty() && !o.ends_with('/')).ok_or_else(|| {
@@ -1543,6 +1639,13 @@ fn execute_gsutil(
                 })?;
                 let (o, obj_gen) = split_obj_gen(o_raw);
                 let enc = encode_gs_object(o)?;
+                parsed_targets.push((b, enc_b, o, enc, obj_gen));
+            }
+            let http = HttpClient::from_context(ctx)?;
+            let tok = AuthManager::get_access_token(ctx, &http)?;
+            let base = resolve_storage_base(ctx);
+            let mut out = String::new();
+            for (b, enc_b, o, enc, obj_gen) in parsed_targets {
                 let mut q = vec![("alt", "json")];
                 if let Some(g) = obj_gen {
                     q.push(("generation", g));
@@ -1576,23 +1679,25 @@ fn execute_gsutil(
 }
 
 fn parse_gsutil_retention_secs(raw: &str) -> Option<u64> {
+    // Strictly match upstream `platform/gsutil/gslib/utils/retention_util.py`:
+    // ONLY lowercase `<uint>[s|d|m|y]` where `m` = MONTHS (`31 * 86_400 = 2_678_400`s)
+    // and `y` = YEARS (`31_557_600`s). Bare integers, `h`, `w`, and uppercase suffixes are rejected.
     let s = raw.trim();
-    if s.is_empty() {
+    if s.len() < 2 {
         return None;
     }
-    if let Ok(n) = s.parse::<u64>() {
-        return Some(n);
-    }
     let last = s.chars().last()?;
-    let num: u64 = s[..s.len() - last.len_utf8()].parse().ok()?;
-    let mult: u64 = match last.to_ascii_lowercase() {
+    let mult: u64 = match last {
         's' => 1,
-        'm' => 60,
-        'h' => 3_600,
         'd' => 86_400,
-        'w' => 7 * 86_400,
+        'm' => 31 * 86_400,
         'y' => 31_557_600,
         _ => return None,
     };
+    let num_str = &s[..s.len() - last.len_utf8()];
+    if num_str.is_empty() || !num_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let num: u64 = num_str.parse().ok()?;
     num.checked_mul(mult)
 }

@@ -1,0 +1,111 @@
+suite = "round14_adversarial_parity"
+
+[[cases]]
+name = "format_count_transform_exact"
+args = ["config", "configurations", "list", "--format=json(name.count())"]
+check_stderr = true
+
+[[cases]]
+name = "format_float_uppercase_G_exact"
+args = ["config", "configurations", "list", "--format=value(is_active.yesno(yes='123456', no='0').float(precision=3, spec=G))"]
+check_stderr = true
+
+[[cases]]
+name = "format_duration_positional_start_exact"
+args = ["config", "configurations", "list", "--format=value(is_active.yesno(yes='90061', no='0').duration(2))"]
+check_stderr = true
+
+[[cases]]
+name = "format_duration_keyword_parts_exact"
+args = ["config", "configurations", "list", "--format=value(is_active.yesno(yes='90061', no='0').duration(parts=2))"]
+check_stderr = true
+
+[[cases]]
+name = "format_size_non_numeric_exact"
+args = ["config", "configurations", "list", "--format=value(name.size())"]
+check_stderr = true
+
+[[cases]]
+name = "format_sub_ignorecase_exact"
+args = ["config", "configurations", "list", "--format=value(name.sub('DEFAULT', 'ok', ignorecase=true))"]
+check_stderr = true
+
+[[cases]]
+name = "format_unknown_transform_rejected_exit_1"
+args = ["config", "configurations", "list", "--format=table(name.not_a_real_transform())"]
+check_stderr = false
+
+[[cases]]
+name = "format_empty_comma_slot_rejected_exit_1"
+args = ["config", "configurations", "list", "--format=value(name,,is_active)"]
+check_stderr = false
+
+[[cases]]
+name = "format_flattened_no_pad_sep_exact"
+args = ["config", "configurations", "list", "--format=flattened[no-pad,separator=':'](name)"]
+check_stderr = true
+
+[[cases]]
+name = "format_config_title_exact"
+args = ["config", "configurations", "list", "--format=config[title='My Title'](name)"]
+check_stderr = true
+
+[[cases]]
+name = "filter_unknown_transform_rejected_exit_1"
+args = ["config", "configurations", "list", "--filter=name.not_a_real_transform()=default"]
+check_stderr = false
+
+[[cases]]
+name = "config_set_empty_choice_rejected_exit_1"
+args = ["config", "set", "proxy/type", ""]
+check_stderr = false
+
+[[cases]]
+name = "config_set_invalid_project_rejected_exit_1"
+args = ["config", "set", "core/project", "BAD_PROJECT!"]
+check_stderr = false
+
+[[cases]]
+name = "config_set_endpoint_no_trailing_slash_exit_1"
+args = ["config", "set", "api_endpoint_overrides/compute", "https://example.com"]
+check_stderr = false
+
+[[cases]]
+name = "iam_roles_describe_bare_custom_no_parent_exit_1"
+args = ["iam", "roles", "describe", "mycustomrole"]
+check_stderr = false
+
+[[cases]]
+name = "projects_create_no_args_exit_1"
+args = ["projects", "create"]
+check_stderr = false
+
+[[cases]]
+name = "dns_record_sets_type_without_name_exit_2"
+args = ["dns", "record-sets", "list", "--zone=z1", "--type=A", "--project=p1"]
+check_stderr = false
+
+[[cases]]
+name = "spanner_instances_create_edition_unspecified_exit_2"
+args = ["spanner", "instances", "create", "i1", "--config=c", "--description=d", "--edition=edition-unspecified", "--project=p1"]
+check_stderr = false
+
+[[cases]]
+name = "pubsub_sub_create_bad_retention_exit_2"
+args = ["pubsub", "subscriptions", "create", "s1", "--topic=t1", "--message-retention-duration=bogus", "--project=p1"]
+check_stderr = false
+
+[[cases]]
+name = "storage_ls_bare_non_gs_url_exit_1"
+args = ["storage", "ls", "mybucket"]
+check_stderr = false
+
+[[cases]]
+name = "identity_groups_search_page_size_unlimited_exit_2"
+args = ["identity", "groups", "search", "--organization=123", "--labels=a=b", "--page-size=unlimited"]
+check_stderr = false
+
+[[cases]]
+name = "pubsub_topics_set_iam_policy_missing_file_exit_2"
+args = ["pubsub", "topics", "set-iam-policy", "my-topic", "--project=p1"]
+check_stderr = false

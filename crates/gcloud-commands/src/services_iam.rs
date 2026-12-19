@@ -136,7 +136,6 @@ fn sa_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutp
 }
 
 fn sa_create(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
-    let project = ctx.require_project()?;
     let name = args
         .positionals
         .first()
@@ -145,6 +144,7 @@ fn sa_create(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput
             flag: "NAME".into(),
             message: "Must be specified.".into(),
         })?;
+    let project = ctx.require_project()?;
     let mut sa_obj = serde_json::Map::new();
     if let Some(dn) = args.flag("display-name") {
         sa_obj.insert("displayName".into(), json!(dn));
@@ -233,19 +233,7 @@ fn sa_keys_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
             }
         }
     }
-    let val = api_get(
-        ctx,
-        "iam",
-        IAM_V1,
-        &format!("{}/keys", sa_resource_path(ctx, email)?),
-        &query,
-    )?;
-    let mut items = val
-        .get("keys")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-    if let Some(cb_raw) = args.flag("created-before") {
+    let created_before_cutoff = if let Some(cb_raw) = args.flag("created-before") {
         let cutoff = chrono::DateTime::parse_from_rfc3339(cb_raw)
             .map(|dt| dt.with_timezone(&chrono::Utc))
             .or_else(|_| {
@@ -259,6 +247,23 @@ fn sa_keys_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
                     "Invalid datetime '{cb_raw}'. Expected ISO-8601 / RFC3339 or YYYY-MM-DD."
                 ),
             })?;
+        Some(cutoff)
+    } else {
+        None
+    };
+    let val = api_get(
+        ctx,
+        "iam",
+        IAM_V1,
+        &format!("{}/keys", sa_resource_path(ctx, email)?),
+        &query,
+    )?;
+    let mut items = val
+        .get("keys")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    if let Some(cutoff) = created_before_cutoff {
         items.retain(|k| {
             k.get("validAfterTime")
                 .and_then(|v| v.as_str())
@@ -691,8 +696,10 @@ fn roles_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandO
         crate::validate_resource_id(role, "ROLE_ID")?;
         format!("v1/projects/{proj}/roles/{role}")
     } else {
-        crate::validate_resource_id(role, "ROLE_ID")?;
-        format!("v1/roles/{role}")
+        return Err(GcloudError::CommandError {
+            command: ctx.command_dot_path.clone(),
+            message: "Missing required argument [--organization or --project]: Should specify the project or organization name for custom roles.".into(),
+        });
     };
     let val = api_get(ctx, "iam", IAM_V1, &path, &[("alt", "json")])?;
     let opts = make_display_options(ctx, "yaml");
@@ -741,7 +748,6 @@ fn services_toggle(
     args: &ParsedCmdArgs,
     action: &str,
 ) -> Result<CommandOutput> {
-    let project = ctx.require_project()?;
     if args.positionals.is_empty() {
         return Err(GcloudError::InvalidArgument {
             command: ctx.command_dot_path.clone(),
@@ -749,6 +755,7 @@ fn services_toggle(
             message: "Must be specified.".into(),
         });
     }
+    let project = ctx.require_project()?;
     gcloud_http::validate_path_segment(&project, "project")?;
     let is_async = args.bool_flag("async");
     let poll_su_op = |op: serde_json::Value| -> Result<serde_json::Value> {

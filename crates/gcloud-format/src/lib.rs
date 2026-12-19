@@ -124,15 +124,42 @@ fn validate_format_depth(fmt: &str, depth: usize) -> Result<(), String> {
     if matches!(
         parsed_name.as_str(),
         "table" | "csv" | "value" | "get" | "multi"
-    ) {
-        if parsed_inner.trim().is_empty() {
-            return Err(format!(
-                "Format [{parsed_name}] requires a non-empty projection [{trimmed}]."
-            ));
-        }
+    ) && parsed_inner.trim().is_empty()
+    {
+        return Err(format!(
+            "Format [{parsed_name}] requires a non-empty projection [{trimmed}]."
+        ));
+    }
+    if !parsed_inner.trim().is_empty()
+        && matches!(
+            parsed_name.as_str(),
+            "table"
+                | "csv"
+                | "value"
+                | "get"
+                | "multi"
+                | "json"
+                | "yaml"
+                | "flattened"
+                | "list"
+                | "config"
+                | "text"
+                | "object"
+        )
+    {
         let raw_cols = split_top_level_preserving_empty(&parsed_inner, ',');
         if raw_cols.is_empty() || raw_cols.iter().any(|c| c.trim().is_empty()) {
             return Err(format!("Non-empty key name expected [{trimmed}]."));
+        }
+        if parsed_name != "multi" {
+            for raw_col in &raw_cols {
+                let expr_part = projection::split_top_level(raw_col, ':')
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default();
+                projection::validate_transform_calls_in_expr(&expr_part)
+                    .map_err(|e| format!("{e} in format [{trimmed}]."))?;
+            }
         }
     }
     if parsed_name == "multi" {
@@ -860,13 +887,21 @@ fn render_config(items: &[Value], attrs: &[String]) -> String {
             }
         }
     }
-    let mut out = String::new();
+    let title = extract_attr_value(attrs, "title");
+    let always_title = attrs.iter().any(|a| a.trim() == "always-display-title");
+    let mut body = String::new();
     for item in items {
         if let Value::Object(map) = item {
-            emit_config_map(map, "", is_export, is_unset, &mut out);
+            emit_config_map(map, "", is_export, is_unset, &mut body);
         }
     }
-    out
+    if let Some(t) = title
+        && (!body.is_empty() || always_title)
+    {
+        format!("{t}\n{body}")
+    } else {
+        body
+    }
 }
 
 fn render_python_object(items: &[Value], is_list: bool) -> String {
@@ -1216,6 +1251,12 @@ fn camel_to_snake_key(k: &str) -> String {
 fn collect_flattened_triples(val: &Value, prefix: &str, out: &mut Vec<(String, String, String)>) {
     match val {
         Value::Object(map) => {
+            if map.is_empty() {
+                if !prefix.is_empty() {
+                    out.push((camel_to_snake_key(prefix), prefix.to_string(), "{}".into()));
+                }
+                return;
+            }
             let mut keys: Vec<&String> = map.keys().collect();
             keys.sort();
             for k in keys {
@@ -1228,6 +1269,12 @@ fn collect_flattened_triples(val: &Value, prefix: &str, out: &mut Vec<(String, S
             }
         }
         Value::Array(arr) => {
+            if arr.is_empty() {
+                if !prefix.is_empty() {
+                    out.push((camel_to_snake_key(prefix), prefix.to_string(), "[]".into()));
+                }
+                return;
+            }
             for (idx, elem) in arr.iter().enumerate() {
                 let next = format!("{prefix}[{idx}]");
                 collect_flattened_triples(elem, &next, out);
@@ -1263,8 +1310,7 @@ fn render_flattened_projected(
         .rev()
         .find_map(|a| a.strip_prefix("separator="))
         .map(unescape_format_attr)
-        .unwrap_or_else(|| ":".to_string());
-    let default_sep = sep == ":";
+        .unwrap_or_else(|| ": ".to_string());
     let cols = projection::parse_columns(inner);
     if cols.is_empty() {
         let mut out = String::new();
@@ -1285,13 +1331,7 @@ fn render_flattened_projected(
                 .unwrap_or(0);
             for (k, v) in pairs {
                 let k_w = k.chars().count();
-                let pad = if no_pad {
-                    if default_sep { 1 } else { 0 }
-                } else if default_sep {
-                    max_k.saturating_sub(k_w) + 1
-                } else {
-                    max_k.saturating_sub(k_w)
-                };
+                let pad = if no_pad { 0 } else { max_k.saturating_sub(k_w) };
                 let v_escaped = escape_flattened_value(&v);
                 out.push_str(&format!("{k}{sep}{}{v_escaped}\n", " ".repeat(pad)));
             }
@@ -1331,13 +1371,7 @@ fn render_flattened_projected(
             .unwrap_or(0);
         for (_, k, v) in triples {
             let k_w = k.chars().count();
-            let pad = if no_pad {
-                if default_sep { 1 } else { 0 }
-            } else if default_sep {
-                max_k.saturating_sub(k_w) + 1
-            } else {
-                max_k.saturating_sub(k_w)
-            };
+            let pad = if no_pad { 0 } else { max_k.saturating_sub(k_w) };
             let v_escaped = escape_flattened_value(&v);
             out.push_str(&format!("{k}{sep}{}{v_escaped}\n", " ".repeat(pad)));
         }
@@ -1795,21 +1829,48 @@ fn unescape_format_attr(s: &str) -> String {
     out
 }
 
-fn eval_cell_with_delimiter(item: &Value, col: &projection::ColumnSpec, delimiter: &str) -> String {
+fn eval_cell_csv_or_value(
+    item: &Value,
+    col: &projection::ColumnSpec,
+    sep: &str,
+    delimiter: &str,
+    term: &str,
+    quote: bool,
+) -> String {
     let val = projection::eval_column_value(item, col);
+    let q = |s: String| -> String {
+        if quote {
+            csv_escape(&s, sep, delimiter, term)
+        } else {
+            s
+        }
+    };
     match val {
         Value::Array(arr) => arr
             .iter()
-            .map(projection::scalar_to_string)
-            .filter(|s| !s.is_empty())
+            .map(|elem| {
+                let s = if elem.is_null() {
+                    String::new()
+                } else {
+                    projection::scalar_to_string(elem)
+                };
+                q(s)
+            })
             .collect::<Vec<_>>()
             .join(delimiter),
         Value::Object(map) => map
             .iter()
-            .map(|(k, v)| format!("{k}={}", projection::scalar_to_string(v)))
+            .map(|(k, v)| {
+                let vs = if v.is_null() {
+                    "None".to_string()
+                } else {
+                    projection::scalar_to_string(v)
+                };
+                q(format!("{k}={vs}"))
+            })
             .collect::<Vec<_>>()
             .join(delimiter),
-        other => projection::scalar_to_string(&other),
+        other => q(projection::scalar_to_string(&other)),
     }
 }
 
@@ -1846,14 +1907,7 @@ fn render_value(items: &[Value], attrs: &[String], inner: &str) -> String {
     for item in items {
         let vals: Vec<String> = cols
             .iter()
-            .map(|c| {
-                let s = eval_cell_with_delimiter(item, c, &delim);
-                if quote {
-                    csv_escape(&s, &sep, &delim, &term)
-                } else {
-                    s
-                }
-            })
+            .map(|c| eval_cell_csv_or_value(item, c, &sep, &delim, &term, quote))
             .collect();
         out.push_str(&vals.join(&sep));
         out.push_str(&term);
@@ -1921,14 +1975,7 @@ fn render_csv(items: &[Value], attrs: &[String], inner: &str) -> String {
     for item in items {
         let row: Vec<String> = cols
             .iter()
-            .map(|c| {
-                let s = eval_cell_with_delimiter(item, c, &delim);
-                if no_quote {
-                    s
-                } else {
-                    csv_escape(&s, &sep, &delim, &term)
-                }
-            })
+            .map(|c| eval_cell_csv_or_value(item, c, &sep, &delim, &term, !no_quote))
             .collect();
         out.push_str(&row.join(&sep));
         out.push_str(&term);
@@ -1960,6 +2007,15 @@ fn render_bullet_list(items: &[Value], attrs: &[String], inner: &str) -> String 
     };
     let title = extract_attr_value(attrs, "title");
     let always_title = attrs.iter().any(|a| a.trim() == "always-display-title");
+    let compact = attrs
+        .iter()
+        .rev()
+        .find_map(|a| match a.as_str() {
+            "compact" => Some(true),
+            "no-compact" => Some(false),
+            _ => None,
+        })
+        .unwrap_or(false);
     let mut out = String::new();
     if let Some(t) = title
         && (!items.is_empty() || always_title)
@@ -1967,17 +2023,47 @@ fn render_bullet_list(items: &[Value], attrs: &[String], inner: &str) -> String 
         out.push_str(&t);
         out.push('\n');
     }
+    fn py_list_val_repr(v: &Value) -> String {
+        match v {
+            Value::Null => "None".to_string(),
+            Value::Bool(b) => if *b { "True" } else { "False" }.to_string(),
+            Value::Number(n) => n.to_string(),
+            Value::String(s) => s.clone(),
+            Value::Array(_) | Value::Object(_) => {
+                render_python_object(std::slice::from_ref(v), false)
+                    .trim_end_matches('\n')
+                    .to_string()
+            }
+        }
+    }
     for item in items {
         if cols.is_empty() {
             match item {
-                Value::Object(_) => {
-                    let yaml = format_yaml_single(&sort_json_keys(item));
-                    let lines: Vec<&str> = yaml.lines().collect();
-                    for (idx, l) in lines.into_iter().enumerate() {
-                        if idx == 0 {
-                            out.push_str(&format!(" - {l}\n"));
-                        } else {
-                            out.push_str(&format!("   {l}\n"));
+                Value::Object(map) => {
+                    let mut keys: Vec<&String> = map.keys().collect();
+                    keys.sort();
+                    let entries: Vec<String> = keys
+                        .into_iter()
+                        .filter_map(|k| {
+                            let v = &map[k];
+                            if v.is_null() {
+                                None
+                            } else {
+                                Some(format!("{k}: {}", py_list_val_repr(v)))
+                            }
+                        })
+                        .collect();
+                    if compact {
+                        if !entries.is_empty() {
+                            out.push_str(&format!(" - {}\n", entries.join(" ")));
+                        }
+                    } else {
+                        for (idx, line) in entries.into_iter().enumerate() {
+                            if idx == 0 {
+                                out.push_str(&format!(" - {line}\n"));
+                            } else {
+                                out.push_str(&format!("   {line}\n"));
+                            }
                         }
                     }
                 }
@@ -1992,11 +2078,17 @@ fn render_bullet_list(items: &[Value], attrs: &[String], inner: &str) -> String 
                 .map(|c| projection::eval_column(item, c))
                 .filter(|s| !s.is_empty())
                 .collect();
-            for (idx, v) in vals.into_iter().enumerate() {
-                if idx == 0 {
-                    out.push_str(&format!(" - {v}\n"));
-                } else {
-                    out.push_str(&format!("   {v}\n"));
+            if compact {
+                if !vals.is_empty() {
+                    out.push_str(&format!(" - {}\n", vals.join(" ")));
+                }
+            } else {
+                for (idx, v) in vals.into_iter().enumerate() {
+                    if idx == 0 {
+                        out.push_str(&format!(" - {v}\n"));
+                    } else {
+                        out.push_str(&format!("   {v}\n"));
+                    }
                 }
             }
         }
@@ -2274,6 +2366,12 @@ fn render_flattened_unprojected(items: &[Value], is_list: bool) -> String {
 fn collect_flattened_pairs(val: &Value, prefix: &str, out: &mut Vec<(String, String)>) {
     match val {
         Value::Object(map) => {
+            if map.is_empty() {
+                if !prefix.is_empty() {
+                    out.push((prefix.to_string(), "{}".to_string()));
+                }
+                return;
+            }
             for (k, v) in map {
                 let next = if prefix.is_empty() {
                     k.clone()
@@ -2284,6 +2382,12 @@ fn collect_flattened_pairs(val: &Value, prefix: &str, out: &mut Vec<(String, Str
             }
         }
         Value::Array(arr) => {
+            if arr.is_empty() {
+                if !prefix.is_empty() {
+                    out.push((prefix.to_string(), "[]".to_string()));
+                }
+                return;
+            }
             for (i, v) in arr.iter().enumerate() {
                 let next = format!("{prefix}[{i}]");
                 collect_flattened_pairs(v, &next, out);

@@ -294,6 +294,9 @@ pub fn validate_filter(expr: &str) -> Result<(), String> {
                             "Non-empty key name expected in filter [{trimmed}]."
                         ));
                     }
+                    let lhs_raw = &w[..pos];
+                    crate::projection::validate_transform_calls_in_expr(lhs_raw)
+                        .map_err(|e| format!("{e} in filter [{trimmed}]."))?;
                     let rhs_raw = &w[pos + op.len()..];
                     if rhs_raw.is_empty() {
                         return Err(format!("Term operand expected in filter [{trimmed}]."));
@@ -333,35 +336,7 @@ pub fn validate_filter(expr: &str) -> Result<(), String> {
                         && fn_name
                             .chars()
                             .all(|c| c.is_ascii_alphanumeric() || c == '_')
-                        && !matches!(
-                            fn_name,
-                            "firstof"
-                                | "basename"
-                                | "segment"
-                                | "scope"
-                                | "yesno"
-                                | "list"
-                                | "len"
-                                | "count"
-                                | "date"
-                                | "iso"
-                                | "lower"
-                                | "upper"
-                                | "slice"
-                                | "encode"
-                                | "decode"
-                                | "quota"
-                                | "sub"
-                                | "split"
-                                | "join"
-                                | "sort"
-                                | "size"
-                                | "duration"
-                                | "float"
-                                | "notnull"
-                                | "uri"
-                                | "format"
-                        )
+                        && !crate::projection::is_known_transform_name(fn_name)
                     {
                         return Err(format!(
                             "Unknown transform function [{fn_name}] in filter [{trimmed}]."
@@ -952,7 +927,16 @@ fn eval_comparison(res: &Value, path: &str, op: &str, rhs: &str) -> bool {
             return op == "!=";
         }
         return match op {
-            "=" | ":" => rhs.is_empty() || rhs.eq_ignore_ascii_case("null"),
+            "=" => rhs.is_empty() || rhs.eq_ignore_ascii_case("null"),
+            ":" => {
+                if rhs.is_empty() {
+                    true
+                } else if rhs == "*" {
+                    false
+                } else {
+                    str_matches_has("null", rhs)
+                }
+            }
             "!=" => !(rhs.is_empty() || rhs.eq_ignore_ascii_case("null")),
             "~" => Regex::new(rhs).map(|re| re.is_match("")).unwrap_or(false),
             "!~" => Regex::new(rhs).map(|re| !re.is_match("")).unwrap_or(true),
@@ -976,9 +960,40 @@ fn eval_comparison(res: &Value, path: &str, op: &str, rhs: &str) -> bool {
     }
 }
 
+fn numeric_operand_matches(val: &Value, rhs: &str) -> bool {
+    let parse_rhs_num = |s: &str| -> Option<f64> {
+        let t = s.trim();
+        if t.eq_ignore_ascii_case("true") {
+            return Some(1.0);
+        }
+        if t.eq_ignore_ascii_case("false") {
+            return Some(0.0);
+        }
+        t.parse::<f64>().ok().filter(|f| f.is_finite())
+    };
+    let val_num: Option<f64> = match val {
+        Value::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
+        Value::Number(n) => n.as_f64().filter(|f| f.is_finite()),
+        Value::String(s) => s.trim().parse::<f64>().ok().filter(|f| f.is_finite()),
+        _ => None,
+    };
+    if let (Some(a), Some(b)) = (val_num, parse_rhs_num(rhs)) {
+        return a == b;
+    }
+    false
+}
+
 fn value_matches_has(val: &Value, rhs: &str) -> bool {
     match val {
-        Value::Null => false,
+        Value::Null => {
+            if rhs.is_empty() {
+                true
+            } else if rhs == "*" {
+                false
+            } else {
+                str_matches_has("null", rhs)
+            }
+        }
         Value::Object(map) => {
             if rhs == "*" {
                 !map.is_empty()
@@ -995,12 +1010,14 @@ fn value_matches_has(val: &Value, rhs: &str) -> bool {
             }
         }
         _ => {
-            let s = value_to_string(val);
             if rhs == "*" {
-                !s.is_empty()
-            } else {
-                str_matches_has(&s, rhs)
+                return !value_to_string(val).is_empty();
             }
+            if !rhs.contains('*') && numeric_operand_matches(val, rhs) {
+                return true;
+            }
+            let s = value_to_string(val);
+            str_matches_has(&s, rhs)
         }
     }
 }
@@ -1041,7 +1058,7 @@ fn value_matches_eq(val: &Value, rhs: &str) -> bool {
             {
                 return a == b;
             }
-            false
+            numeric_operand_matches(val, rhs)
         }
         Value::Object(map) => map
             .iter()
@@ -1049,6 +1066,9 @@ fn value_matches_eq(val: &Value, rhs: &str) -> bool {
         Value::Array(arr) => arr.iter().any(|item| value_matches_eq(item, rhs)),
         Value::String(s) => {
             if s.eq_ignore_ascii_case(rhs) {
+                return true;
+            }
+            if numeric_operand_matches(val, rhs) {
                 return true;
             }
             if let (Ok(dt_a), Ok(dt_b)) = (

@@ -394,14 +394,21 @@ fn test_config_ini_injection_bool_y_and_plugins_round5() {
     let dcfg = std::fs::read_to_string(docker_dir.join("config.json")).unwrap();
     assert!(dcfg.contains("us-docker.pkg.dev"), "got: {dcfg}");
 
-    // 5. emulators env-init must shell-quote IPv6 brackets `[::1]:8085`
+    // 5. emulators env-init must shell-quote IPv6 brackets `[::1]:8085` from env.yaml
+    let emu_dir = tmp.path().join("pubsub_emu");
+    std::fs::create_dir_all(&emu_dir).unwrap();
+    std::fs::write(
+        emu_dir.join("env.yaml"),
+        "PUBSUB_EMULATOR_HOST: '[::1]:8085'\n",
+    )
+    .unwrap();
     let out6 = Command::new(gcloud_bin())
         .args([
             "beta",
             "emulators",
             "pubsub",
             "env-init",
-            "--host-port=[::1]:8085",
+            &format!("--data-dir={}", emu_dir.display()),
         ])
         .env("CLOUDSDK_CONFIG", tmp.path())
         .output()

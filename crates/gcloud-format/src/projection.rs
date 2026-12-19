@@ -33,12 +33,16 @@ pub enum Transform {
         undefined: String,
     },
     Len,
+    Count,
     Date {
         format: Option<String>,
         tz: Option<String>,
+        unit: f64,
         undefined: String,
     },
-    Iso,
+    Iso {
+        undefined: String,
+    },
     Lower,
     Upper,
     Slice {
@@ -46,15 +50,27 @@ pub enum Transform {
         end: Option<isize>,
         step: Option<isize>,
         single_index: Option<isize>,
+        undefined: String,
         invalid: bool,
     },
     Encode(String),
     Decode(String),
     FirstOf(Vec<String>),
     Quota,
-    Sub(String, String),
-    Split(String),
-    Join(String),
+    Sub {
+        pattern: String,
+        replacement: String,
+        count: usize,
+        ignorecase: bool,
+    },
+    Split {
+        sep: String,
+        undefined: String,
+    },
+    Join {
+        sep: String,
+        undefined: String,
+    },
     Sort,
     Size {
         units_in: Option<String>,
@@ -64,8 +80,13 @@ pub enum Transform {
         min: Option<f64>,
     },
     Duration {
-        parts: Option<usize>,
-        unit: Option<f64>,
+        start: Option<String>,
+        end: Option<String>,
+        parts: usize,
+        precision: usize,
+        calendar: bool,
+        unit: f64,
+        undefined: String,
     },
     Float {
         precision: usize,
@@ -74,6 +95,113 @@ pub enum Transform {
     },
     NotNull(String),
     Uri,
+}
+
+pub(crate) fn is_known_transform_name(name: &str) -> bool {
+    matches!(
+        name,
+        "firstof"
+            | "basename"
+            | "segment"
+            | "scope"
+            | "yesno"
+            | "list"
+            | "len"
+            | "count"
+            | "date"
+            | "iso"
+            | "lower"
+            | "upper"
+            | "slice"
+            | "encode"
+            | "decode"
+            | "quota"
+            | "sub"
+            | "split"
+            | "join"
+            | "sort"
+            | "size"
+            | "duration"
+            | "float"
+            | "notnull"
+            | "uri"
+            | "format"
+            | "always"
+            | "color"
+            | "extract"
+            | "group"
+            | "if"
+            | "map"
+            | "resolution"
+            | "setdefault"
+    )
+}
+
+/// Validate all `fn(...)` transform calls appearing in a key/projection expression.
+pub(crate) fn validate_transform_calls_in_expr(expr: &str) -> Result<(), String> {
+    let trimmed = expr.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let bytes = trimmed.as_bytes();
+    let mut i = 0;
+    let mut in_quote: Option<u8> = None;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            in_quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if b == b'[' {
+            bracket_depth += 1;
+            i += 1;
+            continue;
+        }
+        if b == b']' {
+            bracket_depth = bracket_depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+        if b == b'(' {
+            if paren_depth == 0 && bracket_depth == 0 {
+                // Scan backwards for identifier immediately preceding `(`
+                let mut start = i;
+                while start > 0
+                    && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_')
+                {
+                    start -= 1;
+                }
+                let fn_name = &trimmed[start..i];
+                if !fn_name.is_empty() && !is_known_transform_name(fn_name) {
+                    return Err(format!("Unknown transform function [{fn_name}]"));
+                }
+            }
+            paren_depth += 1;
+            i += 1;
+            continue;
+        }
+        if b == b')' {
+            paren_depth = paren_depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+        i += 1;
+    }
+    Ok(())
 }
 
 /// Parse a projection column list like `projectId:label=PROJECT_ID,name,zone.basename():label=ZONE`
@@ -283,14 +411,26 @@ fn parse_transform(s: &str) -> Option<Transform> {
             let mut separator = ",".to_string();
             let mut show = None;
             let mut undefined = String::new();
+            let mut pos_idx = 0usize;
             for kv in split_top_level(args_str, ',') {
                 let kv = kv.trim();
+                if kv.is_empty() {
+                    continue;
+                }
                 if let Some(v) = kv.strip_prefix("separator=") {
                     separator = unquote(v).to_string();
                 } else if let Some(v) = kv.strip_prefix("show=") {
                     show = Some(unquote(v).to_string());
                 } else if let Some(v) = kv.strip_prefix("undefined=") {
                     undefined = unquote(v).to_string();
+                } else if !kv.contains('=') {
+                    match pos_idx {
+                        0 => show = Some(unquote(kv).to_string()),
+                        1 => undefined = unquote(kv).to_string(),
+                        2 => separator = unquote(kv).to_string(),
+                        _ => {}
+                    }
+                    pos_idx += 1;
                 }
             }
             Some(Transform::List {
@@ -299,11 +439,14 @@ fn parse_transform(s: &str) -> Option<Transform> {
                 undefined,
             })
         }
-        "len" | "count" => Some(Transform::Len),
+        "len" => Some(Transform::Len),
+        "count" => Some(Transform::Count),
         "date" => {
             let mut format = None;
             let mut tz = None;
+            let mut unit = 1.0f64;
             let mut undefined = String::new();
+            let mut pos_idx = 0usize;
             for kv in split_top_level(args_str, ',') {
                 let kv = kv.trim();
                 if kv.is_empty() {
@@ -313,27 +456,71 @@ fn parse_transform(s: &str) -> Option<Transform> {
                     format = Some(unquote(v).to_string());
                 } else if let Some(v) = kv.strip_prefix("tz=") {
                     tz = Some(unquote(v).to_string());
+                } else if let Some(v) = kv.strip_prefix("unit=") {
+                    if let Ok(u) = unquote(v).parse::<f64>()
+                        && u.is_finite()
+                        && u > 0.0
+                    {
+                        unit = u;
+                    }
                 } else if let Some(v) = kv.strip_prefix("undefined=") {
                     undefined = unquote(v).to_string();
-                } else if !kv.contains('=') && format.is_none() {
-                    format = Some(unquote(kv).to_string());
+                } else if !kv.contains('=') {
+                    match pos_idx {
+                        0 if format.is_none() => format = Some(unquote(kv).to_string()),
+                        1 => {
+                            if let Ok(u) = unquote(kv).parse::<f64>()
+                                && u.is_finite()
+                                && u > 0.0
+                            {
+                                unit = u;
+                            }
+                        }
+                        2 => undefined = unquote(kv).to_string(),
+                        3 => tz = Some(unquote(kv).to_string()),
+                        _ => {}
+                    }
+                    pos_idx += 1;
                 }
             }
             Some(Transform::Date {
                 format,
                 tz,
+                unit,
                 undefined,
             })
         }
-        "iso" => Some(Transform::Iso),
+        "iso" => {
+            let mut undefined = "T".to_string();
+            for kv in split_top_level(args_str, ',') {
+                let kv = kv.trim();
+                if kv.is_empty() {
+                    continue;
+                }
+                if let Some(v) = kv.strip_prefix("undefined=") {
+                    undefined = unquote(v).to_string();
+                } else if !kv.contains('=') {
+                    undefined = unquote(kv).to_string();
+                }
+            }
+            Some(Transform::Iso { undefined })
+        }
         "lower" => Some(Transform::Lower),
         "upper" => Some(Transform::Upper),
         "slice" => {
-            let slice_arg = split_top_level(args_str, ',')
-                .into_iter()
-                .next()
-                .unwrap_or_default();
-            let slice_arg = unquote(slice_arg.trim());
+            let mut slice_arg = String::new();
+            let mut undefined = String::new();
+            for kv in split_top_level(args_str, ',') {
+                let kv = kv.trim();
+                if kv.is_empty() {
+                    continue;
+                }
+                if let Some(v) = kv.strip_prefix("undefined=") {
+                    undefined = unquote(v).to_string();
+                } else if slice_arg.is_empty() {
+                    slice_arg = unquote(kv).to_string();
+                }
+            }
             if !slice_arg.contains(':') {
                 let trimmed_arg = slice_arg.trim();
                 let idx = trimmed_arg.parse::<isize>().ok();
@@ -343,6 +530,7 @@ fn parse_transform(s: &str) -> Option<Transform> {
                     end: None,
                     step: None,
                     single_index: idx,
+                    undefined,
                     invalid,
                 })
             } else {
@@ -363,6 +551,7 @@ fn parse_transform(s: &str) -> Option<Transform> {
                         end: None,
                         step: None,
                         single_index: None,
+                        undefined,
                         invalid: true,
                     })
                 } else {
@@ -374,6 +563,7 @@ fn parse_transform(s: &str) -> Option<Transform> {
                         end,
                         step,
                         single_index: None,
+                        undefined,
                         invalid: inv1 || inv2 || inv3,
                     })
                 }
@@ -383,34 +573,93 @@ fn parse_transform(s: &str) -> Option<Transform> {
         "decode" => Some(Transform::Decode(unquote(args_str.trim()).to_string())),
         "quota" => Some(Transform::Quota),
         "sub" => {
-            let parts = split_top_level(args_str, ',');
-            let pat = parts
-                .first()
-                .map(|s| unquote(s.trim()).to_string())
-                .unwrap_or_default();
-            let rep = parts
-                .get(1)
-                .map(|s| unquote(s.trim()).to_string())
-                .unwrap_or_default();
-            Some(Transform::Sub(pat, rep))
+            let mut pattern = String::new();
+            let mut replacement = String::new();
+            let mut count = 0usize;
+            let mut ignorecase = true;
+            let mut pos_idx = 0usize;
+            for kv in split_top_level(args_str, ',') {
+                let kv = kv.trim();
+                if kv.is_empty() {
+                    continue;
+                }
+                if let Some(v) = kv.strip_prefix("pattern=") {
+                    pattern = unquote(v).to_string();
+                } else if let Some(v) = kv.strip_prefix("replacement=") {
+                    replacement = unquote(v).to_string();
+                } else if let Some(v) = kv.strip_prefix("count=") {
+                    count = unquote(v).parse::<usize>().unwrap_or(0);
+                } else if let Some(v) = kv.strip_prefix("ignorecase=") {
+                    let low = unquote(v).to_ascii_lowercase();
+                    ignorecase = !matches!(low.as_str(), "false" | "0" | "no");
+                } else {
+                    match pos_idx {
+                        0 => pattern = unquote(kv).to_string(),
+                        1 => replacement = unquote(kv).to_string(),
+                        2 => count = unquote(kv).parse::<usize>().unwrap_or(0),
+                        3 => {
+                            let low = unquote(kv).to_ascii_lowercase();
+                            ignorecase = !matches!(low.as_str(), "false" | "0" | "no");
+                        }
+                        _ => {}
+                    }
+                    pos_idx += 1;
+                }
+            }
+            Some(Transform::Sub {
+                pattern,
+                replacement,
+                count,
+                ignorecase,
+            })
         }
         "split" => {
-            let raw_arg = args_str.trim();
-            let sep = if raw_arg.is_empty() {
-                "/".to_string()
-            } else {
-                unquote(raw_arg).to_string()
-            };
-            Some(Transform::Split(sep))
+            let mut sep = "/".to_string();
+            let mut undefined = String::new();
+            let mut pos_idx = 0usize;
+            for kv in split_top_level(args_str, ',') {
+                let kv = kv.trim();
+                if kv.is_empty() {
+                    continue;
+                }
+                if let Some(v) = kv.strip_prefix("sep=") {
+                    sep = unquote(v).to_string();
+                } else if let Some(v) = kv.strip_prefix("undefined=") {
+                    undefined = unquote(v).to_string();
+                } else {
+                    match pos_idx {
+                        0 => sep = unquote(kv).to_string(),
+                        1 => undefined = unquote(kv).to_string(),
+                        _ => {}
+                    }
+                    pos_idx += 1;
+                }
+            }
+            Some(Transform::Split { sep, undefined })
         }
         "join" => {
-            let raw_arg = args_str.trim();
-            let sep = if raw_arg.is_empty() {
-                "/".to_string()
-            } else {
-                unquote(raw_arg).to_string()
-            };
-            Some(Transform::Join(sep))
+            let mut sep = "/".to_string();
+            let mut undefined = String::new();
+            let mut pos_idx = 0usize;
+            for kv in split_top_level(args_str, ',') {
+                let kv = kv.trim();
+                if kv.is_empty() {
+                    continue;
+                }
+                if let Some(v) = kv.strip_prefix("sep=") {
+                    sep = unquote(v).to_string();
+                } else if let Some(v) = kv.strip_prefix("undefined=") {
+                    undefined = unquote(v).to_string();
+                } else {
+                    match pos_idx {
+                        0 => sep = unquote(kv).to_string(),
+                        1 => undefined = unquote(kv).to_string(),
+                        _ => {}
+                    }
+                    pos_idx += 1;
+                }
+            }
+            Some(Transform::Join { sep, undefined })
         }
         "sort" => Some(Transform::Sort),
         "size" => {
@@ -419,8 +668,12 @@ fn parse_transform(s: &str) -> Option<Transform> {
             let mut precision = None;
             let mut zero = None;
             let mut min = None;
+            let mut pos_idx = 0usize;
             for kv in split_top_level(args_str, ',') {
                 let kv = kv.trim();
+                if kv.is_empty() {
+                    continue;
+                }
                 if let Some(v) = kv.strip_prefix("units_in=") {
                     units_in = Some(unquote(v).to_string());
                 } else if let Some(v) = kv.strip_prefix("units_out=") {
@@ -434,6 +687,21 @@ fn parse_transform(s: &str) -> Option<Transform> {
                         .parse::<f64>()
                         .ok()
                         .filter(|x| x.is_finite() && *x > 0.0);
+                } else if !kv.contains('=') {
+                    match pos_idx {
+                        0 => zero = Some(unquote(kv).to_string()),
+                        1 => units_in = Some(unquote(kv).to_string()),
+                        2 => units_out = Some(unquote(kv).to_string()),
+                        3 => {
+                            min = unquote(kv)
+                                .parse::<f64>()
+                                .ok()
+                                .filter(|x| x.is_finite() && *x > 0.0)
+                        }
+                        4 => precision = unquote(kv).parse::<usize>().ok().map(|p| p.min(20)),
+                        _ => {}
+                    }
+                    pos_idx += 1;
                 }
             }
             Some(Transform::Size {
@@ -445,20 +713,101 @@ fn parse_transform(s: &str) -> Option<Transform> {
             })
         }
         "duration" => {
-            let mut parts = None;
-            let mut unit = None;
+            let mut start: Option<String> = None;
+            let mut end: Option<String> = None;
+            let mut parts = 3usize;
+            let mut precision = 3usize;
+            let mut calendar = true;
+            let mut unit = 1.0f64;
+            let mut undefined = String::new();
+            let mut pos_idx = 0usize;
             for kv in split_top_level(args_str, ',') {
                 let kv = kv.trim();
-                if let Some(v) = kv.strip_prefix("parts=") {
-                    parts = unquote(v).parse::<usize>().ok();
+                if kv.is_empty() {
+                    continue;
+                }
+                if let Some(v) = kv.strip_prefix("start=") {
+                    let s = unquote(v).to_string();
+                    if !s.is_empty() {
+                        start = Some(s);
+                    }
+                } else if let Some(v) = kv.strip_prefix("end=") {
+                    let s = unquote(v).to_string();
+                    if !s.is_empty() {
+                        end = Some(s);
+                    }
+                } else if let Some(v) = kv.strip_prefix("parts=") {
+                    if let Ok(p) = unquote(v).parse::<usize>() {
+                        parts = p;
+                    }
+                } else if let Some(v) = kv.strip_prefix("precision=") {
+                    if let Ok(p) = unquote(v).parse::<usize>() {
+                        precision = p.min(9);
+                    }
+                } else if let Some(v) = kv.strip_prefix("calendar=") {
+                    let low = unquote(v).to_ascii_lowercase();
+                    calendar = !matches!(low.as_str(), "false" | "0" | "no");
                 } else if let Some(v) = kv.strip_prefix("unit=") {
-                    unit = unquote(v)
-                        .parse::<f64>()
-                        .ok()
-                        .filter(|x| x.is_finite() && *x > 0.0);
+                    if let Ok(u) = unquote(v).parse::<f64>()
+                        && u.is_finite()
+                        && u > 0.0
+                    {
+                        unit = u;
+                    }
+                } else if let Some(v) = kv.strip_prefix("undefined=") {
+                    undefined = unquote(v).to_string();
+                } else if !kv.contains('=') {
+                    // Match upstream `TransformDuration(r, start='', end='', parts=3, precision=3, calendar=True, unit=1, undefined='')`
+                    match pos_idx {
+                        0 => {
+                            let s = unquote(kv).to_string();
+                            if !s.is_empty() {
+                                start = Some(s);
+                            }
+                        }
+                        1 => {
+                            let s = unquote(kv).to_string();
+                            if !s.is_empty() {
+                                end = Some(s);
+                            }
+                        }
+                        2 => {
+                            if let Ok(p) = unquote(kv).parse::<usize>() {
+                                parts = p;
+                            }
+                        }
+                        3 => {
+                            if let Ok(p) = unquote(kv).parse::<usize>() {
+                                precision = p.min(9);
+                            }
+                        }
+                        4 => {
+                            let low = unquote(kv).to_ascii_lowercase();
+                            calendar = !matches!(low.as_str(), "false" | "0" | "no");
+                        }
+                        5 => {
+                            if let Ok(u) = unquote(kv).parse::<f64>()
+                                && u.is_finite()
+                                && u > 0.0
+                            {
+                                unit = u;
+                            }
+                        }
+                        6 => undefined = unquote(kv).to_string(),
+                        _ => {}
+                    }
+                    pos_idx += 1;
                 }
             }
-            Some(Transform::Duration { parts, unit })
+            Some(Transform::Duration {
+                start,
+                end,
+                parts,
+                precision,
+                calendar,
+                unit,
+                undefined,
+            })
         }
         "float" => {
             let mut precision = 6usize;
@@ -618,7 +967,7 @@ fn apply_transform(val: Value, t: &Transform, depth: usize) -> Value {
             if truthy {
                 match yes {
                     Some(y) => Value::String(y.clone()),
-                    None => Value::String(scalar_to_string(&val)),
+                    None => val,
                 }
             } else {
                 Value::String(no.clone())
@@ -636,7 +985,13 @@ fn apply_transform(val: Value, t: &Transform, depth: usize) -> Value {
                 } else {
                     Value::String(
                         arr.iter()
-                            .map(scalar_to_string)
+                            .map(|v| {
+                                if v.is_null() {
+                                    "None".to_string()
+                                } else {
+                                    scalar_to_string(v)
+                                }
+                            })
                             .collect::<Vec<_>>()
                             .join(separator),
                     )
@@ -648,10 +1003,17 @@ fn apply_transform(val: Value, t: &Transform, depth: usize) -> Value {
                 }
                 let parts: Vec<String> = map
                     .iter()
-                    .map(|(k, v)| match show.as_deref() {
-                        Some("keys") => k.clone(),
-                        Some("values") => scalar_to_string(v),
-                        _ => format!("{k}={}", scalar_to_string(v)),
+                    .map(|(k, v)| {
+                        let vs = if v.is_null() {
+                            "None".to_string()
+                        } else {
+                            scalar_to_string(v)
+                        };
+                        match show.as_deref() {
+                            Some("keys") => k.clone(),
+                            Some("values") => vs,
+                            _ => format!("{k}={vs}"),
+                        }
                     })
                     .collect();
                 Value::String(parts.join(separator))
@@ -664,74 +1026,55 @@ fn apply_transform(val: Value, t: &Transform, depth: usize) -> Value {
             Value::String(s) => Value::Number(s.chars().count().into()),
             _ => Value::Number(0.into()),
         },
+        Transform::Count => {
+            let mut counts: std::collections::BTreeMap<String, u64> =
+                std::collections::BTreeMap::new();
+            match val {
+                Value::Array(arr) => {
+                    for elem in arr {
+                        let k = if elem.is_null() {
+                            "None".to_string()
+                        } else {
+                            scalar_to_string(&elem)
+                        };
+                        *counts.entry(k).or_insert(0) += 1;
+                    }
+                }
+                Value::String(s) => {
+                    for ch in s.chars() {
+                        *counts.entry(ch.to_string()).or_insert(0) += 1;
+                    }
+                }
+                Value::Object(map) => {
+                    for k in map.keys() {
+                        *counts.entry(k.clone()).or_insert(0) += 1;
+                    }
+                }
+                _ => {}
+            }
+            let mut out = serde_json::Map::new();
+            for (k, c) in counts {
+                out.insert(k, Value::Number(c.into()));
+            }
+            Value::Object(out)
+        }
         Transform::Date {
             format,
             tz,
+            unit,
             undefined,
-        } => {
-            let s = scalar_to_string(&val);
-            if s.is_empty() {
-                return Value::String(undefined.clone());
-            }
-            let parsed_dt: Option<chrono::DateTime<chrono::FixedOffset>> =
-                chrono::DateTime::parse_from_rfc3339(&s).ok().or_else(|| {
-                    let epoch_f = s.trim().parse::<f64>().ok().filter(|x| x.is_finite())?;
-                    let secs = epoch_f.trunc() as i64;
-                    let nanos = ((epoch_f.fract().abs()) * 1e9).round() as u32;
-                    let utc = chrono::DateTime::from_timestamp(secs, nanos.min(999_999_999))?;
-                    Some(utc.fixed_offset())
-                });
-            if let Some(dt) = parsed_dt {
-                let dt_fixed = match tz.as_deref().map(|z| z.trim().to_ascii_uppercase()) {
-                    Some(ref z) if z == "UTC" || z == "Z" || z == "GMT" => {
-                        dt.with_timezone(&chrono::FixedOffset::east_opt(0).unwrap())
-                    }
-                    Some(ref z) if z == "LOCAL" => {
-                        let local = dt.with_timezone(&chrono::Local);
-                        local.fixed_offset()
-                    }
-                    Some(ref z) if z.starts_with('+') || z.starts_with('-') => parse_tz_offset(z)
-                        .map(|off| dt.with_timezone(&off))
-                        .unwrap_or(dt),
-                    _ => dt,
-                };
-                let raw_fmt = format.as_deref().unwrap_or("%Y-%m-%dT%H:%M:%S");
-                let offset_secs = dt_fixed.offset().local_minus_utc();
-                let ez_repl = if offset_secs == 0 { "Z" } else { "%:z" };
-                let expanded_fmt = raw_fmt.replace("%Ez", ez_repl).replace("%Oz", "%:z");
-                let mut formatted = String::new();
-                if std::fmt::Write::write_fmt(
-                    &mut formatted,
-                    format_args!("{}", dt_fixed.format(&expanded_fmt)),
-                )
-                .is_ok()
-                {
-                    Value::String(formatted)
-                } else {
-                    Value::String(s)
-                }
-            } else {
-                let stripped = s.strip_suffix('Z').unwrap_or(&s);
-                Value::String(stripped.to_string())
-            }
+        } => format_date_value(&val, format.as_deref(), tz.as_deref(), *unit, undefined),
+        Transform::Iso { undefined } => {
+            format_date_value(&val, Some("%Y-%m-%dT%H:%M:%S%.3f%Oz"), None, 1.0, undefined)
         }
-        Transform::Iso => {
-            let s = scalar_to_string(&val);
-            if s.is_empty() {
-                return Value::String("T".to_string());
-            }
-            if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&s) {
-                return Value::String(dt.format("%Y-%m-%dT%H:%M:%S%.3f%:z").to_string());
-            }
-            let formatted = if let Some(base) = s.strip_suffix('Z') {
-                format!("{base}+00:00")
-            } else {
-                s
-            };
-            Value::String(formatted)
-        }
-        Transform::Lower => Value::String(scalar_to_string(&val).to_ascii_lowercase()),
-        Transform::Upper => Value::String(scalar_to_string(&val).to_ascii_uppercase()),
+        Transform::Lower => match val {
+            Value::String(s) => Value::String(s.to_lowercase()),
+            other => other,
+        },
+        Transform::Upper => match val {
+            Value::String(s) => Value::String(s.to_uppercase()),
+            other => other,
+        },
         Transform::FirstOf(keys) => {
             if depth >= MAX_PROJECTION_DEPTH {
                 return Value::Null;
@@ -757,10 +1100,14 @@ fn apply_transform(val: Value, t: &Transform, depth: usize) -> Value {
             end,
             step,
             single_index,
+            undefined,
             invalid,
         } => {
             if *invalid {
-                return Value::String(String::new());
+                return Value::String(undefined.clone());
+            }
+            if val.is_null() {
+                return Value::String(undefined.clone());
             }
             if let Some(idx) = single_index {
                 return match val {
@@ -771,9 +1118,9 @@ fn apply_transform(val: Value, t: &Transform, depth: usize) -> Value {
                             *idx
                         };
                         if resolved >= 0 && (resolved as usize) < arr.len() {
-                            arr[resolved as usize].clone()
+                            Value::Array(vec![arr[resolved as usize].clone()])
                         } else {
-                            Value::Null
+                            Value::Array(vec![])
                         }
                     }
                     Value::String(str_val) => {
@@ -784,12 +1131,12 @@ fn apply_transform(val: Value, t: &Transform, depth: usize) -> Value {
                             *idx
                         };
                         if resolved >= 0 && (resolved as usize) < chars.len() {
-                            Value::String(chars[resolved as usize].to_string())
+                            Value::Array(vec![Value::String(chars[resolved as usize].to_string())])
                         } else {
-                            Value::String(String::new())
+                            Value::Array(vec![])
                         }
                     }
-                    other => other,
+                    _ => Value::String(undefined.clone()),
                 };
             }
             let step = step.unwrap_or(1);
@@ -848,41 +1195,83 @@ fn apply_transform(val: Value, t: &Transform, depth: usize) -> Value {
                 Value::String(str_val) => {
                     let chars: Vec<char> = str_val.chars().collect();
                     let idxs = slice_indices(chars.len(), *start, *end, step);
-                    // Python gcloud `slice()` returns a list of characters (rendered with `;` in value())
                     Value::Array(
                         idxs.into_iter()
                             .map(|i| Value::String(chars[i].to_string()))
                             .collect(),
                     )
                 }
-                other => other,
+                _ => Value::String(undefined.clone()),
             }
         }
-        Transform::Sub(pat, rep) => {
+        Transform::Sub {
+            pattern,
+            replacement,
+            count,
+            ignorecase,
+        } => {
+            if val.is_null() {
+                return Value::Null;
+            }
             let s = scalar_to_string(&val);
-            if let Ok(re) = regex::Regex::new(pat) {
-                let rust_rep = translate_py_re_replacement(rep);
-                Value::String(re.replace_all(&s, rust_rep.as_str()).into_owned())
+            if let Ok(re) = regex::RegexBuilder::new(pattern)
+                .case_insensitive(*ignorecase)
+                .multi_line(true)
+                .dot_matches_new_line(true)
+                .build()
+            {
+                let rust_rep = translate_py_re_replacement(replacement);
+                let out = if *count > 0 {
+                    re.replacen(&s, *count, rust_rep.as_str()).into_owned()
+                } else {
+                    re.replace_all(&s, rust_rep.as_str()).into_owned()
+                };
+                Value::String(out)
             } else {
                 Value::String(s)
             }
         }
-        Transform::Split(sep) => {
+        Transform::Split { sep, undefined } => {
+            if val.is_null() {
+                return Value::String(undefined.clone());
+            }
             let s = scalar_to_string(&val);
+            if s.is_empty() {
+                return Value::String(undefined.clone());
+            }
             Value::Array(
                 s.split(sep.as_str())
                     .map(|p| Value::String(p.to_string()))
                     .collect(),
             )
         }
-        Transform::Join(sep) => match val {
-            Value::Array(arr) => Value::String(
-                arr.iter()
-                    .map(scalar_to_string)
-                    .collect::<Vec<_>>()
-                    .join(sep),
-            ),
-            other => other,
+        Transform::Join { sep, undefined } => match val {
+            Value::Null => Value::String(undefined.clone()),
+            Value::Array(arr) => {
+                if arr.is_empty() {
+                    Value::String(undefined.clone())
+                } else {
+                    Value::String(
+                        arr.iter()
+                            .map(scalar_to_string)
+                            .collect::<Vec<_>>()
+                            .join(sep),
+                    )
+                }
+            }
+            Value::String(s) => {
+                if s.is_empty() {
+                    Value::String(undefined.clone())
+                } else {
+                    Value::String(
+                        s.chars()
+                            .map(|c| c.to_string())
+                            .collect::<Vec<_>>()
+                            .join(sep),
+                    )
+                }
+            }
+            _ => Value::String(undefined.clone()),
         },
         Transform::Sort => match val {
             Value::Array(mut arr) => {
@@ -903,24 +1292,39 @@ fn apply_transform(val: Value, t: &Transform, depth: usize) -> Value {
             min,
         } => {
             fn unit_mult(u: &str) -> f64 {
-                match u {
-                    "B" | "" => 1.0,
-                    "K" | "Ki" | "KiB" | "KB" | "kB" => 1024.0,
-                    "M" | "Mi" | "MiB" | "MB" => 1024.0 * 1024.0,
-                    "G" | "Gi" | "GiB" | "GB" => 1024.0 * 1024.0 * 1024.0,
-                    "T" | "Ti" | "TiB" | "TB" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
-                    "P" | "Pi" | "PiB" | "PB" => 1024.0 * 1024.0 * 1024.0 * 1024.0 * 1024.0,
+                let t = u.trim();
+                if let Ok(num) = t.parse::<f64>()
+                    && num.is_finite()
+                    && num > 0.0
+                {
+                    return num;
+                }
+                match t.chars().next().map(|c| c.to_ascii_uppercase()) {
+                    Some('K') => 1024.0,
+                    Some('M') => 1024.0 * 1024.0,
+                    Some('G') => 1024.0 * 1024.0 * 1024.0,
+                    Some('T') => 1024.0 * 1024.0 * 1024.0 * 1024.0,
+                    Some('P') => 1024.0 * 1024.0 * 1024.0 * 1024.0 * 1024.0,
                     _ => 1.0,
                 }
             }
             let raw_s = scalar_to_string(&val);
-            let parsed = if raw_s.is_empty() {
+            let is_non_numeric_str = !raw_s.is_empty() && raw_s.trim().parse::<f64>().is_err();
+            let parsed = if raw_s.is_empty() || is_non_numeric_str {
                 Some(0.0)
             } else {
-                raw_s.parse::<f64>().ok()
+                raw_s.trim().parse::<f64>().ok()
             };
             match parsed {
                 Some(n) if n.is_finite() => {
+                    if is_non_numeric_str {
+                        if let Some(z) = zero {
+                            return Value::String(z.clone());
+                        }
+                        if units_out.is_none() {
+                            return Value::String("0 bytes".to_string());
+                        }
+                    }
                     if n == 0.0 {
                         if let Some(z) = zero {
                             return Value::String(z.clone());
@@ -952,9 +1356,10 @@ fn apply_transform(val: Value, t: &Transform, depth: usize) -> Value {
                         return Value::String(format!("< {mnum} {}", units[mu]));
                     }
                     if let Some(uo) = units_out.as_deref()
-                        && uo.chars().next().is_some_and(|c| {
-                            matches!(c.to_ascii_uppercase(), 'K' | 'M' | 'G' | 'T' | 'P')
-                        })
+                        && (uo.trim().parse::<f64>().is_ok()
+                            || uo.chars().next().is_some_and(|c| {
+                                matches!(c.to_ascii_uppercase(), 'K' | 'M' | 'G' | 'T' | 'P')
+                            }))
                     {
                         let out_val = bytes / unit_mult(uo);
                         let p = precision.unwrap_or(1).min(20);
@@ -976,12 +1381,50 @@ fn apply_transform(val: Value, t: &Transform, depth: usize) -> Value {
                     };
                     Value::String(format!("{num_s} {}", units[u]))
                 }
-                _ => Value::String(raw_s),
+                _ => Value::String("0 bytes".to_string()),
             }
         }
-        Transform::Duration { parts, unit } => {
+        Transform::Duration {
+            start,
+            end,
+            parts,
+            precision,
+            calendar,
+            unit,
+            undefined,
+        } => {
+            if let Some(start_attr) = start {
+                let Some(start_v) = lookup_single(&val, start_attr) else {
+                    return Value::String(undefined.clone());
+                };
+                let start_s = scalar_to_string(&start_v);
+                let Ok(start_dt) = chrono::DateTime::parse_from_rfc3339(&start_s) else {
+                    return Value::String(undefined.clone());
+                };
+                let end_dt = if let Some(end_attr) = end {
+                    let Some(end_v) = lookup_single(&val, end_attr) else {
+                        return Value::String(undefined.clone());
+                    };
+                    let end_s = scalar_to_string(&end_v);
+                    match chrono::DateTime::parse_from_rfc3339(&end_s) {
+                        Ok(dt) => dt.with_timezone(&chrono::Utc),
+                        Err(_) => return Value::String(undefined.clone()),
+                    }
+                } else {
+                    chrono::Utc::now()
+                };
+                let diff = end_dt.signed_duration_since(start_dt.with_timezone(&chrono::Utc));
+                let secs = diff.num_milliseconds() as f64 / 1000.0;
+                return Value::String(
+                    format_iso_duration(&secs.to_string(), *parts, *precision, *calendar, 1.0)
+                        .unwrap_or_else(|| undefined.clone()),
+                );
+            }
             let s = scalar_to_string(&val);
-            Value::String(format_iso_duration(&s, *parts, *unit).unwrap_or_default())
+            Value::String(
+                format_iso_duration(&s, *parts, *precision, *calendar, *unit)
+                    .unwrap_or_else(|| undefined.clone()),
+            )
         }
         Transform::Float {
             precision,
@@ -994,18 +1437,20 @@ fn apply_transform(val: Value, t: &Transform, depth: usize) -> Value {
             {
                 let p = (*precision).min(20);
                 let out = match spec {
-                    Some('f') => format!("{f:.p$}"),
-                    Some('e') => {
+                    Some('f') | Some('F') => format!("{f:.p$}"),
+                    Some('e') | Some('E') => {
+                        let exp_ch = if *spec == Some('E') { 'E' } else { 'e' };
                         let raw = format!("{f:.p$e}");
                         if let Some((mant, epart)) = raw.split_once('e') {
                             let e_num: i32 = epart.parse().unwrap_or(0);
                             let sign = if e_num < 0 { '-' } else { '+' };
-                            format!("{mant}e{sign}{:02}", e_num.abs())
+                            format!("{mant}{exp_ch}{sign}{:02}", e_num.abs())
                         } else {
                             raw
                         }
                     }
                     Some('g') => format_sig_figs(f, p),
+                    Some('G') => format_sig_figs(f, p).replace('e', "E"),
                     _ => {
                         let repr = format_sig_figs(f, p);
                         if let Some(idx) = repr.find("e+")
@@ -1026,13 +1471,36 @@ fn apply_transform(val: Value, t: &Transform, depth: usize) -> Value {
             }
         }
         Transform::NotNull(fallback) => match val {
-            Value::Array(arr) if fallback.is_empty() => {
-                Value::Array(arr.into_iter().filter(|e| !e.is_null()).collect())
+            Value::Array(arr) => {
+                let filtered: Vec<Value> = arr.into_iter().filter(|e| !e.is_null()).collect();
+                if filtered.is_empty() && !fallback.is_empty() {
+                    Value::String(fallback.clone())
+                } else {
+                    Value::Array(filtered)
+                }
             }
-            _ if val.is_null() || scalar_to_string(&val).is_empty() => {
-                Value::String(fallback.clone())
+            Value::String(s) => {
+                if s.is_empty() && !fallback.is_empty() {
+                    Value::String(fallback.clone())
+                } else {
+                    Value::Array(s.chars().map(|c| Value::String(c.to_string())).collect())
+                }
             }
-            other => other,
+            Value::Object(map) => {
+                let keys: Vec<Value> = map.into_iter().map(|(k, _)| Value::String(k)).collect();
+                if keys.is_empty() && !fallback.is_empty() {
+                    Value::String(fallback.clone())
+                } else {
+                    Value::Array(keys)
+                }
+            }
+            _ => {
+                if !fallback.is_empty() {
+                    Value::String(fallback.clone())
+                } else {
+                    Value::Array(vec![])
+                }
+            }
         },
         Transform::Uri => {
             if let Value::Object(map) = &val
@@ -1630,12 +2098,103 @@ fn parse_tz_offset(s: &str) -> Option<chrono::FixedOffset> {
     chrono::FixedOffset::east_opt(secs)
 }
 
+fn format_date_value(
+    val: &Value,
+    format: Option<&str>,
+    tz: Option<&str>,
+    unit: f64,
+    undefined: &str,
+) -> Value {
+    let s = scalar_to_string(val);
+    if s.is_empty() {
+        return Value::String(undefined.to_string());
+    }
+    let parsed_dt: Option<chrono::DateTime<chrono::FixedOffset>> =
+        chrono::DateTime::parse_from_rfc3339(&s).ok().or_else(|| {
+            let raw_num = s.trim().parse::<f64>().ok().filter(|x| x.is_finite())?;
+            let epoch_f = if unit > 0.0 { raw_num / unit } else { raw_num };
+            let secs = epoch_f.trunc() as i64;
+            let nanos = ((epoch_f.fract().abs()) * 1e9).round() as u32;
+            let utc = chrono::DateTime::from_timestamp(secs, nanos.min(999_999_999))?;
+            Some(utc.fixed_offset())
+        });
+    if let Some(dt) = parsed_dt {
+        let dt_fixed = match tz.map(|z| z.trim().to_ascii_uppercase()) {
+            Some(ref z) if z == "UTC" || z == "Z" || z == "GMT" => {
+                dt.with_timezone(&chrono::FixedOffset::east_opt(0).unwrap())
+            }
+            Some(ref z) if z == "LOCAL" => {
+                let local = dt.with_timezone(&chrono::Local);
+                local.fixed_offset()
+            }
+            Some(ref z) if z.starts_with('+') || z.starts_with('-') => parse_tz_offset(z)
+                .map(|off| dt.with_timezone(&off))
+                .unwrap_or(dt),
+            _ => dt,
+        };
+        let raw_fmt = format.unwrap_or("%Y-%m-%dT%H:%M:%S");
+        let offset_secs = dt_fixed.offset().local_minus_utc();
+        let ez_repl = if offset_secs == 0 { "Z" } else { "%:z" };
+        let expanded_fmt = raw_fmt.replace("%Ez", ez_repl).replace("%Oz", "%:z");
+        let mut formatted = String::new();
+        if std::fmt::Write::write_fmt(
+            &mut formatted,
+            format_args!("{}", dt_fixed.format(&expanded_fmt)),
+        )
+        .is_ok()
+        {
+            Value::String(formatted)
+        } else {
+            // Python `strftime` renders unknown `%X` directives and trailing `%` literally
+            // instead of failing the entire format string.
+            let mut safe = String::new();
+            let mut chars = expanded_fmt.chars().peekable();
+            while let Some(c) = chars.next() {
+                if c != '%' {
+                    safe.push(c);
+                    continue;
+                }
+                let Some(next) = chars.next() else {
+                    safe.push('%');
+                    break;
+                };
+                if next == '%' {
+                    safe.push('%');
+                    continue;
+                }
+                let mut spec = format!("%{next}");
+                if matches!(next, '-' | '_' | '0' | ':' | '#' | 'E' | 'O')
+                    && let Some(n2) = chars.next()
+                {
+                    spec.push(n2);
+                }
+                let mut piece = String::new();
+                if std::fmt::Write::write_fmt(
+                    &mut piece,
+                    format_args!("{}", dt_fixed.format(&spec)),
+                )
+                .is_ok()
+                {
+                    safe.push_str(&piece);
+                } else {
+                    safe.push_str(&spec);
+                }
+            }
+            Value::String(safe)
+        }
+    } else {
+        Value::String(undefined.to_string())
+    }
+}
+
 /// Parse a gcloud duration (numeric seconds, suffixed `1h30m5s`, or ISO-8601 `PT1H30M`)
 /// and format as canonical ISO-8601 duration (e.g. `PT1H1M1S`, `P1D`, `P0`).
 fn format_iso_duration(
     raw: &str,
-    max_parts: Option<usize>,
-    unit_divisor: Option<f64>,
+    max_parts: usize,
+    precision: usize,
+    calendar: bool,
+    unit_divisor: f64,
 ) -> Option<String> {
     let t = raw.trim();
     if t.is_empty() {
@@ -1648,14 +2207,12 @@ fn format_iso_duration(
     } else {
         (false, t)
     };
-    let (total_secs, has_calendar_days): (f64, bool) = if let Ok(v) = body.parse::<f64>()
+    let (total_secs, mut has_calendar_days): (f64, bool) = if let Ok(v) = body.parse::<f64>()
         && v.is_finite()
         && v >= 0.0
     {
-        // Bare numeric seconds roll into calendar days in upstream gcloud (86400 -> P1D),
-        // whereas explicit time-suffixed inputs like `86400s` stay in hours (`PT24H`).
-        let scaled = if let Some(div) = unit_divisor {
-            v / div
+        let scaled = if unit_divisor > 0.0 {
+            v / unit_divisor
         } else {
             v
         };
@@ -1730,6 +2287,9 @@ fn format_iso_duration(
         }
         (secs, saw_calendar)
     };
+    if !calendar {
+        has_calendar_days = false;
+    }
 
     if !total_secs.is_finite() || total_secs > u64::MAX as f64 {
         return None;
@@ -1737,8 +2297,10 @@ fn format_iso_duration(
     if total_secs == 0.0 {
         return Some("P0".to_string());
     }
-    let whole = total_secs.floor() as u64;
-    let frac = total_secs - (whole as f64);
+    let scale = 10f64.powi(precision as i32);
+    let rounded_total = (total_secs * scale).round() / scale;
+    let whole = rounded_total.floor() as u64;
+    let frac = rounded_total - (whole as f64);
     let (days, rem_d) = if has_calendar_days {
         (whole / 86_400, whole % 86_400)
     } else {
@@ -1753,7 +2315,11 @@ fn format_iso_duration(
         out.push('-');
     }
     out.push('P');
-    let mut remaining_parts = max_parts.unwrap_or(usize::MAX);
+    let mut remaining_parts = if max_parts == 0 {
+        usize::MAX
+    } else {
+        max_parts
+    };
     if days > 0 && remaining_parts > 0 {
         out.push_str(&format!("{days}D"));
         remaining_parts -= 1;
@@ -1768,9 +2334,9 @@ fn format_iso_duration(
         remaining_parts -= 1;
     }
     if remaining_parts > 0 {
-        if frac > 1e-9 {
+        if precision > 0 && frac > 1e-9 {
             let s_val = (secs as f64) + frac;
-            let formatted = format!("{s_val:.3}");
+            let formatted = format!("{s_val:.precision$}");
             let trimmed = formatted.trim_end_matches('0').trim_end_matches('.');
             time_str.push_str(&format!("{trimmed}S"));
         } else if secs > 0 {

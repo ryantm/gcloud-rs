@@ -15,10 +15,21 @@ use sha2::Sha256;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+const CLOUDSDK_SCOPES: &[&str] = &[
+    "openid",
+    "https://www.googleapis.com/auth/userinfo.email",
+    "https://www.googleapis.com/auth/cloud-platform",
+    "https://www.googleapis.com/auth/appengine.admin",
+    "https://www.googleapis.com/auth/sqlservice.login",
+    "https://www.googleapis.com/auth/compute",
+];
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AccountEntry {
     pub account: String,
     pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub universe_domain: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -67,20 +78,10 @@ impl AuthManager {
     }
 
     /// Resolve an OAuth2 access token AND its real expiration timestamp (when available).
+    /// Honors `auth/disable_credentials=true` for HTTP API calls (returning empty token).
     pub fn get_access_token_with_expiry(
         ctx: &RuntimeContext,
         http: &HttpClient,
-    ) -> Result<(String, Option<DateTime<Utc>>)> {
-        Self::get_access_token_with_options(ctx, http, None, None)
-    }
-
-    /// Resolve an OAuth2 access token with optional explicit `lifetime_secs` (for impersonation)
-    /// and `scopes` (for impersonation or service-account JWT exchange).
-    pub fn get_access_token_with_options(
-        ctx: &RuntimeContext,
-        http: &HttpClient,
-        lifetime_secs: Option<u64>,
-        scopes: Option<&[String]>,
     ) -> Result<(String, Option<DateTime<Utc>>)> {
         if ctx
             .config
@@ -88,7 +89,19 @@ impl AuthManager {
         {
             return Ok((String::new(), None));
         }
+        Self::get_access_token_with_options(ctx, http, None, None)
+    }
 
+    /// Resolve an OAuth2 access token with optional explicit `lifetime_secs` (for impersonation)
+    /// and `scopes` (for impersonation or service-account JWT exchange).
+    /// Matches upstream `store.Load()` used by `gcloud auth print-access-token` (intentionally
+    /// ignores `auth/disable_credentials=true`, unlike `LoadIfEnabled()` for API requests).
+    pub fn get_access_token_with_options(
+        ctx: &RuntimeContext,
+        http: &HttpClient,
+        lifetime_secs: Option<u64>,
+        scopes: Option<&[String]>,
+    ) -> Result<(String, Option<DateTime<Utc>>)> {
         let has_impersonation = ctx
             .config
             .get_explicit_property("auth", "impersonate_service_account", &ctx.flags)
@@ -117,13 +130,54 @@ impl AuthManager {
                         "Custom [--scopes] cannot be applied to a static access token (--access-token-file / CLOUDSDK_AUTH_ACCESS_TOKEN).".into(),
                     ));
                 }
+                // Support impersonated_service_account JSON in auth/credential_file_override with --scopes
+                if let Some(cred_file) =
+                    ctx.config
+                        .get_explicit_property("auth", "credential_file_override", &ctx.flags)
+                    && !cred_file.is_empty()
+                {
+                    let raw = fs::read_to_string(&cred_file).map_err(|e| {
+                        GcloudError::AuthError(format!(
+                            "Failed to read credential_file_override [{cred_file}]: {e}"
+                        ))
+                    })?;
+                    if let Ok(val) = serde_json::from_str::<Value>(&raw)
+                        && val.get("type").and_then(|v| v.as_str())
+                            == Some("impersonated_service_account")
+                    {
+                        let (tok, exp, _) = Self::exchange_credential_json_with_options(
+                            ctx,
+                            http,
+                            &raw,
+                            Some(custom_scopes),
+                            lifetime_secs,
+                            false,
+                        )?;
+                        return Ok((tok, Some(exp)));
+                    }
+                }
                 if let Some(sa) = Self::load_active_service_account_key(ctx)? {
-                    let scope_str = custom_scopes.join(" ");
+                    let mut scope_list: Vec<String> = custom_scopes.to_vec();
+                    for extra in ["openid", "https://www.googleapis.com/auth/userinfo.email"] {
+                        if !scope_list.iter().any(|s| s == extra) {
+                            scope_list.push(extra.to_string());
+                        }
+                    }
+                    let scope_str = scope_list.join(" ");
                     let (tok, exp) =
                         Self::exchange_service_account_with_scope(ctx, http, &sa, &scope_str)?;
                     return Ok((tok, Some(exp)));
                 }
                 if let Some(au) = Self::load_active_authorized_user(ctx)? {
+                    for s in custom_scopes {
+                        let trusted = CLOUDSDK_SCOPES.contains(&s.as_str())
+                            || s == "https://www.googleapis.com/auth/drive";
+                        if !trusted {
+                            return Err(GcloudError::AuthError(format!(
+                                "Invalid value for [--scopes]: Invalid scopes value [{s}]. Only standard gcloud scopes are allowed for user credentials."
+                            )));
+                        }
+                    }
                     let (tok, exp, _) = Self::exchange_refresh_token_with_scopes(
                         ctx,
                         http,
@@ -139,7 +193,15 @@ impl AuthManager {
         }
 
         let (base_token, base_expiry) = Self::get_base_access_token_with_expiry(ctx, http)?;
-        Self::maybe_impersonate(ctx, http, base_token, base_expiry, lifetime_secs, scopes)
+        Self::maybe_impersonate(
+            ctx,
+            http,
+            base_token,
+            base_expiry,
+            lifetime_secs,
+            scopes,
+            false,
+        )
     }
 
     fn load_active_service_account_key(ctx: &RuntimeContext) -> Result<Option<ServiceAccountKey>> {
@@ -259,6 +321,7 @@ impl AuthManager {
         Ok(parts)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn maybe_impersonate(
         ctx: &RuntimeContext,
         http: &HttpClient,
@@ -266,6 +329,7 @@ impl AuthManager {
         base_expiry: Option<DateTime<Utc>>,
         lifetime_secs: Option<u64>,
         scopes: Option<&[String]>,
+        is_adc: bool,
     ) -> Result<(String, Option<DateTime<Utc>>)> {
         if let Some(target_sa_chain) =
             ctx.config
@@ -286,7 +350,8 @@ impl AuthManager {
             let mut body_obj = serde_json::Map::new();
             let scope_list: Vec<String> = match scopes {
                 Some(s) if !s.is_empty() => s.to_vec(),
-                _ => vec!["https://www.googleapis.com/auth/cloud-platform".to_string()],
+                _ if is_adc => vec!["https://www.googleapis.com/auth/cloud-platform".to_string()],
+                _ => CLOUDSDK_SCOPES.iter().map(|s| (*s).to_string()).collect(),
             };
             body_obj.insert("scope".into(), serde_json::json!(scope_list));
             if let Some(secs) = lifetime_secs {
@@ -300,7 +365,7 @@ impl AuthManager {
                 body_obj.insert("delegates".into(), serde_json::json!(delegates));
             }
             let body = serde_json::Value::Object(body_obj);
-            let resp = http.api_request_no_redirects(
+            let resp = http.api_request_no_redirects_no_quota(
                 ctx,
                 "POST",
                 &url,
@@ -373,7 +438,7 @@ impl AuthManager {
                 body_obj.insert("delegates".into(), serde_json::json!(delegates));
             }
             let body = Value::Object(body_obj);
-            let resp = http.api_request_no_redirects(
+            let resp = http.api_request_no_redirects_no_quota(
                 ctx,
                 "POST",
                 &url,
@@ -623,6 +688,7 @@ impl AuthManager {
                     Some(src_exp),
                     lifetime_secs,
                     scopes,
+                    true,
                 );
             }
             let (token, expiry, _) = Self::exchange_credential_json_with_options(
@@ -631,8 +697,9 @@ impl AuthManager {
                 raw,
                 exch_scopes,
                 exch_lifetime,
+                true,
             )?;
-            Self::maybe_impersonate(ctx, http, token, Some(expiry), lifetime_secs, scopes)
+            Self::maybe_impersonate(ctx, http, token, Some(expiry), lifetime_secs, scopes, true)
         };
         if let Ok(gac) = std::env::var("GOOGLE_APPLICATION_CREDENTIALS")
             && !gac.is_empty()
@@ -666,7 +733,7 @@ impl AuthManager {
                 message: "Your default credentials were not found. To set up Application Default Credentials, see https://cloud.google.com/docs/authentication/external/set-up-adc for more information.".into(),
             });
         };
-        Self::maybe_impersonate(ctx, http, base_tok, base_exp, lifetime_secs, scopes)
+        Self::maybe_impersonate(ctx, http, base_tok, base_exp, lifetime_secs, scopes, true)
     }
 
     pub fn get_adc_access_token_with_expiry(
@@ -927,11 +994,26 @@ impl AuthManager {
         Ok(conn)
     }
 
+    /// Format a SQLite `account_id` matching upstream `_AccountIdFormatter` (`creds.py:264-324`):
+    /// `<account>` for default `googleapis.com`, `<account>#<universe_domain>` for non-default universes.
+    fn format_db_account_id(ctx: &RuntimeContext, account: &str) -> String {
+        if account.contains('#') {
+            return account.to_string();
+        }
+        let universe = ctx.universe_domain();
+        if universe == "googleapis.com" {
+            account.to_string()
+        } else {
+            format!("{account}#{universe}")
+        }
+    }
+
     pub fn read_stored_credential(ctx: &RuntimeContext, account: &str) -> Result<Option<String>> {
         let db_path = Self::credentials_db_path(ctx);
         if !db_path.exists() {
             return Ok(None);
         }
+        let db_key = Self::format_db_account_id(ctx, account);
         let conn = Self::open_readonly_db(&db_path)?;
         let mut stmt = match conn.prepare("SELECT value FROM credentials WHERE account_id = ?1") {
             Ok(s) => s,
@@ -939,7 +1021,7 @@ impl AuthManager {
             Err(e) => return Err(GcloudError::AuthError(e.to_string())),
         };
         let mut rows = stmt
-            .query(params![account])
+            .query(params![db_key])
             .map_err(|e| GcloudError::AuthError(e.to_string()))?;
         if let Some(row) = rows
             .next()
@@ -964,6 +1046,7 @@ impl AuthManager {
         if !db_path.exists() {
             return Ok(None);
         }
+        let db_key = Self::format_db_account_id(ctx, account);
         let conn = Self::open_readonly_db(&db_path)?;
         let mut stmt = match conn
             .prepare("SELECT access_token, token_expiry FROM access_tokens WHERE account_id = ?1")
@@ -973,7 +1056,7 @@ impl AuthManager {
             Err(e) => return Err(GcloudError::AuthError(e.to_string())),
         };
         let mut rows = stmt
-            .query(params![account])
+            .query(params![db_key])
             .map_err(|e| GcloudError::AuthError(e.to_string()))?;
         if let Some(row) = rows
             .next()
@@ -1000,6 +1083,7 @@ impl AuthManager {
         if !db_path.exists() {
             return Ok(None);
         }
+        let db_key = Self::format_db_account_id(ctx, account);
         let conn = Self::open_readonly_db(&db_path)?;
         let mut stmt = match conn
             .prepare("SELECT id_token, token_expiry FROM access_tokens WHERE account_id = ?1")
@@ -1009,7 +1093,7 @@ impl AuthManager {
             Err(e) => return Err(GcloudError::AuthError(e.to_string())),
         };
         let mut rows = stmt
-            .query(params![account])
+            .query(params![db_key])
             .map_err(|e| GcloudError::AuthError(e.to_string()))?;
         if let Some(row) = rows
             .next()
@@ -1045,10 +1129,11 @@ impl AuthManager {
     ) -> Result<()> {
         let db_path = Self::access_tokens_db_path(ctx);
         let conn = Self::init_access_tokens_db(&db_path)?;
+        let db_key = Self::format_db_account_id(ctx, account);
         let exp_str = expiry.format("%Y-%m-%d %H:%M:%S%.6f").to_string();
         conn.execute(
             "INSERT INTO access_tokens (account_id, access_token, token_expiry, id_token) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(account_id) DO UPDATE SET access_token = excluded.access_token, token_expiry = excluded.token_expiry, id_token = excluded.id_token",
-            params![account, token, exp_str, id_token],
+            params![db_key, token, exp_str, id_token],
         )
         .map_err(|e| GcloudError::AuthError(e.to_string()))?;
         Ok(())
@@ -1122,10 +1207,11 @@ impl AuthManager {
             });
         }
         let db_path = Self::credentials_db_path(ctx);
+        let db_key = Self::format_db_account_id(ctx, account);
         let conn = Self::init_credentials_db(&db_path)?;
         conn.execute(
             "INSERT OR REPLACE INTO credentials (account_id, value) VALUES (?1, ?2)",
-            params![account, raw],
+            params![db_key, raw],
         )
         .map_err(|e| GcloudError::AuthError(e.to_string()))?;
         let tok_db = Self::access_tokens_db_path(ctx);
@@ -1134,7 +1220,7 @@ impl AuthManager {
         {
             let _ = tconn.execute(
                 "DELETE FROM access_tokens WHERE account_id = ?1",
-                params![account],
+                params![db_key],
             );
         }
 
@@ -1146,6 +1232,7 @@ impl AuthManager {
     pub fn list_accounts(ctx: &RuntimeContext) -> Result<Vec<AccountEntry>> {
         let db_path = Self::credentials_db_path(ctx);
         let active = ctx.account();
+        let active_universe = ctx.universe_domain();
         let mut accounts = Vec::new();
         if db_path.exists() {
             let conn = Self::open_readonly_db(&db_path)?;
@@ -1158,15 +1245,23 @@ impl AuthManager {
             let rows = stmt
                 .query_map([], |row| row.get::<_, String>(0))
                 .map_err(|e| GcloudError::AuthError(e.to_string()))?;
-            for acc in rows.flatten() {
-                let status = if active.as_deref() == Some(acc.as_str()) {
+            for raw_id in rows.flatten() {
+                let (acct_name, univ_opt) = match raw_id.split_once('#') {
+                    Some((a, u)) if !u.is_empty() => (a.to_string(), Some(u.to_string())),
+                    _ => (raw_id, None),
+                };
+                let entry_univ = univ_opt.as_deref().unwrap_or("googleapis.com");
+                let status = if active.as_deref() == Some(acct_name.as_str())
+                    && entry_univ == active_universe
+                {
                     "ACTIVE".to_string()
                 } else {
                     String::new()
                 };
                 accounts.push(AccountEntry {
-                    account: acc,
+                    account: acct_name,
                     status,
+                    universe_domain: univ_opt,
                 });
             }
         }
@@ -1206,8 +1301,10 @@ impl AuthManager {
         };
 
         let mut removed = Vec::new();
+        let mut removed_db_keys = Vec::new();
         let mut tokens_to_revoke: Vec<String> = Vec::new();
         for acc in &to_remove {
+            let db_key = Self::format_db_account_id(ctx, acc);
             if let Ok(Some(cred_json)) = Self::read_stored_credential(ctx, acc)
                 && let Ok(val) = serde_json::from_str::<Value>(&cred_json)
                 && let Some(rt) = val.get("refresh_token").and_then(|v| v.as_str())
@@ -1218,11 +1315,12 @@ impl AuthManager {
             let n = conn
                 .execute(
                     "DELETE FROM credentials WHERE account_id = ?1",
-                    params![acc],
+                    params![db_key],
                 )
                 .unwrap_or(0);
             if n > 0 {
                 removed.push(acc.clone());
+                removed_db_keys.push(db_key);
                 if persisted_account.as_deref() == Some(acc.as_str()) {
                     let _ = ctx.config.unset_property("core", "account");
                 }
@@ -1234,10 +1332,10 @@ impl AuthManager {
         if tok_db.exists()
             && let Ok(tconn) = Self::init_access_tokens_db(&tok_db)
         {
-            for acc in &removed {
+            for db_key in &removed_db_keys {
                 let _ = tconn.execute(
                     "DELETE FROM access_tokens WHERE account_id = ?1",
-                    params![acc],
+                    params![db_key],
                 );
             }
         }
@@ -1284,7 +1382,7 @@ impl AuthManager {
         http: &HttpClient,
         raw_json: &str,
     ) -> Result<(String, DateTime<Utc>, Option<String>)> {
-        Self::exchange_credential_json_with_options(ctx, http, raw_json, None, None)
+        Self::exchange_credential_json_with_options(ctx, http, raw_json, None, None, false)
     }
 
     fn exchange_credential_json_with_options(
@@ -1293,6 +1391,7 @@ impl AuthManager {
         raw_json: &str,
         scopes: Option<&[String]>,
         lifetime_secs: Option<u64>,
+        is_adc: bool,
     ) -> Result<(String, DateTime<Utc>, Option<String>)> {
         let val: Value = serde_json::from_str(raw_json)
             .map_err(|e| GcloudError::AuthError(format!("Malformed credentials JSON: {e}")))?;
@@ -1310,10 +1409,11 @@ impl AuthManager {
                 let sa: ServiceAccountKey = serde_json::from_value(val).map_err(|e| {
                     GcloudError::AuthError(format!("Invalid service account JSON: {e}"))
                 })?;
-                let scope_str = scopes
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.join(" "))
-                    .unwrap_or_else(|| "https://www.googleapis.com/auth/cloud-platform".into());
+                let scope_str = match scopes.filter(|s| !s.is_empty()) {
+                    Some(s) => s.join(" "),
+                    None if is_adc => "https://www.googleapis.com/auth/cloud-platform".into(),
+                    None => CLOUDSDK_SCOPES.join(" "),
+                };
                 let (tok, exp) =
                     Self::exchange_service_account_with_scope(ctx, http, &sa, &scope_str)?;
                 Ok((tok, exp, None))
@@ -1337,11 +1437,26 @@ impl AuthManager {
                 let src_raw = serde_json::to_string(src).unwrap_or_default();
                 let (src_tok, _) = Self::exchange_credential_json(ctx, http, &src_raw)?;
                 let mut body_obj = serde_json::Map::new();
+                let adc_file_scopes: Option<Vec<String>> = val
+                    .get("scopes")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                            .filter(|s| !s.is_empty())
+                            .collect::<Vec<_>>()
+                    })
+                    .filter(|v| !v.is_empty());
                 let effective_scopes: Vec<String> = scopes
                     .filter(|s| !s.is_empty())
                     .map(|s| s.to_vec())
+                    .or(adc_file_scopes)
                     .unwrap_or_else(|| {
-                        vec!["https://www.googleapis.com/auth/cloud-platform".into()]
+                        if is_adc {
+                            vec!["https://www.googleapis.com/auth/cloud-platform".into()]
+                        } else {
+                            CLOUDSDK_SCOPES.iter().map(|s| (*s).to_string()).collect()
+                        }
                     });
                 body_obj.insert("scope".into(), serde_json::json!(effective_scopes));
                 if let Some(secs) = lifetime_secs {
@@ -1351,7 +1466,7 @@ impl AuthManager {
                     body_obj.insert("delegates".into(), dels.clone());
                 }
                 let body = Value::Object(body_obj);
-                let resp = http.api_request_no_redirects(
+                let resp = http.api_request_no_redirects_no_quota(
                     ctx,
                     "POST",
                     imp_url,

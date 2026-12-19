@@ -83,48 +83,147 @@ fn validate_and_encode_object(ctx: &RuntimeContext, obj_name: &str) -> Result<St
     Ok(utf8_percent_encode(obj_name, GCS_OBJECT_ENCODE_SET).to_string())
 }
 
-fn strip_gs_bucket(raw: &str) -> (&str, Option<&str>) {
-    let trimmed = raw.strip_prefix("gs://").unwrap_or(raw);
+fn strip_gs_bucket<'a>(ctx: &RuntimeContext, raw: &'a str) -> Result<(&'a str, Option<&'a str>)> {
+    let Some(trimmed) = raw.strip_prefix("gs://") else {
+        return Err(GcloudError::CommandError {
+            command: ctx.command_dot_path.clone(),
+            message: format!("Expected a Cloud Storage URL starting with 'gs://', got: [{raw}]."),
+        });
+    };
     if let Some((b, o)) = trimmed.split_once('/') {
         if o.is_empty() {
-            (b, None)
+            Ok((b, None))
         } else {
-            (b, Some(o))
+            Ok((b, Some(o)))
         }
     } else {
-        (trimmed, None)
+        Ok((trimmed, None))
     }
 }
 
+fn format_readable_size(bytes: u64) -> String {
+    const UNITS: &[(&str, f64)] = &[
+        ("TiB", 1099511627776.0),
+        ("GiB", 1073741824.0),
+        ("MiB", 1048576.0),
+        ("KiB", 1024.0),
+    ];
+    for (unit, div) in UNITS {
+        if (bytes as f64) >= *div {
+            return format!("{:.2} {unit}", (bytes as f64) / *div);
+        }
+    }
+    format!("{bytes} B")
+}
+
 fn storage_ls(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
+    let want_json = args.bool_flag("json");
+    let want_long = args.bool_flag("long");
+    let want_full = args.bool_flag("full");
+    let want_buckets = args.bool_flag("buckets");
+    let want_etag = args.bool_flag("etag");
+    let readable_sizes = args.bool_flag("readable-sizes");
+    let projection = if want_json || want_full {
+        "full"
+    } else {
+        "noAcl"
+    };
+
     if args.positionals.is_empty() {
         let project = ctx.require_project()?;
+        let mut q = vec![
+            ("alt", "json"),
+            ("maxResults", "1000"),
+            ("project", project.as_str()),
+            ("projection", projection),
+        ];
+        if !want_json && !want_full {
+            q.push(("fields", "items/name,nextPageToken"));
+        }
         let items = crate::api_list_paginated_all(
             ctx,
             "storage",
             STORAGE_V1,
             "storage/v1/b",
-            &[
-                ("alt", "json"),
-                ("fields", "items/name,nextPageToken"),
-                ("maxResults", "1000"),
-                ("project", project.as_str()),
-                ("projection", "noAcl"),
-            ],
+            &q,
             "items",
             "pageToken",
         )?;
+        if items.is_empty() {
+            return Err(GcloudError::CommandError {
+                command: ctx.command_dot_path.clone(),
+                message: "One or more URLs matched no objects.".into(),
+            });
+        }
+        if want_json {
+            let entries: Vec<serde_json::Value> = items
+                .into_iter()
+                .map(|b| {
+                    let name = b.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                    json!({
+                        "type": "cloud_bucket",
+                        "url": format!("gs://{name}/"),
+                        "metadata": b,
+                    })
+                })
+                .collect();
+            return Ok(CommandOutput::ok(format!(
+                "{}\n",
+                serde_json::to_string_pretty(&entries).unwrap_or_else(|_| "[]".into())
+            )));
+        }
         let mut stdout = String::new();
         for b in items {
             if let Some(name) = b.get("name").and_then(|v| v.as_str()) {
                 stdout.push_str(&format!("gs://{name}/\n"));
             }
         }
-        if stdout.is_empty() {
-            return Err(GcloudError::CommandError {
-                command: ctx.command_dot_path.clone(),
-                message: "One or more URLs matched no objects.".into(),
-            });
+        return Ok(CommandOutput::ok(stdout));
+    }
+
+    // Validate all URLs before making any HTTP calls
+    let mut parsed_targets = Vec::with_capacity(args.positionals.len());
+    for target in &args.positionals {
+        let (bucket, prefix_opt) = strip_gs_bucket(ctx, target)?;
+        let enc_bucket = validate_and_encode_bucket(ctx, bucket)?;
+        parsed_targets.push((bucket, enc_bucket, prefix_opt));
+    }
+
+    if want_buckets {
+        let mut stdout = String::new();
+        let mut json_entries: Vec<serde_json::Value> = Vec::new();
+        for (bucket, enc_bucket, prefix_opt) in parsed_targets {
+            if prefix_opt.is_some() {
+                return Err(GcloudError::CommandError {
+                    command: ctx.command_dot_path.clone(),
+                    message: format!(
+                        "--buckets only accepts bucket URLs, got: [gs://{bucket}/...]."
+                    ),
+                });
+            }
+            let val = api_get(
+                ctx,
+                "storage",
+                STORAGE_V1,
+                &format!("storage/v1/b/{enc_bucket}"),
+                &[("alt", "json"), ("projection", projection)],
+            )?;
+            let bname = val.get("name").and_then(|v| v.as_str()).unwrap_or(bucket);
+            if want_json {
+                json_entries.push(json!({
+                    "type": "cloud_bucket",
+                    "url": format!("gs://{bname}/"),
+                    "metadata": val,
+                }));
+            } else {
+                stdout.push_str(&format!("gs://{bname}/\n"));
+            }
+        }
+        if want_json {
+            return Ok(CommandOutput::ok(format!(
+                "{}\n",
+                serde_json::to_string_pretty(&json_entries).unwrap_or_else(|_| "[]".into())
+            )));
         }
         return Ok(CommandOutput::ok(stdout));
     }
@@ -132,10 +231,11 @@ fn storage_ls(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
     let recursive = args.bool_flag("recursive");
     let all_versions = args.bool_flag("all-versions");
     let mut stdout = String::new();
+    let mut json_entries: Vec<serde_json::Value> = Vec::new();
+    let mut total_objects: u64 = 0;
+    let mut total_bytes: u64 = 0;
     let mut unmatched = false;
-    for target in &args.positionals {
-        let (bucket, prefix_opt) = strip_gs_bucket(target);
-        let enc_bucket = validate_and_encode_bucket(ctx, bucket)?;
+    for (bucket, enc_bucket, prefix_opt) in parsed_targets {
         let is_wildcard = prefix_opt.is_some_and(|p| p.contains('*') || p.contains('?'));
         let has_multi_seg_wild = prefix_opt.is_some_and(|p| {
             p.contains("**") || p.find(['*', '?']).is_some_and(|pos| p[pos..].contains('/'))
@@ -146,15 +246,15 @@ fn storage_ls(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
         });
         let list_prefix = |eff_prefix: Option<&str>,
                            filter_pat: Option<&str>|
-         -> Result<(Vec<String>, Vec<String>)> {
+         -> Result<(Vec<serde_json::Value>, Vec<String>)> {
             const MAX_LIST_PAGES: usize = 10_000;
             let mut page_token: Option<String> = None;
             let mut seen_tokens: std::collections::HashSet<String> =
                 std::collections::HashSet::new();
-            let mut out_items = Vec::new();
+            let mut out_items: Vec<serde_json::Value> = Vec::new();
             let mut out_prefixes = Vec::new();
             for _page in 0..MAX_LIST_PAGES {
-                let mut q = vec![("alt", "json"), ("projection", "noAcl")];
+                let mut q = vec![("alt", "json"), ("projection", projection)];
                 if !recursive && !has_multi_seg_wild {
                     q.push(("delimiter", "/"));
                 }
@@ -195,17 +295,7 @@ fn storage_ls(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
                                     }
                                 }
                             }
-                            if all_versions
-                                && let Some(gen_s) = obj.get("generation").and_then(|v| {
-                                    v.as_str()
-                                        .map(|s| s.to_string())
-                                        .or_else(|| v.as_i64().map(|n| n.to_string()))
-                                })
-                            {
-                                out_items.push(format!("gs://{bucket}/{name}#{gen_s}\n"));
-                            } else {
-                                out_items.push(format!("gs://{bucket}/{name}\n"));
-                            }
+                            out_items.push(obj.clone());
                         }
                     }
                 }
@@ -226,7 +316,7 @@ fn storage_ls(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
                                     }
                                 }
                             }
-                            out_prefixes.push(format!("gs://{bucket}/{ps}\n"));
+                            out_prefixes.push(format!("gs://{bucket}/{ps}"));
                         }
                     }
                 }
@@ -244,14 +334,12 @@ fn storage_ls(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
             Ok((out_items, out_prefixes))
         };
         let (mut items_out, mut prefixes_out) = list_prefix(api_prefix, prefix_opt)?;
-        // When user specifies a directory without trailing slash (`gs://b/dir`) and GCS returns
-        // only the directory prefix `dir/` (no exact object `dir`), list inside `dir/` like Python gcloud.
         if !recursive
             && !is_wildcard
             && let Some(pat) = prefix_opt.filter(|p| !p.is_empty() && !p.ends_with('/'))
             && items_out.is_empty()
             && prefixes_out.len() == 1
-            && prefixes_out[0] == format!("gs://{bucket}/{pat}/\n")
+            && prefixes_out[0] == format!("gs://{bucket}/{pat}/")
         {
             let dir_pref = format!("{pat}/");
             let (sub_items, sub_prefixes) = list_prefix(Some(&dir_pref), Some(&dir_pref))?;
@@ -261,12 +349,76 @@ fn storage_ls(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
         if items_out.is_empty() && prefixes_out.is_empty() && prefix_opt.is_some() {
             unmatched = true;
         }
-        for line in items_out {
-            stdout.push_str(&line);
+        for obj in items_out {
+            let name = obj.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let gen_s = obj.get("generation").and_then(|v| {
+                v.as_str()
+                    .map(|s| s.to_string())
+                    .or_else(|| v.as_i64().map(|n| n.to_string()))
+            });
+            let url = if all_versions && let Some(ref g) = gen_s {
+                format!("gs://{bucket}/{name}#{g}")
+            } else {
+                format!("gs://{bucket}/{name}")
+            };
+            let size = obj
+                .get("size")
+                .and_then(parse_i64_field)
+                .unwrap_or(0)
+                .max(0) as u64;
+            total_objects += 1;
+            total_bytes += size;
+            if want_json {
+                json_entries.push(json!({
+                    "type": "cloud_object",
+                    "url": url,
+                    "metadata": obj,
+                }));
+            } else if want_long {
+                let updated = obj
+                    .get("updated")
+                    .or_else(|| obj.get("timeCreated"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let size_str = if readable_sizes {
+                    format_readable_size(size)
+                } else {
+                    size.to_string()
+                };
+                if want_etag {
+                    let etag = obj.get("etag").and_then(|v| v.as_str()).unwrap_or("");
+                    stdout.push_str(&format!("{size_str:>10}  {updated}  {url}  etag={etag}\n"));
+                } else {
+                    stdout.push_str(&format!("{size_str:>10}  {updated}  {url}\n"));
+                }
+            } else if want_etag {
+                let etag = obj.get("etag").and_then(|v| v.as_str()).unwrap_or("");
+                stdout.push_str(&format!("{url}  etag={etag}\n"));
+            } else {
+                stdout.push_str(&format!("{url}\n"));
+            }
         }
-        for line in prefixes_out {
-            stdout.push_str(&line);
+        for pref_url in prefixes_out {
+            if want_json {
+                json_entries.push(json!({
+                    "type": "prefix",
+                    "url": pref_url,
+                }));
+            } else {
+                stdout.push_str(&format!("{pref_url}\n"));
+            }
         }
+    }
+    if want_json {
+        stdout = format!(
+            "{}\n",
+            serde_json::to_string_pretty(&json_entries).unwrap_or_else(|_| "[]".into())
+        );
+    } else if want_long && total_objects > 0 {
+        let total_human = format_readable_size(total_bytes);
+        stdout.push_str(&format!(
+            "TOTAL: {total_objects} objects, {total_bytes} bytes ({total_human})\n"
+        ));
     }
     if unmatched {
         return Ok(CommandOutput {
@@ -503,7 +655,7 @@ fn buckets_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
         let mut parsed_targets = Vec::with_capacity(args.positionals.len());
         let mut has_wildcard = false;
         for raw in &args.positionals {
-            let (bucket, obj) = strip_gs_bucket(raw);
+            let (bucket, obj) = strip_gs_bucket(ctx, raw)?;
             if obj.is_some() {
                 return Err(GcloudError::InvalidArgument {
                     command: ctx.command_dot_path.clone(),
@@ -576,7 +728,7 @@ fn buckets_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comman
             flag: "URL".into(),
             message: "Must be specified.".into(),
         })?;
-    let (bucket, obj) = strip_gs_bucket(raw);
+    let (bucket, obj) = strip_gs_bucket(ctx, raw)?;
     if obj.is_some() {
         return Err(GcloudError::InvalidArgument {
             command: ctx.command_dot_path.clone(),
@@ -598,7 +750,6 @@ fn buckets_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comman
 }
 
 fn buckets_create(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
-    let project = ctx.require_project()?;
     if args.positionals.is_empty() {
         return Err(GcloudError::InvalidArgument {
             command: ctx.command_dot_path.clone(),
@@ -608,7 +759,7 @@ fn buckets_create(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandO
     }
     let mut bucket_names = Vec::with_capacity(args.positionals.len());
     for raw in &args.positionals {
-        let (bucket, obj) = strip_gs_bucket(raw);
+        let (bucket, obj) = strip_gs_bucket(ctx, raw)?;
         if obj.is_some() {
             return Err(GcloudError::InvalidArgument {
                 command: ctx.command_dot_path.clone(),
@@ -619,6 +770,7 @@ fn buckets_create(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandO
         let _ = validate_and_encode_bucket(ctx, bucket)?;
         bucket_names.push(bucket);
     }
+    let project = ctx.require_project()?;
     let mut iam_cfg = serde_json::Map::new();
     if args.has_flag("uniform-bucket-level-access")
         || args.has_flag("no-uniform-bucket-level-access")
@@ -691,7 +843,7 @@ fn buckets_delete(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandO
     }
     let mut stderr = String::new();
     for raw in &args.positionals {
-        let (bucket, obj) = strip_gs_bucket(raw);
+        let (bucket, obj) = strip_gs_bucket(ctx, raw)?;
         if obj.is_some() {
             return Err(GcloudError::InvalidArgument {
                 command: ctx.command_dot_path.clone(),
@@ -726,7 +878,7 @@ fn objects_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
     }
     let mut all_items = Vec::new();
     for raw in &args.positionals {
-        let (bucket, prefix_opt) = strip_gs_bucket(raw);
+        let (bucket, prefix_opt) = strip_gs_bucket(ctx, raw)?;
         // Match Python `gcloud storage objects list`:
         // - `gs://bucket` or `gs://bucket/` lists top-level objects (delimiter=/)
         // - `gs://bucket/**` lists all objects recursively (no delimiter)
@@ -824,7 +976,7 @@ fn objects_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comman
             flag: "URL".into(),
             message: "Must be specified.".into(),
         })?;
-    let (bucket, obj) = strip_gs_bucket(raw);
+    let (bucket, obj) = strip_gs_bucket(ctx, raw)?;
     let obj = obj.ok_or_else(|| GcloudError::InvalidArgument {
         command: ctx.command_dot_path.clone(),
         flag: "URL".into(),
@@ -857,12 +1009,9 @@ fn storage_cat(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutp
             message: "Must be specified.".into(),
         });
     }
-    let http = HttpClient::from_context(ctx)?;
-    let token = AuthManager::get_access_token(ctx, &http)?;
-    let base = ctx.resolve_api_base_url("storage", STORAGE_V1);
-    let mut out_bytes: Vec<u8> = Vec::new();
+    let mut targets = Vec::with_capacity(args.positionals.len());
     for raw in &args.positionals {
-        let (bucket, obj) = strip_gs_bucket(raw);
+        let (bucket, obj) = strip_gs_bucket(ctx, raw)?;
         let obj = obj.ok_or_else(|| GcloudError::InvalidArgument {
             command: ctx.command_dot_path.clone(),
             flag: "URL".into(),
@@ -873,6 +1022,24 @@ fn storage_cat(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutp
         let enc_obj = validate_and_encode_object(ctx, obj_name)?;
         let rel_path = format!("storage/v1/b/{enc_bucket}/o/{enc_obj}");
         crate::validate_api_path(&ctx.command_dot_path, &rel_path)?;
+        targets.push((raw.as_str(), rel_path, generation));
+    }
+    let display_url = args.bool_flag("display-url");
+    let extra_headers = args.flag("range").map(|r| {
+        let mut h = indexmap::IndexMap::new();
+        let val = if r.starts_with("bytes=") {
+            r.to_string()
+        } else {
+            format!("bytes={r}")
+        };
+        h.insert("Range".to_string(), val);
+        h
+    });
+    let http = HttpClient::from_context(ctx)?;
+    let token = AuthManager::get_access_token(ctx, &http)?;
+    let base = ctx.resolve_api_base_url("storage", STORAGE_V1);
+    let mut out_bytes: Vec<u8> = Vec::new();
+    for (raw, rel_path, generation) in targets {
         let mut q = vec![("alt", "media")];
         if let Some(g) = generation {
             q.push(("generation", g));
@@ -880,9 +1047,13 @@ fn storage_cat(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutp
         let qs = build_query_string(&q);
         let joined = crate::join_api_url(&base, &rel_path);
         let url = format!("{joined}?{qs}");
-        let resp = http.api_request(ctx, "GET", &url, Some(&token), None, None)?;
+        let resp =
+            http.api_request(ctx, "GET", &url, Some(&token), None, extra_headers.as_ref())?;
         if !resp.is_success() {
             return Err(format_api_error(&ctx.command_dot_path, &resp));
+        }
+        if display_url {
+            out_bytes.extend_from_slice(format!("==> {raw} <==\n").as_bytes());
         }
         out_bytes.extend_from_slice(&resp.body);
     }
@@ -943,7 +1114,7 @@ fn storage_rm(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
     let mut stderr = String::new();
     let mut had_error = false;
     for raw in &args.positionals {
-        let (bucket, obj) = strip_gs_bucket(raw);
+        let (bucket, obj) = strip_gs_bucket(ctx, raw)?;
         let enc_bucket = validate_and_encode_bucket(ctx, bucket)?;
         // Never delete a bare bucket or trailing-slash directory prefix without --recursive
         if obj.is_none() && !recursive {

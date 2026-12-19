@@ -202,18 +202,72 @@ pub fn cmd_info(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
         files.sort();
         files
     };
-    if args.bool_flag("show-log") {
-        let log_files = collect_log_files();
-        if let Some(latest) = log_files.last()
-            && let Ok(content) = std::fs::read_to_string(latest)
-        {
-            return Ok(CommandOutput::ok(format!(
-                "\nContents of log file: [{}]\n==========================================================\n{content}\n\n",
-                latest.display()
-            )));
+    let anonymize = args.bool_flag("anonymize");
+    let raw_account = ctx.account();
+    let raw_project = ctx.project();
+    let home_dir = std::env::var("HOME").ok().filter(|s| !s.is_empty());
+    let user_name = std::env::var("USER")
+        .or_else(|_| std::env::var("USERNAME"))
+        .ok()
+        .filter(|s| !s.is_empty());
+    let cfg_dir_str = ctx.config.config_dir.display().to_string();
+
+    let scrub_str = |s: &str| -> String {
+        if !anonymize {
+            return s.to_string();
         }
-        return Ok(CommandOutput::ok(String::new()));
-    }
+        let mut out = s.to_string();
+        if let Some(ref acct) = raw_account
+            && !acct.is_empty()
+        {
+            out = out.replace(acct.as_str(), "<account>");
+        }
+        if let Some(ref proj) = raw_project
+            && !proj.is_empty()
+        {
+            out = out.replace(proj.as_str(), "<project>");
+        }
+        if !cfg_dir_str.is_empty() {
+            out = out.replace(&cfg_dir_str, "<config_dir>");
+        }
+        if let Some(ref h) = home_dir {
+            out = out.replace(h.as_str(), "<home>");
+        }
+        if let Some(ref u) = user_name {
+            out = out.replace(u.as_str(), "<user>");
+        }
+        out
+    };
+    let scrub_opt = |opt: Option<&str>| -> Option<String> { opt.map(scrub_str) };
+
+    let display_props: std::collections::BTreeMap<
+        String,
+        std::collections::BTreeMap<String, String>,
+    > = if anonymize {
+        props
+            .iter()
+            .map(|(sec, m)| {
+                let scrubbed_map = m
+                    .iter()
+                    .map(|(k, v)| {
+                        let sv = match (sec.as_str(), k.as_str()) {
+                            ("core", "account") => "<account>".to_string(),
+                            ("core", "project") => "<project>".to_string(),
+                            ("proxy", "password") | ("proxy", "username") => {
+                                "<redacted>".to_string()
+                            }
+                            _ => scrub_str(v),
+                        };
+                        (k.clone(), sv)
+                    })
+                    .collect();
+                (sec.clone(), scrubbed_map)
+            })
+            .collect()
+    } else {
+        props.clone()
+    };
+
     if ctx
         .flags
         .format
@@ -222,12 +276,14 @@ pub fn cmd_info(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
         .is_some_and(|s| !s.is_empty())
     {
         let log_files = collect_log_files();
-        let last_log = log_files.last().map(|p| p.display().to_string());
+        let last_log = log_files
+            .last()
+            .map(|p| scrub_str(&p.display().to_string()));
         let last_logs: Vec<String> = log_files
             .iter()
             .rev()
             .take(5)
-            .map(|p| p.display().to_string())
+            .map(|p| scrub_str(&p.display().to_string()))
             .collect();
         let val = json!({
             "basic": {
@@ -236,7 +292,7 @@ pub fn cmd_info(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
                     "id": std::env::consts::ARCH,
                     "name": std::env::consts::ARCH,
                 },
-                "default_ca_certs_file": sdk_root.as_ref().map(|p| p.join("lib/third_party/certifi/cacert.pem").display().to_string()),
+                "default_ca_certs_file": sdk_root.as_ref().map(|p| scrub_str(&p.join("lib/third_party/certifi/cacert.pem").display().to_string())),
                 "locale": std::env::var("LANG").unwrap_or_else(|_| "en_US.UTF-8".to_string()),
                 "operating_system": {
                     "clean_version": os_ver_short,
@@ -251,16 +307,16 @@ pub fn cmd_info(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
                 "version": ctx.sdk_version,
             },
             "config": {
-                "account": ctx.account(),
+                "account": if anonymize && raw_account.is_some() { Some("<account>".to_string()) } else { raw_account.clone() },
                 "active_config_name": ctx.config.active_config_name,
                 "paths": {
-                    "active_config_path": active_cfg_path,
-                    "global_config_dir": ctx.config.config_dir.display().to_string(),
-                    "installation_properties_path": inst_props_path,
-                    "sdk_root": sdk_root_str,
+                    "active_config_path": scrub_opt(active_cfg_path.as_deref()),
+                    "global_config_dir": scrub_str(&cfg_dir_str),
+                    "installation_properties_path": scrub_opt(inst_props_path.as_deref()),
+                    "sdk_root": scrub_opt(sdk_root_str.as_deref()),
                 },
-                "project": ctx.project(),
-                "properties": props,
+                "project": if anonymize && raw_project.is_some() { Some("<project>".to_string()) } else { raw_project.clone() },
+                "properties": display_props,
                 "universe_domain": universe_domain,
             },
             "env_proxy": {},
@@ -271,21 +327,34 @@ pub fn cmd_info(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
                 "kubectl": serde_json::Value::Null,
                 "on_path": true,
                 "other_tool_paths": [],
-                "path": std::env::var("PATH").unwrap_or_default(),
+                "path": scrub_str(&std::env::var("PATH").unwrap_or_default()),
                 "python_path": "",
                 "release_channel": "rapid",
                 "repo_url": "https://dl.google.com/dl/cloudsdk/channels/rapid/components-2.json",
-                "sdk_root": sdk_root_str,
+                "sdk_root": scrub_opt(sdk_root_str.as_deref()),
             },
             "logs": {
                 "last_log": last_log,
                 "last_logs": last_logs,
-                "logs_dir": logs_dir,
+                "logs_dir": scrub_str(&logs_dir),
             },
             "tools": {},
         });
         let opts = make_display_options(ctx, "yaml");
         return Ok(CommandOutput::ok(format_single(&val, &opts)));
+    }
+    if args.bool_flag("show-log") {
+        let log_files = collect_log_files();
+        if let Some(latest) = log_files.last()
+            && let Ok(content) = std::fs::read_to_string(latest)
+        {
+            return Ok(CommandOutput::ok(format!(
+                "\nContents of log file: [{}]\n==========================================================\n{}\n\n",
+                scrub_str(&latest.display().to_string()),
+                scrub_str(&content)
+            )));
+        }
+        return Ok(CommandOutput::ok(String::new()));
     }
     let mut stdout = format!(
         "Google Cloud SDK [{}]\n\nPlatform: [{}, {}]\n",
@@ -294,36 +363,46 @@ pub fn cmd_info(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
         std::env::consts::ARCH,
     );
     if let Some(ref root) = sdk_root_str {
-        stdout.push_str(&format!("\nInstallation Root: [{root}]\n"));
+        stdout.push_str(&format!("\nInstallation Root: [{}]\n", scrub_str(root)));
     }
     stdout.push_str("Installed Components:\n");
     for (k, v) in &comps {
         stdout.push_str(&format!("  {k}: [{v}]\n"));
     }
     if let Some(ref ip) = inst_props_path {
-        stdout.push_str(&format!("\nInstallation Properties: [{ip}]\n"));
+        stdout.push_str(&format!("\nInstallation Properties: [{}]\n", scrub_str(ip)));
     } else {
         stdout.push('\n');
     }
+    let display_account = if anonymize && raw_account.is_some() {
+        "<account>"
+    } else {
+        raw_account.as_deref().unwrap_or("None")
+    };
+    let display_project = if anonymize && raw_project.is_some() {
+        "<project>"
+    } else {
+        raw_project.as_deref().unwrap_or("None")
+    };
     stdout.push_str(&format!(
         "User Config Directory: [{}]\nActive Configuration Name: [{}]\nActive Configuration Path: [{}]\n\nAccount: [{}]\nProject: [{}]\nUniverse Domain: [{}]\n",
-        ctx.config.config_dir.display(),
+        scrub_str(&cfg_dir_str),
         ctx.config.active_config_name,
-        active_cfg_path.as_deref().unwrap_or("None"),
-        ctx.account().as_deref().unwrap_or("None"),
-        ctx.project().as_deref().unwrap_or("None"),
+        scrub_opt(active_cfg_path.as_deref()).as_deref().unwrap_or("None"),
+        display_account,
+        display_project,
         universe_domain,
     ));
-    if !props.is_empty() {
+    if !display_props.is_empty() {
         stdout.push_str("\nCurrent Properties:\n");
-        for (sec, map) in &props {
+        for (sec, map) in &display_props {
             stdout.push_str(&format!("  [{sec}]\n"));
             for (k, v) in map {
                 stdout.push_str(&format!("    {k}: [{v}]\n"));
             }
         }
     }
-    stdout.push_str(&format!("\nLogs Directory: [{logs_dir}]\n"));
+    stdout.push_str(&format!("\nLogs Directory: [{}]\n", scrub_str(&logs_dir)));
     Ok(CommandOutput::ok(stdout))
 }
 

@@ -74,19 +74,90 @@ pub fn execute_declarative(
         .get(&active_track)
         .map(|s| s.as_str())
         .unwrap_or(&spec.collection);
-    // For multitype YAML commands (`alt_collections`), pick the collection matching the supplied parent flag
+    // For multitype YAML commands (`alt_collections`), pick the collection matching:
+    // 1. A full resource path passed as positional[0] (e.g. `organizations/123/...`, `folders/456/...`)
+    // 2. Explicitly provided CLI parent/scoping flags (scoring candidate collections and rejecting
+    //    conflicting parent flags like `--organization` + `--folder`).
     if !spec.alt_collections.is_empty() {
-        let all_colls = std::iter::once(effective_collection)
-            .chain(spec.alt_collections.iter().map(|s| s.as_str()));
-        let matched = if args.flag("organization").is_some() {
-            all_colls.clone().find(|c| c.contains(".organizations."))
-        } else if args.flag("folder").is_some() {
-            all_colls.clone().find(|c| c.contains(".folders."))
-        } else if args.flag("project").is_some() || ctx.flags.project.is_some() {
-            all_colls.clone().find(|c| c.contains(".projects."))
-        } else {
-            None
-        };
+        let all_colls: Vec<&str> = std::iter::once(effective_collection)
+            .chain(spec.alt_collections.iter().map(|s| s.as_str()))
+            .collect();
+        let mut matched: Option<&str> = None;
+        if let Some(pos0) = args.positionals.first() {
+            for (prefix, seg) in [
+                ("organizations/", ".organizations."),
+                ("folders/", ".folders."),
+                ("projects/", ".projects."),
+                ("billingAccounts/", ".billingAccounts."),
+            ] {
+                if pos0.starts_with(prefix)
+                    && let Some(&c) = all_colls.iter().find(|c| c.contains(seg))
+                {
+                    matched = Some(c);
+                    break;
+                }
+            }
+        }
+        if matched.is_none() {
+            let parent_flags: Vec<(&str, &str)> = [
+                ("organization", ".organizations."),
+                ("folder", ".folders."),
+                ("project", ".projects."),
+                ("billing-account", ".billingAccounts."),
+            ]
+            .into_iter()
+            .filter(|(_, seg)| all_colls.iter().any(|c| c.contains(seg)))
+            .collect();
+            let explicit_parents: Vec<(&str, &str)> = parent_flags
+                .iter()
+                .copied()
+                .filter(|(flag, _)| {
+                    args.flag(flag).is_some() || (*flag == "project" && ctx.flags.project.is_some())
+                })
+                .collect();
+            if explicit_parents.len() > 1 {
+                let names: Vec<String> = explicit_parents
+                    .iter()
+                    .map(|(f, _)| format!("--{f}"))
+                    .collect();
+                return Err(GcloudError::InvalidArgument {
+                    command: ctx.command_dot_path.clone(),
+                    flag: names[0].clone(),
+                    message: format!("At most one of {} can be specified.", names.join(" | ")),
+                });
+            }
+            if let Some((_, seg)) = explicit_parents.first() {
+                matched = all_colls.iter().copied().find(|c| c.contains(seg));
+            } else {
+                // Score all candidate collections by how many of their dotted segments match
+                // explicitly supplied CLI flags (e.g. `--zone` vs `--region` vs `--location`).
+                let mut best: Option<(usize, &str)> = None;
+                for &c in &all_colls {
+                    let mut score = 0usize;
+                    for (flag, seg) in [
+                        ("organization", ".organizations."),
+                        ("folder", ".folders."),
+                        ("billing-account", ".billingAccounts."),
+                        ("zone", ".zones."),
+                        ("region", ".regions."),
+                        ("location", ".locations."),
+                        ("network", ".networks."),
+                    ] {
+                        if args.flag(flag).is_some() && c.contains(seg) {
+                            score += 2;
+                        }
+                    }
+                    if score > 0 && best.is_none_or(|(bs, _)| score > bs) {
+                        best = Some((score, c));
+                    }
+                }
+                if let Some((_, c)) = best {
+                    matched = Some(c);
+                } else if ctx.project().is_some() {
+                    matched = all_colls.iter().copied().find(|c| c.contains(".projects."));
+                }
+            }
+        }
         if let Some(m) = matched {
             effective_collection = m;
         }
@@ -282,7 +353,16 @@ pub fn execute_declarative(
                 ctx.config.get_property(psec, pname, &ctx.flags)
             } else {
                 None
-            };
+            }
+            .or_else(|| {
+                for fp in &attr.fallthrough_properties {
+                    let (psec, pname) = gcloud_core::PropertyRegistry::parse_property_name(fp);
+                    if let Some(v) = ctx.config.get_property(psec, pname, &ctx.flags) {
+                        return Some(v);
+                    }
+                }
+                attr.default_value.clone()
+            });
             if let Some(v) = val {
                 path_vars.insert(attr.parameter_name.clone(), v.clone());
                 path_vars.insert(attr.attribute_name.clone(), v);
@@ -416,6 +496,52 @@ pub fn execute_declarative(
         }
     };
 
+    // Enforce compiled YAML argument-group constraints (`required` / `mutex`) BEFORE auth/network I/O
+    for grp in &spec.groups {
+        if !grp.release_tracks.is_empty() && !grp.release_tracks.contains(&active_track) {
+            continue;
+        }
+        let flag_present = |f: &str| -> bool {
+            args.has_flag(f)
+                || args.has_flag(&format!("no-{f}"))
+                || pos_param_values.contains_key(f)
+                || (f == "project" && ctx.flags.project.is_some())
+                || (f == "filter" && ctx.flags.filter.is_some())
+        };
+        let active_branches: Vec<&Vec<String>> = grp
+            .branches
+            .iter()
+            .filter(|b| b.iter().any(|f| flag_present(f)))
+            .collect();
+        if grp.mutex && active_branches.len() > 1 {
+            let flags_desc: Vec<String> = active_branches
+                .iter()
+                .filter_map(|b| b.iter().find(|f| flag_present(f)))
+                .map(|f| format!("--{f}"))
+                .collect();
+            return Err(GcloudError::InvalidArgument {
+                command: ctx.command_dot_path.clone(),
+                flag: flags_desc.first().cloned().unwrap_or_default(),
+                message: format!(
+                    "At most one of {} can be specified.",
+                    flags_desc.join(" | ")
+                ),
+            });
+        }
+        if grp.required && active_branches.is_empty() {
+            let all_flags: Vec<String> = grp
+                .branches
+                .iter()
+                .flat_map(|b| b.iter().map(|f| format!("--{f}")))
+                .collect();
+            return Err(GcloudError::InvalidArgument {
+                command: ctx.command_dot_path.clone(),
+                flag: all_flags.join(" | "),
+                message: "Exactly one of these must be specified.".into(),
+            });
+        }
+    }
+
     for param in &active_params {
         let neg_arg = format!("no-{}", param.arg_name);
         let pos_vals = resolve_param_vals(param);
@@ -470,31 +596,7 @@ pub fn execute_declarative(
             && !pos_vals.is_empty()
         {
             for raw in &pos_vals {
-                if raw.is_empty() {
-                    continue;
-                }
-                for pair in split_gcloud_list_value(raw) {
-                    if pair.is_empty() {
-                        continue;
-                    }
-                    match pair.split_once('=') {
-                        None => {
-                            return Err(GcloudError::InvalidArgument {
-                                command: ctx.command_dot_path.clone(),
-                                flag: format!("--{}", param.arg_name),
-                                message: format!("Bad syntax for dict arg: [{pair}]."),
-                            });
-                        }
-                        Some((k, _)) if k.trim().is_empty() => {
-                            return Err(GcloudError::InvalidArgument {
-                                command: ctx.command_dot_path.clone(),
-                                flag: format!("--{}", param.arg_name),
-                                message: format!("Invalid flag value [{pair}]"),
-                            });
-                        }
-                        Some(_) => {}
-                    }
-                }
+                validate_dict_arg_value(&ctx.command_dot_path, &param.arg_name, raw)?;
             }
         }
         // Validate numeric (`int`/`long`/`uint`/`float`/`double`) params BEFORE auth / network I/O
@@ -538,6 +640,8 @@ pub fn execute_declarative(
 
     // Also validate well-known dict flags (`--labels`, `--update-labels`, etc.) on synthesized
     // Python commands where they appear in `extra_allowed_flags` rather than `active_params`.
+    // Note: `--tags` is list-valued on Compute Engine commands (e.g. `compute instances create`),
+    // so it is ONLY validated as a dict when its param schema marks it `dict`.
     for dict_flag in [
         "labels",
         "update-labels",
@@ -546,35 +650,10 @@ pub fn execute_declarative(
         "set-user-env-vars",
         "update-user-env-vars",
         "update-annotations",
-        "tags",
     ] {
         let vals = args.flag_values(dict_flag);
         for raw in vals {
-            if raw.is_empty() {
-                continue;
-            }
-            for pair in split_gcloud_list_value(&raw) {
-                if pair.is_empty() {
-                    continue;
-                }
-                match pair.split_once('=') {
-                    None => {
-                        return Err(GcloudError::InvalidArgument {
-                            command: ctx.command_dot_path.clone(),
-                            flag: format!("--{dict_flag}"),
-                            message: format!("Bad syntax for dict arg: [{pair}]."),
-                        });
-                    }
-                    Some((k, _)) if k.trim().is_empty() => {
-                        return Err(GcloudError::InvalidArgument {
-                            command: ctx.command_dot_path.clone(),
-                            flag: format!("--{dict_flag}"),
-                            message: format!("Invalid flag value [{pair}]"),
-                        });
-                    }
-                    Some(_) => {}
-                }
-            }
+            validate_dict_arg_value(&ctx.command_dot_path, dict_flag, &raw)?;
         }
     }
 
@@ -857,6 +936,30 @@ pub fn execute_declarative(
                     &mut query_pairs,
                     &mut body_root,
                 );
+            }
+            continue;
+        }
+        // Handle implicit `SET_IAM_POLICY` positional `POLICY_FILE` (JSON or YAML)
+        if param.api_field == "__policy_file__" {
+            if let Some(policy_path) = pos_vals.last() {
+                let raw = std::fs::read_to_string(policy_path).map_err(|e| {
+                    GcloudError::CommandError {
+                        command: ctx.command_dot_path.clone(),
+                        message: format!("Unable to read policy file [{policy_path}]: {e}"),
+                    }
+                })?;
+                let parsed: Value = serde_json::from_str(&raw)
+                    .or_else(|_| serde_yaml_ng::from_str(&raw))
+                    .map_err(|e| GcloudError::CommandError {
+                        command: ctx.command_dot_path.clone(),
+                        message: format!("Failed to parse policy file [{policy_path}]: {e}"),
+                    })?;
+                let field_path = if let Some(rf) = &method.request_field {
+                    format!("{rf}.policy")
+                } else {
+                    "policy".to_string()
+                };
+                insert_dotted_json(&mut body_root, &field_path, parsed);
             }
             continue;
         }
@@ -1298,6 +1401,232 @@ pub fn execute_declarative(
         None
     };
 
+    // Declarative `ADD_IAM_POLICY_BINDING` / `REMOVE_IAM_POLICY_BINDING`:
+    // read-modify-write via `getIamPolicy` -> mutate bindings -> `setIamPolicy` (with 409 retry).
+    if matches!(
+        spec.command_type.as_deref(),
+        Some("ADD_IAM_POLICY_BINDING" | "REMOVE_IAM_POLICY_BINDING")
+    ) {
+        let is_add = spec.command_type.as_deref() == Some("ADD_IAM_POLICY_BINDING");
+        let member = args
+            .flag("member")
+            .ok_or_else(|| GcloudError::InvalidArgument {
+                command: ctx.command_dot_path.clone(),
+                flag: "--member".into(),
+                message: "Must be specified.".into(),
+            })?;
+        let role = args
+            .flag("role")
+            .ok_or_else(|| GcloudError::InvalidArgument {
+                command: ctx.command_dot_path.clone(),
+                flag: "--role".into(),
+                message: "Must be specified.".into(),
+            })?;
+        let cond_raw = args.flag("condition");
+        let cond_file = args.flag("condition-from-file");
+        let remove_all = !is_add && args.bool_flag("all");
+        if cond_raw.is_some() && cond_file.is_some() {
+            return Err(GcloudError::InvalidArgument {
+                command: ctx.command_dot_path.clone(),
+                flag: "--condition".into(),
+                message: "At most one of --condition | --condition-from-file can be specified."
+                    .into(),
+            });
+        }
+        if remove_all && (cond_raw.is_some() || cond_file.is_some()) {
+            return Err(GcloudError::InvalidArgument {
+                command: ctx.command_dot_path.clone(),
+                flag: "--all".into(),
+                message:
+                    "At most one of --all | --condition | --condition-from-file can be specified."
+                        .into(),
+            });
+        }
+        let condition: Option<Value> = if let Some(raw) = cond_raw {
+            let mut cmap = Map::new();
+            for pair in split_gcloud_list_value(raw) {
+                if let Some((k, v)) = pair.split_once('=') {
+                    cmap.insert(k.trim().to_string(), Value::String(v.trim().to_string()));
+                }
+            }
+            if !cmap.contains_key("expression") || !cmap.contains_key("title") {
+                return Err(GcloudError::InvalidArgument {
+                    command: ctx.command_dot_path.clone(),
+                    flag: "--condition".into(),
+                    message: "Must specify both 'expression' and 'title'.".into(),
+                });
+            }
+            Some(Value::Object(cmap))
+        } else if let Some(path) = cond_file {
+            let txt = std::fs::read_to_string(path).map_err(|e| GcloudError::CommandError {
+                command: ctx.command_dot_path.clone(),
+                message: format!("Unable to read condition file [{path}]: {e}"),
+            })?;
+            let val: Value = serde_json::from_str(&txt)
+                .or_else(|_| serde_yaml_ng::from_str(&txt))
+                .map_err(|e| GcloudError::CommandError {
+                    command: ctx.command_dot_path.clone(),
+                    message: format!("Failed to parse condition file [{path}]: {e}"),
+                })?;
+            Some(val)
+        } else {
+            None
+        };
+        let get_m =
+            find_method(&api, effective_collection, coll_rest, "getIamPolicy").unwrap_or(method);
+        let set_m = find_method(&api, effective_collection, coll_rest, "setIamPolicy").ok_or_else(
+            || GcloudError::CommandError {
+                command: ctx.command_dot_path.clone(),
+                message: format!(
+                    "Method '{effective_collection}.setIamPolicy' not found in API {}/{}",
+                    api.name, api.version
+                ),
+            },
+        )?;
+        let get_tpl = get_m.flat_path.as_deref().unwrap_or(&get_m.relative_path);
+        let get_rel = substitute_path_template(ctx, get_tpl, &path_vars, args, res_spec.as_ref())?;
+        let set_tpl = set_m.flat_path.as_deref().unwrap_or(&set_m.relative_path);
+        let set_rel = substitute_path_template(ctx, set_tpl, &path_vars, args, res_spec.as_ref())?;
+        let supports_cond = active_params.iter().any(|p| p.arg_name == "condition");
+        let get_url = if get_m.http_method == "GET" && supports_cond {
+            format!(
+                "{}?alt=json&options.requestedPolicyVersion=3",
+                join_declarative_url(&base, &get_rel)
+            )
+        } else {
+            format!("{}?alt=json", join_declarative_url(&base, &get_rel))
+        };
+        let get_body = if get_m.http_method == "POST" {
+            if supports_cond {
+                Some(serde_json::json!({"options": {"requestedPolicyVersion": 3}}))
+            } else {
+                Some(Value::Object(Map::new()))
+            }
+        } else {
+            None
+        };
+        let set_url = format!("{}?alt=json", join_declarative_url(&base, &set_rel));
+        let cond_matches = |binding: &Value, target: Option<&Value>| -> bool {
+            let bcond = binding.get("condition").filter(|c| !c.is_null());
+            match (bcond, target) {
+                (None, None) => true,
+                (Some(a), Some(b)) => {
+                    a.get("expression") == b.get("expression")
+                        && a.get("title") == b.get("title")
+                        && a.get("description")
+                            .unwrap_or(&Value::String(String::new()))
+                            == b.get("description")
+                                .unwrap_or(&Value::String(String::new()))
+                }
+                _ => false,
+            }
+        };
+        for attempt in 0..3 {
+            let gresp = http.api_request(
+                ctx,
+                &get_m.http_method,
+                &get_url,
+                Some(&token),
+                get_body.as_ref(),
+                extra_headers.as_ref(),
+            )?;
+            if !gresp.is_success() {
+                return Err(format_api_error(&ctx.command_dot_path, &gresp));
+            }
+            let mut policy = gresp.json()?;
+            let obj = policy
+                .as_object_mut()
+                .ok_or_else(|| GcloudError::CommandError {
+                    command: ctx.command_dot_path.clone(),
+                    message: "Unexpected non-object IAM policy response".into(),
+                })?;
+            if condition.is_some() {
+                obj.insert("version".into(), Value::Number(3.into()));
+            }
+            let bindings = obj
+                .entry("bindings")
+                .or_insert_with(|| Value::Array(Vec::new()))
+                .as_array_mut()
+                .ok_or_else(|| GcloudError::CommandError {
+                    command: ctx.command_dot_path.clone(),
+                    message: "Unexpected non-array bindings in IAM policy".into(),
+                })?;
+            if is_add {
+                let mut added = false;
+                for b in bindings.iter_mut() {
+                    if b.get("role").and_then(|r| r.as_str()) == Some(role)
+                        && cond_matches(b, condition.as_ref())
+                    {
+                        if let Some(members) = b.as_object_mut().and_then(|bm| {
+                            bm.entry("members")
+                                .or_insert_with(|| Value::Array(Vec::new()))
+                                .as_array_mut()
+                        }) && !members.iter().any(|m| m.as_str() == Some(member))
+                        {
+                            members.push(Value::String(member.to_string()));
+                        }
+                        added = true;
+                        break;
+                    }
+                }
+                if !added {
+                    let mut nb = Map::new();
+                    nb.insert("role".into(), Value::String(role.to_string()));
+                    nb.insert(
+                        "members".into(),
+                        Value::Array(vec![Value::String(member.to_string())]),
+                    );
+                    if let Some(ref c) = condition {
+                        nb.insert("condition".into(), c.clone());
+                    }
+                    bindings.push(Value::Object(nb));
+                }
+            } else {
+                let mut found = false;
+                for b in bindings.iter_mut() {
+                    if b.get("role").and_then(|r| r.as_str()) == Some(role)
+                        && (remove_all || cond_matches(b, condition.as_ref()))
+                        && let Some(members) = b.get_mut("members").and_then(|m| m.as_array_mut())
+                    {
+                        let before = members.len();
+                        members.retain(|m| m.as_str() != Some(member));
+                        if members.len() < before {
+                            found = true;
+                        }
+                    }
+                }
+                bindings.retain(|b| {
+                    b.get("members")
+                        .and_then(|m| m.as_array())
+                        .is_none_or(|a| !a.is_empty())
+                });
+                if !found {
+                    return Err(GcloudError::CommandError {
+                        command: ctx.command_dot_path.clone(),
+                        message: "Policy binding with the specified role, member, and/or condition not found!".into(),
+                    });
+                }
+            }
+            let set_body = serde_json::json!({ "policy": policy });
+            let sresp = http.api_request(
+                ctx,
+                &set_m.http_method,
+                &set_url,
+                Some(&token),
+                Some(&set_body),
+                extra_headers.as_ref(),
+            )?;
+            if sresp.status == 409 && attempt < 2 {
+                continue;
+            }
+            if !sresp.is_success() {
+                return Err(format_api_error(&ctx.command_dot_path, &sresp));
+            }
+            let out_json = sresp.json()?;
+            return Ok(format_single(&out_json, &disp));
+        }
+    }
+
     if is_list_cmd {
         // Full `nextPageToken` pagination loop for declarative list commands (with cycle/page guard)
         const MAX_LIST_PAGES: usize = 10_000;
@@ -1424,7 +1753,11 @@ pub fn execute_declarative(
         let mut json = resp.json()?;
         // Poll Long-Running Operation (`async_collection`) until `done: true` or `status: "DONE"`
         // (Compute/SQL operations) unless `--async` was set.
-        if spec.async_collection.is_some() && !args.bool_flag("async") {
+        let effective_async_coll = spec
+            .track_async_collections
+            .get(&active_track)
+            .or(spec.async_collection.as_ref());
+        if effective_async_coll.is_some() && !args.bool_flag("async") {
             let is_lro_done = |v: &Value| -> bool {
                 v.get("done").and_then(|d| d.as_bool()) == Some(true)
                     || v.get("status")
@@ -1641,6 +1974,43 @@ fn encode_path_segment_checked(s: &str) -> Result<String> {
 
 fn encode_reserved_path(s: &str) -> Result<String> {
     gcloud_http::encode_resource_path(s)
+}
+
+fn validate_dict_arg_value(command: &str, flag_name: &str, raw: &str) -> Result<()> {
+    if raw.is_empty() {
+        return Ok(());
+    }
+    let mut parts = split_gcloud_list_value(raw);
+    if parts.len() > 1 && parts.last().is_some_and(|s| s.is_empty()) {
+        parts.pop();
+    }
+    for pair in parts {
+        if pair.is_empty() {
+            return Err(GcloudError::InvalidArgument {
+                command: command.to_string(),
+                flag: format!("--{flag_name}"),
+                message: "Invalid flag value []".into(),
+            });
+        }
+        match pair.split_once('=') {
+            None => {
+                return Err(GcloudError::InvalidArgument {
+                    command: command.to_string(),
+                    flag: format!("--{flag_name}"),
+                    message: format!("Bad syntax for dict arg: [{pair}]."),
+                });
+            }
+            Some((k, _)) if k.trim().is_empty() => {
+                return Err(GcloudError::InvalidArgument {
+                    command: command.to_string(),
+                    flag: format!("--{flag_name}"),
+                    message: format!("Invalid flag value [{pair}]"),
+                });
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(())
 }
 
 fn split_gcloud_list_value(raw: &str) -> Vec<String> {

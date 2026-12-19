@@ -250,7 +250,114 @@ fn bq_flag_all_vals<'a>(args: &'a [String], name: &str, value_flags: &[&str]) ->
     out
 }
 
-fn bq_bool_flag(args: &[String], names: &[&str], value_flags: &[&str]) -> Option<bool> {
+fn parse_bq_bool_str(flag_tok: &str, raw: &str) -> gcloud_core::Result<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "t" | "y" => Ok(true),
+        "false" | "0" | "no" | "f" | "n" => Ok(false),
+        _ => Err(gcloud_core::GcloudError::Message(format!(
+            "FATAL Flags parsing error: flag {flag_tok}: ('Non-boolean argument to boolean flag', '{raw}')"
+        ))),
+    }
+}
+
+fn validate_bq_subcmd_flags(
+    args: &[String],
+    value_flags: &[&str],
+    bool_flags: &[&str],
+    short_bool_chars: &[char],
+) -> gcloud_core::Result<()> {
+    let mut i = 1;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--" {
+            break;
+        }
+        if value_flags.contains(&a) {
+            if i + 1 >= args.len() {
+                return Err(gcloud_core::GcloudError::Message(format!(
+                    "FATAL Flags parsing error: flag {a} requires a value."
+                )));
+            }
+            i += 2;
+            continue;
+        }
+        if let Some((flag_name, val)) = a.split_once('=') {
+            if value_flags.contains(&flag_name) {
+                i += 1;
+                continue;
+            }
+            if bool_flags.contains(&flag_name) {
+                let _ = parse_bq_bool_str(a, val)?;
+                i += 1;
+                continue;
+            }
+            if a.starts_with('-') {
+                return Err(gcloud_core::GcloudError::Message(format!(
+                    "FATAL Flags parsing error: Unknown command line flag '{flag_name}'"
+                )));
+            }
+        }
+        let is_neg_bool = a.strip_prefix("--no").is_some_and(|rest| {
+            bool_flags
+                .iter()
+                .any(|bf| bf.strip_prefix("--") == Some(rest))
+        });
+        if bool_flags.contains(&a) || is_neg_bool {
+            i += 1;
+            continue;
+        }
+        if a.starts_with('-') && !a.starts_with("--") && a.len() >= 2 {
+            let all_ok = a[1..].chars().all(|c| short_bool_chars.contains(&c));
+            if all_ok {
+                i += 1;
+                continue;
+            }
+        }
+        if a.starts_with('-') && a != "-" {
+            return Err(gcloud_core::GcloudError::Message(format!(
+                "FATAL Flags parsing error: Unknown command line flag '{a}'"
+            )));
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+fn bq_display_options(
+    ctx: &RuntimeContext,
+    table_spec: &str,
+    csv_cols: &str,
+    default_fmt: &str,
+) -> DisplayOptions {
+    let mapped = match ctx.flags.format.as_deref().map(|s| s.trim()) {
+        None | Some("") => None,
+        Some(f) if f.eq_ignore_ascii_case("prettyjson") || f.eq_ignore_ascii_case("json") => {
+            Some("json".to_string())
+        }
+        Some(f) if f.eq_ignore_ascii_case("csv") => {
+            if csv_cols.is_empty() {
+                Some("csv".to_string())
+            } else {
+                Some(format!("csv({csv_cols})"))
+            }
+        }
+        Some(f) if f.eq_ignore_ascii_case("pretty") || f.eq_ignore_ascii_case("sparse") => {
+            Some(table_spec.to_string())
+        }
+        Some(other) => Some(other.to_string()),
+    };
+    DisplayOptions {
+        format: mapped,
+        default_format: default_fmt.to_string(),
+        ..Default::default()
+    }
+}
+
+fn bq_bool_flag(
+    args: &[String],
+    names: &[&str],
+    value_flags: &[&str],
+) -> gcloud_core::Result<Option<bool>> {
     let mut last: Option<bool> = None;
     let mut i = 1;
     while i < args.len() {
@@ -268,10 +375,7 @@ fn bq_bool_flag(args: &[String], names: &[&str], value_flags: &[&str]) -> Option
                 break;
             }
             if let Some(v) = a.strip_prefix(&format!("{name}=")) {
-                last = Some(matches!(
-                    v.to_ascii_lowercase().as_str(),
-                    "true" | "1" | "yes"
-                ));
+                last = Some(parse_bq_bool_str(a, v)?);
                 break;
             }
             if let Some(rest) = name.strip_prefix("--")
@@ -283,7 +387,7 @@ fn bq_bool_flag(args: &[String], names: &[&str], value_flags: &[&str]) -> Option
         }
         i += 1;
     }
-    last
+    Ok(last)
 }
 
 fn check_bq_job_errors(val: &Value) -> gcloud_core::Result<()> {
@@ -353,15 +457,49 @@ fn execute_bq(
                 .to_string(),
         ),
         "ls" => {
+            let ls_value_flags = [
+                "-n",
+                "--max_results",
+                "--filter",
+                "--project_id",
+                "--format",
+                "--min_creation_time",
+                "--max_creation_time",
+                "--location",
+            ];
+            let ls_bool_flags = [
+                "-j",
+                "--jobs",
+                "-a",
+                "--all",
+                "-p",
+                "--projects",
+                "-d",
+                "--datasets",
+                "--models",
+                "--routines",
+                "--transfers",
+                "--connections",
+                "--reservation",
+                "--capacity_commitment",
+                "--reservation_assignment",
+            ];
+            validate_bq_subcmd_flags(
+                args,
+                &ls_value_flags,
+                &ls_bool_flags,
+                &['j', 'a', 'p', 'd'],
+            )?;
+            let max_results = bq_flag_val(args, &["-n", "--max_results"], &ls_value_flags);
+            let filter_val = bq_flag_val(args, &["--filter"], &ls_value_flags);
+            let list_jobs =
+                bq_bool_flag(args, &["-j", "--jobs"], &ls_value_flags)?.unwrap_or(false);
+            let list_all =
+                bq_bool_flag(args, &["-a", "--all"], &ls_value_flags)?.unwrap_or(false);
             let proj = ctx.require_project()?;
             let http = HttpClient::from_context(ctx)?;
             let tok = AuthManager::get_access_token(ctx, &http)?;
             let base = resolve_bq_base(ctx, api_override);
-            let ls_value_flags = ["-n", "--max_results", "--filter", "--project_id", "--format"];
-            let max_results = bq_flag_val(args, &["-n", "--max_results"], &ls_value_flags);
-            let filter_val = bq_flag_val(args, &["--filter"], &ls_value_flags);
-            let list_jobs = bq_bool_flag(args, &["-j", "--jobs"], &ls_value_flags).unwrap_or(false);
-            let list_all = bq_bool_flag(args, &["-a", "--all"], &ls_value_flags).unwrap_or(false);
 
             let pos = bq_positionals(args, &ls_value_flags);
             let (target_proj, target_ds) = if list_jobs {
@@ -429,12 +567,12 @@ fn execute_bq(
                         _ => break,
                     }
                 }
-                let opts = DisplayOptions {
-                    format: ctx.flags.format.clone(),
-                    default_format: "table(jobReference.jobId:label=jobId, state:label=State)"
-                        .into(),
-                    ..Default::default()
-                };
+                let opts = bq_display_options(
+                    ctx,
+                    "table(jobReference.jobId:label=jobId, state:label=State)",
+                    "jobReference.jobId:label=jobId,state:label=State",
+                    "table(jobReference.jobId:label=jobId, state:label=State)",
+                );
                 return Ok(format_list(items, &opts));
             }
 
@@ -475,12 +613,12 @@ fn execute_bq(
                         _ => break,
                     }
                 }
-                let opts = DisplayOptions {
-                    format: ctx.flags.format.clone(),
-                    default_format: "table(tableReference.tableId:label=tableId, type:label=Type)"
-                        .into(),
-                    ..Default::default()
-                };
+                let opts = bq_display_options(
+                    ctx,
+                    "table(tableReference.tableId:label=tableId, type:label=Type)",
+                    "tableReference.tableId:label=tableId,type:label=Type",
+                    "table(tableReference.tableId:label=tableId, type:label=Type)",
+                );
                 Ok(format_list(items, &opts))
             } else {
                 let mut items = Vec::new();
@@ -524,36 +662,34 @@ fn execute_bq(
                         _ => break,
                     }
                 }
-                let opts = DisplayOptions {
-                    format: ctx.flags.format.clone(),
-                    default_format: "table(datasetReference.datasetId:label=datasetId, location)"
-                        .into(),
-                    ..Default::default()
-                };
+                let opts = bq_display_options(
+                    ctx,
+                    "table(datasetReference.datasetId:label=datasetId, location)",
+                    "datasetReference.datasetId:label=datasetId,location",
+                    "table(datasetReference.datasetId:label=datasetId, location)",
+                );
                 Ok(format_list(items, &opts))
             }
         }
         "show" => {
-            let proj = ctx.require_project()?;
             let show_value_flags = ["--format", "--project_id", "--location"];
-            let mut is_job = false;
-            let mut si = 1;
-            while si < args.len() {
-                let a = args[si].as_str();
-                if a == "--" {
-                    break;
-                }
-                if show_value_flags.contains(&a) {
-                    si += 2;
-                    continue;
-                }
-                match a {
-                    "-j" | "--job" | "--job=true" => is_job = true,
-                    "--job=false" | "--nojob" => is_job = false,
-                    _ => {}
-                }
-                si += 1;
-            }
+            let show_bool_flags = [
+                "-j",
+                "--job",
+                "--schema",
+                "--view",
+                "--materialized_view",
+                "--model",
+                "--routine",
+                "--connection",
+                "--reservation",
+                "--capacity_commitment",
+                "--transfer_config",
+                "--transfer_run",
+            ];
+            validate_bq_subcmd_flags(args, &show_value_flags, &show_bool_flags, &['j'])?;
+            let is_job =
+                bq_bool_flag(args, &["-j", "--job"], &show_value_flags)?.unwrap_or(false);
             let pos = bq_positionals(args, &show_value_flags);
             let target = pos.first().copied().filter(|s| !s.is_empty()).ok_or_else(|| {
                 gcloud_core::GcloudError::InvalidArgument {
@@ -562,6 +698,7 @@ fn execute_bq(
                     message: "Must specify a dataset, table, or job to show.".into(),
                 }
             })?;
+            let proj = ctx.require_project()?;
             let loc = bq_flag_val(args, &["--location"], &show_value_flags);
             let http = HttpClient::from_context(ctx)?;
             let tok = AuthManager::get_access_token(ctx, &http)?;
@@ -593,15 +730,10 @@ fn execute_bq(
                 return Err(format_api_error("bq.show", &resp));
             }
             let val = resp.json()?;
-            let opts = DisplayOptions {
-                format: ctx.flags.format.clone(),
-                default_format: "json".into(),
-                ..Default::default()
-            };
+            let opts = bq_display_options(ctx, "json", "", "json");
             Ok(format_single(&val, &opts))
         }
         "mk" => {
-            let proj = ctx.require_project()?;
             let mk_value_flags = [
                 "--location",
                 "--description",
@@ -618,6 +750,16 @@ fn execute_bq(
                 "--destination_kms_key",
                 "--project_id",
             ];
+            let mk_bool_flags = [
+                "-t",
+                "--table",
+                "-d",
+                "--dataset",
+                "-f",
+                "--force",
+                "--use_legacy_sql",
+                "--require_partition_filter",
+            ];
             let mut want_table = false;
             let mut want_dataset = false;
             let mut mi = 1;
@@ -627,14 +769,21 @@ fn execute_bq(
                     break;
                 }
                 if mk_value_flags.contains(&a.as_str()) {
+                    if mi + 1 >= args.len() {
+                        return Err(gcloud_core::GcloudError::Message(format!(
+                            "FATAL Flags parsing error: flag {a} requires a value."
+                        )));
+                    }
                     mi += 2;
                     continue;
                 }
                 match a.as_str() {
-                    "-t" | "--table" | "--table=true" => want_table = true,
-                    "--table=false" | "--notable" => want_table = false,
-                    "-d" | "--dataset" | "--dataset=true" => want_dataset = true,
-                    "--dataset=false" | "--nodataset" => want_dataset = false,
+                    "-t" | "--table" => want_table = true,
+                    "--notable" => want_table = false,
+                    "-d" | "--dataset" => want_dataset = true,
+                    "--nodataset" => want_dataset = false,
+                    "-f" | "--force" | "--noforce" | "--use_legacy_sql" | "--nouse_legacy_sql"
+                    | "--require_partition_filter" | "--norequire_partition_filter" => {}
                     "-m" | "--model" | "--routine" | "--connection" | "--reservation"
                     | "--transfer_config" | "--capacity_commitment" => {
                         return Err(gcloud_core::GcloudError::InvalidArgument {
@@ -659,6 +808,23 @@ fn execute_bq(
                             ),
                         });
                     }
+                    s if s.contains('=') && s.starts_with('-') => {
+                        let (fname, val) = s.split_once('=').unwrap();
+                        if mk_value_flags.contains(&fname) {
+                            // valid value flag
+                        } else if mk_bool_flags.contains(&fname) {
+                            let b = parse_bq_bool_str(s, val)?;
+                            if fname == "--table" {
+                                want_table = b;
+                            } else if fname == "--dataset" {
+                                want_dataset = b;
+                            }
+                        } else {
+                            return Err(gcloud_core::GcloudError::Message(format!(
+                                "FATAL Flags parsing error: Unknown command line flag '{fname}'"
+                            )));
+                        }
+                    }
                     s if s.starts_with('-')
                         && !s.starts_with("--")
                         && !s.contains('=')
@@ -669,9 +835,18 @@ fn execute_bq(
                                 't' => want_table = true,
                                 'd' => want_dataset = true,
                                 'f' => {}
-                                _ => {}
+                                other => {
+                                    return Err(gcloud_core::GcloudError::Message(format!(
+                                        "FATAL Flags parsing error: Unknown command line flag '-{other}'"
+                                    )));
+                                }
                             }
                         }
+                    }
+                    s if s.starts_with('-') && s != "-" => {
+                        return Err(gcloud_core::GcloudError::Message(format!(
+                            "FATAL Flags parsing error: Unknown command line flag '{s}'"
+                        )));
                     }
                     _ => {}
                 }
@@ -692,14 +867,15 @@ fn execute_bq(
                     message: "Must specify a dataset or table name.".into(),
                 }
             })?;
+            let use_legacy_sql =
+                bq_bool_flag(args, &["--use_legacy_sql"], &mk_value_flags)?.unwrap_or(false);
+            let proj = ctx.require_project()?;
             let loc = bq_flag_val(args, &["--location"], &mk_value_flags);
             let desc = bq_flag_val(args, &["--description"], &mk_value_flags);
             let exp = bq_flag_val(args, &["--default_table_expiration"], &mk_value_flags);
             let part_exp = bq_flag_val(args, &["--default_partition_expiration"], &mk_value_flags);
             let tbl_exp = bq_flag_val(args, &["--expiration"], &mk_value_flags);
             let view_sql = bq_flag_val(args, &["--view"], &mk_value_flags);
-            let use_legacy_sql =
-                bq_bool_flag(args, &["--use_legacy_sql"], &mk_value_flags).unwrap_or(false);
             let tp_type = bq_flag_val(args, &["--time_partitioning_type"], &mk_value_flags);
             let tp_field = bq_flag_val(args, &["--time_partitioning_field"], &mk_value_flags);
             let tp_exp = bq_flag_val(args, &["--time_partitioning_expiration"], &mk_value_flags);
@@ -1068,26 +1244,32 @@ fn execute_bq(
                     qi += 2;
                     continue;
                 }
-                if let Some((flag_name, _)) = a.split_once('=')
-                    && (query_value_flags.contains(&flag_name)
-                        || query_bool_flags.contains(&flag_name))
-                {
-                    qi += 1;
-                    continue;
+                if let Some((flag_name, val)) = a.split_once('=') {
+                    if query_value_flags.contains(&flag_name) {
+                        qi += 1;
+                        continue;
+                    }
+                    if query_bool_flags.contains(&flag_name) {
+                        let _ = parse_bq_bool_str(a, val)?;
+                        qi += 1;
+                        continue;
+                    }
                 }
                 if query_bool_flags.contains(&a) {
                     qi += 1;
                     continue;
                 }
                 if a.starts_with('-') {
-                    return Err(gcloud_core::GcloudError::InvalidArgument {
-                        command: "bq.query".into(),
-                        flag: a.to_string(),
-                        message: format!("Unsupported or unrecognized flag '{a}' in bq query."),
-                    });
+                    return Err(gcloud_core::GcloudError::Message(format!(
+                        "FATAL Flags parsing error: Unknown command line flag '{a}'"
+                    )));
                 }
                 qi += 1;
             }
+            let dry_run =
+                bq_bool_flag(args, &["--dry_run"], &query_value_flags)?.unwrap_or(false);
+            let use_legacy_sql =
+                bq_bool_flag(args, &["--use_legacy_sql"], &query_value_flags)?.unwrap_or(false);
             let proj = ctx.require_project()?;
             let enc_proj = encode_bq_seg(&proj, "bq.query", "PROJECT_ID")?;
             let pos = bq_positionals(args, &query_value_flags);
@@ -1134,12 +1316,8 @@ fn execute_bq(
                     }
                     None => None,
                 };
-            let dry_run =
-                bq_bool_flag(args, &["--dry_run"], &query_value_flags).unwrap_or(false);
             let loc = bq_flag_val(args, &["--location"], &query_value_flags);
             let dest_tbl = bq_flag_val(args, &["--destination_table"], &query_value_flags);
-            let use_legacy_sql =
-                bq_bool_flag(args, &["--use_legacy_sql"], &query_value_flags).unwrap_or(false);
             let params_raw = bq_flag_all_vals(args, "--parameter", &query_value_flags);
 
             let http = HttpClient::from_context(ctx)?;
@@ -1271,6 +1449,33 @@ fn execute_bq(
             }
             let mut val = resp.json()?;
             check_bq_job_errors(&val)?;
+            if dry_run {
+                let is_json = ctx
+                    .flags
+                    .format
+                    .as_deref()
+                    .is_some_and(|f| {
+                        f.eq_ignore_ascii_case("json") || f.eq_ignore_ascii_case("prettyjson")
+                    });
+                if is_json {
+                    return Ok(format!(
+                        "{}\n",
+                        serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".into())
+                    ));
+                }
+                let bytes = val
+                    .pointer("/statistics/totalBytesProcessed")
+                    .or_else(|| val.get("totalBytesProcessed"))
+                    .and_then(|v| {
+                        v.as_str()
+                            .map(|s| s.to_string())
+                            .or_else(|| v.as_i64().map(|n| n.to_string()))
+                    })
+                    .unwrap_or_else(|| "0".to_string());
+                return Ok(format!(
+                    "Query successfully validated. Assuming the tables are not modified, running this query will process {bytes} bytes of data.\n"
+                ));
+            }
             let job_id = val
                 .pointer("/jobReference/jobId")
                 .and_then(|v| v.as_str())
@@ -1375,11 +1580,22 @@ fn execute_bq(
             if let Some(mr) = max_rows {
                 rows.truncate(mr);
             }
-            let opts = DisplayOptions {
-                format: ctx.flags.format.clone(),
-                default_format: "json".into(),
-                ..Default::default()
+            let col_names: Vec<String> = val
+                .pointer("/schema/fields")
+                .and_then(|f| f.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|c| c.get("name").and_then(|n| n.as_str()).map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let csv_cols = col_names.join(",");
+            let table_spec = if col_names.is_empty() {
+                "table".to_string()
+            } else {
+                format!("table({})", col_names.join(", "))
             };
+            let opts = bq_display_options(ctx, &table_spec, &csv_cols, "json");
             Ok(format_list(rows, &opts))
         }
         other => Err(gcloud_core::GcloudError::Message(format!(

@@ -31,10 +31,13 @@ fn cmd_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput>
     let items: Vec<serde_json::Value> = accounts
         .into_iter()
         .map(|a| {
-            json!({
-                "account": a.account,
-                "status": a.status
-            })
+            let mut m = serde_json::Map::new();
+            m.insert("account".into(), json!(a.account));
+            m.insert("status".into(), json!(a.status));
+            if let Some(u) = a.universe_domain {
+                m.insert("universe_domain".into(), json!(u));
+            }
+            serde_json::Value::Object(m)
         })
         .collect();
     let opts = make_display_options(
@@ -114,15 +117,6 @@ fn parse_token_lifetime_and_scopes(
 }
 
 fn cmd_print_access_token(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
-    if ctx
-        .config
-        .get_bool("auth", "disable_credentials", &ctx.flags)
-    {
-        return Err(GcloudError::CommandError {
-            command: ctx.command_dot_path.clone(),
-            message: "Credentials are disabled (auth/disable_credentials is set to true).".into(),
-        });
-    }
     let (lifetime_secs, custom_scopes) = parse_token_lifetime_and_scopes(ctx, args)?;
     let mut effective_flags = ctx.flags.clone();
     if let Some(pos_account) = args.positionals.first() {

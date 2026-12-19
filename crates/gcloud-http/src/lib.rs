@@ -85,18 +85,6 @@ impl HttpClient {
                 .get_bool("auth", "disable_ssl_validation", &ctx.flags);
         let tls_config = build_tls_config(custom_ca.as_deref(), disable_ssl_validation)?;
         let gcloud_proxy = resolve_gcloud_proxy_config(ctx)?;
-        if gcloud_proxy.is_none() {
-            let has_no_proxy = std::env::var("no_proxy")
-                .ok()
-                .is_some_and(|s| !s.trim().is_empty())
-                || std::env::var("NO_PROXY")
-                    .ok()
-                    .is_some_and(|s| !s.trim().is_empty());
-            if !has_no_proxy {
-                let _ = resolve_env_proxy_for_scheme(true)?;
-                let _ = resolve_env_proxy_for_scheme(false)?;
-            }
-        }
         let log_http = ctx.config.get_bool("core", "log_http", &ctx.flags);
         let timeout_secs = match ctx.config.get_property("core", "http_timeout", &ctx.flags) {
             Some(raw) if !raw.trim().is_empty() => {
@@ -109,15 +97,19 @@ impl HttpClient {
                             "The property [core/http_timeout] must have an integer value: [{raw}]."
                         ),
                     })?;
-                if parsed < 1 {
+                if parsed < 0 {
                     return Err(GcloudError::CommandError {
                         command: ctx.command_dot_path.clone(),
                         message: format!(
-                            "The property [core/http_timeout] must be a positive integer: [{raw}]."
+                            "The property [core/http_timeout] must be a non-negative integer: [{raw}]."
                         ),
                     });
                 }
-                (parsed as f64).clamp(1.0, 3600.0)
+                if parsed == 0 {
+                    300.0
+                } else {
+                    (parsed as f64).clamp(1.0, 3600.0)
+                }
             }
             _ => 300.0,
         };
@@ -368,6 +360,7 @@ impl HttpClient {
             json_body,
             extra_headers,
             true,
+            true,
         )
     }
 
@@ -390,6 +383,30 @@ impl HttpClient {
             json_body,
             extra_headers,
             false,
+            true,
+        )
+    }
+
+    /// Execute a credential-minting JSON API call without redirects and WITHOUT injecting
+    /// `X-Goog-User-Project` (matches upstream `enable_resource_quota=False` on `iamcredentials`).
+    pub fn api_request_no_redirects_no_quota(
+        &self,
+        ctx: &RuntimeContext,
+        method: &str,
+        url: &str,
+        access_token: Option<&str>,
+        json_body: Option<&Value>,
+        extra_headers: Option<&IndexMap<String, String>>,
+    ) -> Result<HttpResponse> {
+        self.api_request_inner(
+            ctx,
+            method,
+            url,
+            access_token,
+            json_body,
+            extra_headers,
+            false,
+            false,
         )
     }
 
@@ -403,6 +420,7 @@ impl HttpClient {
         json_body: Option<&Value>,
         extra_headers: Option<&IndexMap<String, String>>,
         follow_redirects: bool,
+        enable_resource_quota: bool,
     ) -> Result<HttpResponse> {
         let body = if let Some(val) = json_body {
             python_json_dumps(val).into_bytes()
@@ -451,6 +469,39 @@ impl HttpClient {
                 org_restr,
             );
         }
+        if let Some(auth_sel) = ctx
+            .config
+            .get_property("auth", "authority_selector", &ctx.flags)
+            .filter(|s| !s.is_empty())
+        {
+            upsert_header_ci(
+                &mut headers,
+                "x-goog-iam-authority-selector".to_string(),
+                auth_sel,
+            );
+        }
+        if let Some(auth_tok_file) = ctx
+            .config
+            .get_property("auth", "authorization_token_file", &ctx.flags)
+            .filter(|s| !s.is_empty())
+        {
+            let tok_val = std::fs::read_to_string(&auth_tok_file)
+                .map_err(|e| GcloudError::CommandError {
+                    command: ctx.command_dot_path.clone(),
+                    message: format!(
+                        "Failed to read auth/authorization_token_file [{auth_tok_file}]: {e}"
+                    ),
+                })?
+                .trim()
+                .to_string();
+            if !tok_val.is_empty() {
+                upsert_header_ci(
+                    &mut headers,
+                    "x-goog-iam-authorization-token".to_string(),
+                    tok_val,
+                );
+            }
+        }
         if let Some(extra) = extra_headers {
             for (k, v) in extra {
                 if k.eq_ignore_ascii_case("transfer-encoding")
@@ -473,13 +524,14 @@ impl HttpClient {
             );
         }
         let mut quota_fallback = false;
-        if let Some(qp) = ctx
-            .config
-            .get_explicit_property("billing", "quota_project", &ctx.flags)
+        if enable_resource_quota
+            && let Some(qp) =
+                ctx.config
+                    .get_explicit_property("billing", "quota_project", &ctx.flags)
             && !qp.is_empty()
         {
             match qp.to_ascii_uppercase().as_str() {
-                "NONE" | "LEGACY" | "FORCE_RESOURCE_QUOTA" => {
+                "LEGACY" => {
                     headers.retain(|k, _| !k.eq_ignore_ascii_case("x-goog-user-project"));
                 }
                 "CURRENT_PROJECT" => {
@@ -907,6 +959,7 @@ fn is_sensitive_header(name: &str) -> bool {
         || name.eq_ignore_ascii_case("x-goog-api-key")
         || name.eq_ignore_ascii_case("x-goog-encryption-key")
         || name.eq_ignore_ascii_case("x-goog-copy-source-encryption-key")
+        || name.eq_ignore_ascii_case("x-goog-iam-authorization-token")
         || name.eq_ignore_ascii_case("cookie")
         || name.eq_ignore_ascii_case("set-cookie")
 }
@@ -1699,6 +1752,21 @@ fn is_user_account_active(ctx: &RuntimeContext) -> bool {
         .get_explicit_property("auth", "impersonate_service_account", &ctx.flags)
         .is_some_and(|s| !s.trim().is_empty())
     {
+        return false;
+    }
+    if let Some(cred_file) =
+        ctx.config
+            .get_explicit_property("auth", "credential_file_override", &ctx.flags)
+        && !cred_file.trim().is_empty()
+    {
+        if let Ok(raw) = std::fs::read_to_string(cred_file.trim())
+            && let Ok(val) = serde_json::from_str::<Value>(&raw)
+        {
+            return matches!(
+                val.get("type").and_then(|v| v.as_str()).unwrap_or(""),
+                "authorized_user" | ""
+            );
+        }
         return false;
     }
     if let Some(acct) = ctx

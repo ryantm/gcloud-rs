@@ -221,7 +221,7 @@ impl ConfigStore {
                 sections
                     .entry(current_section.clone())
                     .or_default()
-                    .insert(k.trim().to_string(), v.trim().to_string());
+                    .insert(k.trim().to_string(), v.trim().replace("%%", "%"));
             }
         }
         sections
@@ -243,7 +243,8 @@ impl ConfigStore {
             first = false;
             out.push_str(&format!("[{sec}]\n"));
             for (k, v) in props {
-                out.push_str(&format!("{k} = {v}\n"));
+                let escaped = v.replace('%', "%%");
+                out.push_str(&format!("{k} = {escaped}\n"));
             }
         }
         let file_name = path
@@ -338,7 +339,7 @@ impl ConfigStore {
             name.to_ascii_uppercase()
         );
         if let Ok(val) = std::env::var(&env_key) {
-            return if val.is_empty() { None } else { Some(val) };
+            return Some(val);
         }
 
         // 3. Active configuration INI file
@@ -414,7 +415,7 @@ impl ConfigStore {
             name.to_ascii_uppercase()
         );
         if let Ok(val) = std::env::var(&env_key) {
-            return if val.is_empty() { None } else { Some(val) };
+            return Some(val);
         }
 
         if self.active_config_name != "NONE" && self.validate_active_config().is_ok() {
@@ -468,11 +469,55 @@ impl ConfigStore {
                 message: format!("Invalid property name [{section}/{name}]."),
             });
         }
-        if section == "core" && name == "project" && value.is_empty() {
+        if section == "core" && name == "project" {
+            if value.is_empty() {
+                return Err(GcloudError::CommandError {
+                    command: "gcloud.config.set".into(),
+                    message: "The project property is set to the empty string, which is invalid."
+                        .into(),
+                });
+            }
+            if !is_valid_project_id(value) {
+                return Err(GcloudError::CommandError {
+                    command: "gcloud.config.set".into(),
+                    message: format!(
+                        "Invalid value [{value}] for property [core/project]: Project IDs must be lowercase letters, digits, or hyphens (with optional domain prefix)."
+                    ),
+                });
+            }
+        }
+        if section == "api_endpoint_overrides" && !value.is_empty() {
+            let valid_scheme = value.starts_with("http://") || value.starts_with("https://");
+            if !valid_scheme || !value.ends_with('/') {
+                return Err(GcloudError::CommandError {
+                    command: "gcloud.config.set".into(),
+                    message: format!(
+                        "Invalid value [{value}] for property [{section}/{name}]: The endpoint override must be a valid URL starting with http:// or https:// and ending with a trailing slash ('/')."
+                    ),
+                });
+            }
+        }
+        if section == "core" && name == "custom_ca_certs_file" && !value.is_empty() {
+            let p = Path::new(value);
+            if !p.is_absolute() || !p.exists() {
+                return Err(GcloudError::CommandError {
+                    command: "gcloud.config.set".into(),
+                    message: format!(
+                        "Invalid value [{value}] for property [core/custom_ca_certs_file]: must be an existing absolute file path."
+                    ),
+                });
+            }
+        }
+        if section == "metrics"
+            && matches!(name, "environment" | "request_attribution")
+            && !value.is_empty()
+            && value.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        {
             return Err(GcloudError::CommandError {
                 command: "gcloud.config.set".into(),
-                message: "The project property is set to the empty string, which is invalid."
-                    .into(),
+                message: format!(
+                    "Invalid value [{value}] for property [{section}/{name}]: must not contain whitespace or control characters."
+                ),
             });
         }
         if section == "core" && name == "universe_domain" && !is_valid_universe_domain(value.trim())
@@ -978,6 +1023,59 @@ impl ConfigStore {
     }
 }
 
+/// Match upstream `core/properties/validators.py:ProjectValidator` (`_VALID_PROJECT_REGEX`):
+/// `^(?:(?:[-a-z0-9]{1,63}\.)*(?:[a-z](?:[-a-z0-9]{0,61}[a-z0-9])?):)?(?:[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?)$`
+fn is_valid_project_id(s: &str) -> bool {
+    let is_id_part = |p: &str| -> bool {
+        let b = p.as_bytes();
+        if b.is_empty() || b.len() > 63 {
+            return false;
+        }
+        let first = b[0];
+        let last = b[b.len() - 1];
+        (first.is_ascii_lowercase() || first.is_ascii_digit())
+            && (last.is_ascii_lowercase() || last.is_ascii_digit())
+            && b.iter()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+    };
+    if let Some((domain, id)) = s.split_once(':') {
+        if domain.is_empty() || !is_id_part(id) {
+            return false;
+        }
+        let labels: Vec<&str> = domain.split('.').collect();
+        if labels.is_empty() {
+            return false;
+        }
+        let last_label = labels[labels.len() - 1];
+        let last_b = last_label.as_bytes();
+        if last_b.is_empty()
+            || last_b.len() > 63
+            || !last_b[0].is_ascii_lowercase()
+            || !(last_b[last_b.len() - 1].is_ascii_lowercase()
+                || last_b[last_b.len() - 1].is_ascii_digit())
+            || !last_b
+                .iter()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+        {
+            return false;
+        }
+        for &lbl in &labels[..labels.len() - 1] {
+            let lb = lbl.as_bytes();
+            if lb.is_empty()
+                || lb.len() > 63
+                || !lb
+                    .iter()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+            {
+                return false;
+            }
+        }
+        true
+    } else {
+        is_id_part(s)
+    }
+}
+
 fn is_valid_universe_domain(s: &str) -> bool {
     !s.is_empty()
         && !s.starts_with('.')
@@ -1217,8 +1315,16 @@ impl RuntimeContext {
             .unwrap_or_else(|| "None".to_string());
         let os_ver_short = os_release.split('-').next().unwrap_or(&os_release);
 
+        let req_attr = self
+            .config
+            .get_property("metrics", "request_attribution", &self.flags)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(|s| format!(" {s}"))
+            .unwrap_or_default();
+
         format!(
-            "google-cloud-sdk gcloud/{}{} command/{} invocation-id/{} environment/{} environment-version/{} client-os/{} client-os-ver/{} client-pltf-arch/{} interactive/{} from-script/{} {} term/{}  ({} {})",
+            "google-cloud-sdk gcloud/{}{} command/{} invocation-id/{} environment/{} environment-version/{} client-os/{} client-os-ver/{} client-pltf-arch/{} interactive/{} from-script/{} {} term/{}  ({} {}){}",
             self.sdk_version,
             agent_fragment,
             self.command_dot_path,
@@ -1233,7 +1339,8 @@ impl RuntimeContext {
             runtime_fragment,
             term,
             os_pretty,
-            os_release
+            os_release,
+            req_attr
         )
     }
 }

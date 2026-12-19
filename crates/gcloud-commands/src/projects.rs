@@ -288,18 +288,6 @@ fn projects_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comma
 }
 
 fn projects_create(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
-    let project_id = args
-        .positionals
-        .first()
-        .ok_or_else(|| GcloudError::InvalidArgument {
-            command: ctx.command_dot_path.clone(),
-            flag: "PROJECT_ID".into(),
-            message: "Must be specified.".into(),
-        })?;
-    let name = args.flag("name").unwrap_or(project_id.as_str());
-    let mut body = serde_json::Map::new();
-    body.insert("name".into(), json!(name));
-    body.insert("projectId".into(), json!(project_id));
     crate::reject_mutex_flags(
         ctx,
         &[
@@ -307,6 +295,46 @@ fn projects_create(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Command
             ("--folder", args.flag("folder").is_some()),
         ],
     )?;
+    let generated_id: String;
+    let (project_id, name): (&str, &str) = match (args.positionals.first(), args.flag("name")) {
+        (Some(pid), Some(n)) => (pid.as_str(), n),
+        (Some(pid), None) => (pid.as_str(), pid.as_str()),
+        (None, Some(n)) => {
+            let mut slug = String::new();
+            let mut last_dash = false;
+            for ch in n.chars() {
+                if ch.is_ascii_alphanumeric() {
+                    slug.push(ch.to_ascii_lowercase());
+                    last_dash = false;
+                } else if !last_dash && !slug.is_empty() {
+                    slug.push('-');
+                    last_dash = true;
+                }
+            }
+            let slug = slug.trim_matches('-');
+            let prefix = if slug.is_empty() || !slug.as_bytes()[0].is_ascii_lowercase() {
+                format!("p-{}", &slug[..slug.len().min(18)])
+            } else {
+                slug[..slug.len().min(20)].to_string()
+            };
+            let prefix = prefix.trim_end_matches('-');
+            let suffix = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos() % 1_000_000)
+                .unwrap_or(123456);
+            generated_id = format!("{prefix}-{suffix:06}");
+            (generated_id.as_str(), n)
+        }
+        (None, None) => {
+            return Err(GcloudError::CommandError {
+                command: ctx.command_dot_path.clone(),
+                message: "Missing required argument [PROJECT_ID]: an ID or a name must be provided for the new project".into(),
+            });
+        }
+    };
+    let mut body = serde_json::Map::new();
+    body.insert("name".into(), json!(name));
+    body.insert("projectId".into(), json!(project_id));
     if let Some(org) = args.flag("organization") {
         let org_id = org.trim_start_matches("organizations/");
         body.insert(
@@ -894,13 +922,17 @@ pub(crate) fn iam_set_policy_from_file(
         let std_b64 = etag.replace('-', "+").replace('_', "/");
         policy["etag"] = json!(std_b64);
     }
+    policy["version"] = json!(3);
     let mut req_body = serde_json::Map::new();
-    let mut mask_fields: Vec<&str> = vec!["bindings", "etag"];
-    if policy.get("auditConfigs").is_some() {
-        mask_fields.push("auditConfigs");
-    }
+    let has_audit_configs = policy.get("auditConfigs").is_some();
     req_body.insert("policy".into(), policy);
-    req_body.insert("updateMask".into(), json!(mask_fields.join(",")));
+    if api_name != "iam" {
+        let mut mask_fields: Vec<&str> = vec!["bindings", "etag"];
+        if has_audit_configs {
+            mask_fields.push("auditConfigs");
+        }
+        req_body.insert("updateMask".into(), json!(mask_fields.join(",")));
+    }
     let mut updated = api_mutate(
         ctx,
         "POST",

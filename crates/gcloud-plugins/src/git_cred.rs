@@ -4,7 +4,17 @@ use gcloud_http::HttpClient;
 use std::io::Read;
 
 pub fn run_git_credential(args: &[String]) -> i32 {
-    let action = args.first().map(|s| s.as_str()).unwrap_or("get");
+    let mut action: Option<&str> = None;
+    for a in args {
+        if a == "--ignore-unknown" {
+            continue;
+        }
+        if !a.starts_with('-') {
+            action = Some(a.as_str());
+            break;
+        }
+    }
+    let action = action.unwrap_or("get");
     if action != "get" {
         return 0;
     }
@@ -68,15 +78,31 @@ pub fn run_git_credential(args: &[String]) -> i32 {
         }
     };
 
+    let ctx = RuntimeContext::new(GlobalFlags::default(), "gcloud.auth.git-helper".into());
+    let extra_domains = ctx
+        .config
+        .get_property("core", "credentialed_hosted_repo_domains", &ctx.flags)
+        .unwrap_or_default();
+    let matches_extra_domain = extra_domains
+        .split(',')
+        .map(|d| d.trim().to_ascii_lowercase())
+        .filter(|d| !d.is_empty())
+        .any(|d| clean_host == d || clean_host.ends_with(&format!(".{d}")));
     let is_google_git_host = clean_host == "source.developers.google.com"
         || clean_host == "source.cloud.google.com"
         || clean_host == "googlesource.com"
-        || clean_host.ends_with(".googlesource.com");
+        || clean_host.ends_with(".googlesource.com")
+        || clean_host == "sourcemanager.dev"
+        || clean_host.ends_with(".sourcemanager.dev")
+        || clean_host == "blueoryx.dev"
+        || clean_host.ends_with(".blueoryx.dev")
+        || clean_host == "developerconnect.dev"
+        || clean_host.ends_with(".developerconnect.dev")
+        || matches_extra_domain;
     if !is_google_git_host {
         return 0;
     }
 
-    let ctx = RuntimeContext::new(GlobalFlags::default(), "gcloud.auth.git-helper".into());
     let Ok(http) = HttpClient::from_context(&ctx) else {
         return 1;
     };

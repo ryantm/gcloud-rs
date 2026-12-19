@@ -687,6 +687,56 @@ fn extract_resource_spec(val: &serde_yaml_ng::Value) -> Option<ResourceSpec> {
                         .get("help")
                         .and_then(|v| v.as_str())
                         .map(|s| s.trim().to_string());
+                    let mut default_value: Option<String> = amap.get("default").and_then(|v| {
+                        v.as_str()
+                            .map(|s| s.to_string())
+                            .or_else(|| v.as_i64().map(|n| n.to_string()))
+                            .or_else(|| v.as_bool().map(|b| b.to_string()))
+                    });
+                    let mut fallthrough_properties: Vec<String> = Vec::new();
+                    if let Some(fts) = amap.get("fallthroughs").and_then(|v| v.as_sequence()) {
+                        for ft in fts {
+                            let Some(ftmap) = ft.as_mapping() else {
+                                continue;
+                            };
+                            if let Some(prop) = ftmap.get("property").and_then(|v| v.as_str())
+                                && !fallthrough_properties.iter().any(|p| p == prop)
+                            {
+                                fallthrough_properties.push(prop.to_string());
+                            }
+                            if default_value.is_none()
+                                && let Some(val) = ftmap.get("value").and_then(|v| {
+                                    v.as_str()
+                                        .map(|s| s.to_string())
+                                        .or_else(|| v.as_i64().map(|n| n.to_string()))
+                                        .or_else(|| v.as_bool().map(|b| b.to_string()))
+                                })
+                            {
+                                default_value = Some(val);
+                            }
+                            if default_value.is_none()
+                                && let Some(hook) = ftmap.get("hook").and_then(|v| v.as_str())
+                            {
+                                let hook_clean =
+                                    hook.trim().trim_matches('"').trim_end_matches(':');
+                                if hook_clean.ends_with(":DefaultToGlobal")
+                                    || hook_clean.ends_with(":SetGlobalLocation")
+                                    || hook_clean.ends_with(":SetLocationAsGlobal")
+                                    || hook_clean.ends_with("certificate_manager.hooks:GetLocation")
+                                {
+                                    default_value = Some("global".to_string());
+                                } else if hook_clean.ends_with(":DefaultToAllLocations")
+                                    || hook_clean.ends_with(":GetDefaultLocation")
+                                {
+                                    default_value = Some("-".to_string());
+                                } else if hook_clean.ends_with(":GetDefaultDatabase") {
+                                    default_value = Some("(default)".to_string());
+                                } else if hook_clean.ends_with(":DefaultFleetID") {
+                                    default_value = Some("default".to_string());
+                                }
+                            }
+                        }
+                    }
                     if !parameter_name.is_empty()
                         && !out.iter().any(|a| a.attribute_name == attribute_name)
                     {
@@ -695,6 +745,8 @@ fn extract_resource_spec(val: &serde_yaml_ng::Value) -> Option<ResourceSpec> {
                             attribute_name,
                             property,
                             help,
+                            default_value,
+                            fallthrough_properties,
                         });
                     }
                 }
@@ -1109,9 +1161,19 @@ fn parse_surface(
                                     p.release_tracks = prev_tracks.clone();
                                 }
                             }
+                            for g in &mut current.groups {
+                                if g.release_tracks.is_empty() {
+                                    g.release_tracks = prev_tracks.clone();
+                                }
+                            }
                             for p in &mut incoming.params {
                                 if p.release_tracks.is_empty() {
                                     p.release_tracks = tracks.clone();
+                                }
+                            }
+                            for g in &mut incoming.groups {
+                                if g.release_tracks.is_empty() {
+                                    g.release_tracks = tracks.clone();
                                 }
                             }
                             let (mut primary, secondary) = if should_replace_decl {
@@ -1143,6 +1205,11 @@ fn parse_surface(
                             }
                             for p in secondary.params {
                                 push_or_merge_param(&mut primary.params, p);
+                            }
+                            for g in secondary.groups {
+                                if !primary.groups.contains(&g) {
+                                    primary.groups.push(g);
+                                }
                             }
                             existing.declarative = Some(primary);
                             existing.kind = CommandKind::DeclarativeYaml;
@@ -1385,7 +1452,14 @@ fn extract_declarative(
     let command_type = map
         .get("command_type")
         .and_then(|v| v.as_str())
-        .map(|s| s.to_ascii_uppercase());
+        .map(|s| s.to_ascii_uppercase())
+        .or_else(|| match cmd_leaf {
+            "get-iam-policy" => Some("GET_IAM_POLICY".to_string()),
+            "set-iam-policy" => Some("SET_IAM_POLICY".to_string()),
+            "add-iam-policy-binding" => Some("ADD_IAM_POLICY_BINDING".to_string()),
+            "remove-iam-policy-binding" => Some("REMOVE_IAM_POLICY_BINDING".to_string()),
+            _ => None,
+        });
     let method = lookup_req_track_or_top(req, tracks, "method")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string())
@@ -1396,7 +1470,9 @@ fn extract_declarative(
                 "LIST" => Some("list".to_string()),
                 "DESCRIBE" => Some("get".to_string()),
                 "DELETE" => Some("delete".to_string()),
-                "GET_IAM_POLICY" => Some("getIamPolicy".to_string()),
+                "GET_IAM_POLICY" | "ADD_IAM_POLICY_BINDING" | "REMOVE_IAM_POLICY_BINDING" => {
+                    Some("getIamPolicy".to_string())
+                }
                 "SET_IAM_POLICY" => Some("setIamPolicy".to_string()),
                 "WAIT" => Some("get".to_string()),
                 _ => None,
@@ -1440,6 +1516,17 @@ fn extract_declarative(
     let mut spec_request_id_field: Option<String> = None;
     let mut removed_flags: Vec<String> = Vec::new();
     let mut params = Vec::new();
+    let mut groups: Vec<ArgumentGroupConstraint> = Vec::new();
+    let mut track_resource_refs: BTreeMap<ReleaseTrack, String> = BTreeMap::new();
+    let mut track_resource_inlines: BTreeMap<ReleaseTrack, ResourceSpec> = BTreeMap::new();
+    let track_key_str = |t: ReleaseTrack| -> &'static str {
+        match t {
+            ReleaseTrack::Ga => "GA",
+            ReleaseTrack::Beta => "BETA",
+            ReleaseTrack::Alpha => "ALPHA",
+            ReleaseTrack::Preview => "PREVIEW",
+        }
+    };
 
     if let Some(args) = map.get("arguments").and_then(|v| v.as_mapping()) {
         if let Some(res) = args.get("resource").and_then(|v| v.as_mapping()) {
@@ -1456,13 +1543,30 @@ fn extract_declarative(
                     }
                 }
             }
-            if let Some(spec) = res.get("spec") {
+            if let Some(spec) = lookup_req_track_or_top(res, tracks, "spec") {
                 if let Some(s) = spec.as_str() {
                     if let Some(stripped) = s.strip_prefix("__REF__:") {
                         resource_ref = Some(stripped.to_string());
                     }
                 } else {
                     resource_inline = extract_resource_spec(spec);
+                }
+            }
+            for &t in tracks {
+                let tk = track_key_str(t);
+                let t_spec = res
+                    .get(tk)
+                    .and_then(|v| v.as_mapping())
+                    .and_then(|m| m.get("spec"))
+                    .or_else(|| res.get("spec"));
+                if let Some(spec) = t_spec {
+                    if let Some(s) = spec.as_str() {
+                        if let Some(stripped) = s.strip_prefix("__REF__:") {
+                            track_resource_refs.insert(t, stripped.to_string());
+                        }
+                    } else if let Some(ri) = extract_resource_spec(spec) {
+                        track_resource_inlines.insert(t, ri);
+                    }
                 }
             }
         }
@@ -1516,6 +1620,7 @@ fn extract_declarative(
                 0,
                 explicit_no_repeat,
                 &mut params,
+                &mut groups,
             );
         }
         if let Some(labels_cfg) = args.get("labels").and_then(|v| v.as_mapping()) {
@@ -1558,42 +1663,136 @@ fn extract_declarative(
     }
 
     // Register implicit command-type flags matching upstream `yaml_command_schema.py`:
-    // ADD/REMOVE_IAM_POLICY_BINDING (`--member`, `--role`, `--condition`, `--condition-from-file`, `--all`),
+    // SET_IAM_POLICY (required positional `policy-file`),
+    // ADD/REMOVE_IAM_POLICY_BINDING (`--member`, `--role`, and `--condition`/`--condition-from-file`/`--all`
+    // ONLY when `iam.enable_condition: true` on the active release track),
     // IMPORT (`--source`), EXPORT (`--destination`).
     {
-        let push_implicit =
-            |params: &mut Vec<DeclarativeParam>, arg_name: &str, required: bool, ptype: &str| {
-                if !params.iter().any(|p| p.arg_name == arg_name) {
-                    params.push(DeclarativeParam {
-                        arg_name: arg_name.to_string(),
-                        api_field: String::new(),
-                        required,
-                        repeated: false,
-                        param_type: ptype.to_string(),
-                        default_value: None,
-                        help_text: String::new(),
-                        choices: BTreeMap::new(),
-                        is_positional: false,
-                        release_tracks: Vec::new(),
-                    });
-                }
-            };
+        let push_implicit = |params: &mut Vec<DeclarativeParam>,
+                             arg_name: &str,
+                             api_field: &str,
+                             required: bool,
+                             ptype: &str,
+                             is_positional: bool,
+                             param_tracks: Vec<ReleaseTrack>| {
+            if !params
+                .iter()
+                .any(|p| p.arg_name == arg_name && p.release_tracks == param_tracks)
+            {
+                params.push(DeclarativeParam {
+                    arg_name: arg_name.to_string(),
+                    api_field: api_field.to_string(),
+                    required,
+                    repeated: false,
+                    param_type: ptype.to_string(),
+                    default_value: None,
+                    help_text: String::new(),
+                    choices: BTreeMap::new(),
+                    is_positional,
+                    release_tracks: param_tracks,
+                });
+            }
+        };
         let ct = command_type.as_deref().unwrap_or("");
-        if ct == "ADD_IAM_POLICY_BINDING" || cmd_leaf == "add-iam-policy-binding" {
-            push_implicit(&mut params, "member", true, "str");
-            push_implicit(&mut params, "role", true, "str");
-            push_implicit(&mut params, "condition", false, "dict");
-            push_implicit(&mut params, "condition-from-file", false, "str");
-        } else if ct == "REMOVE_IAM_POLICY_BINDING" || cmd_leaf == "remove-iam-policy-binding" {
-            push_implicit(&mut params, "member", true, "str");
-            push_implicit(&mut params, "role", true, "str");
-            push_implicit(&mut params, "condition", false, "dict");
-            push_implicit(&mut params, "condition-from-file", false, "str");
-            push_implicit(&mut params, "all", false, "bool");
+        let iam_map = map.get("iam").and_then(|v| v.as_mapping());
+        let cond_tracks: Vec<ReleaseTrack> = tracks
+            .iter()
+            .copied()
+            .filter(|&t| {
+                let tk = track_key_str(t);
+                iam_map
+                    .and_then(|m| {
+                        m.get(tk)
+                            .and_then(|v| v.as_mapping())
+                            .and_then(|tm| tm.get("enable_condition"))
+                            .or_else(|| m.get("enable_condition"))
+                    })
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+            })
+            .collect();
+        let cond_param_tracks = if cond_tracks.len() == tracks.len() {
+            Vec::new()
+        } else {
+            cond_tracks.clone()
+        };
+        if ct == "SET_IAM_POLICY" {
+            push_implicit(
+                &mut params,
+                "policy-file",
+                "__policy_file__",
+                true,
+                "str",
+                true,
+                Vec::new(),
+            );
+        } else if ct == "ADD_IAM_POLICY_BINDING" {
+            push_implicit(&mut params, "member", "", true, "str", false, Vec::new());
+            push_implicit(&mut params, "role", "", true, "str", false, Vec::new());
+            if !cond_tracks.is_empty() {
+                push_implicit(
+                    &mut params,
+                    "condition",
+                    "",
+                    false,
+                    "dict",
+                    false,
+                    cond_param_tracks.clone(),
+                );
+                push_implicit(
+                    &mut params,
+                    "condition-from-file",
+                    "",
+                    false,
+                    "str",
+                    false,
+                    cond_param_tracks,
+                );
+            }
+        } else if ct == "REMOVE_IAM_POLICY_BINDING" {
+            push_implicit(&mut params, "member", "", true, "str", false, Vec::new());
+            push_implicit(&mut params, "role", "", true, "str", false, Vec::new());
+            if !cond_tracks.is_empty() {
+                push_implicit(
+                    &mut params,
+                    "condition",
+                    "",
+                    false,
+                    "dict",
+                    false,
+                    cond_param_tracks.clone(),
+                );
+                push_implicit(
+                    &mut params,
+                    "condition-from-file",
+                    "",
+                    false,
+                    "str",
+                    false,
+                    cond_param_tracks.clone(),
+                );
+                push_implicit(
+                    &mut params,
+                    "all",
+                    "",
+                    false,
+                    "bool",
+                    false,
+                    cond_param_tracks,
+                );
+            }
         } else if ct == "IMPORT" || cmd_leaf == "import" {
-            push_implicit(&mut params, "source", false, "str");
+            push_implicit(&mut params, "source", "", false, "str", false, Vec::new());
         } else if ct == "EXPORT" || cmd_leaf == "export" {
-            push_implicit(&mut params, "destination", false, "str");
+            push_implicit(
+                &mut params,
+                "destination",
+                "",
+                false,
+                "str",
+                false,
+                Vec::new(),
+            );
         }
     }
 
@@ -1611,9 +1810,8 @@ fn extract_declarative(
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
 
-    let async_collection = map
-        .get("async")
-        .and_then(|v| v.as_mapping())
+    let async_map = map.get("async").and_then(|v| v.as_mapping());
+    let async_collection = async_map
         .and_then(|m| lookup_req_track_or_top(m, tracks, "collection"))
         .and_then(|v| {
             v.as_str().map(|s| s.to_string()).or_else(|| {
@@ -1624,20 +1822,62 @@ fn extract_declarative(
             })
         });
 
+    let mut alt_collections = alt_collections;
     let mut track_collections: BTreeMap<ReleaseTrack, String> = BTreeMap::new();
-    let mut track_resource_refs: BTreeMap<ReleaseTrack, String> = BTreeMap::new();
-    let mut track_resource_inlines: BTreeMap<ReleaseTrack, ResourceSpec> = BTreeMap::new();
     let mut track_async_collections: BTreeMap<ReleaseTrack, String> = BTreeMap::new();
     for &t in tracks {
-        track_collections.insert(t, collection.clone());
-        if let Some(ref rr) = resource_ref {
-            track_resource_refs.insert(t, rr.clone());
+        let tk = track_key_str(t);
+        let t_coll = req
+            .get(tk)
+            .and_then(|v| v.as_mapping())
+            .and_then(|m| m.get("collection"))
+            .or_else(|| req.get("collection"));
+        if let Some(v) = t_coll {
+            if let Some(s) = v.as_str() {
+                track_collections.insert(t, s.to_string());
+            } else if let Some(seq) = v.as_sequence() {
+                let mut all: Vec<String> = seq
+                    .iter()
+                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                    .collect();
+                if !all.is_empty() {
+                    let first = all.remove(0);
+                    track_collections.insert(t, first);
+                    for ac in all {
+                        if ac != collection && !alt_collections.contains(&ac) {
+                            alt_collections.push(ac);
+                        }
+                    }
+                }
+            }
+        } else {
+            track_collections.insert(t, collection.clone());
         }
-        if let Some(ref ri) = resource_inline {
-            track_resource_inlines.insert(t, ri.clone());
+        if !track_resource_refs.contains_key(&t) && !track_resource_inlines.contains_key(&t) {
+            if let Some(ref rr) = resource_ref {
+                track_resource_refs.insert(t, rr.clone());
+            } else if let Some(ref ri) = resource_inline {
+                track_resource_inlines.insert(t, ri.clone());
+            }
         }
-        if let Some(ref ac) = async_collection {
-            track_async_collections.insert(t, ac.clone());
+        let t_async = async_map
+            .and_then(|m| {
+                m.get(tk)
+                    .and_then(|v| v.as_mapping())
+                    .and_then(|tm| tm.get("collection"))
+                    .or_else(|| m.get("collection"))
+            })
+            .and_then(|v| {
+                v.as_str().map(|s| s.to_string()).or_else(|| {
+                    v.as_sequence()
+                        .and_then(|seq| seq.first())
+                        .and_then(|first| first.as_str())
+                        .map(|s| s.to_string())
+                })
+            })
+            .or_else(|| async_collection.clone());
+        if let Some(ac) = t_async {
+            track_async_collections.insert(t, ac);
         }
     }
 
@@ -1663,6 +1903,8 @@ fn extract_declarative(
         is_list,
         request_id_field: spec_request_id_field,
         disable_paging_flags,
+        command_type,
+        groups,
     })
 }
 
@@ -1714,6 +1956,7 @@ fn collect_params(
     depth: usize,
     explicit_no_repeat: &mut BTreeSet<(String, String)>,
     out: &mut Vec<DeclarativeParam>,
+    groups: &mut Vec<ArgumentGroupConstraint>,
 ) {
     if depth > 6 {
         return;
@@ -1734,6 +1977,7 @@ fn collect_params(
                     depth + 1,
                     explicit_no_repeat,
                     out,
+                    groups,
                 );
             } else {
                 collect_params(
@@ -1746,6 +1990,7 @@ fn collect_params(
                     depth + 1,
                     explicit_no_repeat,
                     out,
+                    groups,
                 );
             }
             continue;
@@ -1767,6 +2012,7 @@ fn collect_params(
                             depth + 1,
                             explicit_no_repeat,
                             out,
+                            groups,
                         );
                         continue;
                     }
@@ -1805,6 +2051,16 @@ fn collect_params(
                     item_tracks.clone()
                 }
             };
+            let grp_required = group
+                .get("required")
+                .or_else(|| pmap.get("required"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let grp_mutex = group
+                .get("mutex")
+                .or_else(|| pmap.get("mutex"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             // Support `group:` with `clearable: true` or `settable: true` (emits `--clear-<name>` / `--<name>`)
             let grp_arg_name = group
                 .get("arg_name")
@@ -1827,12 +2083,16 @@ fn collect_params(
                 .or_else(|| pmap.get("settable"))
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            let mut branches: Vec<Vec<String>> = Vec::new();
+            let mut has_unmapped_or_pos = false;
             if let Some(ref gname) = grp_arg_name {
                 if grp_clearable {
+                    let cname = format!("clear-{gname}");
+                    branches.push(vec![cname.clone()]);
                     push_or_merge_param(
                         out,
                         DeclarativeParam {
-                            arg_name: format!("clear-{gname}"),
+                            arg_name: cname,
                             api_field: format!("__clear_scalar__:{grp_api_field}"),
                             required: false,
                             repeated: false,
@@ -1846,6 +2106,7 @@ fn collect_params(
                     );
                 }
                 if grp_settable {
+                    branches.push(vec![gname.clone()]);
                     push_or_merge_param(
                         out,
                         DeclarativeParam {
@@ -1864,17 +2125,49 @@ fn collect_params(
                 }
             }
             if let Some(nested) = group.get("params").and_then(|v| v.as_sequence()) {
-                collect_params(
-                    nested,
-                    yaml_refs,
-                    cmd_path,
-                    &grp_tracks,
-                    doc_tracks,
-                    true,
-                    depth + 1,
-                    explicit_no_repeat,
-                    out,
-                );
+                for child in nested {
+                    let child_start = out.len();
+                    collect_params(
+                        std::slice::from_ref(child),
+                        yaml_refs,
+                        cmd_path,
+                        &grp_tracks,
+                        doc_tracks,
+                        true,
+                        depth + 1,
+                        explicit_no_repeat,
+                        out,
+                        groups,
+                    );
+                    let mut branch_flags: Vec<String> = Vec::new();
+                    for p in &out[child_start..] {
+                        if p.is_positional {
+                            has_unmapped_or_pos = true;
+                        } else {
+                            let fname = p.arg_name.replace('_', "-");
+                            if !branch_flags.contains(&fname) {
+                                branch_flags.push(fname);
+                            }
+                        }
+                    }
+                    if branch_flags.is_empty() {
+                        has_unmapped_or_pos = true;
+                    } else {
+                        branches.push(branch_flags);
+                    }
+                }
+            }
+            let effective_required = grp_required && !in_group && !has_unmapped_or_pos;
+            if (effective_required || grp_mutex) && !branches.is_empty() {
+                let constraint = ArgumentGroupConstraint {
+                    required: effective_required,
+                    mutex: grp_mutex,
+                    branches,
+                    release_tracks: grp_tracks,
+                };
+                if !groups.contains(&constraint) {
+                    groups.push(constraint);
+                }
             }
             continue;
         }
@@ -2514,10 +2807,10 @@ fn parse_static_completion_cli_tree(sdk_root: &Path, reg: &mut SdkRegistry) {
         }
     }
 
-    // Collect exact argparse enum choice lists per (cmd_path, flag_name) across all tracks
+    // Collect exact argparse enum choice lists per (cmd_path, flag_name, track) across all tracks
     // from STATIC_COMPLETION_CLI_TREE so both YAML and synthesized Python commands validate
-    // all 5,784+ upstream enum flags with exit 2 BEFORE project lookup / auth / network I/O.
-    type TreeChoiceMap = BTreeMap<(String, String), (BTreeSet<String>, Vec<ReleaseTrack>)>;
+    // all 5,784+ upstream string & integer enum flags per-track with exit 2 BEFORE project lookup / auth.
+    type TreeChoiceMap = BTreeMap<(String, String), BTreeMap<ReleaseTrack, BTreeSet<String>>>;
     fn collect_tree_choices(
         prefix: &str,
         node: &serde_json::Value,
@@ -2557,27 +2850,32 @@ fn parse_static_completion_cli_tree(sdk_root: &Path, reg: &mut SdkRegistry) {
                     };
                     let vals: Vec<String> = arr
                         .iter()
-                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                        .filter_map(|v| {
+                            v.as_str()
+                                .map(|s| s.to_string())
+                                .or_else(|| v.as_i64().map(|n| n.to_string()))
+                                .or_else(|| v.as_u64().map(|n| n.to_string()))
+                        })
                         .filter(|s| !s.is_empty())
                         .collect();
                     if vals.is_empty() {
                         continue;
                     }
                     let flag_key = stripped.replace('_', "-");
-                    let entry = out.entry((path.clone(), flag_key)).or_default();
+                    let entry = out
+                        .entry((path.clone(), flag_key))
+                        .or_default()
+                        .entry(track)
+                        .or_default();
                     for v in vals {
-                        entry.0.insert(v);
-                    }
-                    if !entry.1.contains(&track) {
-                        entry.1.push(track);
+                        entry.insert(v);
                     }
                 }
             }
         }
     }
 
-    let mut tree_choices: BTreeMap<(String, String), (BTreeSet<String>, Vec<ReleaseTrack>)> =
-        BTreeMap::new();
+    let mut tree_choices: TreeChoiceMap = BTreeMap::new();
     for &(track, root_key) in track_specs {
         let sub_node = match root_key {
             None => Some(&root_val),
@@ -2587,39 +2885,122 @@ fn parse_static_completion_cli_tree(sdk_root: &Path, reg: &mut SdkRegistry) {
             collect_tree_choices("", node, root_key.is_none(), track, &mut tree_choices);
         }
     }
-    for ((cmd_path, flag_name), (choice_set, tracks)) in tree_choices {
+    for ((cmd_path, flag_name), per_track_choices) in tree_choices {
         if let Some(entry) = reg.commands.get_mut(&cmd_path)
             && let Some(ref mut decl) = entry.declarative
         {
-            if let Some(existing) = decl
-                .params
-                .iter_mut()
-                .find(|p| !p.is_positional && p.arg_name.replace('_', "-") == flag_name)
-            {
-                if existing.choices.is_empty() {
-                    for c in choice_set {
-                        let mapped = c.to_ascii_uppercase().replace('-', "_");
-                        existing.choices.insert(c, mapped);
+            let cmd_tracks = entry.release_tracks.clone();
+            // Group tracks that share identical choice sets so we keep params compact
+            // while NEVER leaking Alpha/Beta choices into GA.
+            let mut grouped: Vec<(BTreeSet<String>, Vec<ReleaseTrack>)> = Vec::new();
+            for (t, cset) in per_track_choices {
+                if let Some((_, tvec)) = grouped.iter_mut().find(|(s, _)| *s == cset) {
+                    tvec.push(t);
+                } else {
+                    grouped.push((cset, vec![t]));
+                }
+            }
+            let multiple_distinct = grouped.len() > 1;
+            let mut to_add: Vec<DeclarativeParam> = Vec::new();
+            let mut indices_to_remove: Vec<usize> = Vec::new();
+
+            if multiple_distinct {
+                // If an existing param with empty choices spans tracks that have DIFFERENT choice
+                // sets, split it per grouped choice set so each track gets its exact choices.
+                for (idx, p) in decl.params.iter().enumerate() {
+                    if p.is_positional || p.arg_name.replace('_', "-") != flag_name {
+                        continue;
+                    }
+                    if !p.choices.is_empty() {
+                        continue;
+                    }
+                    let p_tracks: Vec<ReleaseTrack> = if p.release_tracks.is_empty() {
+                        cmd_tracks.clone()
+                    } else {
+                        p.release_tracks.clone()
+                    };
+                    let matching_groups: Vec<&(BTreeSet<String>, Vec<ReleaseTrack>)> = grouped
+                        .iter()
+                        .filter(|(_, gtracks)| gtracks.iter().any(|t| p_tracks.contains(t)))
+                        .collect();
+                    if matching_groups.len() > 1 {
+                        indices_to_remove.push(idx);
+                        for (cset, gtracks) in matching_groups {
+                            let intersect: Vec<ReleaseTrack> = p_tracks
+                                .iter()
+                                .copied()
+                                .filter(|t| gtracks.contains(t))
+                                .collect();
+                            if !intersect.is_empty() {
+                                let mut cloned = p.clone();
+                                cloned.release_tracks = intersect;
+                                for c in cset {
+                                    let mapped = c.to_ascii_uppercase().replace('-', "_");
+                                    cloned.choices.insert(c.clone(), mapped);
+                                }
+                                to_add.push(cloned);
+                            }
+                        }
                     }
                 }
-            } else {
-                let mut choices = BTreeMap::new();
-                for c in choice_set {
-                    let mapped = c.to_ascii_uppercase().replace('-', "_");
-                    choices.insert(c, mapped);
+                for idx in indices_to_remove.into_iter().rev() {
+                    decl.params.remove(idx);
                 }
-                decl.params.push(DeclarativeParam {
-                    arg_name: flag_name,
-                    api_field: String::new(),
-                    param_type: "string".to_string(),
-                    required: false,
-                    repeated: false,
-                    is_positional: false,
-                    default_value: None,
-                    choices,
-                    release_tracks: tracks,
-                    help_text: String::new(),
-                });
+                decl.params.extend(to_add);
+            }
+
+            // Enrich ALL existing matching params for each track group, and push new params
+            // for any tracks not yet covered.
+            for (cset, gtracks) in grouped {
+                let mut covered_tracks: Vec<ReleaseTrack> = Vec::new();
+                for p in decl
+                    .params
+                    .iter_mut()
+                    .filter(|p| !p.is_positional && p.arg_name.replace('_', "-") == flag_name)
+                {
+                    let p_tracks: Vec<ReleaseTrack> = if p.release_tracks.is_empty() {
+                        cmd_tracks.clone()
+                    } else {
+                        p.release_tracks.clone()
+                    };
+                    let intersects = gtracks.iter().any(|t| p_tracks.contains(t));
+                    if intersects {
+                        for &t in &gtracks {
+                            if p_tracks.contains(&t) && !covered_tracks.contains(&t) {
+                                covered_tracks.push(t);
+                            }
+                        }
+                        if p.choices.is_empty() {
+                            for c in &cset {
+                                let mapped = c.to_ascii_uppercase().replace('-', "_");
+                                p.choices.insert(c.clone(), mapped);
+                            }
+                        }
+                    }
+                }
+                let uncovered: Vec<ReleaseTrack> = gtracks
+                    .into_iter()
+                    .filter(|t| !covered_tracks.contains(t))
+                    .collect();
+                if !uncovered.is_empty() {
+                    let mut choices = BTreeMap::new();
+                    for c in cset {
+                        let mapped = c.to_ascii_uppercase().replace('-', "_");
+                        choices.insert(c, mapped);
+                    }
+                    decl.params.push(DeclarativeParam {
+                        arg_name: flag_name.clone(),
+                        api_field: String::new(),
+                        param_type: "string".to_string(),
+                        required: false,
+                        repeated: false,
+                        is_positional: false,
+                        default_value: None,
+                        choices,
+                        release_tracks: uncovered,
+                        help_text: String::new(),
+                    });
+                }
             }
         }
     }
@@ -2652,7 +3033,10 @@ fn compile_help_archive(
     let mut pages: BTreeMap<String, String> = BTreeMap::new();
 
     // 1. Capture root `--help`, bare `gcloud` stderr, and alpha/beta root `--help`
+    // Force plain-text rendering (no ANSI color escapes) regardless of compiler TTY/TERM.
     if let Ok(out) = std::process::Command::new(&gcloud_bin)
+        .env("CLOUDSDK_CORE_DISABLE_COLOR", "1")
+        .env("TERM", "dumb")
         .arg("--help")
         .output()
         && out.status.success()
@@ -2662,7 +3046,11 @@ fn compile_help_archive(
             String::from_utf8_lossy(&out.stdout).to_string(),
         );
     }
-    if let Ok(out) = std::process::Command::new(&gcloud_bin).output() {
+    if let Ok(out) = std::process::Command::new(&gcloud_bin)
+        .env("CLOUDSDK_CORE_DISABLE_COLOR", "1")
+        .env("TERM", "dumb")
+        .output()
+    {
         let stderr = String::from_utf8_lossy(&out.stderr).to_string();
         if !stderr.is_empty() {
             pages.insert("__bare__".to_string(), stderr);
@@ -2670,6 +3058,8 @@ fn compile_help_archive(
     }
     for track_name in ["alpha", "beta"] {
         if let Ok(out) = std::process::Command::new(&gcloud_bin)
+            .env("CLOUDSDK_CORE_DISABLE_COLOR", "1")
+            .env("TERM", "dumb")
             .args([track_name, "--help"])
             .output()
             && out.status.success()
@@ -3036,6 +3426,8 @@ fn synthesize_python_command(
             is_list,
             request_id_field: None,
             disable_paging_flags: false,
+            command_type: None,
+            groups: Vec::new(),
         }
     });
 

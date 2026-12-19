@@ -57,9 +57,7 @@ pub fn dispatch_run(
             Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         ["services", "describe"] => {
-            let project = ctx.require_project()?;
             let name = req_pos(ctx, args, "SERVICE")?;
-            gcloud_http::validate_path_segment(&project, "project")?;
             crate::validate_resource_id(name, "SERVICE")?;
             let region = args
                 .flag("region")
@@ -72,6 +70,8 @@ pub fn dispatch_run(
                     message: "Must be specified (or set `run/region` property).".into(),
                 })?;
             crate::validate_region_label(&ctx.command_dot_path, "--region", &region)?;
+            let project = ctx.require_project()?;
+            gcloud_http::validate_path_segment(&project, "project")?;
             let base = format!("https://{region}-run.googleapis.com/");
             let val = api_get(
                 ctx,
@@ -165,7 +165,6 @@ pub fn dispatch_container(
                     ("--location", args.flag("location").is_some()),
                 ],
             )?;
-            let project = ctx.require_project()?;
             let name = req_pos(ctx, args, "NAME")?;
             let loc = args
                 .flag("zone")
@@ -179,9 +178,10 @@ pub fn dispatch_container(
                     flag: "--zone / --region / --location".into(),
                     message: "One of (--zone | --region | --location) must be specified (or set compute/zone or compute/region).".into(),
                 })?;
-            gcloud_http::validate_path_segment(&project, "project")?;
             crate::validate_resource_id(&loc, "location")?;
             crate::validate_resource_id(name, "NAME")?;
+            let project = ctx.require_project()?;
+            gcloud_http::validate_path_segment(&project, "project")?;
             let val = api_get(
                 ctx,
                 "container",
@@ -201,7 +201,6 @@ pub fn dispatch_container(
                     ("--location", args.flag("location").is_some()),
                 ],
             )?;
-            let project = ctx.require_project()?;
             let name = req_pos(ctx, args, "NAME")?;
             let loc = args
                 .flag("zone")
@@ -215,9 +214,10 @@ pub fn dispatch_container(
                     flag: "--zone / --region / --location".into(),
                     message: "One of (--zone | --region | --location) must be specified (or set compute/zone or compute/region).".into(),
                 })?;
-            gcloud_http::validate_path_segment(&project, "project")?;
             crate::validate_resource_id(&loc, "location")?;
             crate::validate_resource_id(name, "NAME")?;
+            let project = ctx.require_project()?;
+            gcloud_http::validate_path_segment(&project, "project")?;
             let val = api_get(
                 ctx,
                 "container",
@@ -444,8 +444,8 @@ pub fn dispatch_pubsub(
             Ok(Some(format_list_output(ctx, items, "yaml")))
         }
         ["topics", "describe"] => {
-            let project = ctx.require_project()?;
             let topic = req_pos(ctx, args, "TOPIC")?;
+            let project = ctx.require_project()?;
             let full = full_resource(ctx, &format!("projects/{project}/topics"), topic)?;
             let val = api_get(
                 ctx,
@@ -458,10 +458,10 @@ pub fn dispatch_pubsub(
             Ok(Some(CommandOutput::ok(format_single(&val, &opts))))
         }
         ["topics", "create"] => {
-            let project = ctx.require_project()?;
             if args.positionals.is_empty() {
                 let _ = req_pos(ctx, args, "TOPIC")?;
             }
+            let project = ctx.require_project()?;
             let mut created = Vec::new();
             let mut stderr = String::new();
             for topic in &args.positionals {
@@ -489,10 +489,10 @@ pub fn dispatch_pubsub(
             Ok(Some(CommandOutput::with_stderr(stdout, stderr)))
         }
         ["topics", "delete"] => {
-            let project = ctx.require_project()?;
             if args.positionals.is_empty() {
                 let _ = req_pos(ctx, args, "TOPIC")?;
             }
+            let project = ctx.require_project()?;
             let mut stderr = String::new();
             for topic in &args.positionals {
                 let full = full_resource(ctx, &format!("projects/{project}/topics"), topic)?;
@@ -512,8 +512,8 @@ pub fn dispatch_pubsub(
             Ok(Some(CommandOutput::with_stderr(String::new(), stderr)))
         }
         ["topics", "publish"] => {
-            let project = ctx.require_project()?;
             let topic = req_pos(ctx, args, "TOPIC")?;
+            let project = ctx.require_project()?;
             let full = full_resource(ctx, &format!("projects/{project}/topics"), topic)?;
             let mut attrs = serde_json::Map::new();
             for raw_attr in args.flag_values("attribute") {
@@ -560,8 +560,8 @@ pub fn dispatch_pubsub(
             Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         ["subscriptions", "describe"] => {
-            let project = ctx.require_project()?;
             let sub_name = req_pos(ctx, args, "SUBSCRIPTION")?;
+            let project = ctx.require_project()?;
             let full = full_resource(ctx, &format!("projects/{project}/subscriptions"), sub_name)?;
             let val = api_get(
                 ctx,
@@ -574,7 +574,6 @@ pub fn dispatch_pubsub(
             Ok(Some(CommandOutput::ok(format_single(&val, &opts))))
         }
         ["subscriptions", "create"] => {
-            let project = ctx.require_project()?;
             let topic = args
                 .flag("topic")
                 .ok_or_else(|| GcloudError::InvalidArgument {
@@ -582,11 +581,47 @@ pub fn dispatch_pubsub(
                     flag: "--topic".into(),
                     message: "Must be specified.".into(),
                 })?;
-            let topic_proj = args.flag("topic-project").unwrap_or(&project);
-            let full_topic = full_resource(ctx, &format!("projects/{topic_proj}/topics"), topic)?;
             if args.positionals.is_empty() {
                 let _ = req_pos(ctx, args, "SUBSCRIPTION")?;
             }
+            let parsed_ack = if let Some(raw_ack) = args.flag("ack-deadline") {
+                Some(
+                    raw_ack
+                        .parse::<i64>()
+                        .map_err(|_| GcloudError::InvalidArgument {
+                            command: ctx.command_dot_path.clone(),
+                            flag: "--ack-deadline".into(),
+                            message: format!("Invalid integer value: '{raw_ack}'."),
+                        })?,
+                )
+            } else {
+                None
+            };
+            let parsed_retention = if let Some(dur) = args.flag("message-retention-duration") {
+                Some(parse_duration_to_proto_seconds_checked(
+                    ctx,
+                    "--message-retention-duration",
+                    dur,
+                )?)
+            } else {
+                None
+            };
+            let parsed_expiration = if let Some(exp) = args.flag("expiration-period") {
+                if exp.eq_ignore_ascii_case("never") {
+                    Some(None)
+                } else {
+                    Some(Some(parse_duration_to_proto_seconds_checked(
+                        ctx,
+                        "--expiration-period",
+                        exp,
+                    )?))
+                }
+            } else {
+                None
+            };
+            let project = ctx.require_project()?;
+            let topic_proj = args.flag("topic-project").unwrap_or(&project);
+            let full_topic = full_resource(ctx, &format!("projects/{topic_proj}/topics"), topic)?;
             let mut created = Vec::new();
             let mut stderr = String::new();
             for sub_name in &args.positionals {
@@ -594,14 +629,7 @@ pub fn dispatch_pubsub(
                     full_resource(ctx, &format!("projects/{project}/subscriptions"), sub_name)?;
                 let mut body = serde_json::Map::new();
                 body.insert("topic".into(), json!(full_topic));
-                if let Some(raw_ack) = args.flag("ack-deadline") {
-                    let ack = raw_ack
-                        .parse::<i64>()
-                        .map_err(|_| GcloudError::InvalidArgument {
-                            command: ctx.command_dot_path.clone(),
-                            flag: "--ack-deadline".into(),
-                            message: format!("Invalid integer value: '{raw_ack}'."),
-                        })?;
+                if let Some(ack) = parsed_ack {
                     body.insert("ackDeadlineSeconds".into(), json!(ack));
                 }
                 if let Some(ep) = args.flag("push-endpoint") {
@@ -613,20 +641,14 @@ pub fn dispatch_pubsub(
                 if args.bool_flag("retain-acked-messages") {
                     body.insert("retainAckedMessages".into(), json!(true));
                 }
-                if let Some(dur) = args.flag("message-retention-duration") {
-                    body.insert(
-                        "messageRetentionDuration".into(),
-                        json!(parse_duration_to_proto_seconds(dur)),
-                    );
+                if let Some(ref ret) = parsed_retention {
+                    body.insert("messageRetentionDuration".into(), json!(ret));
                 }
-                if let Some(exp) = args.flag("expiration-period") {
-                    if exp.eq_ignore_ascii_case("never") {
-                        body.insert("expirationPolicy".into(), json!({}));
+                if let Some(ref exp_opt) = parsed_expiration {
+                    if let Some(ttl) = exp_opt {
+                        body.insert("expirationPolicy".into(), json!({"ttl": ttl}));
                     } else {
-                        body.insert(
-                            "expirationPolicy".into(),
-                            json!({"ttl": parse_duration_to_proto_seconds(exp)}),
-                        );
+                        body.insert("expirationPolicy".into(), json!({}));
                     }
                 }
                 if let Some(raw_labels) = args.flag("labels") {
@@ -667,10 +689,10 @@ pub fn dispatch_pubsub(
             Ok(Some(CommandOutput::with_stderr(stdout, stderr)))
         }
         ["subscriptions", "delete"] => {
-            let project = ctx.require_project()?;
             if args.positionals.is_empty() {
                 let _ = req_pos(ctx, args, "SUBSCRIPTION")?;
             }
+            let project = ctx.require_project()?;
             let mut stderr = String::new();
             for sub_name in &args.positionals {
                 let full =
@@ -691,9 +713,7 @@ pub fn dispatch_pubsub(
             Ok(Some(CommandOutput::with_stderr(String::new(), stderr)))
         }
         ["subscriptions", "pull"] => {
-            let project = ctx.require_project()?;
             let sub_name = req_pos(ctx, args, "SUBSCRIPTION")?;
-            let full = full_resource(ctx, &format!("projects/{project}/subscriptions"), sub_name)?;
             let parsed_mm = if let Some(raw_mm) = args.flag("max-messages") {
                 let n = raw_mm
                     .parse::<usize>()
@@ -713,6 +733,8 @@ pub fn dispatch_pubsub(
             } else {
                 None
             };
+            let project = ctx.require_project()?;
+            let full = full_resource(ctx, &format!("projects/{project}/subscriptions"), sub_name)?;
             let max_messages = match (ctx.flags.limit, parsed_mm) {
                 (Some(lim), Some(mm)) => lim.min(mm),
                 (Some(lim), None) => lim,
@@ -793,8 +815,8 @@ pub fn dispatch_secrets(
             )))
         }
         ["describe"] => {
-            let project = ctx.require_project()?;
             let name = req_pos(ctx, args, "SECRET")?;
+            let project = ctx.require_project()?;
             let secret_path = parse_secret_resource_path(ctx, &project, name)?;
             let val = api_get(
                 ctx,
@@ -807,8 +829,8 @@ pub fn dispatch_secrets(
             Ok(Some(CommandOutput::ok(format_single(&val, &opts))))
         }
         ["versions", "list"] => {
-            let project = ctx.require_project()?;
             let secret = req_pos(ctx, args, "SECRET")?;
+            let project = ctx.require_project()?;
             let secret_path = parse_secret_resource_path(ctx, &project, secret)?;
             let items = api_list_paginated(
                 ctx,
@@ -1020,41 +1042,8 @@ pub fn dispatch_logging(
                         .into(),
                 });
             }
-            let resource_names: Vec<String> = if let Some(raw_rns) = args.flag("resource-names") {
-                raw_rns
-                    .split(',')
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect()
-            } else {
-                let parent = if let Some(ba) = args.flag("billing-account") {
-                    format!(
-                        "billingAccounts/{}",
-                        ba.trim_start_matches("billingAccounts/")
-                    )
-                } else if let Some(org) = args.flag("organization") {
-                    format!("organizations/{}", org.trim_start_matches("organizations/"))
-                } else if let Some(folder) = args.flag("folder") {
-                    format!("folders/{}", folder.trim_start_matches("folders/"))
-                } else {
-                    let project = ctx.require_project()?;
-                    format!("projects/{project}")
-                };
-                if any_view_flag {
-                    let loc = args.flag("location").unwrap();
-                    let bucket = args.flag("bucket").unwrap();
-                    let view = args.flag("view").unwrap();
-                    vec![format!(
-                        "{parent}/locations/{loc}/buckets/{bucket}/views/{view}"
-                    )]
-                } else {
-                    vec![parent]
-                }
-            };
-
             let mut filter_parts: Vec<String> = Vec::new();
-            // Match upstream `command_lib/logs/read.py:MakeTimestampFilters`: default `--freshness=1d`
-            // when `--order=desc` and the user filter does not already reference `timestamp`.
+            // Validate `--freshness` BEFORE `require_project()` so invalid durations fail with exit 2 locally.
             let effective_freshness = args.flag("freshness").or_else(|| {
                 if order == "timestamp desc" && !user_filter.contains("timestamp") {
                     Some("1d")
@@ -1094,6 +1083,38 @@ pub fn dispatch_logging(
                 filter_parts.push(user_filter.to_string());
             }
             let combined_filter = filter_parts.join(" AND ");
+
+            let resource_names: Vec<String> = if let Some(raw_rns) = args.flag("resource-names") {
+                raw_rns
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            } else {
+                let parent = if let Some(ba) = args.flag("billing-account") {
+                    format!(
+                        "billingAccounts/{}",
+                        ba.trim_start_matches("billingAccounts/")
+                    )
+                } else if let Some(org) = args.flag("organization") {
+                    format!("organizations/{}", org.trim_start_matches("organizations/"))
+                } else if let Some(folder) = args.flag("folder") {
+                    format!("folders/{}", folder.trim_start_matches("folders/"))
+                } else {
+                    let project = ctx.require_project()?;
+                    format!("projects/{project}")
+                };
+                if any_view_flag {
+                    let loc = args.flag("location").unwrap();
+                    let bucket = args.flag("bucket").unwrap();
+                    let view = args.flag("view").unwrap();
+                    vec![format!(
+                        "{parent}/locations/{loc}/buckets/{bucket}/views/{view}"
+                    )]
+                } else {
+                    vec![parent]
+                }
+            };
 
             let limit = ctx.flags.limit;
             let can_early_stop = ctx.flags.filter.is_none() && ctx.flags.flatten.is_empty();
@@ -1194,10 +1215,10 @@ pub fn dispatch_dns(
             Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         ["managed-zones", "describe"] => {
-            let project = ctx.require_project()?;
             let zone = req_pos(ctx, args, "ZONE_NAME")?;
-            gcloud_http::validate_path_segment(&project, "project")?;
             crate::validate_resource_id(zone, "ZONE_NAME")?;
+            let project = ctx.require_project()?;
+            gcloud_http::validate_path_segment(&project, "project")?;
             let val = api_get(
                 ctx,
                 "dns",
@@ -1209,7 +1230,6 @@ pub fn dispatch_dns(
             Ok(Some(CommandOutput::ok(format_single(&val, &opts))))
         }
         ["record-sets", "list"] => {
-            let project = ctx.require_project()?;
             let zone = args
                 .flag("zone")
                 .ok_or_else(|| GcloudError::InvalidArgument {
@@ -1217,8 +1237,16 @@ pub fn dispatch_dns(
                     flag: "--zone".into(),
                     message: "Must be specified.".into(),
                 })?;
-            gcloud_http::validate_path_segment(&project, "project")?;
+            if args.flag("type").is_some() && args.flag("name").is_none() {
+                return Err(GcloudError::InvalidArgument {
+                    command: ctx.command_dot_path.clone(),
+                    flag: "--type".into(),
+                    message: "--name must be specified.".into(),
+                });
+            }
             crate::validate_resource_id(zone, "zone")?;
+            let project = ctx.require_project()?;
+            gcloud_http::validate_path_segment(&project, "project")?;
             let mut q = vec![("alt", "json")];
             let norm_name = args.flag("name").map(|n| {
                 if n.ends_with('.') {
@@ -1257,7 +1285,6 @@ pub fn dispatch_kms(
 ) -> Result<Option<CommandOutput>> {
     match sub {
         ["keyrings", "list"] => {
-            let project = ctx.require_project()?;
             let loc = args
                 .flag("location")
                 .ok_or_else(|| GcloudError::InvalidArgument {
@@ -1265,8 +1292,9 @@ pub fn dispatch_kms(
                     flag: "--location".into(),
                     message: "Must be specified.".into(),
                 })?;
-            gcloud_http::validate_path_segment(&project, "project")?;
             crate::validate_resource_id(loc, "location")?;
+            let project = ctx.require_project()?;
+            gcloud_http::validate_path_segment(&project, "project")?;
             let items = api_list_paginated(
                 ctx,
                 "cloudkms",
@@ -1280,7 +1308,6 @@ pub fn dispatch_kms(
             Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         ["keys", "list"] => {
-            let project = ctx.require_project()?;
             let loc = args
                 .flag("location")
                 .ok_or_else(|| GcloudError::InvalidArgument {
@@ -1295,9 +1322,10 @@ pub fn dispatch_kms(
                     flag: "--keyring".into(),
                     message: "Must be specified.".into(),
                 })?;
-            gcloud_http::validate_path_segment(&project, "project")?;
             crate::validate_resource_id(loc, "location")?;
             crate::validate_resource_id(kr, "keyring")?;
+            let project = ctx.require_project()?;
+            gcloud_http::validate_path_segment(&project, "project")?;
             let items = api_list_paginated(
                 ctx,
                 "cloudkms",
@@ -1358,10 +1386,10 @@ pub fn dispatch_sql(
             Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         ["instances", "describe"] => {
-            let project = ctx.require_project()?;
             let inst = req_pos(ctx, args, "INSTANCE")?;
-            gcloud_http::validate_path_segment(&project, "project")?;
             crate::validate_resource_id(inst, "INSTANCE")?;
+            let project = ctx.require_project()?;
+            gcloud_http::validate_path_segment(&project, "project")?;
             let val = api_get(
                 ctx,
                 "sql",
@@ -1373,7 +1401,6 @@ pub fn dispatch_sql(
             Ok(Some(CommandOutput::ok(format_single(&val, &opts))))
         }
         ["databases", "list"] => {
-            let project = ctx.require_project()?;
             let inst = args
                 .flag("instance")
                 .ok_or_else(|| GcloudError::InvalidArgument {
@@ -1381,8 +1408,9 @@ pub fn dispatch_sql(
                     flag: "--instance".into(),
                     message: "Must be specified.".into(),
                 })?;
-            gcloud_http::validate_path_segment(&project, "project")?;
             crate::validate_resource_id(inst, "instance")?;
+            let project = ctx.require_project()?;
+            gcloud_http::validate_path_segment(&project, "project")?;
             let items = api_list_paginated(
                 ctx,
                 "sql",
@@ -1552,7 +1580,6 @@ pub fn dispatch_artifacts(
             Ok(Some(CommandOutput::with_stderr(stdout, final_stderr)))
         }
         ["repositories", "describe"] => {
-            let project = ctx.require_project()?;
             let repo = req_pos(ctx, args, "REPOSITORY")?;
             let loc = args
                 .flag("location")
@@ -1563,9 +1590,10 @@ pub fn dispatch_artifacts(
                     flag: "--location".into(),
                     message: "Must be specified.".into(),
                 })?;
-            gcloud_http::validate_path_segment(&project, "project")?;
             crate::validate_resource_id(&loc, "location")?;
             crate::validate_resource_id(repo, "REPOSITORY")?;
+            let project = ctx.require_project()?;
+            gcloud_http::validate_path_segment(&project, "project")?;
             let val = api_get(
                 ctx,
                 "artifactregistry",
@@ -1615,16 +1643,16 @@ pub fn dispatch_builds(
             Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         ["describe"] => {
-            let project = ctx.require_project()?;
+            let id = req_pos(ctx, args, "BUILD")?;
             let region = args
                 .flag("region")
                 .map(|s| s.to_string())
                 .or_else(|| ctx.config.get_property("builds", "region", &ctx.flags))
                 .unwrap_or_else(|| "global".to_string());
-            let id = req_pos(ctx, args, "BUILD")?;
-            gcloud_http::validate_path_segment(&project, "project")?;
             crate::validate_resource_id(&region, "region")?;
             crate::validate_resource_id(id, "BUILD")?;
+            let project = ctx.require_project()?;
+            gcloud_http::validate_path_segment(&project, "project")?;
             let val = api_get(
                 ctx,
                 "cloudbuild",
@@ -1688,16 +1716,16 @@ pub fn dispatch_functions(
             Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         ["describe"] => {
-            let project = ctx.require_project()?;
             let name = req_pos(ctx, args, "NAME")?;
             let loc = args
                 .flag("region")
                 .map(|s| s.to_string())
                 .or_else(|| ctx.config.get_property("functions", "region", &ctx.flags))
                 .unwrap_or_else(|| "us-central1".to_string());
-            gcloud_http::validate_path_segment(&project, "project")?;
             crate::validate_resource_id(&loc, "region")?;
             crate::validate_resource_id(name, "NAME")?;
+            let project = ctx.require_project()?;
+            gcloud_http::validate_path_segment(&project, "project")?;
             let val = api_get(
                 ctx,
                 "cloudfunctions",
@@ -1782,11 +1810,19 @@ fn parse_duration_secs(raw: &str) -> Option<i64> {
     Some(total)
 }
 
-fn parse_duration_to_proto_seconds(raw: &str) -> String {
-    if let Some(secs) = parse_duration_secs(raw) {
-        format!("{secs}s")
+fn parse_duration_to_proto_seconds_checked(
+    ctx: &RuntimeContext,
+    flag: &str,
+    raw: &str,
+) -> Result<String> {
+    if let Some(secs) = parse_duration_secs(raw).filter(|&s| s >= 0) {
+        Ok(format!("{secs}s"))
     } else {
-        raw.to_string()
+        Err(GcloudError::InvalidArgument {
+            command: ctx.command_dot_path.clone(),
+            flag: flag.into(),
+            message: format!("Failed to parse duration: '{raw}'."),
+        })
     }
 }
 

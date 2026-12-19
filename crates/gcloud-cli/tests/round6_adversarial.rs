@@ -37,10 +37,10 @@ fn test_format_date_invalid_strftime_and_oom_bounds_no_panic() {
         "id": "a",
         "name": "b"
     });
-    // 1. Invalid strftime `%Q` and `%` must never panic
-    for fmt in [
-        "value(createTime.date('%Q'))",
-        "value(createTime.date('%'))",
+    // 1. Invalid strftime `%Q` and `%` must never panic (matches Python strftime literal fallback)
+    for (fmt, expected) in [
+        ("value(createTime.date('%Q'))", "%Q"),
+        ("value(createTime.date('%'))", "%"),
     ] {
         let opts = DisplayOptions {
             format: Some(fmt.into()),
@@ -48,9 +48,10 @@ fn test_format_date_invalid_strftime_and_oom_bounds_no_panic() {
             ..Default::default()
         };
         let out = format_single(&item, &opts);
-        assert!(
-            out.contains("2026-12-19"),
-            "invalid date format should gracefully fall back: {out}"
+        assert_eq!(
+            out.trim(),
+            expected,
+            "invalid date format should match Python strftime literal fallback: {out}"
         );
     }
     // 2. Huge pad / precision must clamp safely without overflow or OOM
@@ -292,12 +293,19 @@ fn test_http_redirects_redaction_and_proxy_security() {
     let _ = server.join();
     assert!(res.is_err(), "cross-origin 307 with POST body must fail");
 
-    // 3. Portless unsupported proxy scheme (socks5://proxy.corp) must fail closed
+    // 3. Portless unsupported proxy scheme (socks5://proxy.corp) must fail closed on HTTPS
     let prev_hp = std::env::var("HTTPS_PROXY").ok();
     unsafe {
         std::env::set_var("HTTPS_PROXY", "socks5://proxy.corp");
     }
-    let proxy_res = HttpClient::from_context(&ctx);
+    let proxy_res = HttpClient::from_context(&ctx).and_then(|c| {
+        c.execute(&HttpRequest {
+            method: "GET".into(),
+            url: "https://example.invalid/".into(),
+            headers: IndexMap::new(),
+            body: Vec::new(),
+        })
+    });
     unsafe {
         match prev_hp {
             Some(v) => std::env::set_var("HTTPS_PROXY", v),

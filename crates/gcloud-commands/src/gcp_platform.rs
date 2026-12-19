@@ -27,10 +27,10 @@ pub fn dispatch_tasks(
 ) -> Result<Option<CommandOutput>> {
     match sub {
         ["queues", "list"] => {
-            let project = ctx.require_project()?;
             let loc = req_flag(ctx, args, "location")?;
-            gcloud_http::validate_path_segment(&project, "project")?;
             crate::validate_resource_id(loc, "location")?;
+            let project = ctx.require_project()?;
+            gcloud_http::validate_path_segment(&project, "project")?;
             let items = api_list_paginated(
                 ctx,
                 "cloudtasks",
@@ -44,12 +44,12 @@ pub fn dispatch_tasks(
             Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         ["queues", "describe"] => {
-            let project = ctx.require_project()?;
             let q = req_pos(ctx, args, "QUEUE")?;
             let loc = req_flag(ctx, args, "location")?;
-            gcloud_http::validate_path_segment(&project, "project")?;
             crate::validate_resource_id(loc, "location")?;
             crate::validate_resource_id(q, "QUEUE")?;
+            let project = ctx.require_project()?;
+            gcloud_http::validate_path_segment(&project, "project")?;
             let val = api_get(
                 ctx,
                 "cloudtasks",
@@ -292,7 +292,6 @@ pub fn dispatch_redis(
             Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         ["instances", "describe"] => {
-            let project = ctx.require_project()?;
             let name = req_pos(ctx, args, "INSTANCE")?;
             let region = args
                 .flag("region")
@@ -303,9 +302,10 @@ pub fn dispatch_redis(
                     flag: "--region".into(),
                     message: "Must be specified.".into(),
                 })?;
-            gcloud_http::validate_path_segment(&project, "project")?;
             crate::validate_resource_id(&region, "region")?;
             crate::validate_resource_id(name, "INSTANCE")?;
+            let project = ctx.require_project()?;
+            gcloud_http::validate_path_segment(&project, "project")?;
             let val = api_get(
                 ctx,
                 "redis",
@@ -386,7 +386,6 @@ pub fn dispatch_filestore(
             Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         ["instances", "describe"] => {
-            let project = ctx.require_project()?;
             let name = req_pos(ctx, args, "INSTANCE")?;
             let loc = args
                 .flag("zone")
@@ -401,9 +400,10 @@ pub fn dispatch_filestore(
                     flag: "--location / --zone / --region".into(),
                     message: "Must be specified.".into(),
                 })?;
-            gcloud_http::validate_path_segment(&project, "project")?;
             crate::validate_resource_id(&loc, "location")?;
             crate::validate_resource_id(name, "INSTANCE")?;
+            let project = ctx.require_project()?;
+            gcloud_http::validate_path_segment(&project, "project")?;
             let val = api_get(
                 ctx,
                 "file",
@@ -489,8 +489,6 @@ pub fn dispatch_ai(
     ) {
         return Ok(None);
     }
-    let project = ctx.require_project()?;
-    gcloud_http::validate_path_segment(&project, "project")?;
     let region = args
         .flag("region")
         .map(|s| s.to_string())
@@ -502,6 +500,8 @@ pub fn dispatch_ai(
         crate::validate_region_label(&ctx.command_dot_path, "--region", &region)?;
         format!("https://{region}-aiplatform.googleapis.com/")
     };
+    let project = ctx.require_project()?;
+    gcloud_http::validate_path_segment(&project, "project")?;
     let endpoint_stderr = if ctx.user_output_enabled() {
         format!("Using endpoint [{regional_base}]\n")
     } else {

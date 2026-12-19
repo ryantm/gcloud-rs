@@ -65,40 +65,51 @@ pub fn dispatch_emulators(
                 .flag("host-port")
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| format!("localhost:{port}"));
-            let env_map: serde_json::Map<String, Value> = match *svc {
-                "pubsub" => [("PUBSUB_EMULATOR_HOST", hp.clone())]
-                    .into_iter()
-                    .map(|(k, v)| (k.to_string(), json!(v)))
-                    .collect(),
-                "firestore" => [("FIRESTORE_EMULATOR_HOST", hp.clone())]
-                    .into_iter()
-                    .map(|(k, v)| (k.to_string(), json!(v)))
-                    .collect(),
-                "datastore" => {
-                    let proj = ctx.project().unwrap_or_else(|| "local-project".to_string());
-                    [
-                        ("DATASTORE_DATASET", proj.clone()),
-                        ("DATASTORE_EMULATOR_HOST", hp.clone()),
-                        ("DATASTORE_EMULATOR_HOST_PATH", format!("{hp}/datastore")),
-                        ("DATASTORE_HOST", format!("http://{hp}")),
-                        ("DATASTORE_PROJECT_ID", proj),
-                    ]
-                    .into_iter()
-                    .map(|(k, v)| (k.to_string(), json!(v)))
-                    .collect()
+            let env_yaml_map: Option<serde_json::Map<String, Value>> = args
+                .flag("data-dir")
+                .map(|d| PathBuf::from(d).join("env.yaml"))
+                .filter(|p| p.is_file())
+                .and_then(|p| fs::read_to_string(p).ok())
+                .and_then(|raw| serde_yaml_ng::from_str::<Value>(&raw).ok())
+                .and_then(|v| v.as_object().cloned());
+            let env_map: serde_json::Map<String, Value> = if let Some(m) = env_yaml_map {
+                m
+            } else {
+                match *svc {
+                    "pubsub" => [("PUBSUB_EMULATOR_HOST", hp.clone())]
+                        .into_iter()
+                        .map(|(k, v)| (k.to_string(), json!(v)))
+                        .collect(),
+                    "firestore" => [("FIRESTORE_EMULATOR_HOST", hp.clone())]
+                        .into_iter()
+                        .map(|(k, v)| (k.to_string(), json!(v)))
+                        .collect(),
+                    "datastore" => {
+                        let proj = ctx.project().unwrap_or_else(|| "local-project".to_string());
+                        [
+                            ("DATASTORE_DATASET", proj.clone()),
+                            ("DATASTORE_EMULATOR_HOST", hp.clone()),
+                            ("DATASTORE_EMULATOR_HOST_PATH", format!("{hp}/datastore")),
+                            ("DATASTORE_HOST", format!("http://{hp}")),
+                            ("DATASTORE_PROJECT_ID", proj),
+                        ]
+                        .into_iter()
+                        .map(|(k, v)| (k.to_string(), json!(v)))
+                        .collect()
+                    }
+                    "bigtable" => [("BIGTABLE_EMULATOR_HOST", hp.clone())]
+                        .into_iter()
+                        .map(|(k, v)| (k.to_string(), json!(v)))
+                        .collect(),
+                    "spanner" => [("SPANNER_EMULATOR_HOST", hp.clone())]
+                        .into_iter()
+                        .map(|(k, v)| (k.to_string(), json!(v)))
+                        .collect(),
+                    _ => [("EMULATOR_HOST", hp.clone())]
+                        .into_iter()
+                        .map(|(k, v)| (k.to_string(), json!(v)))
+                        .collect(),
                 }
-                "bigtable" => [("BIGTABLE_EMULATOR_HOST", hp.clone())]
-                    .into_iter()
-                    .map(|(k, v)| (k.to_string(), json!(v)))
-                    .collect(),
-                "spanner" => [("SPANNER_EMULATOR_HOST", hp.clone())]
-                    .into_iter()
-                    .map(|(k, v)| (k.to_string(), json!(v)))
-                    .collect(),
-                _ => [("EMULATOR_HOST", hp.clone())]
-                    .into_iter()
-                    .map(|(k, v)| (k.to_string(), json!(v)))
-                    .collect(),
             };
             let val = Value::Object(env_map);
             let opts = make_display_options(ctx, "config[export]");

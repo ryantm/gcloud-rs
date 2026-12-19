@@ -103,6 +103,19 @@ pub struct ResourceAttribute {
     pub attribute_name: String,
     pub property: Option<String>,
     pub help: Option<String>,
+    #[serde(default)]
+    pub default_value: Option<String>,
+    #[serde(default)]
+    pub fallthrough_properties: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArgumentGroupConstraint {
+    pub required: bool,
+    pub mutex: bool,
+    pub branches: Vec<Vec<String>>,
+    #[serde(default)]
+    pub release_tracks: Vec<ReleaseTrack>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -196,6 +209,10 @@ pub struct DeclarativeCommandSpec {
     pub request_id_field: Option<String>,
     #[serde(default)]
     pub disable_paging_flags: bool,
+    #[serde(default)]
+    pub command_type: Option<String>,
+    #[serde(default)]
+    pub groups: Vec<ArgumentGroupConstraint>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

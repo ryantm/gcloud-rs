@@ -179,7 +179,7 @@ fn cmd_get(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> 
             message: format!("Section [{sec}] has no property [{prop}]."),
         });
     }
-    let val = ctx
+    let raw_val = ctx
         .config
         .get_explicit_property(sec, prop, &ctx.flags)
         .or_else(|| {
@@ -189,6 +189,13 @@ fn cmd_get(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> 
                 None
             }
         });
+    if sec == "core" && prop == "project" && raw_val.as_deref() == Some("") {
+        return Err(GcloudError::CommandError {
+            command: ctx.command_dot_path.clone(),
+            message: "The project property is set to the empty string, which is invalid.".into(),
+        });
+    }
+    let val = raw_val.filter(|s| !s.is_empty());
 
     let mut stderr = String::new();
     if ctx.user_output_enabled() && ctx.config.active_config_name != "default" {
@@ -208,15 +215,12 @@ fn cmd_get(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> 
         .map(|s| s.trim())
         .is_some_and(|s| !s.is_empty())
     {
-        let jval = match val {
-            Some(ref v) => json!(v),
-            None => serde_json::Value::Null,
-        };
         let opts = make_display_options(ctx, "value(.)");
-        return Ok(CommandOutput::with_stderr(
-            format_single(&jval, &opts),
-            stderr,
-        ));
+        let rendered = match val {
+            Some(ref v) => format_single(&json!(v), &opts),
+            None => gcloud_format::format_list(vec![], &opts),
+        };
+        return Ok(CommandOutput::with_stderr(rendered, stderr));
     }
 
     let stdout = match val {
@@ -298,7 +302,7 @@ fn cmd_set(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> 
                 ),
             });
         }
-        if !def.choices.is_empty() && !val.is_empty() && !def.choices.contains(&val.as_str()) {
+        if !def.choices.is_empty() && !def.choices.contains(&val.as_str()) {
             return Err(GcloudError::CommandError {
                 command: ctx.command_dot_path.clone(),
                 message: format!(
@@ -307,20 +311,6 @@ fn cmd_set(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> 
                 ),
             });
         }
-    }
-    if sec == "core"
-        && prop == "verbosity"
-        && !matches!(
-            val.as_str(),
-            "debug" | "info" | "warning" | "error" | "critical" | "none"
-        )
-    {
-        return Err(GcloudError::CommandError {
-            command: ctx.command_dot_path.clone(),
-            message: format!(
-                "Invalid value for property [core/verbosity]: The [verbosity] value [{val}] is not valid. Possible values: [debug, info, warning, error, critical, none]."
-            ),
-        });
     }
     let is_installation = args.bool_flag("installation");
     if is_installation {
