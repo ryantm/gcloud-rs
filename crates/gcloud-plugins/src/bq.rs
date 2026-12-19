@@ -14,8 +14,20 @@ pub fn run_bq(args: &[String]) -> i32 {
     let mut sub_args: Vec<String> = Vec::new();
 
     let mut i = 0;
+    let mut after_double_dash = false;
     while i < args.len() {
         let a = &args[i];
+        if after_double_dash {
+            sub_args.push(a.clone());
+            i += 1;
+            continue;
+        }
+        if a == "--" {
+            after_double_dash = true;
+            sub_args.push(a.clone());
+            i += 1;
+            continue;
+        }
         if let Some(p) = a
             .strip_prefix("--project_id=")
             .or_else(|| a.strip_prefix("--project="))
@@ -34,7 +46,7 @@ pub fn run_bq(args: &[String]) -> i32 {
         } else if a == "--api" && i + 1 < args.len() {
             i += 1;
             api_override = Some(args[i].clone());
-        } else if a == "--version" {
+        } else if a == "--version" && sub_args.is_empty() {
             println!("This is BigQuery CLI 2.1.42");
             return 0;
         } else {
@@ -130,7 +142,9 @@ fn encode_bq_seg(seg: &str, command: &str, label: &str) -> gcloud_core::Result<S
 }
 
 fn split_bq_project_resource<'a>(spec: &'a str, default_proj: &'a str) -> (&'a str, &'a str) {
-    if let Some((p, rest)) = spec.split_once(':') {
+    // Use `rsplit_once(':')` so domain-scoped project IDs like `example.com:my-proj:ds.tbl`
+    // split into `("example.com:my-proj", "ds.tbl")`.
+    if let Some((p, rest)) = spec.rsplit_once(':') {
         let proj = if p.is_empty() { default_proj } else { p };
         (proj, rest)
     } else {
@@ -142,6 +156,9 @@ fn bq_flag_val<'a>(args: &'a [String], names: &[&str]) -> Option<&'a str> {
     let mut i = 1;
     while i < args.len() {
         let a = args[i].as_str();
+        if a == "--" {
+            break;
+        }
         for &n in names {
             if let Some(v) = a.strip_prefix(&format!("{n}=")) {
                 return Some(v);
@@ -160,6 +177,9 @@ fn bq_flag_all_vals<'a>(args: &'a [String], name: &str) -> Vec<&'a str> {
     let mut i = 1;
     while i < args.len() {
         let a = args[i].as_str();
+        if a == "--" {
+            break;
+        }
         if let Some(v) = a.strip_prefix(&format!("{name}=")) {
             out.push(v);
             i += 1;
@@ -175,6 +195,9 @@ fn bq_flag_all_vals<'a>(args: &'a [String], name: &str) -> Vec<&'a str> {
 
 fn bq_bool_flag(args: &[String], name: &str) -> Option<bool> {
     for a in args.iter().skip(1) {
+        if a == "--" {
+            break;
+        }
         if a == name {
             return Some(true);
         }
@@ -242,11 +265,11 @@ fn execute_bq(
             let pos = bq_positionals(args, &["-n", "--max_results", "--filter"]);
             let (target_proj, target_ds) = match pos.first().copied() {
                 Some(spec) if spec.ends_with(':') => {
-                    let p = spec.trim_end_matches(':');
+                    let p = spec.strip_suffix(':').unwrap_or(spec);
                     (if p.is_empty() { proj.as_str() } else { p }, None)
                 }
                 Some(spec) => {
-                    if let Some((p, d)) = spec.split_once(':') {
+                    if let Some((p, d)) = spec.rsplit_once(':') {
                         (if p.is_empty() { proj.as_str() } else { p }, Some(d))
                     } else {
                         (proj.as_str(), Some(spec))
@@ -401,15 +424,26 @@ fn execute_bq(
         }
         "show" => {
             let proj = ctx.require_project()?;
+            let show_value_flags = ["--format", "--project_id", "--location"];
             let mut is_job = false;
-            for a in args.iter().skip(1).take_while(|a| a.as_str() != "--") {
-                match a.as_str() {
+            let mut si = 1;
+            while si < args.len() {
+                let a = args[si].as_str();
+                if a == "--" {
+                    break;
+                }
+                if show_value_flags.contains(&a) {
+                    si += 2;
+                    continue;
+                }
+                match a {
                     "-j" | "--job" | "--job=true" => is_job = true,
                     "--job=false" | "--nojob" => is_job = false,
                     _ => {}
                 }
+                si += 1;
             }
-            let pos = bq_positionals(args, &["--format", "--project_id", "--location"]);
+            let pos = bq_positionals(args, &show_value_flags);
             let target = pos.first().copied().filter(|s| !s.is_empty()).ok_or_else(|| {
                 gcloud_core::GcloudError::InvalidArgument {
                     command: "bq.show".into(),
@@ -457,9 +491,34 @@ fn execute_bq(
         }
         "mk" => {
             let proj = ctx.require_project()?;
+            let mk_value_flags = [
+                "--location",
+                "--description",
+                "--default_table_expiration",
+                "--default_partition_expiration",
+                "--expiration",
+                "--schema",
+                "--view",
+                "--time_partitioning_type",
+                "--time_partitioning_field",
+                "--time_partitioning_expiration",
+                "--clustering_fields",
+                "--label",
+                "--destination_kms_key",
+                "--project_id",
+            ];
             let mut want_table = false;
             let mut want_dataset = false;
-            for a in args.iter().skip(1).take_while(|a| a.as_str() != "--") {
+            let mut mi = 1;
+            while mi < args.len() {
+                let a = &args[mi];
+                if a == "--" {
+                    break;
+                }
+                if mk_value_flags.contains(&a.as_str()) {
+                    mi += 2;
+                    continue;
+                }
                 match a.as_str() {
                     "-t" | "--table" | "--table=true" => want_table = true,
                     "--table=false" | "--notable" => want_table = false,
@@ -489,7 +548,11 @@ fn execute_bq(
                             ),
                         });
                     }
-                    s if s.starts_with('-') && !s.starts_with("--") && !s.contains('=') && s.len() > 2 => {
+                    s if s.starts_with('-')
+                        && !s.starts_with("--")
+                        && !s.contains('=')
+                        && s.len() > 2 =>
+                    {
                         for ch in s[1..].chars() {
                             match ch {
                                 't' => want_table = true,
@@ -501,6 +564,7 @@ fn execute_bq(
                     }
                     _ => {}
                 }
+                mi += 1;
             }
             if want_table && want_dataset {
                 return Err(gcloud_core::GcloudError::InvalidArgument {
@@ -509,25 +573,7 @@ fn execute_bq(
                     message: "Cannot specify both --table (-t) and --dataset (-d).".into(),
                 });
             }
-            let pos = bq_positionals(
-                args,
-                &[
-                    "--location",
-                    "--description",
-                    "--default_table_expiration",
-                    "--default_partition_expiration",
-                    "--expiration",
-                    "--schema",
-                    "--view",
-                    "--time_partitioning_type",
-                    "--time_partitioning_field",
-                    "--time_partitioning_expiration",
-                    "--clustering_fields",
-                    "--label",
-                    "--destination_kms_key",
-                    "--project_id",
-                ],
-            );
+            let pos = bq_positionals(args, &mk_value_flags);
             let raw = pos.first().copied().filter(|s| !s.is_empty()).ok_or_else(|| {
                 gcloud_core::GcloudError::InvalidArgument {
                     command: "bq.mk".into(),
@@ -939,7 +985,11 @@ fn execute_bq(
                             message: format!("Invalid --parameter '{p}': expected [name]:[type]:value."),
                         });
                     }
-                    let ptype = if parts[1].is_empty() { "STRING" } else { parts[1] };
+                    let ptype = if parts[1].is_empty() {
+                        "STRING".to_string()
+                    } else {
+                        parts[1].to_ascii_uppercase()
+                    };
                     if parts[0].is_empty() {
                         saw_positional = true;
                         qparams.push(json!({

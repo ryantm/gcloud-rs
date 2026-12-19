@@ -104,13 +104,13 @@ fn sa_resource_path(ctx: &RuntimeContext, email_or_name: &str) -> Result<String>
             });
         }
         gcloud_http::validate_path_segment(parts[1], "project")?;
-        gcloud_http::validate_path_segment(parts[3], "service account email")?;
+        crate::validate_resource_id(parts[3], "service account email")?;
         Ok(format!(
             "v1/projects/{}/serviceAccounts/{}",
             parts[1], parts[3]
         ))
     } else {
-        gcloud_http::validate_path_segment(email_or_name, "service account email")?;
+        crate::validate_resource_id(email_or_name, "service account email")?;
         Ok(format!("v1/projects/-/serviceAccounts/{email_or_name}"))
     }
 }
@@ -446,8 +446,8 @@ fn sa_keys_delete(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandO
             });
         }
         gcloud_http::validate_path_segment(parts[1], "project")?;
-        gcloud_http::validate_path_segment(parts[3], "service account email")?;
-        gcloud_http::validate_path_segment(parts[5], "KEY-ID")?;
+        crate::validate_resource_id(parts[3], "service account email")?;
+        crate::validate_resource_id(parts[5], "KEY-ID")?;
         let target_email = email.rsplit('/').next().unwrap_or(email);
         if parts[3] != target_email {
             return Err(GcloudError::InvalidArgument {
@@ -461,7 +461,7 @@ fn sa_keys_delete(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandO
         }
         parts[5]
     } else {
-        gcloud_http::validate_path_segment(key_raw, "KEY-ID").map_err(|_| {
+        crate::validate_resource_id(key_raw, "KEY-ID").map_err(|_| {
             GcloudError::InvalidArgument {
                 command: ctx.command_dot_path.clone(),
                 flag: "KEY-ID".into(),
@@ -639,7 +639,7 @@ fn roles_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandO
             });
         }
         gcloud_http::validate_path_segment(parts[1], parts[0])?;
-        gcloud_http::validate_path_segment(parts[3], "ROLE_ID")?;
+        crate::validate_resource_id(parts[3], "ROLE_ID")?;
         format!("v1/{}/{}/roles/{}", parts[0], parts[1], parts[3])
     } else if role.starts_with("roles/") {
         let parts: Vec<&str> = role.split('/').collect();
@@ -650,19 +650,19 @@ fn roles_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandO
                 message: format!("Invalid IAM role resource [{role}]."),
             });
         }
-        gcloud_http::validate_path_segment(parts[1], "ROLE_ID")?;
+        crate::validate_resource_id(parts[1], "ROLE_ID")?;
         format!("v1/roles/{}", parts[1])
     } else if let Some(org) = args.flag("organization") {
         let org_id = org.trim_start_matches("organizations/");
-        gcloud_http::validate_path_segment(org_id, "--organization")?;
-        gcloud_http::validate_path_segment(role, "ROLE_ID")?;
+        crate::validate_resource_id(org_id, "--organization")?;
+        crate::validate_resource_id(role, "ROLE_ID")?;
         format!("v1/organizations/{org_id}/roles/{role}")
     } else if let Some(proj) = args.flag("project").or(ctx.flags.project.as_deref()) {
         gcloud_http::validate_path_segment(proj, "--project")?;
-        gcloud_http::validate_path_segment(role, "ROLE_ID")?;
+        crate::validate_resource_id(role, "ROLE_ID")?;
         format!("v1/projects/{proj}/roles/{role}")
     } else {
-        gcloud_http::validate_path_segment(role, "ROLE_ID")?;
+        crate::validate_resource_id(role, "ROLE_ID")?;
         format!("v1/roles/{role}")
     };
     let val = api_get(ctx, "iam", IAM_V1, &path, &[("alt", "json")])?;
@@ -803,7 +803,7 @@ fn billing_accounts_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Resu
     } else {
         id.as_str()
     };
-    gcloud_http::validate_path_segment(raw_id, "ACCOUNT_ID")?;
+    crate::validate_resource_id(raw_id, "ACCOUNT_ID")?;
     let path = format!("v1/billingAccounts/{raw_id}");
     let val = api_get(ctx, "cloudbilling", BILLING_V1, &path, &[("alt", "json")])?;
     let opts = make_display_options(ctx, "yaml");

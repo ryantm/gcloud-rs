@@ -509,7 +509,14 @@ fn buckets_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comman
             flag: "URL".into(),
             message: "Must be specified.".into(),
         })?;
-    let (bucket, _) = strip_gs_bucket(raw);
+    let (bucket, obj) = strip_gs_bucket(raw);
+    if obj.is_some() {
+        return Err(GcloudError::InvalidArgument {
+            command: ctx.command_dot_path.clone(),
+            flag: "URL".into(),
+            message: format!("Expected cloud bucket URL, got: [{raw}]"),
+        });
+    }
     let enc_bucket = validate_and_encode_bucket(ctx, bucket)?;
     let val = api_get(
         ctx,
@@ -533,7 +540,15 @@ fn buckets_create(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandO
             flag: "URL".into(),
             message: "Must be specified.".into(),
         })?;
-    let (bucket, _) = strip_gs_bucket(raw);
+    let (bucket, obj) = strip_gs_bucket(raw);
+    if obj.is_some() {
+        return Err(GcloudError::InvalidArgument {
+            command: ctx.command_dot_path.clone(),
+            flag: "URL".into(),
+            message: format!("Expected cloud bucket URL, got: [{raw}]"),
+        });
+    }
+    let _ = validate_and_encode_bucket(ctx, bucket)?;
     let mut body = serde_json::Map::new();
     body.insert("name".into(), json!(bucket));
     if let Some(loc) = args.flag("location") {
@@ -875,7 +890,7 @@ fn storage_rm(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
             if let Some(p) = prefix_clean.filter(|s| !s.is_empty()) {
                 q.push(("prefix", p));
             }
-            let items = api_list_paginated(
+            let items = match api_list_paginated(
                 ctx,
                 "storage",
                 STORAGE_V1,
@@ -883,8 +898,16 @@ fn storage_rm(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
                 &q,
                 "items",
                 "pageToken",
-            )?;
-            let mut deleted_count = 0usize;
+            ) {
+                Ok(v) => v,
+                Err(e) if continue_on_error => {
+                    had_error = true;
+                    stderr.push_str(&format!("{e}\n"));
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            let mut matched_count = 0usize;
             for item in items {
                 let Some(name) = item.get("name").and_then(|v| v.as_str()) else {
                     continue;
@@ -921,6 +944,7 @@ fn storage_rm(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
                         continue;
                     }
                 }
+                matched_count += 1;
                 let enc_obj = validate_and_encode_object(ctx, name)?;
                 let gen_str = if all_versions || explicit_gen.is_some() {
                     item_gen
@@ -941,7 +965,6 @@ fn storage_rm(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
                     None,
                 ) {
                     Ok(_) => {
-                        deleted_count += 1;
                         if ctx.user_output_enabled() {
                             if let Some(ref g) = gen_str {
                                 stderr.push_str(&format!("Removing gs://{bucket}/{name}#{g}...\n"));
@@ -958,6 +981,7 @@ fn storage_rm(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
                 }
             }
             if obj.is_none() && recursive {
+                matched_count += 1;
                 match api_mutate(
                     ctx,
                     "DELETE",
@@ -968,7 +992,6 @@ fn storage_rm(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
                     None,
                 ) {
                     Ok(_) => {
-                        deleted_count += 1;
                         if ctx.user_output_enabled() {
                             stderr.push_str(&format!("Removing gs://{bucket}/...\n"));
                         }
@@ -980,7 +1003,7 @@ fn storage_rm(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
                     Err(e) => return Err(e),
                 }
             }
-            if deleted_count == 0 {
+            if matched_count == 0 {
                 let err = GcloudError::CommandError {
                     command: ctx.command_dot_path.clone(),
                     message: format!("The following URLs matched no objects or files:\n-{raw}"),

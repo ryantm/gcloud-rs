@@ -179,27 +179,31 @@ pub fn cmd_info(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
             });
         }
     }
-    if args.bool_flag("show-log") {
-        let logs_dir = ctx.config.config_dir.join("logs");
-        let mut log_files: Vec<std::path::PathBuf> = Vec::new();
-        if let Ok(entries) = std::fs::read_dir(&logs_dir) {
+    let collect_log_files = || {
+        let dir = ctx.config.config_dir.join("logs");
+        let mut files: Vec<std::path::PathBuf> = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(&dir) {
             for e in entries.flatten() {
                 let p = e.path();
                 if p.is_file() {
-                    log_files.push(p);
+                    files.push(p);
                 } else if p.is_dir()
                     && let Ok(sub) = std::fs::read_dir(&p)
                 {
                     for se in sub.flatten() {
                         let sp = se.path();
                         if sp.is_file() {
-                            log_files.push(sp);
+                            files.push(sp);
                         }
                     }
                 }
             }
         }
-        log_files.sort();
+        files.sort();
+        files
+    };
+    if args.bool_flag("show-log") {
+        let log_files = collect_log_files();
         if let Some(latest) = log_files.last()
             && let Ok(content) = std::fs::read_to_string(latest)
         {
@@ -214,9 +218,21 @@ pub fn cmd_info(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
         .map(|s| s.trim())
         .is_some_and(|s| !s.is_empty())
     {
+        let log_files = collect_log_files();
+        let last_log = log_files.last().map(|p| p.display().to_string());
+        let last_logs: Vec<String> = log_files
+            .iter()
+            .rev()
+            .take(5)
+            .map(|p| p.display().to_string())
+            .collect();
         let val = json!({
             "basic": {
-                "architecture": std::env::consts::ARCH,
+                "architecture": {
+                    "file_name": std::env::consts::ARCH,
+                    "id": std::env::consts::ARCH,
+                    "name": std::env::consts::ARCH,
+                },
                 "default_ca_certs_file": sdk_root.as_ref().map(|p| p.join("lib/third_party/certifi/cacert.pem").display().to_string()),
                 "locale": std::env::var("LANG").unwrap_or_else(|_| "en_US.UTF-8".to_string()),
                 "operating_system": {
@@ -259,7 +275,8 @@ pub fn cmd_info(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
                 "sdk_root": sdk_root_str,
             },
             "logs": {
-                "last_log_file": serde_json::Value::Null,
+                "last_log": last_log,
+                "last_logs": last_logs,
                 "logs_dir": logs_dir,
             },
             "tools": {},

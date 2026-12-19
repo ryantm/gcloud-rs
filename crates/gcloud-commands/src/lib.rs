@@ -191,7 +191,13 @@ pub fn validate_api_path(command: &str, path: &str) -> Result<()> {
             ),
         });
     }
-    for seg in path.split('/') {
+    let segs: Vec<&str> = path.split('/').collect();
+    let is_gcs_object_path = segs.len() == 6
+        && segs[0] == "storage"
+        && segs[1] == "v1"
+        && segs[2] == "b"
+        && segs[4] == "o";
+    for (idx, seg) in segs.iter().enumerate() {
         if seg.is_empty() {
             return Err(gcloud_core::GcloudError::InvalidArgument {
                 command: command.to_string(),
@@ -202,11 +208,18 @@ pub fn validate_api_path(command: &str, path: &str) -> Result<()> {
             });
         }
         let decoded = percent_encoding::percent_decode_str(seg).decode_utf8_lossy();
-        if gcloud_http::is_dot_segment(seg)
-            || gcloud_http::is_dot_segment(&decoded)
-            || decoded.contains(['\\', '?', '#'])
-            || decoded.split('/').any(gcloud_http::is_dot_segment)
-        {
+        let is_gcs_obj_key = is_gcs_object_path && idx == 5;
+        let bad_seg = if is_gcs_obj_key {
+            // GCS JSON API v1 permits `#`, `?`, `\`, and interior `..` inside a percent-encoded
+            // object key segment, while still forbidding exact `.` or `..` object names.
+            gcloud_http::is_dot_segment(seg) || gcloud_http::is_dot_segment(&decoded)
+        } else {
+            gcloud_http::is_dot_segment(seg)
+                || gcloud_http::is_dot_segment(&decoded)
+                || decoded.contains(['\\', '?', '#'])
+                || decoded.split('/').any(gcloud_http::is_dot_segment)
+        };
+        if bad_seg {
             return Err(gcloud_core::GcloudError::InvalidArgument {
                 command: command.to_string(),
                 flag: "RESOURCE".into(),
@@ -367,6 +380,7 @@ pub fn api_list_paginated_with_headers(
         page_token_param,
         extra_headers,
         true,
+        false,
     )
 }
 
@@ -393,6 +407,7 @@ pub fn api_list_paginated_eager_with_headers(
         page_token_param,
         extra_headers,
         false,
+        false,
     )
 }
 
@@ -415,6 +430,7 @@ pub fn api_list_paginated_eager(
         page_token_param,
         None,
         false,
+        false,
     )
 }
 
@@ -429,6 +445,7 @@ fn api_list_paginated_inner(
     page_token_param: &str,
     extra_headers: Option<&indexmap::IndexMap<String, String>>,
     flush_empty_json_on_error: bool,
+    server_filtered: bool,
 ) -> Result<Vec<Value>> {
     validate_api_path(&ctx.command_dot_path, path)?;
     let http = HttpClient::from_context(ctx)?;
@@ -470,7 +487,7 @@ fn api_list_paginated_inner(
         // Match Python `list_pager.YieldFromList(..., limit=args.limit)`: stop paginating once
         // `limit` items are collected (even with `--sort-by`, since Python sorts the yielded page).
         if let Some(lim) = ctx.flags.limit
-            && ctx.flags.filter.is_none()
+            && (ctx.flags.filter.is_none() || server_filtered)
             && ctx.flags.flatten.is_empty()
             && all_items.len() >= lim
         {
@@ -509,6 +526,30 @@ pub fn api_list_paginated(
         items_field,
         page_token_param,
         None,
+    )
+}
+
+/// Shared paginated list helper when filtering has already been pushed server-side.
+pub fn api_list_paginated_server_filtered(
+    ctx: &RuntimeContext,
+    api_name: &str,
+    default_base: &str,
+    path: &str,
+    base_query: &[(&str, &str)],
+    items_field: &str,
+    page_token_param: &str,
+) -> Result<Vec<Value>> {
+    api_list_paginated_inner(
+        ctx,
+        api_name,
+        default_base,
+        path,
+        base_query,
+        items_field,
+        page_token_param,
+        None,
+        false,
+        true,
     )
 }
 

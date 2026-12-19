@@ -563,6 +563,7 @@ dependencies = [
  "gcloud-mock-internet",
  "indexmap",
  "percent-encoding",
+ "regex",
  "serde",
  "serde_json",
  "tempfile",

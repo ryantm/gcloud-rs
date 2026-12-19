@@ -86,6 +86,9 @@ fn cmd_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput>
                     .or_default()
                     .insert(p.clone(), None);
             }
+        } else if !filtered.contains_key(sec) {
+            // `gcloud config list <SECTION>/ --format=json` emits `{"<SECTION>": {}}` when empty.
+            filtered.insert(sec.clone(), std::collections::BTreeMap::new());
         }
     }
 
@@ -184,6 +187,17 @@ fn cmd_get(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> 
             }
         });
 
+    let mut stderr = String::new();
+    if ctx.user_output_enabled() && ctx.config.active_config_name != "default" {
+        stderr.push_str(&format!(
+            "Your active configuration is: [{}]\n",
+            ctx.config.active_config_name
+        ));
+    }
+    if val.is_none() {
+        stderr.push_str("(unset)\n");
+    }
+
     if ctx
         .flags
         .format
@@ -196,16 +210,15 @@ fn cmd_get(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> 
             None => serde_json::Value::Null,
         };
         let opts = make_display_options(ctx, "value(.)");
-        return Ok(CommandOutput::ok(format_single(&jval, &opts)));
+        return Ok(CommandOutput::with_stderr(
+            format_single(&jval, &opts),
+            stderr,
+        ));
     }
 
-    let mut stderr = String::new();
     let stdout = match val {
         Some(v) => format!("{v}\n"),
-        None => {
-            stderr.push_str("(unset)\n");
-            String::new()
-        }
+        None => String::new(),
     };
     Ok(CommandOutput::with_stderr(stdout, stderr))
 }

@@ -97,6 +97,7 @@ struct ParseMeta {
     raw_page_size: Option<String>,
     uri_flag_seen: Option<&'static str>,
     raw_sort_by: Option<String>,
+    version_before_cmd: bool,
 }
 
 fn execute_args(raw: &[String]) -> gcloud_core::Result<CommandOutput> {
@@ -126,8 +127,24 @@ fn validate_global_flags(
     meta: &ParseMeta,
     spec: Option<&gcloud_registry::DeclarativeCommandSpec>,
 ) -> gcloud_core::Result<()> {
-    let spec_has_flag =
-        |flag_name: &str| spec.is_some_and(|s| s.params.iter().any(|p| p.arg_name == flag_name));
+    let active_track = if dot_path.starts_with("gcloud.alpha.") {
+        ReleaseTrack::Alpha
+    } else if dot_path.starts_with("gcloud.beta.") {
+        ReleaseTrack::Beta
+    } else if dot_path.starts_with("gcloud.preview.") {
+        ReleaseTrack::Preview
+    } else {
+        ReleaseTrack::Ga
+    };
+    let spec_has_flag = |flag_name: &str| {
+        spec.is_some_and(|s| {
+            s.params.iter().any(|p| {
+                p.arg_name == flag_name
+                    && !p.is_positional
+                    && (p.release_tracks.is_empty() || p.release_tracks.contains(&active_track))
+            })
+        })
+    };
     if !meta.unknown_short_flags.is_empty() {
         return Err(GcloudError::UnrecognizedArguments {
             command: dot_path.to_string(),
@@ -152,18 +169,22 @@ fn validate_global_flags(
             });
         }
     }
-    let is_list_like = spec.is_some_and(|s| s.is_list)
-        || cmd_leaf.is_some_and(|leaf| {
-            leaf.starts_with("list")
-                || matches!(
-                    leaf,
-                    "ls" | "read"
-                        | "pull"
-                        | "search"
-                        | "search-all-resources"
-                        | "search-all-iam-policies"
-                )
-        });
+    let is_list_like = if spec.is_some_and(|s| s.disable_paging_flags) {
+        false
+    } else {
+        spec.is_some_and(|s| s.is_list)
+            || cmd_leaf.is_some_and(|leaf| {
+                leaf.starts_with("list")
+                    || matches!(
+                        leaf,
+                        "ls" | "read"
+                            | "pull"
+                            | "search"
+                            | "search-all-resources"
+                            | "search-all-iam-policies"
+                    )
+            })
+    };
     if let Some(ref raw_lim) = meta.raw_limit {
         if !is_list_like && !spec_has_flag("limit") {
             return Err(GcloudError::UnrecognizedArguments {
@@ -267,6 +288,7 @@ fn validate_global_flags(
         });
     }
     if let Some(ref flt) = global.filter
+        && !spec_has_flag("filter")
         && let Err(msg) = gcloud_format::filter::validate_filter(flt)
     {
         return Err(GcloudError::CommandError {
@@ -284,7 +306,7 @@ fn execute_parsed(
     cmd_args: ParsedCmdArgs,
     meta: ParseMeta,
 ) -> gcloud_core::Result<CommandOutput> {
-    if global_flags.version && cmd_tokens.is_empty() {
+    if meta.version_before_cmd || (global_flags.version && cmd_tokens.is_empty()) {
         if track != ReleaseTrack::Ga {
             let root_dot = match track {
                 ReleaseTrack::Ga => "gcloud",
@@ -575,7 +597,14 @@ fn execute_parsed(
                     &meta,
                     Some(spec),
                 )?;
-                validate_declarative_flags(&effective_dot, entry.kind, spec, reg, &full_args)?;
+                validate_declarative_flags(
+                    &effective_dot,
+                    track,
+                    entry.kind,
+                    spec,
+                    reg,
+                    &full_args,
+                )?;
                 let stdout =
                     execute_declarative(&ctx, reg, spec, &full_args).map_err(|e| match e {
                         GcloudError::AuthError(msg) => GcloudError::CommandError {
@@ -1007,12 +1036,21 @@ fn validate_native_flags(
         ["config", "configurations", "rename"] => &["new-name"],
         ["auth", "list"] => &["filter-account"],
         ["auth", "activate-service-account"] => &["key-file"],
-        ["auth", "print-access-token"] => &["scopes", "lifetime"],
+        ["auth", "print-access-token"] | ["auth", "application-default", "print-access-token"] => {
+            &["scopes", "lifetime"]
+        }
         ["auth", "revoke"] => &["all"],
         ["components", "list"] => &["only-local-state", "show-platform", "show-versions"],
         ["components", "install-links"] => &["dir"],
         ["emulators", _, "env-init" | "env-unset" | "start"] => &["host-port", "data-dir"],
-        ["projects", "create"] => &["name", "organization", "folder", "labels", "set-as-default"],
+        ["projects", "create"] => &[
+            "name",
+            "organization",
+            "folder",
+            "labels",
+            "set-as-default",
+            "async",
+        ],
         ["projects", "add-iam-policy-binding"] => {
             &["member", "role", "condition", "condition-from-file"]
         }
@@ -1183,7 +1221,46 @@ fn validate_native_arity(
     args: &ParsedCmdArgs,
 ) -> gcloud_core::Result<()> {
     let max_pos: Option<usize> = match cmd {
-        ["version"] | ["info"] | ["auth", "list"] | ["config", "configurations", "list"] => Some(0),
+        ["version"]
+        | ["info"]
+        | ["auth", "list"]
+        | ["auth", "application-default", "print-access-token"]
+        | ["config", "configurations", "list"]
+        | ["components", "list"]
+        | ["components", "repositories", "list"]
+        | ["projects", "list"]
+        | ["organizations", "list"]
+        | ["services", "list"]
+        | ["iam", "service-accounts", "list"]
+        | ["iam", "roles", "list"]
+        | ["billing", "accounts", "list"]
+        | ["billing", "projects", "list"]
+        | ["secrets", "list"]
+        | ["pubsub", "topics", "list"]
+        | ["pubsub", "subscriptions", "list"]
+        | ["logging", "logs", "list"]
+        | ["logging", "sinks", "list"]
+        | ["logging", "metrics", "list"]
+        | ["monitoring", "policies", "list"]
+        | ["monitoring", "dashboards", "list"]
+        | ["monitoring", "channels", "list"]
+        | ["storage", "buckets", "list"]
+        | ["run", "services", "list"]
+        | ["run", "jobs", "list"]
+        | ["sql", "instances", "list"]
+        | ["sql", "databases", "list"]
+        | ["spanner", "instance-configs", "list"]
+        | ["spanner", "instances", "list"]
+        | ["spanner", "databases", "list"]
+        | ["artifacts", "locations", "list"]
+        | ["artifacts", "repositories", "list"]
+        | ["scheduler", "locations", "list"]
+        | ["scheduler", "jobs", "list"]
+        | ["tasks", "queues", "list"]
+        | ["kms", "keyrings", "list"]
+        | ["kms", "keys", "list"]
+        | ["dns", "managed-zones", "list"]
+        | ["dns", "record-sets", "list"] => Some(0),
         ["config", "list"]
         | ["config", "get"]
         | ["config", "get-value"]
@@ -1209,6 +1286,7 @@ fn validate_native_arity(
 
 fn validate_declarative_flags(
     dot_path: &str,
+    track: ReleaseTrack,
     kind: gcloud_registry::CommandKind,
     spec: &gcloud_registry::DeclarativeCommandSpec,
     reg: &ShardedRegistryView<'_>,
@@ -1229,6 +1307,12 @@ fn validate_declarative_flags(
         allowed.insert("no-async".into());
     }
     for p in &spec.params {
+        if p.is_positional {
+            continue;
+        }
+        if !p.release_tracks.is_empty() && !p.release_tracks.contains(&track) {
+            continue;
+        }
         let norm = p.arg_name.trim_start_matches('-').to_string();
         allowed.insert(norm.clone());
         if p.param_type == "bool" {
@@ -1241,7 +1325,13 @@ fn validate_declarative_flags(
             .and_then(|r| reg.get_resource_spec(r))
     });
     if let Some(rs) = res_spec {
-        for a in &rs.attributes {
+        let attr_len = rs.attributes.len();
+        for (idx, a) in rs.attributes.iter().enumerate() {
+            // When the primary resource is positional, its leaf attribute is passed positionally,
+            // NOT as `--<leaf>` (unless also explicitly declared as a non-positional flag above).
+            if spec.resource_is_positional && idx + 1 == attr_len {
+                continue;
+            }
             allowed.insert(a.attribute_name.replace('_', "-"));
         }
     }
@@ -1250,7 +1340,7 @@ fn validate_declarative_flags(
     {
         let full_mid = format!("{}.{}", spec.collection, spec.method);
         if let Some(m) = api.methods.get(&full_mid) {
-            for p in m.path_params.iter().chain(m.query_params.iter()) {
+            for p in &m.path_params {
                 allowed.insert(p.replace('_', "-"));
             }
         }
@@ -1571,9 +1661,18 @@ fn parse_argv(
             continue;
         }
         if tok == "-v" || tok == "--version" {
-            global.version = true;
-            i += 1;
-            continue;
+            let version_is_value_param = !cmd_tokens.is_empty()
+                && lookup_declarative_flag_is_bool(&cmd_tokens, "version")
+                    .or_else(|| lookup_declarative_flag_is_bool(&prescanned, "version"))
+                    == Some(false);
+            if !version_is_value_param {
+                global.version = true;
+                if cmd_tokens.is_empty() && track == ReleaseTrack::Ga {
+                    meta.version_before_cmd = true;
+                }
+                i += 1;
+                continue;
+            }
         }
         if tok == "-q" || tok == "--quiet" {
             global.quiet = true;
@@ -1718,11 +1817,64 @@ fn parse_argv(
                     i += 1;
                     continue;
                 }
+                "quiet"
+                | "log-http"
+                | "no-log-http"
+                | "user-output-enabled"
+                | "no-user-output-enabled"
+                | "no-uri"
+                | "help" => {
+                    if let Some(v) = inline_val {
+                        return Err(GcloudError::InvalidArgument {
+                            command: "gcloud".into(),
+                            flag: format!("--{name}"),
+                            message: format!("ignored explicit argument '{v}'"),
+                        });
+                    }
+                    i += 1;
+                    continue;
+                }
+                "uri"
+                    if inline_val.is_some()
+                        && lookup_declarative_flag_is_bool(
+                            if cmd_tokens.is_empty() {
+                                &prescanned
+                            } else {
+                                &cmd_tokens
+                            },
+                            "uri",
+                        ) != Some(false) =>
+                {
+                    let v = inline_val.unwrap();
+                    return Err(GcloudError::InvalidArgument {
+                        command: "gcloud".into(),
+                        flag: "--uri".into(),
+                        message: format!("ignored explicit argument '{v}'"),
+                    });
+                }
                 _ => {
-                    // Command-specific flag: use fast native tables first, then schema-driven registry lookup
+                    // Command-specific flag: check boolean arity before accepting `=value`
+                    // so `--all=true`, `--async=false`, `--no-all=true` fail with exit 2.
+                    let decl_is_bool = if !cmd_tokens.is_empty() {
+                        lookup_declarative_flag_is_bool(&cmd_tokens, name)
+                            .or_else(|| lookup_declarative_flag_is_bool(&prescanned, name))
+                    } else {
+                        lookup_declarative_flag_is_bool(&prescanned, name)
+                    };
+                    let is_bool = match decl_is_bool {
+                        Some(b) => b,
+                        None => is_known_bool_flag(name),
+                    };
                     let val = if let Some(v) = inline_val {
+                        if is_bool {
+                            return Err(GcloudError::InvalidArgument {
+                                command: "gcloud".into(),
+                                flag: format!("--{name}"),
+                                message: format!("ignored explicit argument '{v}'"),
+                            });
+                        }
                         v
-                    } else if is_known_bool_flag(name) {
+                    } else if is_bool {
                         "true".to_string()
                     } else if is_known_value_flag(name) {
                         if i + 1 < args.len() && is_flag_value_token(&args[i + 1]) {
@@ -1736,12 +1888,6 @@ fn parse_argv(
                             });
                         }
                     } else {
-                        let decl_is_bool = if !cmd_tokens.is_empty() {
-                            lookup_declarative_flag_is_bool(&cmd_tokens, name)
-                                .or_else(|| lookup_declarative_flag_is_bool(&prescanned, name))
-                        } else {
-                            lookup_declarative_flag_is_bool(&prescanned, name)
-                        };
                         match decl_is_bool {
                             Some(true) => "true".to_string(),
                             Some(false) => {

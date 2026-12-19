@@ -131,6 +131,7 @@ fn api_list_aggregated_with_headers(
 
 fn instances_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
     let project = ctx.require_project()?;
+    gcloud_http::validate_path_segment(&project, "project")?;
     let (ver, hdrs) = compute_version_and_headers(ctx);
     let items = if let Some(zones) = args.flag("zones").or_else(|| args.flag("zone")) {
         let mut out = Vec::new();
@@ -139,6 +140,7 @@ fn instances_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandO
             if z.is_empty() {
                 continue;
             }
+            crate::validate_resource_id(z, "zone")?;
             let part = api_list_paginated_with_headers(
                 ctx,
                 "compute",
@@ -380,8 +382,8 @@ fn disks_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandO
                 message: "Must be specified.".into(),
             })?;
         gcloud_http::validate_path_segment(&project, "project")?;
-        gcloud_http::validate_path_segment(region, "region")?;
-        gcloud_http::validate_path_segment(name, "NAME")?;
+        crate::validate_resource_id(region, "region")?;
+        crate::validate_resource_id(name, "NAME")?;
         let val = api_get_with_headers(
             ctx,
             "compute",
@@ -506,7 +508,7 @@ fn networks_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comma
             message: "Must be specified.".into(),
         })?;
     gcloud_http::validate_path_segment(&project, "project")?;
-    gcloud_http::validate_path_segment(name, "NAME")?;
+    crate::validate_resource_id(name, "NAME")?;
     let mut val = api_get_with_headers(
         ctx,
         "compute",
@@ -801,7 +803,7 @@ fn simple_get(ctx: &RuntimeContext, args: &ParsedCmdArgs, resource: &str) -> Res
             message: "Must be specified.".into(),
         })?;
     gcloud_http::validate_path_segment(&project, "project")?;
-    gcloud_http::validate_path_segment(name, "NAME")?;
+    crate::validate_resource_id(name, "NAME")?;
     let mut val = api_get_with_headers(
         ctx,
         "compute",
@@ -827,7 +829,7 @@ fn global_get(ctx: &RuntimeContext, args: &ParsedCmdArgs, resource: &str) -> Res
             message: "Must be specified.".into(),
         })?;
     gcloud_http::validate_path_segment(&project, "project")?;
-    gcloud_http::validate_path_segment(name, "NAME")?;
+    crate::validate_resource_id(name, "NAME")?;
     let val = api_get_with_headers(
         ctx,
         "compute",
@@ -853,8 +855,8 @@ fn zonal_get(ctx: &RuntimeContext, args: &ParsedCmdArgs, resource: &str) -> Resu
             message: "Must be specified.".into(),
         })?;
     gcloud_http::validate_path_segment(&project, "project")?;
-    gcloud_http::validate_path_segment(&zone, "zone")?;
-    gcloud_http::validate_path_segment(name, "NAME")?;
+    crate::validate_resource_id(&zone, "zone")?;
+    crate::validate_resource_id(name, "NAME")?;
     let val = api_get_with_headers(
         ctx,
         "compute",

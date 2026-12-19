@@ -18,7 +18,7 @@ pub fn dispatch(
         ["activate-service-account"] => Ok(Some(cmd_activate_sa(ctx, args)?)),
         ["revoke"] => Ok(Some(cmd_revoke(ctx, args)?)),
         ["configure-docker"] => Ok(Some(cmd_configure_docker(ctx, args)?)),
-        ["application-default", "print-access-token"] => Ok(Some(cmd_adc_print_token(ctx)?)),
+        ["application-default", "print-access-token"] => Ok(Some(cmd_adc_print_token(ctx, args)?)),
         _ => Ok(None),
     }
 }
@@ -56,16 +56,10 @@ fn cmd_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput>
     Ok(CommandOutput::with_stderr(stdout, stderr))
 }
 
-fn cmd_print_access_token(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
-    if ctx
-        .config
-        .get_bool("auth", "disable_credentials", &ctx.flags)
-    {
-        return Err(GcloudError::CommandError {
-            command: ctx.command_dot_path.clone(),
-            message: "Credentials are disabled (auth/disable_credentials is set to true).".into(),
-        });
-    }
+fn parse_token_lifetime_and_scopes(
+    ctx: &RuntimeContext,
+    args: &ParsedCmdArgs,
+) -> Result<(Option<u64>, Option<Vec<String>>)> {
     let lifetime_secs: Option<u64> = if let Some(lt) = args.flag("lifetime") {
         let has_imp = ctx
             .config
@@ -116,6 +110,20 @@ fn cmd_print_access_token(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<
             Some(list)
         }
     };
+    Ok((lifetime_secs, custom_scopes))
+}
+
+fn cmd_print_access_token(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
+    if ctx
+        .config
+        .get_bool("auth", "disable_credentials", &ctx.flags)
+    {
+        return Err(GcloudError::CommandError {
+            command: ctx.command_dot_path.clone(),
+            message: "Credentials are disabled (auth/disable_credentials is set to true).".into(),
+        });
+    }
+    let (lifetime_secs, custom_scopes) = parse_token_lifetime_and_scopes(ctx, args)?;
     let mut effective_flags = ctx.flags.clone();
     if let Some(pos_account) = args.positionals.first() {
         effective_flags.account = Some(pos_account.clone());
@@ -142,9 +150,15 @@ fn cmd_print_access_token(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<
     Ok(CommandOutput::ok(format!("{tok}\n")))
 }
 
-fn cmd_adc_print_token(ctx: &RuntimeContext) -> Result<CommandOutput> {
+fn cmd_adc_print_token(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
+    let (lifetime_secs, custom_scopes) = parse_token_lifetime_and_scopes(ctx, args)?;
     let http = HttpClient::from_context(ctx)?;
-    let tok = AuthManager::get_adc_access_token(ctx, &http)?;
+    let (tok, _) = AuthManager::get_adc_access_token_with_options(
+        ctx,
+        &http,
+        lifetime_secs,
+        custom_scopes.as_deref(),
+    )?;
     if ctx
         .flags
         .format
@@ -258,10 +272,10 @@ fn parse_duration_secs(raw: &str) -> Option<u64> {
         let val: u64 = rem[..num_end].parse().ok()?;
         let unit = rem[num_end..].chars().next()?;
         let mult: u64 = match unit {
-            'D' => 86_400,
-            'H' => 3_600,
+            'D' if !is_iso || !in_time => 86_400,
+            'H' if in_time => 3_600,
             'M' if in_time => 60,
-            'S' => 1,
+            'S' if in_time => 1,
             _ => return None,
         };
         total = total.checked_add(val.checked_mul(mult)?)?;

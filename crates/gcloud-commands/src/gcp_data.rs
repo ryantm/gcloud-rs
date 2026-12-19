@@ -116,7 +116,7 @@ pub fn dispatch_spanner(
             let project = ctx.require_project()?;
             let inst = req_pos(ctx, args, "INSTANCE")?;
             gcloud_http::validate_path_segment(&project, "project")?;
-            gcloud_http::validate_path_segment(inst, "INSTANCE")?;
+            crate::validate_resource_id(inst, "INSTANCE")?;
             let _ = api_mutate(
                 ctx,
                 "DELETE",
@@ -132,7 +132,7 @@ pub fn dispatch_spanner(
             let project = ctx.require_project()?;
             let inst = req_pos(ctx, args, "INSTANCE")?;
             gcloud_http::validate_path_segment(&project, "project")?;
-            gcloud_http::validate_path_segment(inst, "INSTANCE")?;
+            crate::validate_resource_id(inst, "INSTANCE")?;
             let val = api_get(
                 ctx,
                 "spanner",
@@ -146,7 +146,8 @@ pub fn dispatch_spanner(
         ["databases", "list"] => {
             let project = ctx.require_project()?;
             let inst = resolve_spanner_instance(ctx, args)?;
-            gcloud_http::validate_path_segment(&inst, "--instance")?;
+            gcloud_http::validate_path_segment(&project, "project")?;
+            crate::validate_resource_id(&inst, "--instance")?;
             let items = api_list_paginated(
                 ctx,
                 "spanner",
@@ -167,8 +168,8 @@ pub fn dispatch_spanner(
             let db = req_pos(ctx, args, "DATABASE")?;
             let inst = resolve_spanner_instance(ctx, args)?;
             gcloud_http::validate_path_segment(&project, "project")?;
-            gcloud_http::validate_path_segment(&inst, "--instance")?;
-            gcloud_http::validate_path_segment(db, "DATABASE")?;
+            crate::validate_resource_id(&inst, "--instance")?;
+            crate::validate_resource_id(db, "DATABASE")?;
             if db.contains(['`', '"', '\'', ';']) {
                 return Err(GcloudError::InvalidArgument {
                     command: ctx.command_dot_path.clone(),
@@ -242,8 +243,8 @@ pub fn dispatch_spanner(
             let db = req_pos(ctx, args, "DATABASE")?;
             let inst = resolve_spanner_instance(ctx, args)?;
             gcloud_http::validate_path_segment(&project, "project")?;
-            gcloud_http::validate_path_segment(&inst, "--instance")?;
-            gcloud_http::validate_path_segment(db, "DATABASE")?;
+            crate::validate_resource_id(&inst, "--instance")?;
+            crate::validate_resource_id(db, "DATABASE")?;
             let _ = api_mutate(
                 ctx,
                 "DELETE",
@@ -260,8 +261,8 @@ pub fn dispatch_spanner(
             let db = req_pos(ctx, args, "DATABASE")?;
             let inst = resolve_spanner_instance(ctx, args)?;
             gcloud_http::validate_path_segment(&project, "project")?;
-            gcloud_http::validate_path_segment(&inst, "--instance")?;
-            gcloud_http::validate_path_segment(db, "DATABASE")?;
+            crate::validate_resource_id(&inst, "--instance")?;
+            crate::validate_resource_id(db, "DATABASE")?;
             let val = api_get(
                 ctx,
                 "spanner",
@@ -409,11 +410,11 @@ pub fn dispatch_firestore(
                     });
                 }
                 gcloud_http::validate_path_segment(parts[1], "project")?;
-                gcloud_http::validate_path_segment(parts[3], "database")?;
+                crate::validate_resource_id(parts[3], "database")?;
                 format!("v1/projects/{}/databases/{}", parts[1], parts[3])
             } else {
                 gcloud_http::validate_path_segment(&project, "project")?;
-                gcloud_http::validate_path_segment(db_raw, "database")?;
+                crate::validate_resource_id(db_raw, "database")?;
                 format!("v1/projects/{project}/databases/{db_raw}")
             };
             let val = api_get(ctx, "firestore", FIRESTORE_V1, &path, &[("alt", "json")])?;

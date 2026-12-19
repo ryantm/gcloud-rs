@@ -72,6 +72,9 @@ pub struct HttpClient {
 
 impl HttpClient {
     pub fn from_context(ctx: &RuntimeContext) -> Result<Self> {
+        // Fail closed on invalid core/universe_domain before any HTTP client can be constructed
+        // (protects both api_request() and direct execute() callers like gsutil/bq/cbt).
+        ctx.validated_universe_domain()?;
         let custom_ca = ctx
             .config
             .get_property("core", "custom_ca_certs_file", &ctx.flags);
@@ -97,6 +100,11 @@ impl HttpClient {
             timeout: Duration::from_secs_f64(timeout_secs),
             tls_pool: Mutex::new(HashMap::new()),
         })
+    }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
     }
 
     pub fn execute_no_redirects(&self, req: &HttpRequest) -> Result<HttpResponse> {
@@ -930,10 +938,14 @@ pub fn redact_url_secrets(raw_url: &str) -> String {
         }
         return full;
     }
-    // Fallback for unparseable URLs: redact any authority userinfo (`://user:pass@`) before query/fragment redaction.
+    // Fallback for unparseable URLs: redact any authority userinfo (`://user:pass@` or `//user:pass@`)
+    // before query/fragment redaction.
     let mut sanitized = raw_url.to_string();
-    if let Some(scheme_pos) = sanitized.find("://") {
-        let auth_start = scheme_pos + 3;
+    let auth_start = sanitized
+        .find("://")
+        .map(|p| p + 3)
+        .or_else(|| sanitized.starts_with("//").then_some(2));
+    if let Some(auth_start) = auth_start {
         let auth_end = sanitized[auth_start..]
             .find(['/', '?', '#'])
             .map(|i| auth_start + i)

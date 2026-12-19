@@ -1016,10 +1016,16 @@ fn split_env_property(rest: &str) -> Option<(String, String)> {
     for sec in MULTI_SECTIONS {
         let prefix = format!("{sec}_");
         if let Some(prop) = rest.strip_prefix(&prefix) {
+            if prop.is_empty() {
+                return None;
+            }
             return Some((sec.to_ascii_lowercase(), prop.to_ascii_lowercase()));
         }
     }
     if let Some((sec, prop)) = rest.split_once('_') {
+        if sec.is_empty() || prop.is_empty() {
+            return None;
+        }
         return Some((sec.to_ascii_lowercase(), prop.to_ascii_lowercase()));
     }
     None
@@ -1055,7 +1061,9 @@ impl RuntimeContext {
     }
 
     pub fn project(&self) -> Option<String> {
-        self.config.get_property("core", "project", &self.flags)
+        self.config
+            .get_property("core", "project", &self.flags)
+            .filter(|s| !s.trim().is_empty())
     }
 
     pub fn require_project(&self) -> Result<String> {
@@ -1066,7 +1074,9 @@ impl RuntimeContext {
     }
 
     pub fn account(&self) -> Option<String> {
-        self.config.get_property("core", "account", &self.flags)
+        self.config
+            .get_property("core", "account", &self.flags)
+            .filter(|s| !s.trim().is_empty())
     }
 
     pub fn validated_universe_domain(&self) -> Result<String> {

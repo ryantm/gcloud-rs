@@ -1,0 +1,71 @@
+suite = "round11_adversarial_parity"
+
+[[cases]]
+name = "bool_flag_explicit_value_exit_2"
+args = ["config", "list", "--all=true"]
+check_stderr = false
+
+[[cases]]
+name = "neg_bool_flag_explicit_value_exit_2"
+args = ["config", "list", "--no-all=true"]
+check_stderr = false
+
+[[cases]]
+name = "version_before_subcommand_exit_0"
+args = ["--version", "projects", "list"]
+check_stderr = true
+
+[[cases]]
+name = "components_list_extra_pos_exit_2"
+args = ["components", "list", "extra-pos"]
+check_stderr = false
+
+[[cases]]
+name = "workflows_describe_positional_as_flag_exit_2"
+args = ["workflows", "describe", "--workflow=wf1", "--location=us-central1"]
+check_stderr = false
+
+[[cases]]
+name = "workflows_list_raw_page_token_flag_exit_2"
+args = ["workflows", "list", "--location=us-central1", "--pageToken=abc"]
+check_stderr = false
+
+[[cases]]
+name = "dataplex_search_disable_paging_flags_exit_2"
+args = ["dataplex", "entries", "search", "foo", "--filter=bar"]
+check_stderr = false
+
+[[cases]]
+name = "healthcare_fhir_stores_ga_requires_version_exit_2"
+args = ["healthcare", "fhir-stores", "create", "s1", "--dataset=d1", "--location=us-central1"]
+check_stderr = false
+
+[[cases]]
+name = "healthcare_fhir_stores_ga_rejects_alpha_flag_exit_2"
+args = ["healthcare", "fhir-stores", "create", "s1", "--dataset=d1", "--location=us-central1", "--version=r4", "--enable-history-modifications"]
+check_stderr = false
+
+[[cases]]
+name = "ml_video_detect_labels_common_yaml_exit_2"
+args = ["ml", "video", "detect-labels"]
+check_stderr = false
+
+[[cases]]
+name = "info_basic_architecture_id_exact"
+args = ["info", "--format=value(basic.architecture.id)"]
+check_stderr = true
+
+[[cases]]
+name = "format_multi_separator_and_attrs_exact"
+args = ["config", "configurations", "list", "--format=multi[separator='---\n'](name:label=NAME:format='value(.)')"]
+check_stderr = true
+
+[[cases]]
+name = "format_float_non_numeric_and_slice_invalid_exact"
+args = ["config", "configurations", "list", "--format=value(name.float(), name.slice(abc:def))"]
+check_stderr = true
+
+[[cases]]
+name = "filter_firstof_and_dangling_op_exact"
+args = ["config", "configurations", "list", "--filter=firstof(name, is_active)=default", "--format=value(name)"]
+check_stderr = true

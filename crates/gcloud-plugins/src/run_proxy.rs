@@ -78,10 +78,23 @@ pub fn run_cloud_run_proxy(args: &[String]) -> i32 {
     if !host_url.contains("://") {
         host_url = format!("https://{host_url}");
     }
-    if url::Url::parse(&host_url).is_err() {
-        eprintln!("ERROR: invalid -host URL: [{host_url}]");
-        return 2;
-    }
+    let parsed_host = match url::Url::parse(&host_url) {
+        Ok(u)
+            if matches!(u.scheme(), "http" | "https")
+                && u.has_host()
+                && u.query().is_none()
+                && u.fragment().is_none() =>
+        {
+            u
+        }
+        _ => {
+            eprintln!(
+                "ERROR: invalid -host URL (must be http(s) without query/fragment): [{host_url}]"
+            );
+            return 2;
+        }
+    };
+    host_url = parsed_host.to_string();
 
     let listener = match TcpListener::bind(&bind) {
         Ok(l) => l,
@@ -149,12 +162,45 @@ fn handle_proxy_client(
         );
         return Ok(());
     }
-    let mut parts = req_line.trim().splitn(3, ' ');
-    let method = parts.next().unwrap_or("GET").to_string();
-    let path = parts.next().unwrap_or("/").to_string();
-    // Reject non-origin-form paths (blocks SSRF such as `GET @evil.example/`!)
-    if !path.starts_with('/') {
-        let msg = "Bad Request: request target must start with '/'";
+    let req_parts: Vec<&str> = req_line.trim_end_matches(['\r', '\n']).split(' ').collect();
+    if req_parts.len() != 3 {
+        let msg = "Bad Request: malformed HTTP request line";
+        let hdr = format!(
+            "HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            msg.len()
+        );
+        stream.write_all(hdr.as_bytes())?;
+        stream.write_all(msg.as_bytes())?;
+        return Ok(());
+    }
+    let method = req_parts[0].to_string();
+    let path = req_parts[1].to_string();
+    let http_ver = req_parts[2];
+    let valid_method = !method.is_empty()
+        && method.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        });
+    let valid_path = path.starts_with('/') && !path.bytes().any(|b| b < 0x21 || b == 0x7f);
+    let valid_ver = matches!(http_ver, "HTTP/1.0" | "HTTP/1.1");
+    if !valid_method || !valid_path || !valid_ver {
+        let msg = "Bad Request: invalid HTTP request line";
         let hdr = format!(
             "HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             msg.len()
@@ -164,7 +210,7 @@ fn handle_proxy_client(
         return Ok(());
     }
 
-    let mut headers = IndexMap::new();
+    let mut headers: IndexMap<String, String> = IndexMap::new();
     let mut content_len_opt: Option<usize> = None;
     let mut is_chunked = false;
     let mut header_count = 0usize;
@@ -228,7 +274,19 @@ fn handle_proxy_client(
                     | "content-length"
                     | "accept-encoding"
             ) {
-                headers.insert(k.trim().to_string(), val);
+                let sep = if kl == "cookie" { "; " } else { ", " };
+                if let Some(existing_key) = headers
+                    .keys()
+                    .find(|ek| ek.eq_ignore_ascii_case(&kl))
+                    .cloned()
+                {
+                    if let Some(existing_val) = headers.get_mut(&existing_key) {
+                        existing_val.push_str(sep);
+                        existing_val.push_str(&val);
+                    }
+                } else {
+                    headers.insert(k.trim().to_string(), val);
+                }
             }
         }
     }

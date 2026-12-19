@@ -214,15 +214,27 @@ fn projects_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
         query.push(("filter", sf.as_str()));
     }
     query.push(("pageSize", page_size.as_str()));
-    let mut items = api_list_paginated(
-        ctx,
-        "cloudresourcemanager",
-        CRM_V1,
-        "v1/projects",
-        &query,
-        "projects",
-        "pageToken",
-    )?;
+    let mut items = if push_filter_to_server {
+        crate::api_list_paginated_server_filtered(
+            ctx,
+            "cloudresourcemanager",
+            CRM_V1,
+            "v1/projects",
+            &query,
+            "projects",
+            "pageToken",
+        )?
+    } else {
+        api_list_paginated(
+            ctx,
+            "cloudresourcemanager",
+            CRM_V1,
+            "v1/projects",
+            &query,
+            "projects",
+            "pageToken",
+        )?
+    };
     if ctx.flags.uri {
         for item in &mut items {
             if let Some(obj) = item.as_object_mut()
@@ -309,7 +321,7 @@ fn projects_create(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Command
             body.insert("labels".into(), Value::Object(lmap));
         }
     }
-    let val = api_mutate(
+    let mut val = api_mutate(
         ctx,
         "POST",
         "cloudresourcemanager",
@@ -318,6 +330,14 @@ fn projects_create(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Command
         &[("alt", "json")],
         Some(&Value::Object(body)),
     )?;
+    if !args.bool_flag("async") {
+        val = crate::poll_lro(ctx, "cloudresourcemanager", CRM_V1, val, |op| {
+            op.get("name")
+                .and_then(|n| n.as_str())
+                .filter(|s| !s.is_empty())
+                .map(|n| format!("v1/{}", n.trim_start_matches('/')))
+        })?;
+    }
     if args.bool_flag("set-as-default") {
         let _ = ctx.config.set_property("core", "project", project_id);
     }
@@ -1051,7 +1071,7 @@ fn orgs_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOu
             message: "Must be specified.".into(),
         })?;
     let raw_id = org_id.strip_prefix("organizations/").unwrap_or(org_id);
-    gcloud_http::validate_path_segment(raw_id, "ORGANIZATION_ID")?;
+    crate::validate_resource_id(raw_id, "ORGANIZATION_ID")?;
     let path = format!("v1/organizations/{raw_id}");
     let val = api_get(
         ctx,
@@ -1104,7 +1124,7 @@ fn folders_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comman
             message: "Must be specified.".into(),
         })?;
     let raw_id = id.strip_prefix("folders/").unwrap_or(id);
-    gcloud_http::validate_path_segment(raw_id, "FOLDER_ID")?;
+    crate::validate_resource_id(raw_id, "FOLDER_ID")?;
     let path = format!("v2/folders/{raw_id}");
     let val = api_get(
         ctx,

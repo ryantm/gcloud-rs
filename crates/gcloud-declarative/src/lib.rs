@@ -287,6 +287,21 @@ pub fn execute_declarative(
         }
     }
 
+    let active_track = if ctx.command_dot_path.starts_with("gcloud.alpha.") {
+        gcloud_registry::ReleaseTrack::Alpha
+    } else if ctx.command_dot_path.starts_with("gcloud.beta.") {
+        gcloud_registry::ReleaseTrack::Beta
+    } else if ctx.command_dot_path.starts_with("gcloud.preview.") {
+        gcloud_registry::ReleaseTrack::Preview
+    } else {
+        gcloud_registry::ReleaseTrack::Ga
+    };
+    let active_params: Vec<&gcloud_registry::DeclarativeParam> = spec
+        .params
+        .iter()
+        .filter(|p| p.release_tracks.is_empty() || p.release_tracks.contains(&active_track))
+        .collect();
+
     // Bind positional `arguments.params` (e.g. `filestore backups describe <BACKUP>`, `dataplex entries search <QUERY>`)
     // sequentially from `args.positionals` (offset by 1 if a separate positional `res_spec` consumes index 0).
     let mut pos_param_values: std::collections::HashMap<String, Vec<String>> =
@@ -297,8 +312,11 @@ pub fn execute_declarative(
         } else {
             0usize
         };
-        let positional_params: Vec<&gcloud_registry::DeclarativeParam> =
-            spec.params.iter().filter(|p| p.is_positional).collect();
+        let positional_params: Vec<&gcloud_registry::DeclarativeParam> = active_params
+            .iter()
+            .copied()
+            .filter(|p| p.is_positional)
+            .collect();
         for (idx, p) in positional_params.iter().enumerate() {
             if next_pos >= args.positionals.len() {
                 break;
@@ -326,9 +344,11 @@ pub fn execute_declarative(
     }
 
     let resolve_param_vals = |param: &gcloud_registry::DeclarativeParam| -> Vec<String> {
-        let flag_vals = args.flag_values(&param.arg_name);
-        if !flag_vals.is_empty() {
-            return flag_vals.into_iter().map(|s| s.to_string()).collect();
+        if !param.is_positional {
+            let flag_vals = args.flag_values(&param.arg_name);
+            if !flag_vals.is_empty() {
+                return flag_vals.into_iter().map(|s| s.to_string()).collect();
+            }
         }
         if let Some(pvals) = pos_param_values.get(&param.arg_name) {
             return pvals.clone();
@@ -348,7 +368,7 @@ pub fn execute_declarative(
         }
     };
 
-    for param in &spec.params {
+    for param in &active_params {
         let neg_arg = format!("no-{}", param.arg_name);
         let pos_vals = resolve_param_vals(param);
         let has_neg = args.has_flag(&neg_arg);
@@ -396,10 +416,16 @@ pub fn execute_declarative(
     // If the user passed a full resource name (`projects/p/locations/l/...`) as the positional
     // resource argument, extract its path segments into `path_vars` BEFORE regional endpoint
     // selection (so `ai models describe projects/p/locations/us-central1/models/m1` routes to
-    // `https://us-central1-aiplatform.googleapis.com/`).
-    let first_pos_is_full_resource = args.positionals.first().is_some_and(|p| {
-        p.starts_with("projects/") || p.starts_with("organizations/") || p.starts_with("folders/")
-    });
+    // `https://us-central1-aiplatform.googleapis.com/`). Only parse index 0 as a resource when
+    // index 0 is actually a positional resource (never for non-resource positionals like search query).
+    let first_pos_is_resource_slot = (res_spec.is_some() && spec.resource_is_positional)
+        || (res_spec.is_none() && !active_params.iter().any(|p| p.is_positional));
+    let first_pos_is_full_resource = first_pos_is_resource_slot
+        && args.positionals.first().is_some_and(|p| {
+            p.starts_with("projects/")
+                || p.starts_with("organizations/")
+                || p.starts_with("folders/")
+        });
     if first_pos_is_full_resource && let Some(full_name) = args.positionals.first() {
         let segs: Vec<&str> = full_name.split('/').collect();
         let mut j = 0;
@@ -636,7 +662,7 @@ pub fn execute_declarative(
         raw.to_string()
     }
 
-    for param in &spec.params {
+    for param in &active_params {
         let neg_arg = format!("no-{}", param.arg_name);
         let pos_vals = resolve_param_vals(param);
         let has_neg = args.has_flag(&neg_arg);
@@ -1065,13 +1091,18 @@ pub fn execute_declarative(
         None
     };
 
+    let has_server_filter_param = active_params.iter().any(|p| p.arg_name == "filter");
     let disp = DisplayOptions {
         format: ctx.flags.format.clone(),
         default_format: spec
             .output_format
             .clone()
             .unwrap_or_else(|| "yaml".to_string()),
-        filter: ctx.flags.filter.clone(),
+        filter: if has_server_filter_param {
+            None
+        } else {
+            ctx.flags.filter.clone()
+        },
         flatten: ctx.flags.flatten.clone(),
         sort_by: ctx.flags.sort_by.clone(),
         limit: ctx.flags.limit,
@@ -1149,6 +1180,7 @@ pub fn execute_declarative(
             if let Some(lim) = ctx.flags.limit
                 && ctx.flags.filter.is_none()
                 && ctx.flags.flatten.is_empty()
+                && ctx.flags.sort_by.is_empty()
                 && all_items.len() >= lim
             {
                 break;
@@ -1164,6 +1196,37 @@ pub fn execute_declarative(
                 page_token = Some(next.to_string());
             } else {
                 break;
+            }
+        }
+        if ctx.flags.uri {
+            let id_field = spec.response_id_field.as_deref().unwrap_or("name");
+            let base_clean = base.trim_end_matches('/');
+            let list_url_clean = join_declarative_url(&base, &resolved_path);
+            let list_url_clean = list_url_clean.trim_end_matches('/');
+            for item in &mut all_items {
+                if let Some(obj) = item.as_object_mut()
+                    && !obj.contains_key("selfLink")
+                    && !obj.contains_key("uri")
+                    && let Some(id_val) = obj
+                        .get(id_field)
+                        .or_else(|| obj.get("name"))
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                {
+                    let uri = if id_val.starts_with("http://") || id_val.starts_with("https://") {
+                        id_val.to_string()
+                    } else if id_val.contains('/') {
+                        let rel = id_val.trim_start_matches('/');
+                        if rel.starts_with(&format!("{}/", api.version)) {
+                            format!("{base_clean}/{rel}")
+                        } else {
+                            format!("{base_clean}/{}/{rel}", api.version)
+                        }
+                    } else {
+                        format!("{list_url_clean}/{id_val}")
+                    };
+                    obj.insert("selfLink".to_string(), Value::String(uri));
+                }
             }
         }
         Ok(format_list(all_items, &disp))

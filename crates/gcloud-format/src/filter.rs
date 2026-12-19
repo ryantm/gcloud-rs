@@ -487,6 +487,7 @@ fn merge_spaced_operators(tokens: Vec<Token>) -> Vec<Token> {
         if i + 2 < tokens.len()
             && let Token::Word(lhs) = &tokens[i]
             && !has_completed_operator(lhs)
+            && !ends_with_dangling_operator(lhs)
             && let Token::Word(op) = &tokens[i + 1]
             && matches!(
                 op.as_str(),
@@ -578,11 +579,7 @@ fn tokenize(input: &str) -> Vec<Token> {
                     if matches!(w.as_str(), "=" | "!=" | ":" | "~" | "!~" | "<" | "<=" | ">" | ">=")
                         || ends_with_dangling_operator(w)
             );
-        if chars[i] == '-'
-            && !prev_is_value_context
-            && i + 1 < chars.len()
-            && !chars[i + 1].is_ascii_digit()
-        {
+        if chars[i] == '-' && !prev_is_value_context && i + 1 < chars.len() {
             out.push(Token::Not);
             i += 1;
             continue;
@@ -590,9 +587,12 @@ fn tokenize(input: &str) -> Vec<Token> {
         let mut word = String::new();
         while i < chars.len() && !chars[i].is_whitespace() && chars[i] != ')' {
             if chars[i] == '(' {
-                // Keep balanced `(...)` attached to a dotted key transform like `name.lower()=default`
-                // or `createTime.date('%Y-%m-%d')>=2026-01-01`, while leaving IN-list `key=(...)` separate.
-                if word.contains('.')
+                // Keep balanced `(...)` attached to dotted key transforms (`name.lower()=default`)
+                // and top-level transform functions (`firstof(id, name)=core`), while leaving
+                // IN-list `key=(...)` separate.
+                let is_top_level_fn =
+                    !word.is_empty() && word.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+                if (word.contains('.') || is_top_level_fn)
                     && !has_completed_operator(&word)
                     && !ends_with_dangling_operator(&word)
                 {
@@ -834,7 +834,7 @@ fn eval_comparison(res: &Value, path: &str, op: &str, rhs: &str) -> bool {
     };
     if values.is_empty() {
         if is_empty_array {
-            return matches!(op, "!=" | "!~");
+            return op == "!=";
         }
         return match op {
             "=" => rhs.is_empty() || rhs.eq_ignore_ascii_case("null"),
@@ -847,13 +847,13 @@ fn eval_comparison(res: &Value, path: &str, op: &str, rhs: &str) -> bool {
 
     match op {
         "=" => values.iter().any(|v| value_matches_eq(v, rhs)),
-        "!=" => !values.iter().any(|v| value_matches_eq(v, rhs)),
+        "!=" => values.iter().any(|v| !value_matches_eq(v, rhs)),
         ":" => values.iter().any(|v| value_matches_has(v, rhs)),
         "~" => Regex::new(rhs)
             .map(|re| values.iter().any(|v| re.is_match(&value_to_string(v))))
             .unwrap_or(false),
         "!~" => Regex::new(rhs)
-            .map(|re| !values.iter().any(|v| re.is_match(&value_to_string(v))))
+            .map(|re| values.iter().any(|v| !re.is_match(&value_to_string(v))))
             .unwrap_or(true),
         "<" | "<=" | ">" | ">=" => values.iter().any(|v| compare_ord(v, rhs, op)),
         _ => false,

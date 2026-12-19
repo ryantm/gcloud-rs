@@ -136,12 +136,11 @@ fn validate_format_depth(fmt: &str, depth: usize) -> Result<(), String> {
             if s.is_empty() {
                 continue;
             }
-            if let Some((_, rest)) = s.split_once(":format=") {
-                let sub_fmt = strip_one_quote_pair(rest);
+            if let Some((_, sub_fmt)) = parse_multi_column(s) {
                 if sub_fmt.trim().is_empty() {
                     return Err(format!("Empty sub-format in multi expression [{trimmed}]."));
                 }
-                validate_format_depth(sub_fmt, depth + 1)?;
+                validate_format_depth(&sub_fmt, depth + 1)?;
             } else {
                 return Err(format!("{s} requires format attribute."));
             }
@@ -159,19 +158,93 @@ fn validate_format_depth(fmt: &str, depth: usize) -> Result<(), String> {
     Ok(())
 }
 
-/// Strict total order over gcloud sort keys (guarantees transitivity: finite numbers < non-numeric strings).
-/// Compares 64/128-bit integers exactly before falling back to `f64` so GCP IDs (> 2^53) sort accurately.
-fn compare_gcloud_sort_values(a: &str, b: &str) -> std::cmp::Ordering {
-    if let (Ok(ia), Ok(ib)) = (a.parse::<i128>(), b.parse::<i128>()) {
-        return ia.cmp(&ib);
+#[derive(Debug, Clone, Copy)]
+enum SortNum {
+    Int(i128),
+    UInt(u128),
+    Float(f64),
+}
+
+impl SortNum {
+    fn parse(s: &str) -> Option<Self> {
+        if let Ok(i) = s.parse::<i128>() {
+            return Some(Self::Int(i));
+        }
+        if let Ok(u) = s.parse::<u128>() {
+            return Some(Self::UInt(u));
+        }
+        if let Ok(f) = s.parse::<f64>()
+            && f.is_finite()
+        {
+            return Some(Self::Float(if f == 0.0 { 0.0 } else { f }));
+        }
+        None
     }
-    if let (Ok(ua), Ok(ub)) = (a.parse::<u128>(), b.parse::<u128>()) {
-        return ua.cmp(&ub);
+
+    fn cmp_exact(self, other: Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        fn cmp_i128_f64(i: i128, f: f64) -> Ordering {
+            // 2^127 and -2^127 are exact IEEE-754 f64 values.
+            const TWO_POW_127: f64 = 170141183460469231731687303715884105728.0;
+            if f >= TWO_POW_127 {
+                return Ordering::Less;
+            }
+            if f < -TWO_POW_127 {
+                return Ordering::Greater;
+            }
+            let trunc = f.trunc();
+            let fi = trunc as i128;
+            match i.cmp(&fi) {
+                Ordering::Equal => 0.0f64.total_cmp(&(f - trunc)),
+                ord => ord,
+            }
+        }
+        fn cmp_u128_f64(u: u128, f: f64) -> Ordering {
+            const TWO_POW_128: f64 = 340282366920938463463374607431768211456.0;
+            if f < 0.0 {
+                return Ordering::Greater;
+            }
+            if f >= TWO_POW_128 {
+                return Ordering::Less;
+            }
+            let trunc = f.trunc();
+            let fu = trunc as u128;
+            match u.cmp(&fu) {
+                Ordering::Equal => 0.0f64.total_cmp(&(f - trunc)),
+                ord => ord,
+            }
+        }
+        match (self, other) {
+            (Self::Int(a), Self::Int(b)) => a.cmp(&b),
+            (Self::UInt(a), Self::UInt(b)) => a.cmp(&b),
+            (Self::Float(a), Self::Float(b)) => a.total_cmp(&b),
+            (Self::Int(a), Self::UInt(b)) => {
+                if a < 0 {
+                    Ordering::Less
+                } else {
+                    (a as u128).cmp(&b)
+                }
+            }
+            (Self::UInt(a), Self::Int(b)) => {
+                if b < 0 {
+                    Ordering::Greater
+                } else {
+                    a.cmp(&(b as u128))
+                }
+            }
+            (Self::Int(a), Self::Float(b)) => cmp_i128_f64(a, b),
+            (Self::Float(a), Self::Int(b)) => cmp_i128_f64(b, a).reverse(),
+            (Self::UInt(a), Self::Float(b)) => cmp_u128_f64(a, b),
+            (Self::Float(a), Self::UInt(b)) => cmp_u128_f64(b, a).reverse(),
+        }
     }
-    let na = a.parse::<f64>().ok().filter(|f| f.is_finite());
-    let nb = b.parse::<f64>().ok().filter(|f| f.is_finite());
-    match (na, nb) {
-        (Some(x), Some(y)) => x.total_cmp(&y),
+}
+
+/// Strict total order over gcloud sort keys (guarantees transitivity across integers,
+/// floats, and non-numeric strings: finite numbers < non-numeric strings).
+pub(crate) fn compare_gcloud_sort_values(a: &str, b: &str) -> std::cmp::Ordering {
+    match (SortNum::parse(a), SortNum::parse(b)) {
+        (Some(x), Some(y)) => x.cmp_exact(y),
         (Some(_), None) => std::cmp::Ordering::Less,
         (None, Some(_)) => std::cmp::Ordering::Greater,
         (None, None) => a.cmp(b),
@@ -218,22 +291,27 @@ fn resolve_effective_format(fmt: &str, default_format: &str) -> String {
 
 /// Apply `--flatten`, `--filter`, `--sort-by`, `--limit`, and `--format` to a list of resources.
 pub fn format_list(mut items: Vec<Value>, opts: &DisplayOptions) -> String {
-    // 1. Flatten (supports nested array paths like `bindings[].members[]`)
+    // 1. Flatten (supports nested array paths like `bindings[].members[]` and consecutive `matrix[][]`)
     for flat_key in &opts.flatten {
         let mut stages: Vec<String> = Vec::new();
         let mut prefix = String::new();
-        for part in flat_key.split("[]") {
-            let trimmed = part.trim_start_matches('.');
-            if !trimmed.is_empty() {
-                if !prefix.is_empty() {
-                    prefix.push('.');
+        let parts: Vec<&str> = flat_key.split("[]").collect();
+        let bracket_count = parts.len().saturating_sub(1);
+        if bracket_count > 0 {
+            for part in &parts[..bracket_count] {
+                let trimmed = part.trim_start_matches('.');
+                if !trimmed.is_empty() {
+                    if !prefix.is_empty() {
+                        prefix.push('.');
+                    }
+                    prefix.push_str(trimmed);
                 }
-                prefix.push_str(trimmed);
-                stages.push(prefix.clone());
+                if !prefix.is_empty() {
+                    stages.push(prefix.clone());
+                }
             }
-        }
-        if stages.is_empty() {
-            let clean = flat_key.trim_end_matches("[]");
+        } else {
+            let clean = flat_key.trim();
             if !clean.is_empty() {
                 stages.push(clean.to_string());
             }
@@ -465,7 +543,7 @@ fn render_items_depth(
                 render_config(&projected, &attrs)
             }
         }
-        "multi" => render_multi(items, &attrs, &inner, depth),
+        "multi" => render_multi(items, &attrs, &inner, is_list, depth),
         "text" | "flattened" => render_flattened_projected(items, &attrs, &inner, is_list),
         "json" => {
             let base_items: Vec<Value> = if inner.is_empty() {
@@ -831,46 +909,64 @@ fn extract_attr_value(attrs: &[String], key: &str) -> Option<String> {
         .map(unescape_format_attr)
 }
 
-fn render_multi(items: &[Value], attrs: &[String], inner: &str, depth: usize) -> String {
+fn parse_multi_column(spec: &str) -> Option<(String, String)> {
+    let parts = projection::split_top_level(spec, ':');
+    let key = parts.first()?.trim();
+    if key.is_empty() {
+        return None;
+    }
+    for attr in parts.iter().skip(1) {
+        let a = attr.trim();
+        if let Some(rest) = a.strip_prefix("format=") {
+            return Some((key.to_string(), strip_one_quote_pair(rest).to_string()));
+        }
+    }
+    None
+}
+
+fn render_multi(
+    items: &[Value],
+    attrs: &[String],
+    inner: &str,
+    is_list: bool,
+    depth: usize,
+) -> String {
     if depth >= MAX_FORMAT_DEPTH {
         return String::new();
     }
     let separator = extract_attr_value(attrs, "separator");
     let terminator = extract_attr_value(attrs, "terminator");
     let mut out = String::new();
-    let specs = projection::split_top_level(inner, ',');
-    for item in items {
-        let mut emitted_for_item = false;
-        for raw_spec in &specs {
-            let s = raw_spec.trim();
+    let specs: Vec<(String, String)> = projection::split_top_level(inner, ',')
+        .into_iter()
+        .filter_map(|raw| {
+            let s = raw.trim();
             if s.is_empty() {
-                continue;
+                None
+            } else {
+                parse_multi_column(s)
             }
-            if let Some((key_part, rest)) = s.split_once(":format=") {
-                let key = key_part.trim();
-                let sub_fmt = strip_one_quote_pair(rest);
-                let Some(val) = projection::lookup_single(item, key) else {
-                    continue;
-                };
-                if val.is_null() {
-                    continue;
-                }
+        })
+        .collect();
+    for item in items {
+        for (col_idx, (key, sub_fmt)) in specs.iter().enumerate() {
+            if (col_idx != 0 || is_list)
+                && let Some(ref sep) = separator
+            {
+                out.push_str(sep);
+            }
+            if let Some(val) = projection::lookup_single(item, key)
+                && !val.is_null()
+            {
                 let rendered = if let Value::Array(arr) = val {
                     render_items_depth(&arr, sub_fmt, true, false, depth + 1)
                 } else {
                     render_items_depth(&[val], sub_fmt, false, false, depth + 1)
                 };
-                if rendered.is_empty() {
-                    continue;
-                }
-                if emitted_for_item && let Some(ref sep) = separator {
-                    out.push_str(sep);
-                }
                 out.push_str(&rendered);
-                emitted_for_item = true;
             }
         }
-        if emitted_for_item && let Some(ref term) = terminator {
+        if let Some(ref term) = terminator {
             out.push_str(term);
         }
     }
@@ -882,44 +978,111 @@ fn insert_projected_path(map: &mut serde_json::Map<String, Value>, path: &str, v
     if raw_parts.len() > MAX_FORMAT_DEPTH {
         return;
     }
-    fn has_array_index(seg: &str) -> bool {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ArrKind {
+        None,
+        Whole,
+        Index,
+    }
+    fn segment_arr_kind(seg: &str) -> ArrKind {
         if let Some(open) = seg.find('[')
             && let Some(close) = seg[open + 1..].find(']')
         {
             let inside = seg[open + 1..open + 1 + close].trim();
-            return inside.is_empty() || inside.parse::<usize>().is_ok();
+            if inside.is_empty() {
+                return ArrKind::Whole;
+            }
+            if inside.parse::<usize>().is_ok() {
+                return ArrKind::Index;
+            }
         }
-        false
+        ArrKind::None
     }
     fn insert_segs(map: &mut serde_json::Map<String, Value>, segs: &[String], val: Value) {
         if segs.is_empty() {
             return;
         }
-        let is_arr_idx = has_array_index(&segs[0]);
+        let arr_kind = segment_arr_kind(&segs[0]);
         let clean_key = match segs[0].find('[') {
             Some(idx) => &segs[0][..idx],
             None => segs[0].as_str(),
         };
         if segs.len() == 1 {
-            if is_arr_idx {
-                let entry = map
-                    .entry(clean_key.to_string())
-                    .or_insert_with(|| Value::Array(Vec::new()));
-                if let Value::Array(arr) = entry {
-                    arr.push(val);
-                } else {
-                    *entry = Value::Array(vec![val]);
+            match arr_kind {
+                ArrKind::Index => {
+                    let entry = map
+                        .entry(clean_key.to_string())
+                        .or_insert_with(|| Value::Array(Vec::new()));
+                    if let Value::Array(arr) = entry {
+                        arr.push(val);
+                    } else {
+                        *entry = Value::Array(vec![val]);
+                    }
                 }
-            } else {
-                map.insert(clean_key.to_string(), val);
+                ArrKind::Whole | ArrKind::None => {
+                    map.insert(clean_key.to_string(), val);
+                }
             }
             return;
         }
-        let entry = map
-            .entry(clean_key.to_string())
-            .or_insert_with(|| Value::Object(serde_json::Map::new()));
-        if let Value::Object(sub) = entry {
-            insert_segs(sub, &segs[1..], val);
+        match arr_kind {
+            ArrKind::Whole => {
+                let entry = map
+                    .entry(clean_key.to_string())
+                    .or_insert_with(|| Value::Array(Vec::new()));
+                if !entry.is_array() {
+                    *entry = Value::Array(Vec::new());
+                }
+                if let Value::Array(arr) = entry {
+                    let vals = match val {
+                        Value::Array(v) => v,
+                        other => vec![other],
+                    };
+                    for (i, item_val) in vals.into_iter().enumerate() {
+                        if i >= arr.len() {
+                            arr.resize_with(i + 1, || Value::Object(serde_json::Map::new()));
+                        }
+                        if !arr[i].is_object() {
+                            arr[i] = Value::Object(serde_json::Map::new());
+                        }
+                        if let Value::Object(sub) = &mut arr[i] {
+                            insert_segs(sub, &segs[1..], item_val);
+                        }
+                    }
+                }
+            }
+            ArrKind::Index => {
+                let entry = map
+                    .entry(clean_key.to_string())
+                    .or_insert_with(|| Value::Array(Vec::new()));
+                if !entry.is_array() {
+                    *entry = Value::Array(Vec::new());
+                }
+                if let Value::Array(arr) = entry {
+                    let next_clean = match segs[1].find('[') {
+                        Some(idx) => &segs[1][..idx],
+                        None => segs[1].as_str(),
+                    };
+                    let reuse_last = arr
+                        .last()
+                        .and_then(|v| v.as_object())
+                        .is_some_and(|m| !m.contains_key(next_clean));
+                    if !reuse_last {
+                        arr.push(Value::Object(serde_json::Map::new()));
+                    }
+                    if let Some(Value::Object(sub)) = arr.last_mut() {
+                        insert_segs(sub, &segs[1..], val);
+                    }
+                }
+            }
+            ArrKind::None => {
+                let entry = map
+                    .entry(clean_key.to_string())
+                    .or_insert_with(|| Value::Object(serde_json::Map::new()));
+                if let Value::Object(sub) = entry {
+                    insert_segs(sub, &segs[1..], val);
+                }
+            }
         }
     }
     insert_segs(map, &raw_parts, val);
@@ -1755,7 +1918,7 @@ fn find_unquoted_colon_space(s: &str) -> Option<usize> {
 fn format_yaml_single(item: &Value) -> String {
     let raw = serde_yaml_ng::to_string(item).unwrap_or_default();
     let ts_re = regex::Regex::new(
-        r"^(\s*(?:(?:- )+|(?:- )*(?:'[^']+'|\x22[^\x22]+\x22|[^:\s]+): ))(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?)$",
+        r"^(\s*(?:(?:- )+|(?:- )*(?:'[^']+'|\x22[^\x22]+\x22|[^:\s]+): ))(\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?)?)$",
     )
     .unwrap();
     let num_under_re = regex::Regex::new(

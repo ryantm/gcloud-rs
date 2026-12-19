@@ -407,6 +407,7 @@ pub fn dispatch_pubsub(
     match sub {
         ["topics", "list"] => {
             let project = ctx.require_project()?;
+            gcloud_http::validate_path_segment(&project, "project")?;
             let items = api_list_paginated(
                 ctx,
                 "pubsub",
@@ -521,6 +522,7 @@ pub fn dispatch_pubsub(
         }
         ["subscriptions", "list"] => {
             let project = ctx.require_project()?;
+            gcloud_http::validate_path_segment(&project, "project")?;
             let items = api_list_paginated(
                 ctx,
                 "pubsub",
@@ -763,7 +765,7 @@ pub fn dispatch_secrets(
             Ok(Some(format_list_output(
                 ctx,
                 items,
-                "table(name.basename():label=NAME, createTime.date():label=CREATED, replication.automatic.yesno(yes=automatic, no=user-managed):label=REPLICATION_POLICY, firstof(replication.userManaged.replicas.location, '-'):label=LOCATIONS)",
+                "table(name.basename():label=NAME, createTime.date():label=CREATED, replication.userManaged.yesno(yes=user-managed, no=automatic):label=REPLICATION_POLICY, firstof(replication.userManaged.replicas.location, '-'):label=LOCATIONS)",
             )))
         }
         ["describe"] => {
@@ -817,11 +819,11 @@ pub fn dispatch_secrets(
                     });
                 }
                 gcloud_http::validate_path_segment(parts[1], "project")?;
-                gcloud_http::validate_path_segment(parts[3], "secret")?;
-                gcloud_http::validate_path_segment(parts[5], "VERSION")?;
+                crate::validate_resource_id(parts[3], "secret")?;
+                crate::validate_resource_id(parts[5], "VERSION")?;
                 format!("v1/{ver}:access")
             } else {
-                gcloud_http::validate_path_segment(ver, "VERSION")?;
+                crate::validate_resource_id(ver, "VERSION")?;
                 let secret = args
                     .flag("secret")
                     .ok_or_else(|| GcloudError::InvalidArgument {
@@ -841,12 +843,12 @@ pub fn dispatch_secrets(
                         });
                     }
                     gcloud_http::validate_path_segment(parts[1], "project")?;
-                    gcloud_http::validate_path_segment(parts[3], "--secret")?;
+                    crate::validate_resource_id(parts[3], "--secret")?;
                     secret.to_string()
                 } else {
                     let project = ctx.require_project()?;
                     gcloud_http::validate_path_segment(&project, "project")?;
-                    gcloud_http::validate_path_segment(secret, "--secret")?;
+                    crate::validate_resource_id(secret, "--secret")?;
                     format!("projects/{project}/secrets/{secret}")
                 };
                 format!("v1/{secret_path}/versions/{ver}:access")
@@ -937,6 +939,7 @@ pub fn dispatch_logging(
     match sub {
         ["logs", "list"] => {
             let project = ctx.require_project()?;
+            gcloud_http::validate_path_segment(&project, "project")?;
             let items = api_list_paginated(
                 ctx,
                 "logging",
@@ -981,10 +984,16 @@ pub fn dispatch_logging(
             };
 
             let mut filter_parts: Vec<String> = Vec::new();
-            if !user_filter.is_empty() {
-                filter_parts.push(format!("({user_filter})"));
-            }
-            if let Some(freshness) = args.flag("freshness") {
+            // Match upstream `command_lib/logs/read.py:MakeTimestampFilters`: default `--freshness=1d`
+            // when `--order=desc` and the user filter does not already reference `timestamp`.
+            let effective_freshness = args.flag("freshness").or_else(|| {
+                if order == "timestamp desc" && !user_filter.contains("timestamp") {
+                    Some("1d")
+                } else {
+                    None
+                }
+            });
+            if let Some(freshness) = effective_freshness {
                 let secs = parse_duration_secs(freshness)
                     .filter(|&s| s >= 0)
                     .ok_or_else(|| GcloudError::InvalidArgument {
@@ -992,28 +1001,30 @@ pub fn dispatch_logging(
                         flag: "--freshness".into(),
                         message: format!("Invalid duration: '{freshness}'."),
                     })?;
-                let delta = chrono::TimeDelta::try_seconds(secs).ok_or_else(|| {
-                    GcloudError::InvalidArgument {
-                        command: ctx.command_dot_path.clone(),
-                        flag: "--freshness".into(),
-                        message: format!("Duration out of range: '{freshness}'."),
-                    }
-                })?;
-                let since_dt = chrono::Utc::now()
-                    .checked_sub_signed(delta)
-                    .ok_or_else(|| GcloudError::InvalidArgument {
-                        command: ctx.command_dot_path.clone(),
-                        flag: "--freshness".into(),
-                        message: format!("Duration out of range: '{freshness}'."),
+                if order == "timestamp desc" && !user_filter.contains("timestamp") {
+                    let delta = chrono::TimeDelta::try_seconds(secs).ok_or_else(|| {
+                        GcloudError::InvalidArgument {
+                            command: ctx.command_dot_path.clone(),
+                            flag: "--freshness".into(),
+                            message: format!("Duration out of range: '{freshness}'."),
+                        }
                     })?;
-                let since = since_dt.format("%Y-%m-%dT%H:%M:%SZ").to_string();
-                filter_parts.push(format!("timestamp>=\"{since}\""));
+                    let since_dt =
+                        chrono::Utc::now()
+                            .checked_sub_signed(delta)
+                            .ok_or_else(|| GcloudError::InvalidArgument {
+                                command: ctx.command_dot_path.clone(),
+                                flag: "--freshness".into(),
+                                message: format!("Duration out of range: '{freshness}'."),
+                            })?;
+                    let since = since_dt.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+                    filter_parts.push(format!("timestamp>=\"{since}\""));
+                }
             }
-            let combined_filter = if filter_parts.len() == 1 && !user_filter.is_empty() {
-                user_filter.to_string()
-            } else {
-                filter_parts.join(" AND ")
-            };
+            if !user_filter.is_empty() {
+                filter_parts.push(user_filter.to_string());
+            }
+            let combined_filter = filter_parts.join(" AND ");
 
             let limit = ctx.flags.limit;
             let can_early_stop = ctx.flags.filter.is_none() && ctx.flags.flatten.is_empty();
@@ -1724,13 +1735,13 @@ fn full_resource(ctx: &RuntimeContext, prefix: &str, name: &str) -> Result<Strin
             });
         }
         gcloud_http::validate_path_segment(parts[1], "project")?;
-        gcloud_http::validate_path_segment(parts[3], expected_coll)?;
+        crate::validate_resource_id(parts[3], expected_coll)?;
         Ok(name.to_string())
     } else {
         for seg in prefix.split('/') {
             gcloud_http::validate_path_segment(seg, "resource prefix")?;
         }
-        gcloud_http::validate_path_segment(name, expected_coll)?;
+        crate::validate_resource_id(name, expected_coll)?;
         Ok(format!("{prefix}/{name}"))
     }
 }

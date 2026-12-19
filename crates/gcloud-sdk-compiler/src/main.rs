@@ -155,10 +155,11 @@ fn compile_sdk(sdk_root: &Path) -> Result<SdkRegistry> {
     // 3. Parse all surface YAML and Python commands, then infer implicit bool/int/float param types
     //    from apitools `*_messages.py` definitions for YAML params that omit explicit type/action/default.
     let surface_dir = sdk_root.join("lib/surface");
+    let mut explicit_no_repeat: BTreeSet<(String, String)> = BTreeSet::new();
     if surface_dir.exists() {
-        parse_surface(&surface_dir, &yaml_refs, &mut reg)?;
+        parse_surface(&surface_dir, &yaml_refs, &mut explicit_no_repeat, &mut reg)?;
     }
-    infer_implicit_param_types(&mut reg, &msg_types);
+    infer_implicit_param_types(&mut reg, &msg_types, &explicit_no_repeat);
 
     // 4. Build command group tree & overlay exact public GA tree from STATIC_COMPLETION_CLI_TREE
     build_groups(&mut reg);
@@ -738,12 +739,131 @@ fn extract_resource_spec(val: &serde_yaml_ng::Value) -> Option<ResourceSpec> {
     })
 }
 
+fn resolve_common_lookup<'a>(
+    dir: &Path,
+    surface_dir: &Path,
+    common_yamls: &'a BTreeMap<PathBuf, serde_yaml_ng::Value>,
+    dotted_key: &str,
+) -> Option<&'a serde_yaml_ng::Value> {
+    let mut cur_dir = Some(dir);
+    while let Some(d) = cur_dir {
+        if let Some(root) = common_yamls.get(d) {
+            let mut cur = root;
+            let mut ok = true;
+            for seg in dotted_key.split('.') {
+                if let Some(next) = cur.as_mapping().and_then(|m| m.get(seg)) {
+                    cur = next;
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                return Some(cur);
+            }
+        }
+        if d == surface_dir {
+            break;
+        }
+        cur_dir = d.parent();
+    }
+    None
+}
+
+fn expand_common_yaml(
+    val: &serde_yaml_ng::Value,
+    dir: &Path,
+    surface_dir: &Path,
+    common_yamls: &BTreeMap<PathBuf, serde_yaml_ng::Value>,
+    depth: usize,
+) -> serde_yaml_ng::Value {
+    if depth > 8 {
+        return val.clone();
+    }
+    match val {
+        serde_yaml_ng::Value::Mapping(map) => {
+            let mut out = serde_yaml_ng::Mapping::new();
+            if let Some(ckey) = map.get("_COMMON_").and_then(|v| v.as_str())
+                && let Some(target) = resolve_common_lookup(dir, surface_dir, common_yamls, ckey)
+            {
+                let expanded_target =
+                    expand_common_yaml(target, dir, surface_dir, common_yamls, depth + 1);
+                if let Some(tmap) = expanded_target.as_mapping() {
+                    for (tk, tv) in tmap {
+                        out.insert(tk.clone(), tv.clone());
+                    }
+                } else if map.len() == 1 {
+                    return expanded_target;
+                }
+            }
+            for (k, v) in map {
+                if k.as_str() == Some("_COMMON_") {
+                    continue;
+                }
+                let ev = expand_common_yaml(v, dir, surface_dir, common_yamls, depth + 1);
+                out.insert(k.clone(), ev);
+            }
+            serde_yaml_ng::Value::Mapping(out)
+        }
+        serde_yaml_ng::Value::Sequence(seq) => {
+            let mut out = Vec::new();
+            for item in seq {
+                if let Some(s) = item.as_str()
+                    && let Some(ckey) = s.strip_prefix("_COMMON_")
+                    && let Some(target) =
+                        resolve_common_lookup(dir, surface_dir, common_yamls, ckey)
+                {
+                    let expanded =
+                        expand_common_yaml(target, dir, surface_dir, common_yamls, depth + 1);
+                    if let Some(tseq) = expanded.as_sequence() {
+                        out.extend(tseq.iter().cloned());
+                    } else {
+                        out.push(expanded);
+                    }
+                    continue;
+                }
+                let expanded = expand_common_yaml(item, dir, surface_dir, common_yamls, depth + 1);
+                if item.as_mapping().and_then(|m| m.get("_COMMON_")).is_some()
+                    && let Some(tseq) = expanded.as_sequence()
+                {
+                    out.extend(tseq.iter().cloned());
+                } else {
+                    out.push(expanded);
+                }
+            }
+            serde_yaml_ng::Value::Sequence(out)
+        }
+        other => other.clone(),
+    }
+}
+
 fn parse_surface(
     surface_dir: &Path,
     yaml_refs: &BTreeMap<String, serde_yaml_ng::Value>,
+    explicit_no_repeat: &mut BTreeSet<(String, String)>,
     reg: &mut SdkRegistry,
 ) -> Result<()> {
     let mut seen_yaml_cmds: BTreeSet<String> = BTreeSet::new();
+    // Pre-index all `lib/surface/**/__init__.yaml` files for `_COMMON_` inheritance resolution
+    let mut common_yamls: BTreeMap<PathBuf, serde_yaml_ng::Value> = BTreeMap::new();
+    for entry in WalkDir::new(surface_dir)
+        .sort_by_file_name()
+        .into_iter()
+        .filter_map(|e| e.ok())
+    {
+        if entry.file_type().is_file()
+            && entry.path().file_name().and_then(|s| s.to_str()) == Some("__init__.yaml")
+            && let Some(dir) = entry.path().parent()
+            && let Ok(raw) = fs::read_to_string(entry.path())
+        {
+            let cleaned = preprocess_gcloud_yaml(&raw);
+            if let Ok(doc) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&cleaned)
+                && doc.is_mapping()
+            {
+                common_yamls.insert(dir.to_path_buf(), doc);
+            }
+        }
+    }
 
     for entry in WalkDir::new(surface_dir)
         .sort_by_file_name()
@@ -842,11 +962,13 @@ fn parse_surface(
             }
 
             let mut items: Vec<serde_yaml_ng::Value> = Vec::new();
+            let doc_dir = path.parent().unwrap_or(surface_dir);
             for doc in docs_to_process {
-                if let Some(seq) = doc.as_sequence() {
+                let expanded_doc = expand_common_yaml(&doc, doc_dir, surface_dir, &common_yamls, 0);
+                if let Some(seq) = expanded_doc.as_sequence() {
                     items.extend(seq.iter().cloned());
-                } else if doc.is_mapping() {
-                    items.push(doc);
+                } else if expanded_doc.is_mapping() {
+                    items.push(expanded_doc);
                 }
             }
             if items.is_empty() {
@@ -906,9 +1028,11 @@ fn parse_surface(
                 let declarative = if !is_py {
                     extract_declarative(
                         map,
+                        &cmd_path,
                         cmd_parts.last().map(|s| s.as_str()).unwrap_or(""),
                         &tracks,
                         yaml_refs,
+                        explicit_no_repeat,
                     )
                 } else {
                     None
@@ -1131,9 +1255,11 @@ fn lookup_req_track_or_top<'a>(
 
 fn extract_declarative(
     map: &serde_yaml_ng::Mapping,
+    cmd_path: &str,
     cmd_leaf: &str,
     tracks: &[ReleaseTrack],
     yaml_refs: &BTreeMap<String, serde_yaml_ng::Value>,
+    explicit_no_repeat: &mut BTreeSet<(String, String)>,
 ) -> Option<DeclarativeCommandSpec> {
     let req = map.get("request")?.as_mapping()?;
     let collection = lookup_req_track_or_top(req, tracks, "collection").and_then(|v| {
@@ -1168,14 +1294,21 @@ fn extract_declarative(
             })
         })
         .unwrap_or_else(|| infer_default_method(cmd_leaf));
-    let is_list = command_type.as_deref() == Some("LIST")
-        || method == "list"
-        || method == "aggregatedList"
-        || method == "search"
-        || method.starts_with("list")
-        || cmd_leaf == "list"
-        || cmd_leaf.starts_with("list-")
-        || cmd_leaf == "search";
+    let disable_paging_flags = map
+        .get("generic")
+        .and_then(|v| v.as_mapping())
+        .and_then(|m| m.get("disable_paging_flags"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let is_list = !disable_paging_flags
+        && (command_type.as_deref() == Some("LIST")
+            || method == "list"
+            || method == "aggregatedList"
+            || method == "search"
+            || method.starts_with("list")
+            || cmd_leaf == "list"
+            || cmd_leaf.starts_with("list-")
+            || cmd_leaf == "search");
 
     let mut static_fields = BTreeMap::new();
     if let Some(sf) =
@@ -1192,7 +1325,9 @@ fn extract_declarative(
 
     let mut resource_ref = None;
     let mut resource_inline = None;
-    let mut resource_is_positional = true;
+    // In upstream yaml_command_schema.py, `arguments.resource` is the parent resource on LIST
+    // commands and defaults to non-positional (`--location`, `--cluster`, etc.).
+    let mut resource_is_positional = !is_list;
     let mut spec_request_id_field: Option<String> = None;
     let mut removed_flags: Vec<String> = Vec::new();
     let mut params = Vec::new();
@@ -1262,7 +1397,16 @@ fn extract_declarative(
                     }
                 }
             }
-            collect_params(pseq, yaml_refs, false, 0, &mut params);
+            collect_params(
+                pseq,
+                yaml_refs,
+                cmd_path,
+                &[],
+                false,
+                0,
+                explicit_no_repeat,
+                &mut params,
+            );
         }
         if let Some(labels_cfg) = args.get("labels").and_then(|v| v.as_mapping()) {
             let api_field = labels_cfg
@@ -1286,6 +1430,7 @@ fn extract_declarative(
                         help_text: String::new(),
                         choices: BTreeMap::new(),
                         is_positional: false,
+                        release_tracks: Vec::new(),
                     });
                 }
             };
@@ -1344,6 +1489,7 @@ fn extract_declarative(
         removed_flags,
         is_list,
         request_id_field: spec_request_id_field,
+        disable_paging_flags,
     })
 }
 
@@ -1365,7 +1511,10 @@ fn resolve_yaml_ref<'a>(
 }
 
 fn push_or_merge_param(out: &mut Vec<DeclarativeParam>, param: DeclarativeParam) {
-    if let Some(existing) = out.iter_mut().find(|p| p.arg_name == param.arg_name) {
+    if let Some(existing) = out
+        .iter_mut()
+        .find(|p| p.arg_name == param.arg_name && p.release_tracks == param.release_tracks)
+    {
         for (k, v) in param.choices {
             existing.choices.entry(k).or_insert(v);
         }
@@ -1381,11 +1530,15 @@ fn push_or_merge_param(out: &mut Vec<DeclarativeParam>, param: DeclarativeParam)
     out.push(param);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_params(
     seq: &[serde_yaml_ng::Value],
     yaml_refs: &BTreeMap<String, serde_yaml_ng::Value>,
+    cmd_path: &str,
+    inherited_tracks: &[ReleaseTrack],
     in_group: bool,
     depth: usize,
+    explicit_no_repeat: &mut BTreeSet<(String, String)>,
     out: &mut Vec<DeclarativeParam>,
 ) {
     if depth > 6 {
@@ -1397,13 +1550,25 @@ fn collect_params(
             && let Some(target) = resolve_yaml_ref(yaml_refs, ref_key)
         {
             if let Some(tseq) = target.as_sequence() {
-                collect_params(tseq, yaml_refs, in_group, depth + 1, out);
+                collect_params(
+                    tseq,
+                    yaml_refs,
+                    cmd_path,
+                    inherited_tracks,
+                    in_group,
+                    depth + 1,
+                    explicit_no_repeat,
+                    out,
+                );
             } else {
                 collect_params(
                     std::slice::from_ref(target),
                     yaml_refs,
+                    cmd_path,
+                    inherited_tracks,
                     in_group,
                     depth + 1,
+                    explicit_no_repeat,
                     out,
                 );
             }
@@ -1416,7 +1581,16 @@ fn collect_params(
             if let Some(ref_key) = raw_pmap.get("_REF_").and_then(|v| v.as_str()) {
                 if let Some(target) = resolve_yaml_ref(yaml_refs, ref_key) {
                     if let Some(tseq) = target.as_sequence() {
-                        collect_params(tseq, yaml_refs, in_group, depth + 1, out);
+                        collect_params(
+                            tseq,
+                            yaml_refs,
+                            cmd_path,
+                            inherited_tracks,
+                            in_group,
+                            depth + 1,
+                            explicit_no_repeat,
+                            out,
+                        );
                         continue;
                     }
                     if let Some(tmap) = target.as_mapping() {
@@ -1437,9 +1611,34 @@ fn collect_params(
                 None
             };
         let pmap = owned_merged.as_ref().unwrap_or(raw_pmap);
+        let item_tracks = {
+            let own = extract_tracks(pmap);
+            if !own.is_empty() {
+                own
+            } else {
+                inherited_tracks.to_vec()
+            }
+        };
         if let Some(group) = pmap.get("group").and_then(|v| v.as_mapping()) {
+            let grp_tracks = {
+                let own = extract_tracks(group);
+                if !own.is_empty() {
+                    own
+                } else {
+                    item_tracks.clone()
+                }
+            };
             if let Some(nested) = group.get("params").and_then(|v| v.as_sequence()) {
-                collect_params(nested, yaml_refs, true, depth + 1, out);
+                collect_params(
+                    nested,
+                    yaml_refs,
+                    cmd_path,
+                    &grp_tracks,
+                    true,
+                    depth + 1,
+                    explicit_no_repeat,
+                    out,
+                );
             }
             continue;
         }
@@ -1477,7 +1676,7 @@ fn collect_params(
             && pmap
                 .get("required")
                 .and_then(|v| v.as_bool())
-                .unwrap_or(false);
+                .unwrap_or(is_positional);
         let action = pmap.get("action").and_then(|v| v.as_str()).unwrap_or("");
         let raw_type = pmap.get("type").and_then(|v| v.as_str()).unwrap_or("");
         // Autogenerated map params use `spec: [{api_field: key}, {api_field: value}]`
@@ -1570,6 +1769,9 @@ fn collect_params(
             }
         }
         let norm_arg_name = arg_name.replace('_', "-");
+        if pmap.get("repeated").and_then(|v| v.as_bool()) == Some(false) {
+            explicit_no_repeat.insert((cmd_path.to_string(), norm_arg_name.clone()));
+        }
         let is_clearable = pmap
             .get("clearable")
             .and_then(|v| v.as_bool())
@@ -1593,6 +1795,7 @@ fn collect_params(
                     help_text: help_text.clone(),
                     choices: BTreeMap::new(),
                     is_positional: false,
+                    release_tracks: item_tracks.clone(),
                 },
             );
             push_or_merge_param(
@@ -1607,6 +1810,7 @@ fn collect_params(
                     help_text: String::new(),
                     choices: BTreeMap::new(),
                     is_positional: false,
+                    release_tracks: item_tracks.clone(),
                 },
             );
             push_or_merge_param(
@@ -1621,6 +1825,7 @@ fn collect_params(
                     help_text: String::new(),
                     choices: BTreeMap::new(),
                     is_positional: false,
+                    release_tracks: item_tracks.clone(),
                 },
             );
         } else if is_clearable && repeated {
@@ -1636,6 +1841,7 @@ fn collect_params(
                     help_text: String::new(),
                     choices: BTreeMap::new(),
                     is_positional: false,
+                    release_tracks: item_tracks.clone(),
                 },
             );
             push_or_merge_param(
@@ -1650,6 +1856,7 @@ fn collect_params(
                     help_text: help_text.clone(),
                     choices: choices.clone(),
                     is_positional: false,
+                    release_tracks: item_tracks.clone(),
                 },
             );
             push_or_merge_param(
@@ -1664,6 +1871,7 @@ fn collect_params(
                     help_text: String::new(),
                     choices: choices.clone(),
                     is_positional: false,
+                    release_tracks: item_tracks.clone(),
                 },
             );
         } else if is_clearable {
@@ -1679,6 +1887,7 @@ fn collect_params(
                     help_text: String::new(),
                     choices: BTreeMap::new(),
                     is_positional: false,
+                    release_tracks: item_tracks.clone(),
                 },
             );
         }
@@ -1694,6 +1903,7 @@ fn collect_params(
                 help_text,
                 choices,
                 is_positional,
+                release_tracks: item_tracks,
             },
         );
     }
@@ -2186,6 +2396,7 @@ fn synthesize_python_command(
                 help_text: String::new(),
                 choices: BTreeMap::new(),
                 is_positional: false,
+                release_tracks: Vec::new(),
             });
         }
     }
@@ -2328,6 +2539,7 @@ fn synthesize_python_command(
             removed_flags: Vec::new(),
             is_list,
             request_id_field: None,
+            disable_paging_flags: false,
         }
     });
 
@@ -2506,16 +2718,23 @@ enum MsgFieldKind {
     Bool,
     Int,
     Float,
+    Other,
     Message(String),
 }
 
-type ApiMessageTypes = BTreeMap<(String, String), BTreeMap<String, BTreeMap<String, MsgFieldKind>>>;
+#[derive(Debug, Clone)]
+struct MsgFieldInfo {
+    kind: MsgFieldKind,
+    repeated: bool,
+}
+
+type ApiMessageTypes = BTreeMap<(String, String), BTreeMap<String, BTreeMap<String, MsgFieldInfo>>>;
 
 fn parse_all_message_types(apis_dir: &Path) -> ApiMessageTypes {
     let mut out: ApiMessageTypes = BTreeMap::new();
     let class_re = Regex::new(r"^(\s*)class\s+([A-Za-z0-9_]+)\(_messages\.Message\):").unwrap();
     let scalar_re = Regex::new(
-        r"^\s+([A-Za-z0-9_]+)\s*=\s*_messages\.(BooleanField|IntegerField|FloatField)\(",
+        r"^\s+([A-Za-z0-9_]+)\s*=\s*_messages\.(BooleanField|IntegerField|FloatField|StringField|BytesField|EnumField)\(",
     )
     .unwrap();
     let msg_re = Regex::new(
@@ -2551,9 +2770,23 @@ fn parse_all_message_types(apis_dir: &Path) -> ApiMessageTypes {
             let Ok(src) = fs::read_to_string(&msg_path) else {
                 continue;
             };
-            let mut api_msgs: BTreeMap<String, BTreeMap<String, MsgFieldKind>> = BTreeMap::new();
+            let mut api_msgs: BTreeMap<String, BTreeMap<String, MsgFieldInfo>> = BTreeMap::new();
             let mut class_stack: Vec<(usize, String)> = Vec::new();
+            let mut pending_field: Option<(String, String, i32)> = None;
             for line in src.lines() {
+                if let Some((ref cls, ref fld, ref mut paren_bal)) = pending_field {
+                    if line.contains("repeated=True")
+                        && let Some(info) = api_msgs.get_mut(cls).and_then(|m| m.get_mut(fld))
+                    {
+                        info.repeated = true;
+                    }
+                    *paren_bal += line.bytes().filter(|&b| b == b'(').count() as i32
+                        - line.bytes().filter(|&b| b == b')').count() as i32;
+                    if *paren_bal <= 0 {
+                        pending_field = None;
+                    }
+                    continue;
+                }
                 if let Some(cap) = class_re.captures(line) {
                     let indent = cap[1].len();
                     let name = cap[2].to_string();
@@ -2574,24 +2807,37 @@ fn parse_all_message_types(apis_dir: &Path) -> ApiMessageTypes {
                 let Some((_, cur_class)) = class_stack.last() else {
                     continue;
                 };
+                let repeated = line.contains("repeated=True");
+                let paren_bal = line.bytes().filter(|&b| b == b'(').count() as i32
+                    - line.bytes().filter(|&b| b == b')').count() as i32;
                 if let Some(cap) = scalar_re.captures(line) {
                     let field_name = cap[1].to_string();
                     let kind = match &cap[2] {
                         "BooleanField" => MsgFieldKind::Bool,
                         "IntegerField" => MsgFieldKind::Int,
-                        _ => MsgFieldKind::Float,
+                        "FloatField" => MsgFieldKind::Float,
+                        _ => MsgFieldKind::Other,
                     };
                     api_msgs
                         .entry(cur_class.clone())
                         .or_default()
-                        .insert(field_name, kind);
+                        .insert(field_name.clone(), MsgFieldInfo { kind, repeated });
+                    if paren_bal > 0 {
+                        pending_field = Some((cur_class.clone(), field_name, paren_bal));
+                    }
                 } else if let Some(cap) = msg_re.captures(line) {
                     let field_name = cap[1].to_string();
                     let target = cap[2].rsplit('.').next().unwrap_or(&cap[2]).to_string();
-                    api_msgs
-                        .entry(cur_class.clone())
-                        .or_default()
-                        .insert(field_name, MsgFieldKind::Message(target));
+                    api_msgs.entry(cur_class.clone()).or_default().insert(
+                        field_name.clone(),
+                        MsgFieldInfo {
+                            kind: MsgFieldKind::Message(target),
+                            repeated,
+                        },
+                    );
+                    if paren_bal > 0 {
+                        pending_field = Some((cur_class.clone(), field_name, paren_bal));
+                    }
                 }
             }
             if !api_msgs.is_empty() {
@@ -2602,8 +2848,12 @@ fn parse_all_message_types(apis_dir: &Path) -> ApiMessageTypes {
     out
 }
 
-fn infer_implicit_param_types(reg: &mut SdkRegistry, msg_types: &ApiMessageTypes) {
-    for entry in reg.commands.values_mut() {
+fn infer_implicit_param_types(
+    reg: &mut SdkRegistry,
+    msg_types: &ApiMessageTypes,
+    explicit_no_repeat: &BTreeSet<(String, String)>,
+) {
+    for (cmd_path, entry) in reg.commands.iter_mut() {
         let Some(ref mut spec) = entry.declarative else {
             continue;
         };
@@ -2632,38 +2882,46 @@ fn infer_implicit_param_types(reg: &mut SdkRegistry, msg_types: &ApiMessageTypes
             continue;
         };
         for param in &mut spec.params {
-            if param.param_type != "str"
-                || param.api_field.is_empty()
-                || param.api_field.starts_with("__")
-                || !param.choices.is_empty()
-            {
+            if param.api_field.is_empty() || param.api_field.starts_with("__") {
                 continue;
             }
             let mut cur_msg = req_type;
             let segs: Vec<&str> = param.api_field.split('.').collect();
-            let mut resolved: Option<&'static str> = None;
+            let mut resolved_type: Option<&'static str> = None;
+            let mut resolved_repeated = false;
             for (idx, &seg) in segs.iter().enumerate() {
                 let Some(fields) = api_msgs.get(cur_msg) else {
                     break;
                 };
-                let Some(fk) = fields.get(seg) else {
+                let Some(fi) = fields.get(seg) else {
                     break;
                 };
                 if idx + 1 == segs.len() {
-                    resolved = match fk {
+                    resolved_repeated = fi.repeated;
+                    resolved_type = match fi.kind {
                         MsgFieldKind::Bool => Some("bool"),
                         MsgFieldKind::Int => Some("int"),
                         MsgFieldKind::Float => Some("float"),
-                        MsgFieldKind::Message(_) => None,
+                        MsgFieldKind::Other | MsgFieldKind::Message(_) => None,
                     };
-                } else if let MsgFieldKind::Message(next_msg) = fk {
+                } else if let MsgFieldKind::Message(ref next_msg) = fi.kind {
                     cur_msg = next_msg.as_str();
                 } else {
                     break;
                 }
             }
-            if let Some(ty) = resolved {
+            if param.param_type == "str"
+                && param.choices.is_empty()
+                && let Some(ty) = resolved_type
+            {
                 param.param_type = ty.to_string();
+            }
+            if resolved_repeated
+                && !param.repeated
+                && param.param_type != "dict"
+                && !explicit_no_repeat.contains(&(cmd_path.clone(), param.arg_name.clone()))
+            {
+                param.repeated = true;
             }
         }
         for param in &mut spec.params {

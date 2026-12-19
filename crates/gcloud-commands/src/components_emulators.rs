@@ -65,6 +65,41 @@ pub fn dispatch_emulators(
                 .flag("host-port")
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| format!("localhost:{port}"));
+            let env_map: serde_json::Map<String, Value> = match *svc {
+                "pubsub" => [("PUBSUB_EMULATOR_HOST", hp.clone())]
+                    .into_iter()
+                    .map(|(k, v)| (k.to_string(), json!(v)))
+                    .collect(),
+                "firestore" => [("FIRESTORE_EMULATOR_HOST", hp.clone())]
+                    .into_iter()
+                    .map(|(k, v)| (k.to_string(), json!(v)))
+                    .collect(),
+                "datastore" => {
+                    let proj = ctx.project().unwrap_or_else(|| "local-project".to_string());
+                    [
+                        ("DATASTORE_DATASET", proj.clone()),
+                        ("DATASTORE_EMULATOR_HOST", hp.clone()),
+                        ("DATASTORE_EMULATOR_HOST_PATH", format!("{hp}/datastore")),
+                        ("DATASTORE_HOST", format!("http://{hp}")),
+                        ("DATASTORE_PROJECT_ID", proj),
+                    ]
+                    .into_iter()
+                    .map(|(k, v)| (k.to_string(), json!(v)))
+                    .collect()
+                }
+                "bigtable" => [("BIGTABLE_EMULATOR_HOST", hp.clone())]
+                    .into_iter()
+                    .map(|(k, v)| (k.to_string(), json!(v)))
+                    .collect(),
+                "spanner" => [("SPANNER_EMULATOR_HOST", hp.clone())]
+                    .into_iter()
+                    .map(|(k, v)| (k.to_string(), json!(v)))
+                    .collect(),
+                _ => [("EMULATOR_HOST", hp.clone())]
+                    .into_iter()
+                    .map(|(k, v)| (k.to_string(), json!(v)))
+                    .collect(),
+            };
             if ctx
                 .flags
                 .format
@@ -72,19 +107,20 @@ pub fn dispatch_emulators(
                 .map(|s| s.trim())
                 .is_some_and(|s| !s.is_empty())
             {
-                let env_key = match *svc {
-                    "pubsub" => "PUBSUB_EMULATOR_HOST",
-                    "firestore" => "FIRESTORE_EMULATOR_HOST",
-                    "datastore" => "DATASTORE_EMULATOR_HOST",
-                    "bigtable" => "BIGTABLE_EMULATOR_HOST",
-                    "spanner" => "SPANNER_EMULATOR_HOST",
-                    _ => "EMULATOR_HOST",
-                };
-                let val = json!({ env_key: hp });
+                let val = Value::Object(env_map);
                 let opts = make_display_options(ctx, "config[export]");
                 return Ok(Some(CommandOutput::ok(gcloud_format::format_single(
                     &val, &opts,
                 ))));
+            }
+            if *svc == "datastore" {
+                let mut out = String::new();
+                for (k, v) in &env_map {
+                    if let Some(s) = v.as_str() {
+                        out.push_str(&format!("export {k}={s}\n"));
+                    }
+                }
+                return Ok(Some(CommandOutput::ok(out)));
             }
             Ok(Some(CommandOutput::ok(emulator_env_init(svc, &hp))))
         }
