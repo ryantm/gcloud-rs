@@ -4,18 +4,35 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 
+/// Shell-safe single-quoting for `eval $(gcloud emulators <svc> env-init)`.
+fn shell_quote(s: &str) -> String {
+    if !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '-' | '_' | '[' | ']'))
+    {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "'\"'\"'"))
+    }
+}
+
 /// Return the standard `env-init` shell export snippet for a local GCP emulator.
 pub fn emulator_env_init(service: &str, host_port: &str) -> String {
+    let safe_hp = shell_quote(host_port);
     match service {
-        "pubsub" => format!("export PUBSUB_EMULATOR_HOST={host_port}\n"),
-        "firestore" => format!("export FIRESTORE_EMULATOR_HOST={host_port}\n"),
-        "datastore" => format!("export DATASTORE_EMULATOR_HOST={host_port}\n"),
-        "bigtable" => format!("export BIGTABLE_EMULATOR_HOST={host_port}\n"),
-        "spanner" => format!("export SPANNER_EMULATOR_HOST={host_port}\n"),
-        other => format!(
-            "export {}_EMULATOR_HOST={host_port}\n",
-            other.to_ascii_uppercase()
-        ),
+        "pubsub" => format!("export PUBSUB_EMULATOR_HOST={safe_hp}\n"),
+        "firestore" => format!("export FIRESTORE_EMULATOR_HOST={safe_hp}\n"),
+        "datastore" => format!("export DATASTORE_EMULATOR_HOST={safe_hp}\n"),
+        "bigtable" => format!("export BIGTABLE_EMULATOR_HOST={safe_hp}\n"),
+        "spanner" => format!("export SPANNER_EMULATOR_HOST={safe_hp}\n"),
+        other => {
+            let safe_var: String = other
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect::<String>()
+                .to_ascii_uppercase();
+            format!("export {safe_var}_EMULATOR_HOST={safe_hp}\n")
+        }
     }
 }
 
@@ -77,12 +94,19 @@ fn handle_emulator_req(
             content_len = v.trim().parse().unwrap_or(0);
         }
     }
+    const MAX_EMULATOR_BODY: usize = 64 * 1024 * 1024;
+    if content_len > MAX_EMULATOR_BODY {
+        let _ = stream.write_all(
+            b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        return Ok(());
+    }
     let mut body = vec![0u8; content_len];
     if content_len > 0 {
         reader.read_exact(&mut body)?;
     }
 
-    let mut map = store.lock().unwrap();
+    let mut map = store.lock().unwrap_or_else(|e| e.into_inner());
     let (status, resp_val) = match method {
         "PUT" | "POST" | "PATCH" => {
             let val: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));

@@ -138,16 +138,17 @@ fn compile_sdk(sdk_root: &Path) -> Result<SdkRegistry> {
         parse_all_apis(&apis_dir, &mut reg)?;
     }
 
-    // 2. Parse all command_lib resources.yaml specs for !REF resolution
+    // 2. Parse all command_lib YAML specs for !REF resolution (resources + reusable param defs)
     let cmd_lib_dir = sdk_root.join("lib/googlecloudsdk/command_lib");
+    let mut yaml_refs: BTreeMap<String, serde_yaml_ng::Value> = BTreeMap::new();
     if cmd_lib_dir.exists() {
-        parse_all_resource_specs(&cmd_lib_dir, &mut reg.resource_specs);
+        parse_all_resource_specs(&cmd_lib_dir, &mut reg.resource_specs, &mut yaml_refs);
     }
 
     // 3. Parse all surface YAML and Python commands
     let surface_dir = sdk_root.join("lib/surface");
     if surface_dir.exists() {
-        parse_surface(&surface_dir, &mut reg)?;
+        parse_surface(&surface_dir, &yaml_refs, &mut reg)?;
     }
 
     // 4. Build command group tree & overlay exact public GA tree from STATIC_COMPLETION_CLI_TREE
@@ -194,7 +195,9 @@ fn parse_installed_component_versions(sdk_root: &Path, out: &mut BTreeMap<String
     let Ok(rd) = fs::read_dir(&install_dir) else {
         return;
     };
-    for entry in rd.flatten() {
+    let mut entries: Vec<_> = rd.flatten().collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
         let fname = entry.file_name().to_string_lossy().to_string();
         let Some(comp_id) = fname.strip_suffix(".snapshot.json") else {
             continue;
@@ -354,17 +357,58 @@ fn parse_apis_map(path: &Path, defaults: &mut BTreeMap<String, String>) {
     }
 }
 
+fn extract_api_method_info_bodies(src: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let needle = "base_api.ApiMethodInfo(";
+    let mut search_from = 0usize;
+    while let Some(rel) = src[search_from..].find(needle) {
+        let start = search_from + rel + needle.len();
+        let bytes = src.as_bytes();
+        let mut depth = 1usize;
+        let mut i = start;
+        let mut in_quote: Option<u8> = None;
+        while i < bytes.len() && depth > 0 {
+            let b = bytes[i];
+            if let Some(q) = in_quote {
+                if b == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if b == q {
+                    in_quote = None;
+                }
+            } else {
+                match b {
+                    b'\'' | b'"' => in_quote = Some(b),
+                    b'(' => depth += 1,
+                    b')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            out.push(&src[start..i]);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            i += 1;
+        }
+        search_from = i.saturating_add(1).min(src.len());
+    }
+    out
+}
+
 fn parse_all_apis(apis_dir: &Path, reg: &mut SdkRegistry) -> Result<()> {
     let base_url_re = Regex::new(r#"BASE_URL\s*=\s*['"]([^'"]+)['"]"#).unwrap();
     let mtls_url_re = Regex::new(r#"MTLS_BASE_URL\s*=\s*['"]([^'"]+)['"]"#).unwrap();
-    let method_info_re = Regex::new(r"(?s)base_api\.ApiMethodInfo\((.*?)\)").unwrap();
     let str_field_re = Regex::new(r#"([a-z_]+)\s*=\s*(?:u|r)?['"]([^'"]*)['"]"#).unwrap();
     let list_field_re = Regex::new(r"(?s)([a-z_]+)\s*=\s*\[(.*?)\]").unwrap();
     let list_item_re = Regex::new(r#"['"]([^'"]+)['"]"#).unwrap();
     let bool_field_re = Regex::new(r"([a-z_]+)\s*=\s*(True|False)").unwrap();
 
-    for api_entry in fs::read_dir(apis_dir)? {
-        let api_entry = api_entry?;
+    let mut api_entries: Vec<_> = fs::read_dir(apis_dir)?.filter_map(|e| e.ok()).collect();
+    api_entries.sort_by_key(|e| e.file_name());
+    for api_entry in api_entries {
         if !api_entry.file_type()?.is_dir() {
             continue;
         }
@@ -373,8 +417,11 @@ fn parse_all_apis(apis_dir: &Path, reg: &mut SdkRegistry) -> Result<()> {
             continue;
         }
 
-        for ver_entry in fs::read_dir(api_entry.path())? {
-            let ver_entry = ver_entry?;
+        let mut ver_entries: Vec<_> = fs::read_dir(api_entry.path())?
+            .filter_map(|e| e.ok())
+            .collect();
+        ver_entries.sort_by_key(|e| e.file_name());
+        for ver_entry in ver_entries {
             if !ver_entry.file_type()?.is_dir() {
                 continue;
             }
@@ -399,8 +446,7 @@ fn parse_all_apis(apis_dir: &Path, reg: &mut SdkRegistry) -> Result<()> {
                     mtls_base_url = c[1].to_string();
                 }
 
-                for cap in method_info_re.captures_iter(&client_src) {
-                    let body = &cap[1];
+                for body in extract_api_method_info_bodies(&client_src) {
                     let mut str_fields: BTreeMap<String, String> = BTreeMap::new();
                     for sc in str_field_re.captures_iter(body) {
                         str_fields.insert(sc[1].to_string(), sc[2].to_string());
@@ -516,8 +562,16 @@ fn preprocess_gcloud_yaml(raw: &str) -> String {
     ref_re.replace_all(raw, r#""__REF__:$1""#).into_owned()
 }
 
-fn parse_all_resource_specs(cmd_lib_dir: &Path, out: &mut BTreeMap<String, ResourceSpec>) {
-    for entry in WalkDir::new(cmd_lib_dir).into_iter().filter_map(|e| e.ok()) {
+fn parse_all_resource_specs(
+    cmd_lib_dir: &Path,
+    out: &mut BTreeMap<String, ResourceSpec>,
+    yaml_refs: &mut BTreeMap<String, serde_yaml_ng::Value>,
+) {
+    for entry in WalkDir::new(cmd_lib_dir)
+        .sort_by_file_name()
+        .into_iter()
+        .filter_map(|e| e.ok())
+    {
         if !entry.file_type().is_file() {
             continue;
         }
@@ -548,9 +602,11 @@ fn parse_all_resource_specs(cmd_lib_dir: &Path, out: &mut BTreeMap<String, Resou
 
         for (k, v) in map {
             let Some(key_str) = k.as_str() else { continue };
+            let full_key = format!("{mod_path}:{key_str}");
             if let Some(spec) = extract_resource_spec(v) {
-                out.insert(format!("{mod_path}:{key_str}"), spec);
+                out.insert(full_key.clone(), spec);
             }
+            yaml_refs.insert(full_key, v.clone());
         }
     }
 }
@@ -608,10 +664,18 @@ fn extract_resource_spec(val: &serde_yaml_ng::Value) -> Option<ResourceSpec> {
     })
 }
 
-fn parse_surface(surface_dir: &Path, reg: &mut SdkRegistry) -> Result<()> {
+fn parse_surface(
+    surface_dir: &Path,
+    yaml_refs: &BTreeMap<String, serde_yaml_ng::Value>,
+    reg: &mut SdkRegistry,
+) -> Result<()> {
     let mut seen_yaml_cmds: BTreeSet<String> = BTreeSet::new();
 
-    for entry in WalkDir::new(surface_dir).into_iter().filter_map(|e| e.ok()) {
+    for entry in WalkDir::new(surface_dir)
+        .sort_by_file_name()
+        .into_iter()
+        .filter_map(|e| e.ok())
+    {
         if !entry.file_type().is_file() {
             continue;
         }
@@ -762,6 +826,7 @@ fn parse_surface(surface_dir: &Path, reg: &mut SdkRegistry) -> Result<()> {
                         map,
                         cmd_parts.last().map(|s| s.as_str()).unwrap_or(""),
                         &tracks,
+                        yaml_refs,
                     )
                 } else {
                     None
@@ -914,6 +979,7 @@ fn extract_declarative(
     map: &serde_yaml_ng::Mapping,
     cmd_leaf: &str,
     tracks: &[ReleaseTrack],
+    yaml_refs: &BTreeMap<String, serde_yaml_ng::Value>,
 ) -> Option<DeclarativeCommandSpec> {
     let req = map.get("request")?.as_mapping()?;
     let collection = req.get("collection").and_then(|v| {
@@ -1031,7 +1097,39 @@ fn extract_declarative(
                     }
                 }
             }
-            collect_params(pseq, &mut params);
+            collect_params(pseq, yaml_refs, false, 0, &mut params);
+        }
+        if let Some(labels_cfg) = args.get("labels").and_then(|v| v.as_mapping()) {
+            let api_field = labels_cfg
+                .get("api_field")
+                .and_then(|v| v.as_str())
+                .unwrap_or("labels")
+                .to_string();
+            let push_if_missing = |params: &mut Vec<DeclarativeParam>,
+                                   arg_name: &str,
+                                   field: &str,
+                                   ptype: &str,
+                                   repeated: bool| {
+                if !params.iter().any(|p| p.arg_name == arg_name) {
+                    params.push(DeclarativeParam {
+                        arg_name: arg_name.to_string(),
+                        api_field: field.to_string(),
+                        required: false,
+                        repeated,
+                        param_type: ptype.to_string(),
+                        default_value: None,
+                        help_text: String::new(),
+                        choices: BTreeMap::new(),
+                    });
+                }
+            };
+            if matches!(cmd_leaf, "update" | "edit" | "modify") {
+                push_if_missing(&mut params, "update-labels", &api_field, "str", true);
+                push_if_missing(&mut params, "remove-labels", "", "str", true);
+                push_if_missing(&mut params, "clear-labels", "", "bool", false);
+            } else {
+                push_if_missing(&mut params, "labels", &api_field, "str", true);
+            }
         }
     }
 
@@ -1072,14 +1170,40 @@ fn extract_declarative(
     })
 }
 
-fn collect_params(seq: &[serde_yaml_ng::Value], out: &mut Vec<DeclarativeParam>) {
+fn collect_params(
+    seq: &[serde_yaml_ng::Value],
+    yaml_refs: &BTreeMap<String, serde_yaml_ng::Value>,
+    in_group: bool,
+    depth: usize,
+    out: &mut Vec<DeclarativeParam>,
+) {
+    if depth > 6 {
+        return;
+    }
     for item in seq {
+        if let Some(ref_str) = item.as_str()
+            && let Some(ref_key) = ref_str.strip_prefix("__REF__:")
+            && let Some(target) = yaml_refs.get(ref_key)
+        {
+            if let Some(tseq) = target.as_sequence() {
+                collect_params(tseq, yaml_refs, in_group, depth + 1, out);
+            } else {
+                collect_params(
+                    std::slice::from_ref(target),
+                    yaml_refs,
+                    in_group,
+                    depth + 1,
+                    out,
+                );
+            }
+            continue;
+        }
         let Some(pmap) = item.as_mapping() else {
             continue;
         };
         if let Some(group) = pmap.get("group").and_then(|v| v.as_mapping()) {
             if let Some(nested) = group.get("params").and_then(|v| v.as_sequence()) {
-                collect_params(nested, out);
+                collect_params(nested, yaml_refs, true, depth + 1, out);
             }
             continue;
         }
@@ -1091,19 +1215,25 @@ fn collect_params(seq: &[serde_yaml_ng::Value], out: &mut Vec<DeclarativeParam>)
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        let required = pmap
-            .get("required")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
+        let required = !in_group
+            && pmap
+                .get("required")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+        let action = pmap.get("action").and_then(|v| v.as_str()).unwrap_or("");
         let repeated = pmap
             .get("repeated")
             .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let param_type = pmap
-            .get("type")
-            .and_then(|v| v.as_str())
-            .unwrap_or("str")
-            .to_string();
+            .unwrap_or(false)
+            || action == "append";
+        let param_type = if matches!(action, "store_true" | "store_false" | "store_true_false") {
+            "bool".to_string()
+        } else {
+            pmap.get("type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("str")
+                .to_string()
+        };
         let default_value = pmap.get("default").and_then(|v| {
             v.as_str()
                 .map(|s| s.to_string())
@@ -1715,9 +1845,10 @@ fn map_leaf_to_api_methods(leaf: &str) -> Vec<String> {
         "delete" | "remove" => vec!["delete", "remove"],
         "update" | "edit" | "modify" => vec!["patch", "update"],
         "get-iam-policy" => vec!["getiampolicy"],
-        "set-iam-policy" | "add-iam-policy-binding" | "remove-iam-policy-binding" => {
-            vec!["setiampolicy", "getiampolicy"]
-        }
+        "set-iam-policy" => vec!["setiampolicy"],
+        // Never blindly synthesize add/remove-iam-policy-binding onto setIamPolicy/patch:
+        // read-modify-write IAM mutations must be implemented natively to avoid wiping policies.
+        "add-iam-policy-binding" | "remove-iam-policy-binding" => return vec![],
         "test-iam-permissions" => vec!["testiampermissions"],
         "cancel" => vec!["cancel"],
         "wait" => vec!["wait", "get"],

@@ -570,7 +570,16 @@ pub fn dispatch_dataflow(
             {
                 "active" => "ACTIVE",
                 "terminated" => "TERMINATED",
-                _ => "ALL",
+                "all" => "ALL",
+                other => {
+                    return Err(GcloudError::InvalidArgument {
+                        command: ctx.command_dot_path.clone(),
+                        flag: "--status".into(),
+                        message: format!(
+                            "Invalid choice: '{other}'. Expected one of: all, active, terminated."
+                        ),
+                    });
+                }
             };
             let page_size = ctx.flags.page_size.unwrap_or(20).to_string();
             let items = api_list_paginated(
@@ -598,12 +607,16 @@ pub fn dispatch_dataflow(
             let project = ctx.require_project()?;
             let job = req_pos(ctx, args, "JOB_ID")?;
             let region = args.flag("region").unwrap_or("us-central1");
+            let mut q = vec![("alt", "json")];
+            if args.bool_flag("full") {
+                q.push(("view", "JOB_VIEW_ALL"));
+            }
             let val = api_get(
                 ctx,
                 "dataflow",
                 DATAFLOW_V1B3,
                 &format!("v1b3/projects/{project}/locations/{region}/jobs/{job}"),
-                &[("alt", "json")],
+                &q,
             )?;
             let opts = make_display_options(ctx, "yaml");
             Ok(Some(CommandOutput::ok(format_single(&val, &opts))))
@@ -750,10 +763,11 @@ fn resolve_spanner_instance(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Resul
 
 fn poll_spanner_lro(ctx: &RuntimeContext, mut op: serde_json::Value) -> Result<serde_json::Value> {
     let mut polls = 0usize;
-    while op.get("done").and_then(|v| v.as_bool()) == Some(false) && polls < 180 {
+    while op.get("done").and_then(|v| v.as_bool()) != Some(true) && polls < 180 {
         let Some(op_name) = op
             .get("name")
             .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
             .map(|s| s.to_string())
         else {
             break;
@@ -763,12 +777,12 @@ fn poll_spanner_lro(ctx: &RuntimeContext, mut op: serde_json::Value) -> Result<s
             ctx,
             "spanner",
             SPANNER_V1,
-            &format!("v1/{op_name}"),
+            &format!("v1/{}", op_name.trim_start_matches('/')),
             &[("alt", "json")],
         )?;
         polls += 1;
     }
-    if let Some(err) = op.get("error") {
+    if let Some(err) = op.get("error").filter(|v| !v.is_null()) {
         let msg = err
             .get("message")
             .and_then(|v| v.as_str())
@@ -776,6 +790,12 @@ fn poll_spanner_lro(ctx: &RuntimeContext, mut op: serde_json::Value) -> Result<s
         return Err(GcloudError::CommandError {
             command: ctx.command_dot_path.clone(),
             message: msg.to_string(),
+        });
+    }
+    if op.get("name").is_some() && op.get("done").and_then(|v| v.as_bool()) != Some(true) {
+        return Err(GcloudError::CommandError {
+            command: ctx.command_dot_path.clone(),
+            message: "Timed out waiting for Spanner operation to complete.".into(),
         });
     }
     Ok(op)

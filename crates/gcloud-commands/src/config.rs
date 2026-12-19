@@ -39,17 +39,28 @@ fn cmd_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput>
                 message: "Commands with the `--all` flag must be in the format `gcloud config list <SECTION>/` without a property specified.".into(),
             });
         } else if let Some((sec, prop)) = target.split_once('/') {
+            let reg = PropertyRegistry::new();
+            let is_dynamic_section =
+                matches!(sec, "api_endpoint_overrides" | "api_client_overrides");
+            if !is_dynamic_section && reg.get(sec, prop).is_none() {
+                return Err(GcloudError::CommandError {
+                    command: ctx.command_dot_path.clone(),
+                    message: format!("Section [{sec}] has no property [{prop}]."),
+                });
+            }
             filter_section = Some(sec.to_string());
             filter_prop = Some(prop.to_string());
         } else {
-            // Bare name like `project` -> `core/project` unless it is a known section with no core prop
+            // Bare name without trailing `/` is always treated as a property in `[core]`
             let reg = PropertyRegistry::new();
-            if reg.get("core", target).is_some() {
-                filter_section = Some("core".to_string());
-                filter_prop = Some(target.to_string());
-            } else {
-                filter_section = Some(target.to_string());
+            if reg.get("core", target).is_none() {
+                return Err(GcloudError::CommandError {
+                    command: ctx.command_dot_path.clone(),
+                    message: format!("Section [core] has no property [{target}]."),
+                });
             }
+            filter_section = Some("core".to_string());
+            filter_prop = Some(target.to_string());
         }
     }
 
@@ -75,6 +86,13 @@ fn cmd_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput>
         }
     }
 
+    let fmt_opt = ctx
+        .flags
+        .format
+        .as_deref()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+
     let stderr = if ctx.user_output_enabled() && ctx.flags.format.is_none() {
         format!(
             "\nYour active configuration is: [{}]\n",
@@ -84,7 +102,7 @@ fn cmd_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput>
         String::new()
     };
 
-    if let Some(ref fmt) = ctx.flags.format {
+    if let Some(fmt) = fmt_opt {
         let mut root_map = serde_json::Map::new();
         for (sec, map) in &filtered {
             let mut sec_obj = serde_json::Map::new();
@@ -320,7 +338,11 @@ fn cmd_configs_create(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comm
             flag: "CONFIGURATION_NAME".into(),
             message: "Must be specified.".into(),
         })?;
-    let activate = !args.bool_flag("no-activate");
+    let activate = if args.has_flag("activate") || args.has_flag("no-activate") {
+        args.bool_flag("activate")
+    } else {
+        true
+    };
     ctx.config.create_configuration(name, activate)?;
     let mut stderr = String::new();
     if ctx.user_output_enabled() {

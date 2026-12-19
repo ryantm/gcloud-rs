@@ -7,7 +7,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -73,12 +73,19 @@ impl HttpClient {
         let http_proxy = resolve_proxy_config_for_scheme(ctx, false);
         let https_proxy = resolve_proxy_config_for_scheme(ctx, true);
         let log_http = ctx.config.get_bool("core", "log_http", &ctx.flags);
+        let timeout_secs = ctx
+            .config
+            .get_property("core", "http_timeout", &ctx.flags)
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(60.0)
+            .clamp(1.0, 3600.0);
         Ok(Self {
             tls_config: Arc::new(tls_config),
             http_proxy,
             https_proxy,
             log_http,
-            timeout: Duration::from_secs(60),
+            timeout: Duration::from_secs_f64(timeout_secs),
             tls_pool: Mutex::new(HashMap::new()),
         })
     }
@@ -121,14 +128,11 @@ impl HttpClient {
         if self.log_http {
             eprintln!("========================");
             eprintln!("==== request start ====");
-            eprintln!("uri: {}", req.url);
+            eprintln!("uri: {}", redact_url_secrets(&req.url));
             eprintln!("method: {}", req.method);
             eprintln!("== headers start ==");
             for (k, v) in &req.headers {
-                if k.eq_ignore_ascii_case("authorization")
-                    || k.eq_ignore_ascii_case("proxy-authorization")
-                    || k.eq_ignore_ascii_case("x-goog-api-key")
-                {
+                if is_sensitive_header(k) {
                     eprintln!("{k}: --- Token Redacted ---");
                 } else {
                     eprintln!("{k}: {v}");
@@ -139,7 +143,7 @@ impl HttpClient {
                 eprintln!("== body start ==");
                 eprintln!(
                     "{}",
-                    redact_form_secrets(&String::from_utf8_lossy(&req.body))
+                    redact_body_secrets(&String::from_utf8_lossy(&req.body))
                 );
                 eprintln!("== body end ==");
             }
@@ -161,13 +165,17 @@ impl HttpClient {
             eprintln!("status: {}", resp.status);
             eprintln!("-- headers start --");
             for (k, v) in &resp.headers {
-                eprintln!("{k}: {v}");
+                if is_sensitive_header(k) {
+                    eprintln!("{k}: --- Token Redacted ---");
+                } else {
+                    eprintln!("{k}: {v}");
+                }
             }
             eprintln!("-- headers end --");
             if !resp.body.is_empty() {
                 eprintln!("-- body start --");
                 let raw_body = String::from_utf8_lossy(&resp.body);
-                eprintln!("{}", redact_json_tokens(&raw_body));
+                eprintln!("{}", redact_body_secrets(&raw_body));
                 eprintln!("-- body end --");
             }
             eprintln!("---- response end ----");
@@ -207,28 +215,32 @@ impl HttpClient {
         }
         if let Some(extra) = extra_headers {
             for (k, v) in extra {
-                headers.insert(k.clone(), v.clone());
+                upsert_header_ci(&mut headers, k.clone(), v.clone());
             }
         }
         if let Some(tok) = access_token
             && !tok.is_empty()
         {
-            headers.insert("authorization".to_string(), format!("Bearer {tok}"));
+            upsert_header_ci(
+                &mut headers,
+                "authorization".to_string(),
+                format!("Bearer {tok}"),
+            );
         }
         if let Some(qp) = ctx
             .config
             .get_explicit_property("billing", "quota_project", &ctx.flags)
             && !qp.is_empty()
         {
-            match qp.as_str() {
-                "NONE" => {}
+            match qp.to_ascii_uppercase().as_str() {
+                "NONE" | "LEGACY" | "FORCE_RESOURCE_QUOTA" => {}
                 "CURRENT_PROJECT" | "CURRENT_PROJECT_WITH_FALLBACK" => {
                     if let Some(p) = ctx.project() {
-                        headers.insert("X-Goog-User-Project".to_string(), p);
+                        upsert_header_ci(&mut headers, "X-Goog-User-Project".to_string(), p);
                     }
                 }
                 _ => {
-                    headers.insert("X-Goog-User-Project".to_string(), qp);
+                    upsert_header_ci(&mut headers, "X-Goog-User-Project".to_string(), qp);
                 }
             }
         }
@@ -241,15 +253,15 @@ impl HttpClient {
         };
 
         // Match Python gcloud/apitools automatic exponential backoff retry on transient
-        // HTTP 429 (Quota/Rate Limit) and 5xx responses without affecting 2xx/400/401/403/404.
+        // HTTP 429 (Quota/Rate Limit) and idempotent 5xx responses without duplicating non-idempotent writes.
         let max_retries: u32 = 5;
         let is_idempotent = matches!(method, "GET" | "HEAD" | "PUT" | "DELETE" | "OPTIONS");
         let mut attempt: u32 = 0;
         loop {
             let resp = self.execute(&req)?;
             let retryable = match resp.status {
-                429 | 502 | 503 | 504 => true,
-                500 => is_idempotent,
+                429 => true,
+                500 | 502 | 503 | 504 => is_idempotent,
                 _ => false,
             };
             if !retryable || attempt >= max_retries {
@@ -278,9 +290,14 @@ impl HttpClient {
         let use_proxy = self
             .http_proxy
             .as_ref()
-            .filter(|_| !should_bypass_proxy(host));
+            .filter(|_| !should_bypass_proxy(host, port));
         let (mut stream, bytes_to_send) = if let Some(proxy) = use_proxy {
-            let s = TcpStream::connect((proxy.host.as_str(), proxy.port))?;
+            let s = connect_with_timeout(&proxy.host, proxy.port, self.timeout).map_err(|e| {
+                GcloudError::Message(format!(
+                    "Failed to connect to proxy {}:{}: {e}",
+                    proxy.host, proxy.port
+                ))
+            })?;
             let _ = s.set_nodelay(true);
             s.set_read_timeout(Some(self.timeout))?;
             s.set_write_timeout(Some(self.timeout))?;
@@ -288,7 +305,11 @@ impl HttpClient {
             let mut hdrs = req.headers.clone();
             if let (Some(u), Some(p)) = (&proxy.username, &proxy.password) {
                 let b64 = base64_encode(format!("{u}:{p}").as_bytes());
-                hdrs.insert("Proxy-Authorization".into(), format!("Basic {b64}"));
+                upsert_header_ci(
+                    &mut hdrs,
+                    "Proxy-Authorization".into(),
+                    format!("Basic {b64}"),
+                );
             }
             let parsed = Url::parse(&req.url).ok();
             let host_hdr = parsed
@@ -307,7 +328,9 @@ impl HttpClient {
                 build_http1_request_bytes(&req.method, &req.url, &host_hdr, &hdrs, &req.body);
             (s, Some(abs_wire))
         } else {
-            let s = TcpStream::connect((host, port))?;
+            let s = connect_with_timeout(host, port, self.timeout).map_err(|e| {
+                GcloudError::Message(format!("Failed to connect to {host}:{port}: {e}"))
+            })?;
             let _ = s.set_nodelay(true);
             s.set_read_timeout(Some(self.timeout))?;
             s.set_write_timeout(Some(self.timeout))?;
@@ -315,7 +338,8 @@ impl HttpClient {
         };
         stream.write_all(bytes_to_send.as_deref().unwrap_or(wire_bytes))?;
         stream.flush()?;
-        read_http1_response(&mut stream, method)
+        let (resp, _should_close) = read_http1_response(&mut stream, method)?;
+        Ok(resp)
     }
 
     fn send_https(
@@ -331,15 +355,22 @@ impl HttpClient {
         // Reuse existing HTTP/1.1 keep-alive TLS tunnel when available (matches Python urllib3 pool).
         // Only fall back to a fresh socket on read failure for idempotent requests so non-idempotent
         // POST/PATCH mutations are never silently duplicated.
-        let maybe_pooled = self.tls_pool.lock().unwrap().remove(&key);
+        let maybe_pooled = self
+            .tls_pool
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
         if let Some(mut pooled) = maybe_pooled
             && pooled.write_all(wire_bytes).is_ok()
             && pooled.flush().is_ok()
         {
             match read_http1_response(&mut pooled, method) {
-                Ok(resp) => {
-                    if !response_requests_close(&resp) {
-                        self.tls_pool.lock().unwrap().insert(key, pooled);
+                Ok((resp, should_close)) => {
+                    if !should_close {
+                        self.tls_pool
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(key, pooled);
                     }
                     return Ok(resp);
                 }
@@ -351,14 +382,15 @@ impl HttpClient {
         let use_proxy = self
             .https_proxy
             .as_ref()
-            .filter(|_| !should_bypass_proxy(host));
+            .filter(|_| !should_bypass_proxy(host, port));
         let tcp = if let Some(proxy) = use_proxy {
-            let mut s = TcpStream::connect((proxy.host.as_str(), proxy.port)).map_err(|e| {
-                GcloudError::Message(format!(
-                    "Failed to connect to proxy {}:{}: {e}",
-                    proxy.host, proxy.port
-                ))
-            })?;
+            let mut s =
+                connect_with_timeout(&proxy.host, proxy.port, self.timeout).map_err(|e| {
+                    GcloudError::Message(format!(
+                        "Failed to connect to proxy {}:{}: {e}",
+                        proxy.host, proxy.port
+                    ))
+                })?;
             let _ = s.set_nodelay(true);
             s.set_read_timeout(Some(self.timeout))?;
             s.set_write_timeout(Some(self.timeout))?;
@@ -393,14 +425,14 @@ impl HttpClient {
             }
             let status_buf = String::from_utf8_lossy(&buf);
             let first_line = status_buf.lines().next().unwrap_or("");
-            if !first_line.contains(" 200") {
+            if first_line.split_whitespace().nth(1) != Some("200") {
                 return Err(GcloudError::Message(format!(
                     "Proxy CONNECT failed: {first_line}"
                 )));
             }
             s
         } else {
-            let s = TcpStream::connect((host, port)).map_err(|e| {
+            let s = connect_with_timeout(host, port, self.timeout).map_err(|e| {
                 GcloudError::Message(format!("Failed to connect to {host}:{port}: {e}"))
             })?;
             let _ = s.set_nodelay(true);
@@ -416,9 +448,12 @@ impl HttpClient {
         let mut tls = StreamOwned::new(conn, tcp);
         tls.write_all(wire_bytes)?;
         tls.flush()?;
-        let resp = read_http1_response(&mut tls, method)?;
-        if !response_requests_close(&resp) {
-            self.tls_pool.lock().unwrap().insert(key, tls);
+        let (resp, should_close) = read_http1_response(&mut tls, method)?;
+        if !should_close {
+            self.tls_pool
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key, tls);
         }
         Ok(resp)
     }
@@ -455,21 +490,142 @@ fn build_http1_request_bytes(
     out
 }
 
-fn response_requests_close(resp: &HttpResponse) -> bool {
-    resp.headers.iter().any(|(k, v)| {
-        k.eq_ignore_ascii_case("connection")
-            && v.split(',').any(|t| t.trim().eq_ignore_ascii_case("close"))
-    })
+fn connect_with_timeout(host: &str, port: u16, timeout: Duration) -> std::io::Result<TcpStream> {
+    let addrs: Vec<_> = (host, port).to_socket_addrs()?.collect();
+    if addrs.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AddrNotAvailable,
+            format!("Could not resolve {host}:{port}"),
+        ));
+    }
+    let mut last_err = None;
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, timeout) {
+            Ok(s) => return Ok(s),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err
+        .unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::TimedOut, "Connection failed")))
+}
+
+fn upsert_header_ci(headers: &mut IndexMap<String, String>, key: String, val: String) {
+    if let Some(existing_key) = headers
+        .keys()
+        .find(|k| k.eq_ignore_ascii_case(&key))
+        .cloned()
+    {
+        headers.insert(existing_key, val);
+    } else {
+        headers.insert(key, val);
+    }
+}
+
+fn is_sensitive_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case("authorization")
+        || name.eq_ignore_ascii_case("proxy-authorization")
+        || name.eq_ignore_ascii_case("x-goog-api-key")
+        || name.eq_ignore_ascii_case("cookie")
+        || name.eq_ignore_ascii_case("set-cookie")
+}
+
+fn is_sensitive_body_key(key: &str) -> bool {
+    matches!(
+        key,
+        "token"
+            | "accessToken"
+            | "access_token"
+            | "idToken"
+            | "id_token"
+            | "refresh_token"
+            | "privateKeyData"
+            | "secretData"
+            | "client_secret"
+            | "password"
+            | "assertion"
+            | "subject_token"
+            | "code"
+    )
+}
+
+pub fn redact_url_secrets(raw_url: &str) -> String {
+    let Ok(mut u) = Url::parse(raw_url) else {
+        return raw_url.to_string();
+    };
+    if !u.username().is_empty() || u.password().is_some() {
+        let _ = u.set_username("---");
+        let _ = u.set_password(Some("---"));
+    }
+    if u.query().is_some() {
+        let pairs: Vec<(String, String)> = u
+            .query_pairs()
+            .map(|(k, v)| {
+                let kl = k.to_ascii_lowercase();
+                if matches!(
+                    kl.as_str(),
+                    "key"
+                        | "access_token"
+                        | "token"
+                        | "client_secret"
+                        | "id_token"
+                        | "refresh_token"
+                ) {
+                    (k.into_owned(), "---".to_string())
+                } else {
+                    (k.into_owned(), v.into_owned())
+                }
+            })
+            .collect();
+        let mut qp = u.query_pairs_mut();
+        qp.clear();
+        for (k, v) in pairs {
+            qp.append_pair(&k, &v);
+        }
+    }
+    u.to_string()
+}
+
+fn redact_json_value(val: &mut Value) {
+    match val {
+        Value::Object(map) => {
+            for (k, v) in map.iter_mut() {
+                if is_sensitive_body_key(k) {
+                    if !v.is_null() {
+                        *v = Value::String("---".to_string());
+                    }
+                } else {
+                    redact_json_value(v);
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                redact_json_value(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn redact_body_secrets(raw_body: &str) -> String {
+    let trimmed = raw_body.trim();
+    if (trimmed.starts_with('{') || trimmed.starts_with('['))
+        && let Ok(mut val) = serde_json::from_str::<Value>(trimmed)
+    {
+        redact_json_value(&mut val);
+        return serde_json::to_string_pretty(&val).unwrap_or_else(|_| raw_body.to_string());
+    }
+    if raw_body.contains('=') && !raw_body.contains('\n') {
+        return redact_form_secrets(raw_body);
+    }
+    raw_body.to_string()
 }
 
 fn redact_form_secrets(body: &str) -> String {
     let mut out = Vec::new();
     for pair in body.split('&') {
         if let Some((k, _)) = pair.split_once('=')
-            && matches!(
-                k,
-                "client_secret" | "refresh_token" | "assertion" | "password"
-            )
+            && is_sensitive_body_key(k)
         {
             out.push(format!("{k}=---"));
         } else {
@@ -479,48 +635,20 @@ fn redact_form_secrets(body: &str) -> String {
     out.join("&")
 }
 
-fn redact_json_tokens(raw_body: &str) -> String {
-    let mut s = raw_body.to_string();
-    for key in ["accessToken", "access_token", "id_token", "refresh_token"] {
-        let pat = format!("\"{key}\"");
-        let mut search_from = 0usize;
-        while let Some(rel) = s[search_from..].find(&pat) {
-            let pos = search_from + rel;
-            let after_key = pos + pat.len();
-            let after = &s[after_key..];
-            if let Some(colon) = after.find(':') {
-                let val_part = &after[colon + 1..];
-                if let Some(q1) = val_part.find('"') {
-                    let rest = &val_part[q1 + 1..];
-                    if let Some(q2) = rest.find('"') {
-                        let abs_start = after_key + colon + 1 + q1 + 1;
-                        let abs_end = abs_start + q2;
-                        s.replace_range(abs_start..abs_end, "---");
-                        search_from = abs_start + 3;
-                        continue;
-                    }
-                }
-            }
-            search_from = after_key;
-        }
-    }
-    s
-}
-
-fn read_http1_response<R: Read>(stream: &mut R, method: &str) -> Result<HttpResponse> {
+fn read_http1_response<R: Read>(stream: &mut R, method: &str) -> Result<(HttpResponse, bool)> {
     let mut reader = BufReader::new(stream);
-    let (status, reason, headers) = loop {
+    let (http_ver, status, reason, headers) = loop {
         let mut status_line = String::new();
         reader.read_line(&mut status_line)?;
         let status_line = status_line.trim_end_matches(&['\r', '\n'][..]);
         let mut parts = status_line.splitn(3, ' ');
-        let _http_ver = parts.next().unwrap_or("HTTP/1.1");
+        let http_ver = parts.next().unwrap_or("HTTP/1.1").to_string();
         let status: u16 = parts.next().and_then(|s| s.parse().ok()).ok_or_else(|| {
             GcloudError::Message(format!("Malformed HTTP status line: {status_line}"))
         })?;
         let reason = parts.next().unwrap_or("").to_string();
 
-        let mut headers = IndexMap::new();
+        let mut headers: IndexMap<String, String> = IndexMap::new();
         loop {
             let mut line = String::new();
             let n = reader.read_line(&mut line)?;
@@ -532,14 +660,21 @@ fn read_http1_response<R: Read>(stream: &mut R, method: &str) -> Result<HttpResp
                 break;
             }
             if let Some((k, v)) = trimmed.split_once(':') {
-                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                let key = k.trim().to_ascii_lowercase();
+                let val = v.trim().to_string();
+                if let Some(existing) = headers.get_mut(&key) {
+                    existing.push_str(", ");
+                    existing.push_str(&val);
+                } else {
+                    headers.insert(key, val);
+                }
             }
         }
         // RFC 9110: skip 1xx interim responses (e.g. `100 Continue`) and read the final response
         if (100..200).contains(&status) && status != 101 {
             continue;
         }
-        break (status, reason, headers);
+        break (http_ver, status, reason, headers);
     };
 
     let is_chunked = headers
@@ -548,7 +683,20 @@ fn read_http1_response<R: Read>(stream: &mut R, method: &str) -> Result<HttpResp
         .unwrap_or(false);
     let content_length = headers
         .get("content-length")
-        .and_then(|v| v.parse::<usize>().ok());
+        .and_then(|v| v.split(',').next())
+        .and_then(|v| v.trim().parse::<usize>().ok());
+
+    let conn_tokens: Vec<String> = headers
+        .get("connection")
+        .map(|v| {
+            v.split(',')
+                .map(|t| t.trim().to_ascii_lowercase())
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut should_close = conn_tokens.iter().any(|t| t == "close")
+        || (!http_ver.eq_ignore_ascii_case("HTTP/1.1")
+            && !conn_tokens.iter().any(|t| t == "keep-alive"));
 
     let no_body = method.eq_ignore_ascii_case("HEAD") || status == 204 || status == 304;
     let raw_body = if no_body {
@@ -562,8 +710,9 @@ fn read_http1_response<R: Read>(stream: &mut R, method: &str) -> Result<HttpResp
         }
         buf
     } else {
+        should_close = true;
         let mut buf = Vec::new();
-        let _ = reader.read_to_end(&mut buf);
+        reader.read_to_end(&mut buf)?;
         buf
     };
 
@@ -590,20 +739,28 @@ fn read_http1_response<R: Read>(stream: &mut R, method: &str) -> Result<HttpResp
         }
     };
 
-    Ok(HttpResponse {
-        status,
-        reason,
-        headers,
-        body,
-    })
+    Ok((
+        HttpResponse {
+            status,
+            reason,
+            headers,
+            body,
+        },
+        should_close,
+    ))
 }
 
 fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     loop {
         let mut line = String::new();
-        reader.read_line(&mut line)?;
-        let hex_len = line.trim().split(';').next().unwrap_or("0");
+        let n = reader.read_line(&mut line)?;
+        if n == 0 {
+            return Err(GcloudError::Message(
+                "Unexpected EOF reading HTTP chunk size".into(),
+            ));
+        }
+        let hex_len = line.trim().split(';').next().unwrap_or("0").trim();
         let len = usize::from_str_radix(hex_len, 16)
             .map_err(|e| GcloudError::Message(format!("Invalid chunk size '{hex_len}': {e}")))?;
         if len == 0 {
@@ -620,9 +777,22 @@ fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>> {
         let mut chunk = vec![0u8; len];
         reader.read_exact(&mut chunk)?;
         out.extend_from_slice(&chunk);
-        // Consume CRLF after chunk
-        let mut crlf = [0u8; 2];
-        let _ = reader.read_exact(&mut crlf);
+        // Consume CRLF (or LF) after chunk
+        let mut cr = [0u8; 1];
+        reader.read_exact(&mut cr)?;
+        if cr[0] == b'\r' {
+            let mut lf = [0u8; 1];
+            reader.read_exact(&mut lf)?;
+            if lf[0] != b'\n' {
+                return Err(GcloudError::Message(
+                    "Malformed chunk terminator (expected CRLF)".into(),
+                ));
+            }
+        } else if cr[0] != b'\n' {
+            return Err(GcloudError::Message(
+                "Malformed chunk terminator (expected CRLF)".into(),
+            ));
+        }
     }
     Ok(out)
 }
@@ -708,9 +878,17 @@ fn resolve_proxy_config_for_scheme(ctx: &RuntimeContext, is_https: bool) -> Opti
                     username: if u.username().is_empty() {
                         None
                     } else {
-                        Some(u.username().to_string())
+                        Some(
+                            percent_encoding::percent_decode_str(u.username())
+                                .decode_utf8_lossy()
+                                .into_owned(),
+                        )
                     },
-                    password: u.password().map(|s| s.to_string()),
+                    password: u.password().map(|s| {
+                        percent_encoding::percent_decode_str(s)
+                            .decode_utf8_lossy()
+                            .into_owned()
+                    }),
                 });
             }
         }
@@ -718,7 +896,7 @@ fn resolve_proxy_config_for_scheme(ctx: &RuntimeContext, is_https: bool) -> Opti
     None
 }
 
-fn should_bypass_proxy(host: &str) -> bool {
+fn should_bypass_proxy(host: &str, port: u16) -> bool {
     let clean = host
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
@@ -727,7 +905,15 @@ fn should_bypass_proxy(host: &str) -> bool {
     if clean == "127.0.0.1" || clean == "localhost" || clean == "::1" {
         return true;
     }
-    if let Ok(no_proxy) = std::env::var("NO_PROXY").or_else(|_| std::env::var("no_proxy")) {
+    let no_proxy = std::env::var("NO_PROXY")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("no_proxy")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        });
+    if let Some(no_proxy) = no_proxy {
         for entry in no_proxy.split(',') {
             let e = entry.trim();
             if e.is_empty() {
@@ -736,13 +922,35 @@ fn should_bypass_proxy(host: &str) -> bool {
             if e == "*" {
                 return true;
             }
-            // Strip optional :port and leading dot (`.corp.local` -> `corp.local`)
-            let no_port = if let Some(rest) = e.strip_prefix('[') {
-                rest.split(']').next().unwrap_or("")
-            } else {
-                e.split(':').next().unwrap_or("")
-            };
-            let suffix = no_port.trim_start_matches('.').to_ascii_lowercase();
+            let (entry_host, entry_port): (&str, Option<u16>) =
+                if let Some(rest) = e.strip_prefix('[') {
+                    if let Some((h, after)) = rest.split_once(']') {
+                        let p = after
+                            .strip_prefix(':')
+                            .and_then(|ps| ps.parse::<u16>().ok());
+                        (h, p)
+                    } else {
+                        (rest, None)
+                    }
+                } else if e.matches(':').count() == 1 {
+                    if let Some((h, ps)) = e.split_once(':') {
+                        (h, ps.parse::<u16>().ok())
+                    } else {
+                        (e, None)
+                    }
+                } else {
+                    // Unbracketed IPv6 literal or bare hostname
+                    (e, None)
+                };
+            if let Some(ep) = entry_port
+                && ep != port
+            {
+                continue;
+            }
+            let suffix = entry_host
+                .trim_start_matches('*')
+                .trim_start_matches('.')
+                .to_ascii_lowercase();
             if !suffix.is_empty() && (clean == suffix || clean.ends_with(&format!(".{suffix}"))) {
                 return true;
             }

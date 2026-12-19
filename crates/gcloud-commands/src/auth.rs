@@ -29,11 +29,13 @@ fn cmd_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput>
         accounts.retain(|a| a.account == filter_acc);
     }
     if accounts.is_empty() && ctx.flags.format.is_none() {
-        return Ok(CommandOutput::with_stderr(
-            String::new(),
+        let stderr = if ctx.user_output_enabled() {
             "\nNo credentialed accounts.\n\nTo login, run:\n  $ gcloud auth login `ACCOUNT`\n\n"
-                .to_string(),
-        ));
+                .to_string()
+        } else {
+            String::new()
+        };
+        return Ok(CommandOutput::with_stderr(String::new(), stderr));
     }
     let items: Vec<serde_json::Value> = accounts
         .into_iter()

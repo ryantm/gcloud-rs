@@ -1,0 +1,132 @@
+suite = "round4_adversarial_parity"
+
+# Empirical probe diff #1: multiline 3-space indented --format=list(a,b)
+[[cases]]
+name = "format_list_two_columns_multiline"
+args = ["config", "list", "--format=list(core.project,compute.region)"]
+seed_project = "demo-proj"
+seed_region = "us-central1"
+check_stderr = true
+
+# Empirical probe diff #2: projected text() & flattened() leaf key names & sort order
+[[cases]]
+name = "format_text_config_leaf_keys"
+args = ["config", "list", "--format=text(core.project,compute.region)"]
+seed_project = "demo-proj"
+seed_region = "us-central1"
+check_stderr = true
+
+[[cases]]
+name = "format_flattened_config_leaf_keys"
+args = ["config", "list", "--format=flattened(core.project,compute.region)"]
+seed_project = "demo-proj"
+seed_region = "us-central1"
+check_stderr = true
+
+[[cases]]
+name = "format_text_custom_label"
+args = ["config", "list", "--format=text(core.project:label=my_proj,compute.region)"]
+seed_project = "demo-proj"
+seed_region = "us-central1"
+check_stderr = true
+
+# Empirical probe diff #3: --format=object Python repr
+[[cases]]
+name = "format_object_python_repr"
+args = ["config", "list", "core/project", "--format=object"]
+seed_project = "demo-proj"
+check_stderr = true
+
+# Empirical probe diff #4: chained transform on firstof(...)
+[[cases]]
+name = "projection_firstof_chained_upper"
+args = ["config", "list", "--format=value(firstof(core.missing, compute.zone).upper())"]
+seed_project = "demo-proj"
+seed_zone = "us-central1-a"
+check_stderr = true
+
+# Empirical probe diff #5: bare `config list compute` (no trailing slash) -> core/compute error
+[[cases]]
+name = "config_list_bare_section_without_slash_exit_1"
+args = ["config", "list", "compute"]
+seed_project = "demo-proj"
+check_stderr = true
+
+# Empirical probe diff #6: info basic.operating_system structured object
+[[cases]]
+name = "info_basic_operating_system_json"
+args = ["info", "--format=json(basic.operating_system)"]
+check_stderr = true
+
+# Empirical probe diff #7: empty --format= uses default format
+[[cases]]
+name = "config_list_empty_format_uses_default"
+args = ["config", "list", "--format="]
+seed_project = "demo-proj"
+check_stderr = true
+
+# Filter grouping parens with leading `-` NOT: `(-name~^Beta)`
+[[cases]]
+name = "filter_grouped_leading_dash_not"
+args = ["projects", "list", "--filter=(-name~^Beta)", "--format=value(projectId)"]
+use_token_file = true
+check_stderr = true
+
+# Format disable(...) with projection returns empty output
+[[cases]]
+name = "format_disable_with_projection"
+args = ["config", "list", "--format=disable(core.project)"]
+seed_project = "demo-proj"
+check_stderr = true
+
+# Quiet flag sets core/disable_prompts=True in config list
+[[cases]]
+name = "config_list_with_quiet_flag"
+args = ["config", "list", "--quiet"]
+seed_project = "demo-proj"
+check_stderr = true
+
+# `--version` triggers argparse version action immediately (exit 0)
+[[cases]]
+name = "version_with_extra_flag_matches_python"
+args = ["--version", "--not-a-real-flag"]
+check_stderr = true
+
+# Bare `gcloud topic` exits 2 (missing subcommand)
+[[cases]]
+name = "bare_topic_exit_2"
+args = ["topic"]
+check_stderr = false
+
+# Help with trailing positional arg resolves to leaf command help
+[[cases]]
+name = "projects_describe_positional_help"
+args = ["projects", "describe", "demo-proj", "--help"]
+check_stderr = true
+
+# Repeated --sort-by overrides instead of appending
+[[cases]]
+name = "projects_list_repeated_sort_by_last_wins"
+args = ["projects", "list", "--sort-by=projectId", "--sort-by=~projectId", "--format=value(projectId)"]
+use_token_file = true
+check_stderr = true
+
+# Quoted == inside filter value is valid
+[[cases]]
+name = "filter_quoted_double_equals_valid"
+args = ["projects", "list", "--filter=name=\"a==b\"", "--format=value(projectId)"]
+use_token_file = true
+check_stderr = true
+
+# Empty parens `()` in filter is a no-op (exit 0), dangling OR fails (exit 1)
+[[cases]]
+name = "filter_empty_parens_noop"
+args = ["projects", "list", "--filter=()"]
+use_token_file = true
+check_stderr = true
+
+[[cases]]
+name = "filter_dangling_or_exit_1"
+args = ["projects", "list", "--filter=projectId=demo-proj OR"]
+use_token_file = true
+check_stderr = false

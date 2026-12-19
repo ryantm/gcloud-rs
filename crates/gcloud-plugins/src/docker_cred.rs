@@ -13,6 +13,32 @@ pub const DEFAULT_GCR_REGISTRIES: &[&str] = &[
     "https://us.gcr.io",
 ];
 
+fn is_supported_gcp_registry(server: &str) -> bool {
+    let trimmed = server.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let normalized = if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        format!("https://{trimmed}")
+    };
+    let Ok(parsed) = url::Url::parse(&normalized) else {
+        return false;
+    };
+    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    let Some(host) = parsed.host_str().map(|h| h.to_ascii_lowercase()) else {
+        return false;
+    };
+    host == "gcr.io"
+        || host.ends_with(".gcr.io")
+        || host.ends_with("-docker.pkg.dev")
+        || host == "pkg.dev"
+        || host.ends_with(".pkg.dev")
+}
+
 pub fn run_docker_credential(args: &[String], is_gcr: bool) -> i32 {
     let sub = args.first().map(|s| s.as_str()).unwrap_or("");
     let username = if is_gcr {
@@ -40,23 +66,7 @@ pub fn run_docker_credential(args: &[String], is_gcr: bool) -> i32 {
             let mut input = String::new();
             let _ = std::io::stdin().read_to_string(&mut input);
             let server = input.trim();
-            let host = server
-                .strip_prefix("https://")
-                .or_else(|| server.strip_prefix("http://"))
-                .unwrap_or(server)
-                .split('/')
-                .next()
-                .unwrap_or("")
-                .split(':')
-                .next()
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            let is_gcp_registry = host == "gcr.io"
-                || host.ends_with(".gcr.io")
-                || host.ends_with("-docker.pkg.dev")
-                || host == "pkg.dev"
-                || host.ends_with(".pkg.dev");
-            if !is_gcp_registry {
+            if !is_supported_gcp_registry(server) {
                 eprintln!(
                     "ERROR: Registry [{server}] is not a supported Google Container/Artifact Registry."
                 );
@@ -73,6 +83,7 @@ pub fn run_docker_credential(args: &[String], is_gcr: bool) -> i32 {
                 Ok(tok) => {
                     let out = json!({
                         "Secret": tok,
+                        "ServerURL": server,
                         "Username": username
                     });
                     println!("{}", serde_json::to_string_pretty(&out).unwrap());
@@ -187,14 +198,38 @@ pub fn configure_docker_config(registries: &[String], helper_name: &str) -> Resu
     }
 
     let formatted = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
-    std::fs::write(&cfg_path, format!("{formatted}\n")).map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o600));
-    }
+    write_private_atomic(&cfg_path, format!("{formatted}\n").as_bytes())
+        .map_err(|e| e.to_string())?;
     Ok(format!(
         "Docker configuration file updated: {}",
         cfg_path.display()
     ))
+}
+
+fn write_private_atomic(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let tmp_name = format!(
+        ".{}.tmp.{}",
+        path.file_name().and_then(|s| s.to_str()).unwrap_or("cfg"),
+        std::process::id()
+    );
+    let tmp_path = parent.join(tmp_name);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(&tmp_path)?;
+    f.write_all(data)?;
+    f.sync_all()?;
+    drop(f);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    std::fs::rename(&tmp_path, path)
 }

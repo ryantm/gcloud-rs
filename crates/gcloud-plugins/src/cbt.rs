@@ -90,28 +90,40 @@ fn execute_cbt(
             let proj = ctx.require_project()?;
             let http = HttpClient::from_context(ctx)?;
             let tok = AuthManager::get_access_token(ctx, &http)?;
-            let base = ctx.resolve_api_base_url("bigtableadmin", BT_BASE);
-            let url = format!("{base}v2/projects/{proj}/instances?alt=json");
-            let resp = http.api_request(ctx, "GET", &url, Some(&tok), None, None)?;
-            if !resp.is_success() {
-                return Err(format_api_error("cbt.listinstances", &resp));
-            }
-            let val = resp.json()?;
+            let base = resolve_bt_base(ctx);
             let mut out = String::from("Instance Name\tInfo\n-------------\t----\n");
-            if let Some(arr) = val.get("instances").and_then(|v| v.as_array()) {
-                for inst in arr {
-                    let name = inst
-                        .get("name")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .rsplit('/')
-                        .next()
-                        .unwrap_or("");
-                    let disp = inst
-                        .get("displayName")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    out.push_str(&format!("{name}\t{disp}\n"));
+            let mut page_token: Option<String> = None;
+            loop {
+                let mut q = vec![("alt", "json")];
+                if let Some(ref pt) = page_token {
+                    q.push(("pageToken", pt.as_str()));
+                }
+                let qs = gcloud_http::build_query_string(&q);
+                let url = format!("{base}v2/projects/{proj}/instances?{qs}");
+                let resp = http.api_request(ctx, "GET", &url, Some(&tok), None, None)?;
+                if !resp.is_success() {
+                    return Err(format_api_error("cbt.listinstances", &resp));
+                }
+                let val = resp.json()?;
+                if let Some(arr) = val.get("instances").and_then(|v| v.as_array()) {
+                    for inst in arr {
+                        let name = inst
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .rsplit('/')
+                            .next()
+                            .unwrap_or("");
+                        let disp = inst
+                            .get("displayName")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        out.push_str(&format!("{name}\t{disp}\n"));
+                    }
+                }
+                match val.get("nextPageToken").and_then(|v| v.as_str()) {
+                    Some(pt) if !pt.is_empty() => page_token = Some(pt.to_string()),
+                    _ => break,
                 }
             }
             Ok(out)
@@ -121,20 +133,32 @@ fn execute_cbt(
             let inst = instance.unwrap_or("default");
             let http = HttpClient::from_context(ctx)?;
             let tok = AuthManager::get_access_token(ctx, &http)?;
-            let base = ctx.resolve_api_base_url("bigtableadmin", BT_BASE);
-            let url = format!("{base}v2/projects/{proj}/instances/{inst}/tables?alt=json");
-            let resp = http.api_request(ctx, "GET", &url, Some(&tok), None, None)?;
-            if !resp.is_success() {
-                return Err(format_api_error("cbt.ls", &resp));
-            }
-            let val = resp.json()?;
+            let base = resolve_bt_base(ctx);
             let mut out = String::new();
-            if let Some(arr) = val.get("tables").and_then(|v| v.as_array()) {
-                for t in arr {
-                    if let Some(name) = t.get("name").and_then(|v| v.as_str()) {
-                        out.push_str(name.rsplit('/').next().unwrap_or(name));
-                        out.push('\n');
+            let mut page_token: Option<String> = None;
+            loop {
+                let mut q = vec![("alt", "json")];
+                if let Some(ref pt) = page_token {
+                    q.push(("pageToken", pt.as_str()));
+                }
+                let qs = gcloud_http::build_query_string(&q);
+                let url = format!("{base}v2/projects/{proj}/instances/{inst}/tables?{qs}");
+                let resp = http.api_request(ctx, "GET", &url, Some(&tok), None, None)?;
+                if !resp.is_success() {
+                    return Err(format_api_error("cbt.ls", &resp));
+                }
+                let val = resp.json()?;
+                if let Some(arr) = val.get("tables").and_then(|v| v.as_array()) {
+                    for t in arr {
+                        if let Some(name) = t.get("name").and_then(|v| v.as_str()) {
+                            out.push_str(name.rsplit('/').next().unwrap_or(name));
+                            out.push('\n');
+                        }
                     }
+                }
+                match val.get("nextPageToken").and_then(|v| v.as_str()) {
+                    Some(pt) if !pt.is_empty() => page_token = Some(pt.to_string()),
+                    _ => break,
                 }
             }
             Ok(out)

@@ -51,7 +51,18 @@ pub fn run_cli(args: &[String]) -> i32 {
     let mut file_path: Option<String> = None;
 
     let mut i = 0;
+    let mut after_double_dash = false;
     while i < args.len() {
+        if after_double_dash {
+            file_path = Some(args[i].clone());
+            i += 1;
+            continue;
+        }
+        if args[i] == "--" {
+            after_double_dash = true;
+            i += 1;
+            continue;
+        }
         match args[i].as_str() {
             "-h" | "--help" => {
                 println!(

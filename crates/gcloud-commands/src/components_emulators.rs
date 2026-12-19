@@ -28,12 +28,22 @@ pub fn dispatch_components(
 }
 
 pub fn dispatch_emulators(
-    _ctx: &RuntimeContext,
+    ctx: &RuntimeContext,
     sub: &[&str],
     args: &ParsedCmdArgs,
 ) -> Result<Option<CommandOutput>> {
     match sub {
         [svc, "env-init"] => {
+            if !matches!(
+                *svc,
+                "pubsub" | "firestore" | "datastore" | "bigtable" | "spanner"
+            ) {
+                return Err(GcloudError::InvalidChoice {
+                    command: ctx.command_dot_path.clone(),
+                    choice: (*svc).to_string(),
+                    detail: String::new(),
+                });
+            }
             let port = default_emulator_port(svc);
             let hp = args
                 .flag("host-port")
@@ -42,6 +52,16 @@ pub fn dispatch_emulators(
             Ok(Some(CommandOutput::ok(emulator_env_init(svc, &hp))))
         }
         [svc, "start"] => {
+            if !matches!(
+                *svc,
+                "pubsub" | "firestore" | "datastore" | "bigtable" | "spanner"
+            ) {
+                return Err(GcloudError::InvalidChoice {
+                    command: ctx.command_dot_path.clone(),
+                    choice: (*svc).to_string(),
+                    detail: String::new(),
+                });
+            }
             let port = default_emulator_port(svc);
             let hp = args
                 .flag("host-port")
@@ -198,6 +218,13 @@ fn components_install(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comm
 }
 
 fn components_remove(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
+    if args.positionals.is_empty() {
+        return Err(GcloudError::InvalidArgument {
+            command: ctx.command_dot_path.clone(),
+            flag: "COMPONENT_IDS".into(),
+            message: "Must specify at least one component ID.".into(),
+        });
+    }
     let mut extras = load_installed_extras(ctx);
     let mut stderr = String::new();
     for id in &args.positionals {

@@ -30,6 +30,14 @@ impl ParsedCmdArgs {
         self.flags.contains_key(name)
     }
 
+    /// Insert/append a flag value while moving `name` to the back of `IndexMap`
+    /// so `bool_flag` rightmost-wins checks (`--foo --no-foo --foo`) are always exact.
+    pub fn push_flag(&mut self, name: String, val: String) {
+        let mut vals = self.flags.shift_remove(&name).unwrap_or_default();
+        vals.push(val);
+        self.flags.insert(name, vals);
+    }
+
     pub fn bool_flag(&self, name: &str) -> bool {
         let neg_name = format!("no-{name}");
         let pos_idx = self.flags.get_index_of(name);
@@ -285,16 +293,34 @@ pub fn execute_declarative(
     }
 
     // If the user passed a full resource name (`projects/p/locations/l/...`) as the positional
-    // resource argument, extract its path segments or use it directly on `relative_path`
-    // so `flat_path` never double-prefixes it.
+    // resource argument, extract its path segments into `path_vars` and/or substitute directly
+    // on `{+name}` / `{+parent}` / `{+resource}` so `flat_path` never double-prefixes it.
     let first_pos_is_full_resource = args.positionals.first().is_some_and(|p| {
         p.starts_with("projects/") || p.starts_with("organizations/") || p.starts_with("folders/")
     });
+    if first_pos_is_full_resource && let Some(full_name) = args.positionals.first() {
+        let segs: Vec<&str> = full_name.split('/').collect();
+        let mut j = 0;
+        while j + 1 < segs.len() {
+            let coll_seg = segs[j];
+            let id_seg = segs[j + 1];
+            path_vars.insert(format!("{coll_seg}Id"), id_seg.to_string());
+            if let Some(singular) = coll_seg.strip_suffix('s') {
+                path_vars.insert(singular.to_string(), id_seg.to_string());
+                path_vars.insert(format!("{singular}Id"), id_seg.to_string());
+            }
+            j += 2;
+        }
+    }
     let resolved_path = if first_pos_is_full_resource
-        && method.relative_path.contains("{+name}")
         && let Some(full_name) = args.positionals.first()
+        && let Some(ph) = ["{+name}", "{+parent}", "{+resource}"]
+            .into_iter()
+            .find(|ph| method.relative_path.contains(ph))
     {
-        method.relative_path.replace("{+name}", full_name)
+        method
+            .relative_path
+            .replace(ph, &encode_reserved_path(full_name))
     } else {
         let template = method
             .flat_path
@@ -314,8 +340,9 @@ pub fn execute_declarative(
     }
     let mut body_root = Value::Object(Map::new());
 
-    // Bind positional resource ID to `request_id_field` on AIP-133 create/insert mutations
-    if let Some(rs) = &res_spec
+    // Bind positional resource ID to `request_id_field` ONLY on AIP-133 create/insert mutations
+    if matches!(spec.method.as_str(), "create" | "insert")
+        && let Some(rs) = &res_spec
         && let Some(req_id_field) = &rs.request_id_field
         && !req_id_field.is_empty()
         && let Some(pos_id) = args.positionals.first()
@@ -411,7 +438,7 @@ pub fn execute_declarative(
         if param.repeated {
             let expanded: Vec<String> = pos_vals
                 .iter()
-                .flat_map(|v| v.split(',').map(|s| s.trim().to_string()))
+                .flat_map(|v| split_gcloud_list_value(v))
                 .filter(|s| !s.is_empty())
                 .collect();
             if method.query_params.iter().any(|q| q == &param.api_field) {
@@ -452,7 +479,9 @@ pub fn execute_declarative(
             let neg_arg = format!("no-{}", param.arg_name);
             let provided = !args.flag_values(&param.arg_name).is_empty() || args.has_flag(&neg_arg);
             if provided && !param.api_field.is_empty() {
-                if method.query_params.iter().any(|q| q == &param.api_field) {
+                if method.query_params.iter().any(|q| q == &param.api_field)
+                    || method.path_params.iter().any(|p| p == &param.api_field)
+                {
                     continue;
                 }
                 let field = if let Some(rf) = &method.request_field {
@@ -486,6 +515,7 @@ pub fn execute_declarative(
             .or_else(|| path_vars.get("region"))
             .filter(|l| !l.is_empty() && *l != "global")
         {
+            validate_region_label(&ctx.command_dot_path, "--region", loc)?;
             format!("https://{loc}-aiplatform.googleapis.com/")
         } else {
             api.base_url.clone()
@@ -497,6 +527,7 @@ pub fn execute_declarative(
             .or_else(|| path_vars.get("region"))
             .filter(|l| !l.is_empty() && *l != "global")
         {
+            validate_region_label(&ctx.command_dot_path, "--location", loc)?;
             // Strip zone suffix if a zone like `us-central1-a` was provided
             let parts: Vec<&str> = loc.split('-').collect();
             let region = if parts.len() >= 3
@@ -629,38 +660,85 @@ pub fn execute_declarative(
             return Err(format_api_error(&ctx.command_dot_path, &resp));
         }
         let mut json = resp.json()?;
-        // Poll Long-Running Operation (`async_collection`) until `done: true` unless `--async` was set
-        if spec.async_collection.is_some()
-            && !args.bool_flag("async")
-            && json.get("done").and_then(|v| v.as_bool()) == Some(false)
-            && let Some(op_name) = json
+        // Poll Long-Running Operation (`async_collection`) until `done: true` unless `--async` was set.
+        // Proto3 JSON omits `"done": false`, so poll whenever `done != Some(true)` and an op `name` exists.
+        if spec.async_collection.is_some() && !args.bool_flag("async") {
+            if json.get("done").and_then(|v| v.as_bool()) == Some(true) {
+                if let Some(err_obj) = json.get("error").filter(|v| !v.is_null()) {
+                    let msg = err_obj
+                        .get("message")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Operation failed");
+                    return Err(GcloudError::CommandError {
+                        command: ctx.command_dot_path.clone(),
+                        message: msg.to_string(),
+                    });
+                }
+                if let Some(res_obj) = json.get("response").cloned() {
+                    json = res_obj;
+                }
+            } else if let Some(op_name) = json
                 .get("name")
                 .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
                 .map(|s| s.to_string())
-        {
-            let poll_path = format!("{}/{}", api.version, op_name.trim_start_matches('/'));
-            let poll_url = format!("{}?alt=json", join_declarative_url(&base, &poll_path));
-            for attempt in 0..120u32 {
-                let wait_ms = if attempt < 5 { 500 } else { 2000 };
-                std::thread::sleep(std::time::Duration::from_millis(wait_ms));
-                let presp = http.api_request(ctx, "GET", &poll_url, Some(&token), None, None)?;
-                if !presp.is_success() {
-                    return Err(format_api_error(&ctx.command_dot_path, &presp));
-                }
-                let pjson = presp.json()?;
-                if pjson.get("done").and_then(|v| v.as_bool()) == Some(true) {
-                    if let Some(err_obj) = pjson.get("error") {
-                        let msg = err_obj
-                            .get("message")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("Operation failed");
-                        return Err(GcloudError::CommandError {
-                            command: ctx.command_dot_path.clone(),
-                            message: msg.to_string(),
-                        });
+            {
+                let poll_url = if op_name.starts_with("http://") || op_name.starts_with("https://")
+                {
+                    if op_name.contains('?') {
+                        op_name.clone()
+                    } else {
+                        format!("{op_name}?alt=json")
                     }
-                    json = pjson.get("response").cloned().unwrap_or(pjson);
-                    break;
+                } else {
+                    let trimmed_op = op_name.trim_start_matches('/');
+                    let ver_prefix = format!("{}/", api.version);
+                    let poll_path = if trimmed_op.starts_with(&ver_prefix) {
+                        trimmed_op.to_string()
+                    } else {
+                        format!("{ver_prefix}{trimmed_op}")
+                    };
+                    format!("{}?alt=json", join_declarative_url(&base, &poll_path))
+                };
+                let mut completed = false;
+                for attempt in 0..120u32 {
+                    let wait_ms = if attempt < 5 { 500 } else { 2000 };
+                    std::thread::sleep(std::time::Duration::from_millis(wait_ms));
+                    let presp = http.api_request(
+                        ctx,
+                        "GET",
+                        &poll_url,
+                        Some(&token),
+                        None,
+                        extra_headers.as_ref(),
+                    )?;
+                    if !presp.is_success() {
+                        return Err(format_api_error(&ctx.command_dot_path, &presp));
+                    }
+                    let pjson = presp.json()?;
+                    if pjson.get("done").and_then(|v| v.as_bool()) == Some(true) {
+                        if let Some(err_obj) = pjson.get("error").filter(|v| !v.is_null()) {
+                            let msg = err_obj
+                                .get("message")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("Operation failed");
+                            return Err(GcloudError::CommandError {
+                                command: ctx.command_dot_path.clone(),
+                                message: msg.to_string(),
+                            });
+                        }
+                        json = pjson.get("response").cloned().unwrap_or(pjson);
+                        completed = true;
+                        break;
+                    }
+                }
+                if !completed {
+                    return Err(GcloudError::CommandError {
+                        command: ctx.command_dot_path.clone(),
+                        message: format!(
+                            "Timed out waiting for operation [{op_name}] to complete."
+                        ),
+                    });
                 }
             }
         }
@@ -707,6 +785,75 @@ fn find_method<'a>(
         .find(|m| m.method_id.ends_with(&suffix) && m.method_id.contains(coll_rest))
 }
 
+fn validate_region_label(command: &str, flag: &str, val: &str) -> Result<()> {
+    if val.is_empty()
+        || val.len() > 63
+        || !val
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        || val.starts_with('-')
+        || val.ends_with('-')
+    {
+        return Err(GcloudError::InvalidArgument {
+            command: command.to_string(),
+            flag: flag.to_string(),
+            message: format!("Invalid location/region value: '{val}'."),
+        });
+    }
+    Ok(())
+}
+
+fn encode_path_segment(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.as_bytes() {
+        let unreserved =
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b':' | b'@');
+        if unreserved {
+            out.push(*b as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+fn encode_reserved_path(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.as_bytes() {
+        let allowed = b.is_ascii_alphanumeric()
+            || matches!(b, b'-' | b'.' | b'_' | b'~' | b'/' | b':' | b'@');
+        if allowed {
+            out.push(*b as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+fn split_gcloud_list_value(raw: &str) -> Vec<String> {
+    if let Some(rest) = raw.strip_prefix('^')
+        && let Some(end) = rest.find('^')
+        && end > 0
+    {
+        let delim = &rest[..end];
+        let body = &rest[end + 1..];
+        return body.split(delim).map(|s| s.to_string()).collect();
+    }
+    raw.split(',').map(|s| s.trim().to_string()).collect()
+}
+
+fn lookup_path_var<'a>(vars: &'a BTreeMap<String, String>, var_name: &str) -> Option<&'a str> {
+    if let Some(v) = vars.get(var_name) {
+        return Some(v.as_str());
+    }
+    vars.iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(var_name))
+        .map(|(_, v)| v.as_str())
+}
+
 fn substitute_path_template(
     ctx: &RuntimeContext,
     template: &str,
@@ -721,14 +868,25 @@ fn substitute_path_template(
         let after = &rest[open + 1..];
         let close = after.find('}').unwrap_or(after.len());
         let expr = &after[..close];
+        let is_reserved = expr.starts_with('+');
         let var_name = expr.trim_start_matches('+');
-        if let Some(val) = vars.get(var_name) {
-            out.push_str(val);
+        let remaining_after = if close < after.len() {
+            &after[close + 1..]
+        } else {
+            ""
+        };
+        let is_last_placeholder = !remaining_after.contains('{');
+        if let Some(val) = lookup_path_var(vars, var_name) {
+            if is_reserved {
+                out.push_str(&encode_reserved_path(val));
+            } else {
+                out.push_str(&encode_path_segment(val));
+            }
         } else if var_name == "parent" || var_name == "name" {
             // Construct hierarchical resource path (e.g. projects/{projectsId}/locations/{locationsId}...)
-            let proj = vars.get("projectsId").map(|s| s.as_str()).unwrap_or("-");
-            let loc = match vars.get("locationsId") {
-                Some(l) => l.as_str(),
+            let proj = lookup_path_var(vars, "projectsId").unwrap_or("-");
+            let loc = match lookup_path_var(vars, "locationsId") {
+                Some(l) => l,
                 None => {
                     return Err(GcloudError::InvalidArgument {
                         command: ctx.command_dot_path.clone(),
@@ -737,28 +895,55 @@ fn substitute_path_template(
                     });
                 }
             };
+            let enc_proj = encode_path_segment(proj);
+            let enc_loc = encode_path_segment(loc);
             if var_name == "parent" {
-                out.push_str(&format!("projects/{proj}/locations/{loc}"));
+                out.push_str(&format!("projects/{enc_proj}/locations/{enc_loc}"));
             } else if let Some(pos) = args.positionals.first() {
                 if pos.contains('/') {
-                    out.push_str(pos);
+                    out.push_str(&encode_reserved_path(pos));
                 } else {
                     let coll_leaf = res_spec
                         .map(|r| r.collection.rsplit('.').next().unwrap_or("resources"))
                         .unwrap_or("resources");
+                    let enc_pos = encode_path_segment(pos);
                     out.push_str(&format!(
-                        "projects/{proj}/locations/{loc}/{coll_leaf}/{pos}"
+                        "projects/{enc_proj}/locations/{enc_loc}/{coll_leaf}/{enc_pos}"
                     ));
                 }
             }
-        } else if let Some(first_pos) = args.positionals.first() {
-            out.push_str(first_pos);
+        } else if res_spec.is_none()
+            && is_last_placeholder
+            && !matches!(
+                var_name,
+                "location"
+                    | "locationsId"
+                    | "region"
+                    | "regionsId"
+                    | "zone"
+                    | "zonesId"
+                    | "project"
+                    | "projectId"
+                    | "projectsId"
+                    | "organization"
+                    | "organizationsId"
+            )
+            && let Some(first_pos) = args.positionals.first()
+        {
+            if is_reserved {
+                out.push_str(&encode_reserved_path(first_pos));
+            } else {
+                out.push_str(&encode_path_segment(first_pos));
+            }
         } else {
             let flag_hint = res_spec
                 .and_then(|rs| {
                     rs.attributes
                         .iter()
-                        .find(|a| a.parameter_name == var_name || a.attribute_name == var_name)
+                        .find(|a| {
+                            a.parameter_name.eq_ignore_ascii_case(var_name)
+                                || a.attribute_name.eq_ignore_ascii_case(var_name)
+                        })
                         .map(|a| a.attribute_name.replace('_', "-"))
                 })
                 .unwrap_or_else(|| {
@@ -773,11 +958,7 @@ fn substitute_path_template(
                 message: "Must be specified.".into(),
             });
         }
-        rest = if close < after.len() {
-            &after[close + 1..]
-        } else {
-            ""
-        };
+        rest = remaining_after;
     }
     out.push_str(rest);
     Ok(out)
@@ -791,7 +972,7 @@ fn apply_param(
     query_pairs: &mut Vec<(String, String)>,
     body_root: &mut Value,
 ) {
-    if api_field.is_empty() {
+    if api_field.is_empty() || method.path_params.iter().any(|p| p == api_field) {
         return;
     }
     if method.query_params.iter().any(|q| q == api_field) {
@@ -839,9 +1020,15 @@ fn extract_list_items(json: &Value) -> Vec<Value> {
     }
     if let Some(map) = json.as_object() {
         for (k, v) in map {
-            if k != "nextPageToken"
-                && k != "unreachable"
-                && let Some(arr) = v.as_array()
+            if !matches!(
+                k.as_str(),
+                "nextPageToken"
+                    | "unreachable"
+                    | "unreachableLocations"
+                    | "failedLocations"
+                    | "warnings"
+                    | "errors"
+            ) && let Some(arr) = v.as_array()
             {
                 return arr.clone();
             }

@@ -100,22 +100,41 @@ pub fn validate_format(fmt: &str) -> Result<(), String> {
 
 /// Apply `--flatten`, `--filter`, `--sort-by`, `--limit`, and `--format` to a list of resources.
 pub fn format_list(mut items: Vec<Value>, opts: &DisplayOptions) -> String {
-    // 1. Flatten
+    // 1. Flatten (supports nested array paths like `bindings[].members[]`)
     for flat_key in &opts.flatten {
-        let clean_key = flat_key.trim_end_matches("[]");
-        let mut next = Vec::new();
-        for item in items {
-            if let Some(Value::Array(arr)) = projection::lookup_single(&item, clean_key) {
-                for elem in arr {
-                    let mut cloned = item.clone();
-                    set_nested(&mut cloned, clean_key, elem);
-                    next.push(cloned);
+        let mut stages: Vec<String> = Vec::new();
+        let mut prefix = String::new();
+        for part in flat_key.split("[]") {
+            let trimmed = part.trim_start_matches('.');
+            if !trimmed.is_empty() {
+                if !prefix.is_empty() {
+                    prefix.push('.');
                 }
-            } else {
-                next.push(item);
+                prefix.push_str(trimmed);
+                stages.push(prefix.clone());
             }
         }
-        items = next;
+        if stages.is_empty() {
+            let clean = flat_key.trim_end_matches("[]");
+            if !clean.is_empty() {
+                stages.push(clean.to_string());
+            }
+        }
+        for stage_key in stages {
+            let mut next = Vec::new();
+            for item in items {
+                if let Some(Value::Array(arr)) = projection::lookup_single(&item, &stage_key) {
+                    for elem in arr {
+                        let mut cloned = item.clone();
+                        set_nested(&mut cloned, &stage_key, elem);
+                        next.push(cloned);
+                    }
+                } else {
+                    next.push(item);
+                }
+            }
+            items = next;
+        }
     }
 
     // 2. Filter
@@ -139,7 +158,10 @@ pub fn format_list(mut items: Vec<Value>, opts: &DisplayOptions) -> String {
                 let vb = projection::lookup_single(b, field)
                     .map(|v| projection::scalar_to_string(&v))
                     .unwrap_or_default();
-                let ord = if let (Ok(na), Ok(nb)) = (va.parse::<f64>(), vb.parse::<f64>()) {
+                let ord = if let (Ok(na), Ok(nb)) = (va.parse::<f64>(), vb.parse::<f64>())
+                    && na.is_finite()
+                    && nb.is_finite()
+                {
                     na.partial_cmp(&nb).unwrap_or(std::cmp::Ordering::Equal)
                 } else {
                     va.cmp(&vb)
@@ -185,6 +207,8 @@ pub fn format_list(mut items: Vec<Value>, opts: &DisplayOptions) -> String {
     let fmt = opts
         .format
         .as_deref()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
         .unwrap_or(opts.default_format.as_str())
         .trim();
 
@@ -209,6 +233,8 @@ pub fn format_single(item: &Value, opts: &DisplayOptions) -> String {
     let fmt = opts
         .format
         .as_deref()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
         .unwrap_or(opts.default_format.as_str())
         .trim();
     if fmt == "json" {
@@ -263,11 +289,13 @@ fn render_items(items: &[Value], fmt: &str, is_list: bool, explicit_sort: bool) 
 
     let (kind, attrs, inner) = parse_format_expr(fmt);
     match kind.as_str() {
+        "none" | "disable" => String::new(),
         "table" => render_table(items, &attrs, &inner, explicit_sort),
         "value" => render_value(items, &attrs, &inner),
         "csv" => render_csv(items, &attrs, &inner),
         "list" => render_bullet_list(items, &inner),
         "get" => render_value(items, &attrs, &inner),
+        "object" => render_python_object(items, is_list),
         "config" => {
             if inner.is_empty() {
                 render_config(items)
@@ -362,6 +390,60 @@ fn render_config(items: &[Value]) -> String {
     out
 }
 
+fn render_python_object(items: &[Value], is_list: bool) -> String {
+    fn repr_val(v: &Value) -> String {
+        match v {
+            Value::Null => "None".to_string(),
+            Value::Bool(b) => if *b { "True" } else { "False" }.to_string(),
+            Value::Number(n) => n.to_string(),
+            Value::String(s) => {
+                let escaped = s
+                    .replace('\\', "\\\\")
+                    .replace('\'', "\\'")
+                    .replace('\n', "\\n")
+                    .replace('\r', "\\r")
+                    .replace('\t', "\\t");
+                format!("'{escaped}'")
+            }
+            Value::Array(arr) => {
+                let parts: Vec<String> = arr.iter().map(repr_val).collect();
+                format!("[{}]", parts.join(", "))
+            }
+            Value::Object(map) => {
+                let mut keys: Vec<&String> = map.keys().collect();
+                keys.sort();
+                let parts: Vec<String> = keys
+                    .into_iter()
+                    .map(|k| {
+                        let ks = repr_val(&Value::String(k.clone()));
+                        format!("{ks}: {}", repr_val(&map[k]))
+                    })
+                    .collect();
+                format!("{{{}}}", parts.join(", "))
+            }
+        }
+    }
+    if is_list {
+        let parts: Vec<String> = items.iter().map(repr_val).collect();
+        format!("[{}]", parts.join(", "))
+    } else if let Some(first) = items.first() {
+        repr_val(first)
+    } else {
+        String::new()
+    }
+}
+
+fn strip_one_quote_pair(s: &str) -> &str {
+    let t = s.trim();
+    if t.len() >= 2
+        && ((t.starts_with('\'') && t.ends_with('\'')) || (t.starts_with('"') && t.ends_with('"')))
+    {
+        &t[1..t.len() - 1]
+    } else {
+        t
+    }
+}
+
 fn render_multi(items: &[Value], inner: &str) -> String {
     let mut out = String::new();
     let specs = projection::split_top_level(inner, ',');
@@ -373,10 +455,13 @@ fn render_multi(items: &[Value], inner: &str) -> String {
             }
             if let Some((key_part, rest)) = s.split_once(":format=") {
                 let key = key_part.trim();
-                let sub_fmt = rest.trim().trim_matches(&['\'', '"'][..]);
+                let sub_fmt = strip_one_quote_pair(rest);
                 let val = projection::lookup_single(item, key).unwrap_or(Value::Null);
-                let sub_slice = vec![val];
-                out.push_str(&render_items(&sub_slice, sub_fmt, false, false));
+                if let Value::Array(arr) = val {
+                    out.push_str(&render_items(&arr, sub_fmt, true, false));
+                } else {
+                    out.push_str(&render_items(&[val], sub_fmt, false, false));
+                }
             }
         }
     }
@@ -429,23 +514,26 @@ fn render_flattened_projected(items: &[Value], inner: &str, is_list: bool) -> St
     }
     let mut out = String::new();
     for item in items {
-        let mut pairs: Vec<(String, String)> = cols
+        // Match Python FlattenedPrinter: sort by full field key path, display leaf label (lowercase).
+        let mut triples: Vec<(String, String, String)> = cols
             .iter()
             .filter_map(|c| {
                 let v = projection::eval_column(item, c);
                 if v.is_empty() {
                     None
                 } else {
-                    Some((camel_to_snake_key(&c.key), v))
+                    let display_key = c.label.to_ascii_lowercase();
+                    let sort_key = camel_to_snake_key(&c.key);
+                    Some((sort_key, display_key, v))
                 }
             })
             .collect();
-        pairs.sort_by(|a, b| a.0.cmp(&b.0));
+        triples.sort_by(|a, b| a.0.cmp(&b.0));
         if is_list {
             out.push_str("---\n");
         }
-        let max_k = pairs.iter().map(|(k, _)| k.len()).max().unwrap_or(0);
-        for (k, v) in pairs {
+        let max_k = triples.iter().map(|(_, k, _)| k.len()).max().unwrap_or(0);
+        for (_, k, v) in triples {
             let pad = max_k + 1 - k.len();
             out.push_str(&format!("{k}:{}{v}\n", " ".repeat(pad)));
         }
@@ -530,7 +618,7 @@ fn render_table(items: &[Value], attrs: &[String], inner: &str, explicit_sort: b
     let title = attrs
         .iter()
         .find_map(|a| a.strip_prefix("title="))
-        .map(|s| s.trim_matches(&['\'', '"'][..]).to_string());
+        .map(|s| strip_one_quote_pair(s).to_string());
 
     let mut rows: Vec<Vec<String>> = Vec::with_capacity(items.len());
     for item in items {
@@ -570,7 +658,7 @@ fn render_table(items: &[Value], attrs: &[String], inner: &str, explicit_sort: b
             rows.sort_by(|a, b| {
                 for &(_, idx, rev) in &sort_cols {
                     let ord = match (a[idx].parse::<f64>(), b[idx].parse::<f64>()) {
-                        (Ok(na), Ok(nb)) => {
+                        (Ok(na), Ok(nb)) if na.is_finite() && nb.is_finite() => {
                             na.partial_cmp(&nb).unwrap_or(std::cmp::Ordering::Equal)
                         }
                         _ => a[idx].cmp(&b[idx]),
@@ -744,7 +832,7 @@ fn format_plain_row(
 }
 
 fn unescape_format_attr(s: &str) -> String {
-    let inner = s.trim_matches(&['\'', '"'][..]);
+    let inner = strip_one_quote_pair(s);
     let mut out = String::with_capacity(inner.len());
     let mut chars = inner.chars();
     while let Some(c) = chars.next() {
@@ -873,15 +961,23 @@ fn render_bullet_list(items: &[Value], inner: &str) -> String {
     };
     let mut out = String::new();
     for item in items {
-        let line = if cols.is_empty() {
-            projection::scalar_to_string(item)
+        if cols.is_empty() {
+            let line = projection::scalar_to_string(item);
+            out.push_str(&format!(" - {line}\n"));
         } else {
-            cols.iter()
+            let vals: Vec<String> = cols
+                .iter()
                 .map(|c| projection::eval_column(item, c))
-                .collect::<Vec<_>>()
-                .join(" ")
-        };
-        out.push_str(&format!(" - {line}\n"));
+                .filter(|s| !s.is_empty())
+                .collect();
+            for (idx, v) in vals.into_iter().enumerate() {
+                if idx == 0 {
+                    out.push_str(&format!(" - {v}\n"));
+                } else {
+                    out.push_str(&format!("   {v}\n"));
+                }
+            }
+        }
     }
     out
 }

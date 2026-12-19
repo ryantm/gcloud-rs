@@ -227,14 +227,25 @@ fn sa_keys_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
-    if let Some(cb_raw) = args.flag("created-before")
-        && let Ok(cutoff) = chrono::DateTime::parse_from_rfc3339(cb_raw)
-    {
+    if let Some(cb_raw) = args.flag("created-before") {
+        let cutoff = chrono::DateTime::parse_from_rfc3339(cb_raw)
+            .map(|dt| dt.with_timezone(&chrono::Utc))
+            .or_else(|_| {
+                chrono::NaiveDate::parse_from_str(cb_raw, "%Y-%m-%d")
+                    .map(|d| d.and_hms_opt(0, 0, 0).unwrap().and_utc())
+            })
+            .map_err(|_| GcloudError::InvalidArgument {
+                command: ctx.command_dot_path.clone(),
+                flag: "--created-before".into(),
+                message: format!(
+                    "Invalid datetime '{cb_raw}'. Expected ISO-8601 / RFC3339 or YYYY-MM-DD."
+                ),
+            })?;
         items.retain(|k| {
             k.get("validAfterTime")
                 .and_then(|v| v.as_str())
                 .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                .is_some_and(|ts| ts < cutoff)
+                .is_some_and(|ts| ts.with_timezone(&chrono::Utc) < cutoff)
         });
     }
     let opts = make_display_options(
@@ -299,7 +310,11 @@ fn sa_keys_create(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandO
     let b64 = val
         .get("privateKeyData")
         .and_then(|v| v.as_str())
-        .unwrap_or("");
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| GcloudError::CommandError {
+            command: ctx.command_dot_path.clone(),
+            message: "IAM API response missing privateKeyData.".into(),
+        })?;
     let raw_bytes = base64::engine::general_purpose::STANDARD
         .decode(b64)
         .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(b64))
@@ -325,12 +340,35 @@ fn sa_keys_create(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandO
             exit_code: 0,
         });
     }
-    std::fs::write(output_file, &raw_bytes)?;
-    #[cfg(unix)]
+    let out_path = std::path::Path::new(output_file);
+    let tmp_path = out_path.with_extension(format!(
+        "tmp.{}.{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(output_file, std::fs::Permissions::from_mode(0o600));
+        use std::io::Write;
+        #[cfg(unix)]
+        let mut f = {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&tmp_path)?
+        };
+        #[cfg(not(unix))]
+        let mut f = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp_path)?;
+        f.write_all(&raw_bytes)?;
+        f.sync_all()?;
     }
+    std::fs::rename(&tmp_path, out_path)?;
     Ok(CommandOutput::with_stderr(String::new(), stderr))
 }
 
@@ -472,7 +510,8 @@ fn roles_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
     let path = if let Some(proj) = args.flag("project").or(ctx.flags.project.as_deref()) {
         format!("v1/projects/{proj}/roles")
     } else if let Some(org) = args.flag("organization") {
-        format!("v1/organizations/{org}/roles")
+        let org_id = org.trim_start_matches("organizations/");
+        format!("v1/organizations/{org_id}/roles")
     } else {
         "v1/roles".to_string()
     };

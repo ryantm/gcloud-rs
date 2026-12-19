@@ -434,6 +434,12 @@ pub fn dispatch_ai(
     sub: &[&str],
     args: &ParsedCmdArgs,
 ) -> Result<Option<CommandOutput>> {
+    if !matches!(
+        sub,
+        ["models", "list"] | ["endpoints", "list"] | ["datasets", "list"] | ["custom-jobs", "list"]
+    ) {
+        return Ok(None);
+    }
     let project = ctx.require_project()?;
     let region = args
         .flag("region")
@@ -443,6 +449,7 @@ pub fn dispatch_ai(
     let regional_base = if region == "global" {
         AIPLATFORM_V1.to_string()
     } else {
+        crate::validate_region_label(&ctx.command_dot_path, "--region", &region)?;
         format!("https://{region}-aiplatform.googleapis.com/")
     };
     let endpoint_stderr = if ctx.user_output_enabled() {
@@ -564,13 +571,13 @@ pub fn dispatch_security_and_apis(
             Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         ("org-policies", ["list"]) => {
-            let parent = if let Some(p) = args.flag("project").or(ctx.flags.project.as_deref()) {
-                format!("projects/{p}")
-            } else if let Some(o) = args.flag("organization") {
-                format!("organizations/{o}")
-            } else if let Some(f) = args.flag("folder") {
-                format!("folders/{f}")
-            } else {
+            let p_flag = args.flag("project").or(ctx.flags.project.as_deref());
+            let o_flag = args.flag("organization");
+            let f_flag = args.flag("folder");
+            let scope_count = usize::from(p_flag.is_some())
+                + usize::from(o_flag.is_some())
+                + usize::from(f_flag.is_some());
+            let parent = if scope_count != 1 {
                 return Err(GcloudError::UsageError(
                     "\
 ERROR: (gcloud.org-policies.list) Exactly one of (--folder | --organization | --project) must be specified.
@@ -583,6 +590,14 @@ For detailed information on this command and its flags, run:
   gcloud org-policies list --help"
                         .to_string(),
                 ));
+            } else if let Some(p) = p_flag {
+                format!("projects/{}", p.trim_start_matches("projects/"))
+            } else if let Some(o) = o_flag {
+                format!("organizations/{}", o.trim_start_matches("organizations/"))
+            } else if let Some(f) = f_flag {
+                format!("folders/{}", f.trim_start_matches("folders/"))
+            } else {
+                unreachable!()
             };
             let raw_items = api_list_paginated(
                 ctx,

@@ -110,7 +110,9 @@ fn execute_args(raw: &[String]) -> gcloud_core::Result<CommandOutput> {
     if suppress_output {
         out.stdout.clear();
         out.stdout_bytes = None;
-        out.stderr.clear();
+        if out.exit_code == 0 {
+            out.stderr.clear();
+        }
     }
     Ok(out)
 }
@@ -263,16 +265,20 @@ fn execute_parsed(
         return Ok(render_help(&cmd_tokens, track));
     }
     if cmd_tokens.is_empty() {
-        if !meta.unknown_short_flags.is_empty() {
+        if !meta.unknown_short_flags.is_empty() || !cmd_args.flags.is_empty() {
             let root_dot = match track {
                 ReleaseTrack::Ga => "gcloud",
                 ReleaseTrack::Beta => "gcloud.beta",
                 ReleaseTrack::Alpha => "gcloud.alpha",
                 ReleaseTrack::Preview => "gcloud.preview",
             };
+            let mut bad = meta.unknown_short_flags.clone();
+            for k in cmd_args.flags.keys() {
+                bad.push(format!("--{k}"));
+            }
             return Err(GcloudError::UnrecognizedArguments {
                 command: root_dot.to_string(),
-                args: meta.unknown_short_flags.join(" "),
+                args: bad.join(" "),
             });
         }
         // Bare `gcloud` (no args) exits 2 with exact upstream stderr listing.
@@ -304,6 +310,23 @@ fn execute_parsed(
         });
     }
     if cmd_tokens.first().map(|s| s.as_str()) == Some("topic") {
+        if cmd_tokens.len() == 1 {
+            let reg = get_registry();
+            if let Some(group) = reg.get_group("topic") {
+                return Ok(CommandOutput {
+                    stdout: String::new(),
+                    stdout_bytes: None,
+                    stderr: format_missing_subcommand_error(reg, "gcloud.topic", "topic", &group),
+                    exit_code: 2,
+                });
+            }
+        }
+        if cmd_tokens.len() > 2 {
+            return Err(GcloudError::UnrecognizedArguments {
+                command: format!("gcloud.topic.{}", cmd_tokens[1]),
+                args: cmd_tokens[2..].join(" "),
+            });
+        }
         let key = cmd_tokens.join(" ");
         if let Some(page) = get_help_archive().get_page(&key) {
             return Ok(CommandOutput::ok(apply_console_bullets(page)));
@@ -523,7 +546,6 @@ fn match_native_prefix(tokens: &[&str], track: ReleaseTrack) -> Option<(usize, S
         &["topic", "projections"],
         &["topic", "configurations"],
         &["topic", "escaping"],
-        &["topic"],
         &["config", "configurations", "list"],
         &["config", "configurations", "create"],
         &["config", "configurations", "activate"],
@@ -967,11 +989,16 @@ fn validate_declarative_flags(
         return Ok(());
     }
     let mut allowed: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    allowed.insert("async".into());
+    if spec.async_collection.is_some() {
+        allowed.insert("async".into());
+        allowed.insert("no-async".into());
+    }
     for p in &spec.params {
         let norm = p.arg_name.trim_start_matches('-').to_string();
         allowed.insert(norm.clone());
-        allowed.insert(format!("no-{norm}"));
+        if p.param_type == "bool" {
+            allowed.insert(format!("no-{norm}"));
+        }
     }
     let res_spec = spec.resource_inline.clone().or_else(|| {
         spec.resource_ref
@@ -1026,11 +1053,30 @@ fn expand_flags_files_depth(raw: &[String], depth: usize) -> gcloud_core::Result
     }
     let mut out = Vec::with_capacity(raw.len());
     let mut i = 0;
+    let mut after_double_dash = false;
     while i < raw.len() {
         let tok = &raw[i];
+        if after_double_dash {
+            out.push(tok.clone());
+            i += 1;
+            continue;
+        }
+        if tok == "--" {
+            after_double_dash = true;
+            out.push(tok.clone());
+            i += 1;
+            continue;
+        }
         let fpath = if let Some(p) = tok.strip_prefix("--flags-file=") {
             Some(p.to_string())
-        } else if tok == "--flags-file" && i + 1 < raw.len() {
+        } else if tok == "--flags-file" {
+            if i + 1 >= raw.len() {
+                return Err(GcloudError::InvalidArgument {
+                    command: "gcloud".into(),
+                    flag: "--flags-file".into(),
+                    message: "expected one argument".into(),
+                });
+            }
             i += 1;
             Some(raw[i].clone())
         } else {
@@ -1067,6 +1113,14 @@ fn expand_flags_files_depth(raw: &[String], depth: usize) -> gcloud_core::Result
                 } else if let Some(f) = v.as_f64() {
                     out.push(format!("{ks}={f}"));
                 } else if let Some(seq) = v.as_sequence() {
+                    if ks == "--flags-file" {
+                        for item in seq {
+                            if let Some(s) = item.as_str() {
+                                out.push(format!("--flags-file={s}"));
+                            }
+                        }
+                        return;
+                    }
                     let joined: Vec<String> = seq
                         .iter()
                         .filter_map(|item| {
@@ -1280,6 +1334,7 @@ fn parse_argv(
                 }
                 "sort-by" => {
                     let v = take_flag_val(name, inline_val, args, &mut i)?;
+                    global.sort_by.clear();
                     for part in v.split(',') {
                         if !part.is_empty() {
                             global.sort_by.push(part.to_string());
@@ -1320,7 +1375,7 @@ fn parse_argv(
                         v
                     } else if is_known_bool_flag(name) {
                         "true".to_string()
-                    } else if i + 1 < args.len() && !args[i + 1].starts_with('-') {
+                    } else if i + 1 < args.len() && is_flag_value_token(&args[i + 1]) {
                         i += 1;
                         args[i].clone()
                     } else if is_known_value_flag(name) {
@@ -1332,48 +1387,52 @@ fn parse_argv(
                     } else {
                         "true".to_string()
                     };
-                    cmd_args
-                        .flags
-                        .entry(name.to_string())
-                        .or_default()
-                        .push(val);
+                    cmd_args.push_flag(name.to_string(), val);
                     i += 1;
                     continue;
                 }
             }
         }
 
-        // Handle documented command-level short flags (e.g. `storage ls -r/-l/-L/-a`, `storage rm -r/-a/-c`),
+        // Handle documented command-level short flags (including combined clusters like `-la`, `-rL`),
         // and reject any other unknown short flag like `-x` / `-z`.
         if tok.starts_with('-') && tok.len() >= 2 && !tok.starts_with("--") {
             let is_storage_ls =
                 cmd_tokens.len() >= 2 && cmd_tokens[0] == "storage" && cmd_tokens[1] == "ls";
             let is_storage_rm =
                 cmd_tokens.len() >= 2 && cmd_tokens[0] == "storage" && cmd_tokens[1] == "rm";
-            let mapped = if is_storage_ls {
-                match tok.as_str() {
-                    "-r" | "-R" => Some("recursive"),
-                    "-a" => Some("all-versions"),
-                    "-l" => Some("long"),
-                    "-L" => Some("full"),
-                    _ => None,
+            let mut all_matched = true;
+            let mut mapped_flags: Vec<&str> = Vec::new();
+            for ch in tok[1..].chars() {
+                let m = if is_storage_ls {
+                    match ch {
+                        'r' | 'R' => Some("recursive"),
+                        'a' => Some("all-versions"),
+                        'l' => Some("long"),
+                        'L' => Some("full"),
+                        _ => None,
+                    }
+                } else if is_storage_rm {
+                    match ch {
+                        'r' | 'R' => Some("recursive"),
+                        'a' => Some("all-versions"),
+                        'c' => Some("continue-on-error"),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some(long_flag) = m {
+                    mapped_flags.push(long_flag);
+                } else {
+                    all_matched = false;
+                    break;
                 }
-            } else if is_storage_rm {
-                match tok.as_str() {
-                    "-r" | "-R" => Some("recursive"),
-                    "-a" => Some("all-versions"),
-                    "-c" => Some("continue-on-error"),
-                    _ => None,
+            }
+            if all_matched && !mapped_flags.is_empty() {
+                for long_flag in mapped_flags {
+                    cmd_args.push_flag(long_flag.to_string(), "true".to_string());
                 }
-            } else {
-                None
-            };
-            if let Some(long_flag) = mapped {
-                cmd_args
-                    .flags
-                    .entry(long_flag.to_string())
-                    .or_default()
-                    .push("true".to_string());
             } else {
                 meta.unknown_short_flags.push(tok.clone());
             }
@@ -1405,6 +1464,23 @@ fn parse_argv(
     Ok((global, track, cmd_tokens, cmd_args, meta))
 }
 
+fn is_flag_value_token(tok: &str) -> bool {
+    if !tok.starts_with('-') || tok == "-" {
+        return true;
+    }
+    // Allow negative numeric literals like `-5` or `-1.5` as values
+    if let Some(rest) = tok.strip_prefix('-')
+        && !rest.is_empty()
+        && rest
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_digit() || *b == b'.')
+    {
+        return true;
+    }
+    false
+}
+
 fn take_flag_val(
     name: &str,
     inline: Option<String>,
@@ -1430,6 +1506,7 @@ fn is_known_value_flag(name: &str) -> bool {
         name,
         "new-name"
             | "key-file"
+            | "key-file-type"
             | "filter-account"
             | "zone"
             | "zones"
@@ -1444,10 +1521,18 @@ fn is_known_value_flag(name: &str) -> bool {
             | "secret"
             | "database"
             | "iam-account"
+            | "managed-by"
+            | "created-before"
+            | "member"
+            | "role"
+            | "condition"
+            | "condition-from-file"
+            | "display-name"
             | "config"
             | "description"
             | "nodes"
             | "processing-units"
+            | "edition"
             | "billing-account"
             | "organization"
             | "folder"
@@ -1455,14 +1540,37 @@ fn is_known_value_flag(name: &str) -> bool {
             | "cluster"
             | "service"
             | "scope"
+            | "scopes"
+            | "lifetime"
             | "query"
             | "asset-types"
             | "push-endpoint"
+            | "ack-deadline"
+            | "expiration-period"
+            | "message-retention-duration"
+            | "max-messages"
+            | "message"
+            | "attribute"
+            | "ordering-key"
+            | "labels"
+            | "regexp"
+            | "network"
+            | "default-storage-class"
+            | "public-access-prevention"
             | "ddl"
             | "ddl-file"
             | "database-dialect"
             | "order"
             | "freshness"
+            | "resource-names"
+            | "name"
+            | "type"
+            | "status"
+            | "platform"
+            | "namespace"
+            | "dir"
+            | "host-port"
+            | "data-dir"
     )
 }
 
@@ -1854,7 +1962,32 @@ fn apply_console_bullets(page: String) -> String {
     out
 }
 
+fn resolve_help_target(cmd_tokens: &[String], track: ReleaseTrack) -> Vec<String> {
+    if cmd_tokens.is_empty() {
+        return Vec::new();
+    }
+    let reg = get_registry();
+    let full_key = cmd_tokens.join(" ");
+    if reg.get_group(&full_key).is_some() || reg.get_command(&full_key).is_some() {
+        return cmd_tokens.to_vec();
+    }
+    let token_refs: Vec<&str> = cmd_tokens.iter().map(|s| s.as_str()).collect();
+    if let Some((native_len, _)) = match_native_prefix(&token_refs, track) {
+        return cmd_tokens[..native_len].to_vec();
+    }
+    // Only strip trailing positional args after a real leaf command (never after a group!)
+    for split in (1..cmd_tokens.len()).rev() {
+        let cand = cmd_tokens[..split].join(" ");
+        if reg.get_command(&cand).is_some() {
+            return cmd_tokens[..split].to_vec();
+        }
+    }
+    cmd_tokens.to_vec()
+}
+
 fn render_short_help(cmd_tokens: &[String], track: ReleaseTrack) -> CommandOutput {
+    let resolved = resolve_help_target(cmd_tokens, track);
+    let cmd_tokens = resolved.as_slice();
     let reg = get_registry();
     let key = cmd_tokens.join(" ");
     let prefix = match track {
@@ -1997,6 +2130,8 @@ fn render_short_help(cmd_tokens: &[String], track: ReleaseTrack) -> CommandOutpu
 }
 
 fn render_help(cmd_tokens: &[String], track: ReleaseTrack) -> CommandOutput {
+    let resolved = resolve_help_target(cmd_tokens, track);
+    let cmd_tokens = resolved.as_slice();
     let key = cmd_tokens.join(" ");
     // Fast-path: return exact upstream help page from sharded zstd help archive (~0.3ms!)
     let archive_key = match track {

@@ -34,7 +34,10 @@ pub fn dispatch_run(
                 .map(|s| s.to_string())
                 .or_else(|| ctx.config.get_property("run", "region", &ctx.flags));
             let base = match region.as_deref() {
-                Some(r) if !r.is_empty() && r != "-" => format!("https://{r}-run.googleapis.com/"),
+                Some(r) if !r.is_empty() && r != "-" => {
+                    crate::validate_region_label(&ctx.command_dot_path, "--region", r)?;
+                    format!("https://{r}-run.googleapis.com/")
+                }
                 _ => RUN_V1.to_string(),
             };
             let items = api_list_paginated_eager(
@@ -65,6 +68,7 @@ pub fn dispatch_run(
                     flag: "--region".into(),
                     message: "Must be specified (or set `run/region` property).".into(),
                 })?;
+            crate::validate_region_label(&ctx.command_dot_path, "--region", &region)?;
             let base = format!("https://{region}-run.googleapis.com/");
             let val = api_get(
                 ctx,
@@ -213,12 +217,11 @@ pub fn dispatch_container(
             if let Some(p) = kubeconfig_path.parent() {
                 std::fs::create_dir_all(p)?;
             }
-            // Non-destructively merge into existing kubeconfig YAML if present (W17)
-            let mut kube_doc: serde_json::Value = std::fs::read_to_string(&kubeconfig_path)
-                .ok()
-                .and_then(|s| serde_yaml_ng::from_str::<serde_json::Value>(&s).ok())
-                .filter(|v| v.is_object())
-                .unwrap_or_else(|| {
+            // Non-destructively merge into existing kubeconfig YAML if present (W17);
+            // refuse to overwrite a corrupt or non-mapping existing kubeconfig file.
+            let mut kube_doc: serde_json::Value = if kubeconfig_path.exists() {
+                let raw_kc = std::fs::read_to_string(&kubeconfig_path)?;
+                if raw_kc.trim().is_empty() {
                     json!({
                         "apiVersion": "v1",
                         "kind": "Config",
@@ -227,7 +230,37 @@ pub fn dispatch_container(
                         "contexts": [],
                         "users": [],
                     })
-                });
+                } else {
+                    let parsed = serde_yaml_ng::from_str::<serde_json::Value>(&raw_kc).map_err(
+                        |e| GcloudError::CommandError {
+                            command: ctx.command_dot_path.clone(),
+                            message: format!(
+                                "Failed to parse existing kubeconfig [{}]: {e}. Refusing to overwrite.",
+                                kubeconfig_path.display()
+                            ),
+                        },
+                    )?;
+                    if !parsed.is_object() {
+                        return Err(GcloudError::CommandError {
+                            command: ctx.command_dot_path.clone(),
+                            message: format!(
+                                "Existing kubeconfig [{}] is not a valid YAML mapping. Refusing to overwrite.",
+                                kubeconfig_path.display()
+                            ),
+                        });
+                    }
+                    parsed
+                }
+            } else {
+                json!({
+                    "apiVersion": "v1",
+                    "kind": "Config",
+                    "preferences": {},
+                    "clusters": [],
+                    "contexts": [],
+                    "users": [],
+                })
+            };
             let new_cluster = json!({
                 "name": ctx_name,
                 "cluster": {
@@ -283,15 +316,34 @@ pub fn dispatch_container(
                 }
             }
             let kube_yaml = serde_yaml_ng::to_string(&kube_doc).unwrap_or_default();
-            std::fs::write(&kubeconfig_path, kube_yaml)?;
-            #[cfg(unix)]
+            let tmp_kc = kubeconfig_path.with_extension(format!(
+                "tmp.{}.{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            ));
             {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(
-                    &kubeconfig_path,
-                    std::fs::Permissions::from_mode(0o600),
-                );
+                use std::io::Write;
+                #[cfg(unix)]
+                let mut f = {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    std::fs::OpenOptions::new()
+                        .create_new(true)
+                        .write(true)
+                        .mode(0o600)
+                        .open(&tmp_kc)?
+                };
+                #[cfg(not(unix))]
+                let mut f = std::fs::OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .open(&tmp_kc)?;
+                f.write_all(kube_yaml.as_bytes())?;
+                f.sync_all()?;
             }
+            std::fs::rename(&tmp_kc, &kubeconfig_path)?;
             let stderr = if ctx.user_output_enabled() {
                 format!(
                     "Fetching cluster endpoint and auth data.\nkubeconfig entry generated for {name}.\n"
@@ -437,9 +489,7 @@ pub fn dispatch_pubsub(
                 "pageToken",
             )?;
             let opts = make_display_options(ctx, "yaml");
-            // Upstream `logging read` inherits from `base.Command` (not `base.ListCommand`),
-            // so empty results do NOT emit `Listed 0 items.` on stderr.
-            Ok(Some(CommandOutput::ok(format_list(items, &opts))))
+            Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         ["subscriptions", "describe"] => {
             let project = ctx.require_project()?;
@@ -748,7 +798,14 @@ pub fn dispatch_logging(
             let user_filter = args.positionals.first().map(|s| s.as_str()).unwrap_or("");
             let order = match args.flag("order").unwrap_or("desc") {
                 "asc" => "timestamp asc",
-                _ => "timestamp desc",
+                "desc" => "timestamp desc",
+                other => {
+                    return Err(GcloudError::InvalidArgument {
+                        command: ctx.command_dot_path.clone(),
+                        flag: "--order".into(),
+                        message: format!("Invalid choice: '{other}'. Expected one of: asc, desc."),
+                    });
+                }
             };
             let resource_names: Vec<String> = if let Some(raw_rns) = args.flag("resource-names") {
                 raw_rns
@@ -770,17 +827,25 @@ pub fn dispatch_logging(
 
             let mut filter_parts: Vec<String> = Vec::new();
             if !user_filter.is_empty() {
-                filter_parts.push(user_filter.to_string());
+                filter_parts.push(format!("({user_filter})"));
             }
-            if let Some(freshness) = args.flag("freshness")
-                && let Some(secs) = parse_duration_secs(freshness)
-            {
+            if let Some(freshness) = args.flag("freshness") {
+                let secs =
+                    parse_duration_secs(freshness).ok_or_else(|| GcloudError::InvalidArgument {
+                        command: ctx.command_dot_path.clone(),
+                        flag: "--freshness".into(),
+                        message: format!("Invalid duration: '{freshness}'."),
+                    })?;
                 let since = (chrono::Utc::now() - chrono::Duration::seconds(secs))
                     .format("%Y-%m-%dT%H:%M:%SZ")
                     .to_string();
                 filter_parts.push(format!("timestamp>=\"{since}\""));
             }
-            let combined_filter = filter_parts.join(" AND ");
+            let combined_filter = if filter_parts.len() == 1 && !user_filter.is_empty() {
+                user_filter.to_string()
+            } else {
+                filter_parts.join(" AND ")
+            };
 
             let limit = ctx.flags.limit;
             let req_page_size = ctx.flags.page_size.or(limit).unwrap_or(50).clamp(1, 1000);
@@ -1136,7 +1201,7 @@ pub fn dispatch_artifacts(
                             .map(|loc| {
                                 let proj_ref = project.as_str();
                                 s.spawn(move || {
-                                    api_list_paginated(
+                                    api_list_paginated_eager(
                                         ctx,
                                         "artifactregistry",
                                         AR_V1,
@@ -1152,10 +1217,17 @@ pub fn dispatch_artifacts(
                             .collect();
                         handles
                             .into_iter()
-                            .map(|h| h.join().unwrap_or_else(|_| Ok(Vec::new())))
+                            .map(|h| {
+                                h.join().unwrap_or_else(|_| {
+                                    Err(GcloudError::Message(
+                                        "Artifact Registry worker thread panicked".into(),
+                                    ))
+                                })
+                            })
                             .collect()
                     });
-                    for mut chunk in results.into_iter().flatten() {
+                    for res in results {
+                        let mut chunk = res?;
                         all_repos.append(&mut chunk);
                     }
                     let err = if ctx.user_output_enabled() {
@@ -1318,17 +1390,44 @@ fn parse_duration_secs(raw: &str) -> Option<i64> {
     if let Ok(n) = s.parse::<i64>() {
         return Some(n);
     }
-    let (num_str, mult) = if let Some(n) = s.strip_suffix('d') {
-        (n, 86400)
-    } else if let Some(n) = s.strip_suffix('h') {
-        (n, 3600)
-    } else if let Some(n) = s.strip_suffix('m') {
-        (n, 60)
-    } else {
-        let n = s.strip_suffix('s')?;
-        (n, 1)
-    };
-    num_str.parse::<i64>().ok().map(|v| v * mult)
+    // Support ISO-8601 (`P1DT2H30M`, `PT5M`) and compound Go/gcloud durations (`1h30m`, `2d12h`, `5m`)
+    let norm = s.to_ascii_uppercase();
+    let body = norm.strip_prefix('P').unwrap_or(&norm);
+    let mut total: i64 = 0;
+    let mut num_buf = String::new();
+    let mut in_time = !norm.starts_with('P');
+    let mut matched_any = false;
+    for ch in body.chars() {
+        if ch == 'T' {
+            in_time = true;
+            continue;
+        }
+        if ch.is_ascii_digit() {
+            num_buf.push(ch);
+            continue;
+        }
+        if num_buf.is_empty() {
+            return None;
+        }
+        let n: i64 = num_buf.parse().ok()?;
+        num_buf.clear();
+        let mult = match (ch, in_time) {
+            ('Y', _) => 365 * 86400,
+            ('W', _) => 7 * 86400,
+            ('D', _) => 86400,
+            ('H', _) => 3600,
+            ('M', false) => 30 * 86400,
+            ('M', true) => 60,
+            ('S', _) => 1,
+            _ => return None,
+        };
+        total = total.checked_add(n.checked_mul(mult)?)?;
+        matched_any = true;
+    }
+    if !num_buf.is_empty() || !matched_any {
+        return None;
+    }
+    Some(total)
 }
 
 fn parse_duration_to_proto_seconds(raw: &str) -> String {

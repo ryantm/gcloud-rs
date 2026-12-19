@@ -96,6 +96,12 @@ impl ConfigStore {
     }
 
     pub fn ensure_default_config(&self) -> Result<()> {
+        if self.active_config_name.eq_ignore_ascii_case("NONE") {
+            return Err(GcloudError::CommandError {
+                command: "gcloud.config".into(),
+                message: "Configuration [NONE] cannot be modified.".into(),
+            });
+        }
         let cfg_dir = self.configurations_dir();
         if !cfg_dir.exists() {
             fs::create_dir_all(&cfg_dir)?;
@@ -156,7 +162,18 @@ impl ConfigStore {
                 out.push_str(&format!("{k} = {v}\n"));
             }
         }
-        fs::write(path, out)?;
+        let tmp_path = path.with_extension(format!(
+            "tmp.{}.{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        {
+            use std::io::Write;
+            let mut f = fs::File::create(&tmp_path)?;
+            f.write_all(out.as_bytes())?;
+            f.sync_all()?;
+        }
+        fs::rename(&tmp_path, path)?;
         Ok(())
     }
 
@@ -186,6 +203,9 @@ impl ConfigStore {
                 return flags
                     .log_http
                     .map(|b| if b { "true" } else { "false" }.to_string());
+            }
+            ("core", "disable_prompts") if flags.quiet => {
+                return Some("True".to_string());
             }
             ("core", "trace_token") if flags.trace_token.is_some() => {
                 return flags.trace_token.clone();
@@ -261,6 +281,9 @@ impl ConfigStore {
                     .log_http
                     .map(|b| if b { "true" } else { "false" }.to_string());
             }
+            ("core", "disable_prompts") if flags.quiet => {
+                return Some("True".to_string());
+            }
             ("core", "trace_token") if flags.trace_token.is_some() => {
                 return flags.trace_token.clone();
             }
@@ -298,6 +321,19 @@ impl ConfigStore {
     }
 
     pub fn set_property(&self, section: &str, name: &str, value: &str) -> Result<()> {
+        if section.contains('\n')
+            || section.contains('\r')
+            || name.contains('\n')
+            || name.contains('\r')
+            || value.contains('\n')
+            || value.contains('\r')
+        {
+            return Err(GcloudError::CommandError {
+                command: "gcloud.config.set".into(),
+                message: "Property sections, names, and values may not contain newline characters."
+                    .into(),
+            });
+        }
         if self.active_config_name.eq_ignore_ascii_case("NONE") {
             return Err(GcloudError::CommandError {
                 command: "gcloud.config.set".into(),
@@ -323,6 +359,19 @@ impl ConfigStore {
     }
 
     pub fn set_installation_property(&self, section: &str, name: &str, value: &str) -> Result<()> {
+        if section.contains('\n')
+            || section.contains('\r')
+            || name.contains('\n')
+            || name.contains('\r')
+            || value.contains('\n')
+            || value.contains('\r')
+        {
+            return Err(GcloudError::CommandError {
+                command: "gcloud.config.set".into(),
+                message: "Property sections, names, and values may not contain newline characters."
+                    .into(),
+            });
+        }
         let root = Self::find_sdk_root().ok_or_else(|| GcloudError::CommandError {
             command: "gcloud.config.set".into(),
             message: "Unable to locate Google Cloud SDK installation directory.".into(),
@@ -350,6 +399,12 @@ impl ConfigStore {
     }
 
     pub fn unset_property(&self, section: &str, name: &str) -> Result<bool> {
+        if self.active_config_name.eq_ignore_ascii_case("NONE") {
+            return Err(GcloudError::CommandError {
+                command: "gcloud.config.unset".into(),
+                message: "Properties in configuration [NONE] cannot be unset.".into(),
+            });
+        }
         let path = self.active_config_file();
         let mut ini = Self::read_ini(&path);
         let removed = ini.get_mut(section).and_then(|m| m.remove(name)).is_some();
@@ -363,9 +418,9 @@ impl ConfigStore {
     /// `.install/*.snapshot.json`, and `gcloud info` installation metadata).
     pub fn find_sdk_root() -> Option<PathBuf> {
         fn is_sdk_dir(p: &Path) -> bool {
-            p.join("properties").exists()
-                || p.join("VERSION").exists()
-                || p.join(".install").is_dir()
+            (p.join("properties").is_file() && p.join(".install").is_dir())
+                || p.join("lib/googlecloudsdk").is_dir()
+                || (p.join("VERSION").is_file() && p.join("bin/gcloud").exists())
         }
 
         fn check_ancestors_for_sdk(path: &Path) -> Option<PathBuf> {
@@ -400,6 +455,9 @@ impl ConfigStore {
                 && let Ok(script) = fs::read_to_string(&real)
             {
                 for line in script.lines() {
+                    if line.trim_start().starts_with('#') {
+                        continue;
+                    }
                     for token in line.split(|c: char| {
                         c.is_whitespace() || matches!(c, '"' | '\'' | '=' | ';' | '(' | ')' | '`')
                     }) {
@@ -495,7 +553,7 @@ impl ConfigStore {
             }
         }
 
-        // 3. Apply CLOUDSDK_* environment overrides for known sections
+        // 3. Apply CLOUDSDK_* environment overrides for known properties/override sections
         for (k, v) in std::env::vars() {
             if v.is_empty() {
                 continue;
@@ -508,7 +566,14 @@ impl ConfigStore {
                 {
                     continue;
                 }
-                if let Some((sec, name)) = split_env_property(rest) {
+                if let Some((sec, name)) = split_env_property(rest)
+                    && (sec == "api_endpoint_overrides"
+                        || sec == "api_client_overrides"
+                        || self.registry.get(&sec, &name).is_some()
+                        || crate::upstream_properties::UPSTREAM_ALL_PROPERTIES
+                            .iter()
+                            .any(|&(s, p)| s == sec && p == name))
+                {
                     props.entry(sec).or_default().insert(name, Some(v));
                 }
             }
@@ -568,6 +633,12 @@ impl ConfigStore {
                 "user_output_enabled".into(),
                 Some(if uoe { "true" } else { "false" }.into()),
             );
+        }
+        if flags.quiet {
+            props
+                .entry("core".into())
+                .or_default()
+                .insert("disable_prompts".into(), Some("True".into()));
         }
 
         if include_all {
@@ -648,6 +719,7 @@ impl ConfigStore {
     }
 
     pub fn activate_configuration(&self, name: &str) -> Result<()> {
+        validate_config_name(name)?;
         let path = self.config_file_path(name);
         if !path.exists() {
             return Err(GcloudError::CommandError {
@@ -661,6 +733,7 @@ impl ConfigStore {
     }
 
     pub fn delete_configuration(&self, name: &str) -> Result<()> {
+        validate_config_name(name)?;
         let persisted_active = fs::read_to_string(self.config_dir.join("active_config"))
             .ok()
             .map(|s| s.trim().to_string())
@@ -685,6 +758,7 @@ impl ConfigStore {
     }
 
     pub fn rename_configuration(&self, old_name: &str, new_name: &str) -> Result<()> {
+        validate_config_name(old_name)?;
         validate_config_name(new_name)?;
         let old_path = self.config_file_path(old_name);
         let new_path = self.config_file_path(new_name);
@@ -700,8 +774,12 @@ impl ConfigStore {
                 message: format!("Cannot rename to [{new_name}], it already exists."),
             });
         }
+        let persisted_active = fs::read_to_string(self.config_dir.join("active_config"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         fs::rename(&old_path, &new_path)?;
-        if old_name == self.active_config_name {
+        if old_name == self.active_config_name || persisted_active.as_deref() == Some(old_name) {
             fs::write(self.config_dir.join("active_config"), new_name)?;
         }
         Ok(())
@@ -802,12 +880,16 @@ impl RuntimeContext {
     pub fn universe_domain(&self) -> String {
         self.config
             .get_property("core", "universe_domain", &self.flags)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "googleapis.com".to_string())
     }
 
     pub fn api_endpoint_override(&self, api_name: &str) -> Option<String> {
         self.config
             .get_property("api_endpoint_overrides", api_name, &self.flags)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
     }
 
     pub fn resolve_api_base_url(&self, api_name: &str, default_base: &str) -> String {
@@ -820,7 +902,16 @@ impl RuntimeContext {
         } else {
             let universe = self.universe_domain();
             let url = if universe != "googleapis.com" {
-                default_base.replace("googleapis.com", &universe)
+                if let Some((scheme, rest)) = default_base.split_once("://") {
+                    let (authority, tail) = rest
+                        .find('/')
+                        .map(|i| (&rest[..i], &rest[i..]))
+                        .unwrap_or((rest, ""));
+                    let new_auth = authority.replace("googleapis.com", &universe);
+                    format!("{scheme}://{new_auth}{tail}")
+                } else {
+                    default_base.replace("googleapis.com", &universe)
+                }
             } else {
                 default_base.to_string()
             };

@@ -58,7 +58,12 @@ fn projects_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
     // filters to CRM v1 while keeping regex (`~`, `!~`), `!=`, and ordering (`<`, `>`) client-side.
     let page_size = ctx.flags.limit.unwrap_or(500).min(500).to_string();
     let push_filter_to_server = ctx.flags.filter.as_deref().is_some_and(|f| {
-        !f.contains('~') && !f.contains("!=") && !f.contains('<') && !f.contains('>')
+        let bare = f.trim_matches(|c: char| c.is_whitespace() || c == '(' || c == ')');
+        !bare.is_empty()
+            && !f.contains('~')
+            && !f.contains("!=")
+            && !f.contains('<')
+            && !f.contains('>')
     });
     let server_filter = if push_filter_to_server {
         let f = ctx.flags.filter.as_deref().unwrap();
@@ -551,8 +556,15 @@ pub(crate) fn iam_modify_policy_binding(
                 ));
             }
             Err(e) => {
-                let es = e.to_string();
-                if attempt < 2 && (es.contains("409") || es.contains("412")) {
+                if attempt < 2
+                    && matches!(
+                        e,
+                        GcloudError::HttpError {
+                            status: 409 | 412,
+                            ..
+                        }
+                    )
+                {
                     last_err = Some(e);
                     continue;
                 }
@@ -572,10 +584,22 @@ pub(crate) fn iam_set_policy_from_file(
     resource_id: &str,
     policy_file: &str,
 ) -> Result<CommandOutput> {
-    let raw = std::fs::read_to_string(policy_file).map_err(|e| GcloudError::CommandError {
-        command: ctx.command_dot_path.clone(),
-        message: format!("Unable to read policy file [{policy_file}]: {e}"),
-    })?;
+    let raw = if policy_file == "-" {
+        use std::io::Read;
+        let mut buf = String::new();
+        std::io::stdin()
+            .read_to_string(&mut buf)
+            .map_err(|e| GcloudError::CommandError {
+                command: ctx.command_dot_path.clone(),
+                message: format!("Unable to read policy from stdin: {e}"),
+            })?;
+        buf
+    } else {
+        std::fs::read_to_string(policy_file).map_err(|e| GcloudError::CommandError {
+            command: ctx.command_dot_path.clone(),
+            message: format!("Unable to read policy file [{policy_file}]: {e}"),
+        })?
+    };
     let mut policy: Value = serde_json::from_str(&raw)
         .or_else(|_| serde_yaml_ng::from_str(&raw))
         .map_err(|e| GcloudError::CommandError {
@@ -586,6 +610,15 @@ pub(crate) fn iam_set_policy_from_file(
         let std_b64 = etag.replace('-', "+").replace('_', "/");
         policy["etag"] = json!(std_b64);
     }
+    let mut req_body = serde_json::Map::new();
+    let mask_fields: Vec<&str> = ["bindings", "etag", "auditConfigs"]
+        .into_iter()
+        .filter(|k| policy.get(*k).is_some())
+        .collect();
+    req_body.insert("policy".into(), policy);
+    if !mask_fields.is_empty() {
+        req_body.insert("updateMask".into(), json!(mask_fields.join(",")));
+    }
     let mut updated = api_mutate(
         ctx,
         "POST",
@@ -593,7 +626,7 @@ pub(crate) fn iam_set_policy_from_file(
         default_base,
         set_path,
         &[("alt", "json")],
-        Some(&json!({"policy": policy})),
+        Some(&Value::Object(req_body)),
     )?;
     normalize_policy_etag(&mut updated);
     let stderr = if ctx.user_output_enabled() {

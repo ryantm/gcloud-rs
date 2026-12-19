@@ -43,7 +43,7 @@ pub fn validate_filter(expr: &str) -> Result<(), String> {
     let raw_tokens = tokenize(trimmed);
     for i in 0..raw_tokens.len() {
         if let Token::Word(w) = &raw_tokens[i] {
-            if w == "==" || w.contains("==") {
+            if w == "==" || contains_unquoted(w, "==") {
                 return Err(format!("Malformed operator in filter [{trimmed}]."));
             }
             let is_neq_list = (w.ends_with("!=")
@@ -57,19 +57,44 @@ pub fn validate_filter(expr: &str) -> Result<(), String> {
     }
 
     let tokens = merge_spaced_operators(raw_tokens);
+    // Validate syntax structure: no empty `()`, no leading/trailing/consecutive binary ops, no dangling NOT
+    let mut prev_was_term = false;
     let mut scope_has_and: Vec<bool> = vec![false];
     let mut scope_has_or: Vec<bool> = vec![false];
-    for tok in &tokens {
+    for (idx, tok) in tokens.iter().enumerate() {
         match tok {
             Token::LParen => {
+                if prev_was_term {
+                    if let Some(has_or) = scope_has_or.last()
+                        && *has_or
+                    {
+                        return Err(format!(
+                            "Parenthesis grouping is required when AND and OR are combined [{trimmed}]."
+                        ));
+                    }
+                    if let Some(has_and) = scope_has_and.last_mut() {
+                        *has_and = true;
+                    }
+                }
                 scope_has_and.push(false);
                 scope_has_or.push(false);
+                prev_was_term = false;
             }
             Token::RParen => {
+                let is_empty_parens = idx > 0 && tokens[idx - 1] == Token::LParen;
+                if !prev_was_term && !is_empty_parens {
+                    return Err(format!("Term operand expected in filter [{trimmed}]."));
+                }
                 scope_has_and.pop();
                 scope_has_or.pop();
+                prev_was_term = true;
             }
             Token::And => {
+                if !prev_was_term {
+                    return Err(format!(
+                        "Term operand expected before AND in filter [{trimmed}]."
+                    ));
+                }
                 if let Some(has_or) = scope_has_or.last()
                     && *has_or
                 {
@@ -80,8 +105,14 @@ pub fn validate_filter(expr: &str) -> Result<(), String> {
                 if let Some(has_and) = scope_has_and.last_mut() {
                     *has_and = true;
                 }
+                prev_was_term = false;
             }
             Token::Or => {
+                if !prev_was_term {
+                    return Err(format!(
+                        "Term operand expected before OR in filter [{trimmed}]."
+                    ));
+                }
                 if let Some(has_and) = scope_has_and.last()
                     && *has_and
                 {
@@ -92,22 +123,114 @@ pub fn validate_filter(expr: &str) -> Result<(), String> {
                 if let Some(has_or) = scope_has_or.last_mut() {
                     *has_or = true;
                 }
+                prev_was_term = false;
             }
-            Token::Word(w) => {
-                for op in ["!~", "~"] {
-                    if let Some(pos) = w.find(op) {
-                        let pat = unquote(&w[pos + op.len()..]);
-                        if let Err(e) = Regex::new(pat) {
-                            return Err(format!("Filter expression RE pattern [{pat}]: {e}"));
-                        }
-                        break;
+            Token::Not => {
+                if prev_was_term {
+                    if let Some(has_or) = scope_has_or.last()
+                        && *has_or
+                    {
+                        return Err(format!(
+                            "Parenthesis grouping is required when AND and OR are combined [{trimmed}]."
+                        ));
+                    }
+                    if let Some(has_and) = scope_has_and.last_mut() {
+                        *has_and = true;
                     }
                 }
+                prev_was_term = false;
             }
-            Token::Not => {}
+            Token::Word(w) => {
+                if prev_was_term {
+                    if let Some(has_or) = scope_has_or.last()
+                        && *has_or
+                    {
+                        return Err(format!(
+                            "Parenthesis grouping is required when AND and OR are combined [{trimmed}]."
+                        ));
+                    }
+                    if let Some(has_and) = scope_has_and.last_mut() {
+                        *has_and = true;
+                    }
+                }
+                if let Some((pos, op)) = find_operator_outside_quotes(w)
+                    && matches!(op, "~" | "!~")
+                {
+                    let pat = unquote(&w[pos + op.len()..]);
+                    if let Err(e) = Regex::new(pat) {
+                        return Err(format!("Filter expression RE pattern [{pat}]: {e}"));
+                    }
+                }
+                prev_was_term = true;
+            }
         }
     }
+    if !tokens.is_empty() && !prev_was_term {
+        return Err(format!("Term operand expected in filter [{trimmed}]."));
+    }
     Ok(())
+}
+
+fn contains_unquoted(s: &str, needle: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut in_quote: Option<u8> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            in_quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if s[i..].starts_with(needle) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn find_operator_outside_quotes(term: &str) -> Option<(usize, &'static str)> {
+    const OPS: &[&str] = &["!=", "!~", "<=", ">=", "=", "~", ":", "<", ">"];
+    let bytes = term.as_bytes();
+    let mut in_quote: Option<u8> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            in_quote = Some(b);
+            i += 1;
+            continue;
+        }
+        let rest = &term[i..];
+        if let Some(&op) = OPS.iter().find(|&&op| rest.starts_with(op)) {
+            return Some((i, op));
+        }
+        i += 1;
+    }
+    None
 }
 
 /// Evaluate a gcloud `--filter` expression against a JSON resource.
@@ -227,6 +350,7 @@ enum Token {
 
 fn tokenize(input: &str) -> Vec<Token> {
     let mut out = Vec::new();
+    let mut paren_is_in_list: Vec<bool> = Vec::new();
     let chars: Vec<char> = input.chars().collect();
     let mut i = 0;
     while i < chars.len() {
@@ -235,17 +359,31 @@ fn tokenize(input: &str) -> Vec<Token> {
             continue;
         }
         if chars[i] == '(' {
+            let is_in_list_paren = matches!(
+                out.last(),
+                Some(Token::Word(w))
+                    if matches!(w.as_str(), "=" | ":")
+                        || (w.ends_with('=')
+                            && !w.ends_with("!=")
+                            && !w.ends_with("<=")
+                            && !w.ends_with(">="))
+                        || w.ends_with(':')
+            );
+            paren_is_in_list.push(is_in_list_paren);
             out.push(Token::LParen);
             i += 1;
             continue;
         }
         if chars[i] == ')' {
+            paren_is_in_list.pop();
             out.push(Token::RParen);
             i += 1;
             continue;
         }
-        // Leading `-` is a logical NOT only when NOT following a comparison operator or inside a value list
-        let prev_is_value_context = matches!(out.last(), Some(Token::LParen))
+        // Leading `-` is a logical NOT except right after a comparison operator or inside an IN-list `key=(...)`.
+        // Inside grouping parentheses like `(-status=TERMINATED)`, `-` MUST remain logical NOT!
+        let in_value_list = paren_is_in_list.last().copied().unwrap_or(false);
+        let prev_is_value_context = in_value_list
             || matches!(
                 out.last(),
                 Some(Token::Word(w))
@@ -350,6 +488,10 @@ fn eval_atom(res: &Value, tokens: &[Token], pos: &mut usize) -> bool {
     match &tokens[*pos] {
         Token::LParen => {
             *pos += 1;
+            if *pos < tokens.len() && tokens[*pos] == Token::RParen {
+                *pos += 1;
+                return true;
+            }
             let v = eval_or(res, tokens, pos);
             if *pos < tokens.len() && tokens[*pos] == Token::RParen {
                 *pos += 1;
@@ -466,7 +608,10 @@ fn value_matches_eq(val: &Value, rhs: &str) -> bool {
 
 fn compare_ord(val: &Value, rhs: &str, op: &str) -> bool {
     let s = value_to_string(val);
-    let ord = if let (Ok(a), Ok(b)) = (s.parse::<f64>(), rhs.parse::<f64>()) {
+    let ord = if let (Ok(a), Ok(b)) = (s.parse::<f64>(), rhs.parse::<f64>())
+        && a.is_finite()
+        && b.is_finite()
+    {
         a.partial_cmp(&b).unwrap_or(std::cmp::Ordering::Equal)
     } else {
         s.as_str().cmp(rhs)

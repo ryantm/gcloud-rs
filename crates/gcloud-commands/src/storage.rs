@@ -38,6 +38,10 @@ pub fn dispatch(
     }
 }
 
+fn encode_bucket(bucket: &str) -> String {
+    utf8_percent_encode(bucket, GCS_OBJECT_ENCODE_SET).to_string()
+}
+
 fn strip_gs_bucket(raw: &str) -> (&str, Option<&str>) {
     let trimmed = raw.strip_prefix("gs://").unwrap_or(raw);
     if let Some((b, o)) = trimmed.split_once('/') {
@@ -96,11 +100,12 @@ fn storage_ls(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
             if let Some(ref pt) = page_token {
                 q.push(("pageToken", pt.as_str()));
             }
+            let enc_bucket = encode_bucket(bucket);
             let val = api_get(
                 ctx,
                 "storage",
                 STORAGE_V1,
-                &format!("storage/v1/b/{bucket}/o"),
+                &format!("storage/v1/b/{enc_bucket}/o"),
                 &q,
             )?;
             if let Some(items) = val.get("items").and_then(|v| v.as_array()) {
@@ -365,11 +370,12 @@ fn buckets_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comman
             message: "Must be specified.".into(),
         })?;
     let (bucket, _) = strip_gs_bucket(raw);
+    let enc_bucket = encode_bucket(bucket);
     let val = api_get(
         ctx,
         "storage",
         STORAGE_V1,
-        &format!("storage/v1/b/{bucket}"),
+        &format!("storage/v1/b/{enc_bucket}"),
         &[("alt", "json"), ("projection", "full")],
     )?;
     let display = transform_bucket_display(&val);
@@ -442,12 +448,13 @@ fn buckets_delete(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandO
     let mut stderr = String::new();
     for raw in &args.positionals {
         let (bucket, _) = strip_gs_bucket(raw);
+        let enc_bucket = encode_bucket(bucket);
         let _ = api_mutate(
             ctx,
             "DELETE",
             "storage",
             STORAGE_V1,
-            &format!("storage/v1/b/{bucket}"),
+            &format!("storage/v1/b/{enc_bucket}"),
             &[("alt", "json")],
             None,
         )?;
@@ -484,11 +491,12 @@ fn objects_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
                         None,
                         Some(p),
                     )
-                } else if let Some(star_pos) = p.find('*') {
-                    let pre = &p[..star_pos];
+                } else if let Some(wild_pos) = p.find(['*', '?']) {
+                    let pre = &p[..wild_pos];
+                    let has_slash_after_wild = p[wild_pos..].contains('/');
                     (
                         if pre.is_empty() { None } else { Some(pre) },
-                        false,
+                        has_slash_after_wild,
                         None,
                         Some(p),
                     )
@@ -506,11 +514,12 @@ fn objects_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
         if let Some(p) = effective_prefix {
             q.push(("prefix", p));
         }
+        let enc_bucket = encode_bucket(bucket);
         let items = api_list_paginated(
             ctx,
             "storage",
             STORAGE_V1,
-            &format!("storage/v1/b/{bucket}/o"),
+            &format!("storage/v1/b/{enc_bucket}/o"),
             &q,
             "items",
             "pageToken",
@@ -559,6 +568,7 @@ fn objects_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comman
         message: "Object URL must include object name (gs://bucket/object).".into(),
     })?;
     let (obj_name, generation) = split_object_generation(obj);
+    let enc_bucket = encode_bucket(bucket);
     let enc_obj = utf8_percent_encode(obj_name, GCS_OBJECT_ENCODE_SET).to_string();
     let mut q = vec![("alt", "json"), ("projection", "full")];
     if let Some(g) = generation {
@@ -568,7 +578,7 @@ fn objects_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comman
         ctx,
         "storage",
         STORAGE_V1,
-        &format!("storage/v1/b/{bucket}/o/{enc_obj}"),
+        &format!("storage/v1/b/{enc_bucket}/o/{enc_obj}"),
         &q,
     )?;
     let display = transform_object_display(&val);
@@ -596,13 +606,14 @@ fn storage_cat(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutp
             message: "Object URL must include object name.".into(),
         })?;
         let (obj_name, generation) = split_object_generation(obj);
+        let enc_bucket = encode_bucket(bucket);
         let enc_obj = utf8_percent_encode(obj_name, GCS_OBJECT_ENCODE_SET).to_string();
         let mut q = vec![("alt", "media")];
         if let Some(g) = generation {
             q.push(("generation", g));
         }
         let qs = build_query_string(&q);
-        let joined = crate::join_api_url(&base, &format!("storage/v1/b/{bucket}/o/{enc_obj}"));
+        let joined = crate::join_api_url(&base, &format!("storage/v1/b/{enc_bucket}/o/{enc_obj}"));
         let url = format!("{joined}?{qs}");
         let resp = http.api_request(ctx, "GET", &url, Some(&token), None, None)?;
         if !resp.is_success() {
@@ -667,8 +678,11 @@ fn storage_rm(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
     let mut stderr = String::new();
     for raw in &args.positionals {
         let (bucket, obj) = strip_gs_bucket(raw);
+        let enc_bucket = encode_bucket(bucket);
         let is_wildcard = obj.is_some_and(|o| o.contains('*') || o.contains('?'));
         let has_double_star = obj.is_some_and(|o| o.contains("**"));
+        let has_multi_seg_wild =
+            obj.is_some_and(|o| o.find(['*', '?']).is_some_and(|pos| o[pos..].contains('/')));
         if recursive || all_versions || is_wildcard || obj.is_some_and(|o| o.ends_with('/')) {
             let prefix_clean = obj.map(|o| {
                 let before_star = o.split('*').next().unwrap_or(o);
@@ -678,7 +692,7 @@ fn storage_rm(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
             if all_versions {
                 q.push(("versions", "true"));
             }
-            if !recursive && !has_double_star {
+            if !recursive && !has_double_star && !has_multi_seg_wild {
                 q.push(("delimiter", "/"));
             }
             if let Some(p) = prefix_clean.filter(|s| !s.is_empty()) {
@@ -688,7 +702,7 @@ fn storage_rm(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
                 ctx,
                 "storage",
                 STORAGE_V1,
-                &format!("storage/v1/b/{bucket}/o"),
+                &format!("storage/v1/b/{enc_bucket}/o"),
                 &q,
                 "items",
                 "pageToken",
@@ -703,12 +717,16 @@ fn storage_rm(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
                 {
                     continue;
                 }
-                if !is_wildcard
-                    && !recursive
-                    && let Some(exact) = obj.filter(|o| !o.ends_with('/'))
-                    && name != exact
-                {
-                    continue;
+                if !is_wildcard && let Some(target) = obj.filter(|o| !o.ends_with('/')) {
+                    if recursive {
+                        // Never delete sibling prefixes (e.g. `rm -r gs://b/dir` must NOT delete `dir2/keep.txt`)
+                        let dir_prefix = format!("{target}/");
+                        if name != target && !name.starts_with(&dir_prefix) {
+                            continue;
+                        }
+                    } else if name != target {
+                        continue;
+                    }
                 }
                 let enc_obj = utf8_percent_encode(name, GCS_OBJECT_ENCODE_SET).to_string();
                 let gen_str = if all_versions {
@@ -729,7 +747,7 @@ fn storage_rm(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
                     "DELETE",
                     "storage",
                     STORAGE_V1,
-                    &format!("storage/v1/b/{bucket}/o/{enc_obj}"),
+                    &format!("storage/v1/b/{enc_bucket}/o/{enc_obj}"),
                     &dq,
                     None,
                 ) {
@@ -754,7 +772,7 @@ fn storage_rm(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
                     "DELETE",
                     "storage",
                     STORAGE_V1,
-                    &format!("storage/v1/b/{bucket}"),
+                    &format!("storage/v1/b/{enc_bucket}"),
                     &[("alt", "json")],
                     None,
                 )?;
@@ -774,7 +792,7 @@ fn storage_rm(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
                 "DELETE",
                 "storage",
                 STORAGE_V1,
-                &format!("storage/v1/b/{bucket}/o/{enc_obj}"),
+                &format!("storage/v1/b/{enc_bucket}/o/{enc_obj}"),
                 &dq,
                 None,
             ) {
@@ -789,18 +807,12 @@ fn storage_rm(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
                 Err(e) => return Err(e),
             }
         } else {
-            let _ = api_mutate(
-                ctx,
-                "DELETE",
-                "storage",
-                STORAGE_V1,
-                &format!("storage/v1/b/{bucket}"),
-                &[("alt", "json")],
-                None,
-            )?;
-            if ctx.user_output_enabled() {
-                stderr.push_str(&format!("Removing gs://{bucket}/...\n"));
-            }
+            return Err(GcloudError::CommandError {
+                command: ctx.command_dot_path.clone(),
+                message: format!(
+                    "Cannot delete bucket [gs://{bucket}/] without --recursive. Use --recursive or `gcloud storage buckets delete`."
+                ),
+            });
         }
     }
     Ok(CommandOutput::with_stderr(String::new(), stderr))

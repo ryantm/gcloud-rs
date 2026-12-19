@@ -158,6 +158,26 @@ pub fn format_list_output(
     format_list_with_opts(ctx, items, &opts)
 }
 
+/// Validate a GCP region/location label before interpolating into a regional API hostname
+/// (`https://<region>-<service>.googleapis.com/`) to prevent SSRF / host injection.
+pub fn validate_region_label(command: &str, flag: &str, val: &str) -> Result<()> {
+    if val.is_empty()
+        || val.len() > 63
+        || !val
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        || val.starts_with('-')
+        || val.ends_with('-')
+    {
+        return Err(gcloud_core::GcloudError::InvalidArgument {
+            command: command.to_string(),
+            flag: flag.to_string(),
+            message: format!("Invalid region/location value: '{val}'."),
+        });
+    }
+    Ok(())
+}
+
 /// Join an API base URL (potentially overridden with a versioned path like
 /// `http://127.0.0.1:4443/storage/v1/`) with a relative API path without duplicating
 /// an overlapping path prefix (e.g. `storage/v1/` or `v1/`).
@@ -342,7 +362,11 @@ fn api_list_paginated_inner(
         {
             break;
         }
-        match json.get("nextPageToken").and_then(|v| v.as_str()) {
+        let next_tok = json
+            .get("nextPageToken")
+            .and_then(|v| v.as_str())
+            .or_else(|| json.pointer("/metadata/continue").and_then(|v| v.as_str()));
+        match next_tok {
             Some(tok) if !tok.is_empty() => page_token = Some(tok.to_string()),
             _ => break,
         }

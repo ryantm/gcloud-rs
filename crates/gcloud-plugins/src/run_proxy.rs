@@ -62,7 +62,10 @@ pub fn run_cloud_run_proxy(args: &[String]) -> i32 {
                     );
                     return 0;
                 }
-                _ => {}
+                other => {
+                    eprintln!("ERROR: unrecognized argument: {other}");
+                    return 2;
+                }
             }
         }
         i += 1;
@@ -70,6 +73,13 @@ pub fn run_cloud_run_proxy(args: &[String]) -> i32 {
 
     if host_url.is_empty() {
         eprintln!("ERROR: -host <URL> is required");
+        return 2;
+    }
+    if !host_url.contains("://") {
+        host_url = format!("https://{host_url}");
+    }
+    if url::Url::parse(&host_url).is_err() {
+        eprintln!("ERROR: invalid -host URL: [{host_url}]");
         return 2;
     }
 
@@ -97,9 +107,17 @@ fn handle_proxy_client(
     target_base: &str,
     explicit_token: Option<&str>,
 ) -> std::io::Result<()> {
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(30)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(30)));
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut req_line = String::new();
     if reader.read_line(&mut req_line)? == 0 {
+        return Ok(());
+    }
+    if req_line.len() > 16_384 {
+        let _ = stream.write_all(
+            b"HTTP/1.1 414 URI Too Long\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
         return Ok(());
     }
     let mut parts = req_line.trim().splitn(3, ' ');
@@ -119,6 +137,8 @@ fn handle_proxy_client(
 
     let mut headers = IndexMap::new();
     let mut content_len = 0usize;
+    let mut is_chunked = false;
+    let mut header_count = 0usize;
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line)? == 0 {
@@ -128,17 +148,51 @@ fn handle_proxy_client(
         if t.is_empty() {
             break;
         }
+        header_count += 1;
+        if header_count > 128 || line.len() > 16_384 {
+            let _ = stream.write_all(b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            return Ok(());
+        }
         if let Some((k, v)) = t.split_once(':') {
             let kl = k.trim().to_ascii_lowercase();
             let val = v.trim().to_string();
             if kl == "content-length" {
                 content_len = val.parse().unwrap_or(0);
+            } else if kl == "transfer-encoding" && val.to_ascii_lowercase().contains("chunked") {
+                is_chunked = true;
             }
-            if kl != "host" && kl != "authorization" {
+            // Strip hop-by-hop, Host, Authorization, Content-Length (re-emitted by HttpClient), and Accept-Encoding (prevent Brotli/Zstd corruption)
+            if !matches!(
+                kl.as_str(),
+                "host"
+                    | "authorization"
+                    | "connection"
+                    | "keep-alive"
+                    | "proxy-authenticate"
+                    | "proxy-authorization"
+                    | "te"
+                    | "trailers"
+                    | "transfer-encoding"
+                    | "upgrade"
+                    | "content-length"
+                    | "accept-encoding"
+            ) {
                 headers.insert(k.trim().to_string(), val);
             }
         }
     }
+    if is_chunked {
+        let msg = "Chunked request transfer-encoding is not supported by cloud-run-proxy";
+        let hdr = format!(
+            "HTTP/1.1 501 Not Implemented\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            msg.len()
+        );
+        stream.write_all(hdr.as_bytes())?;
+        stream.write_all(msg.as_bytes())?;
+        return Ok(());
+    }
+    // Restrict upstream Accept-Encoding to encodings gcloud-http decompresses cleanly
+    headers.insert("Accept-Encoding".into(), "gzip, deflate".into());
 
     const MAX_PROXY_BODY: usize = 64 * 1024 * 1024;
     if content_len > MAX_PROXY_BODY {
@@ -161,12 +215,28 @@ fn handle_proxy_client(
     let Ok(http) = HttpClient::from_context(&ctx) else {
         return Ok(());
     };
-    let tok = explicit_token
-        .map(|s| s.to_string())
-        .or_else(|| AuthManager::get_identity_token(&ctx, &http, target_base).ok());
-    if let Some(t) = tok {
-        headers.insert("Authorization".into(), format!("Bearer {t}"));
-    }
+    let audience = url::Url::parse(target_base)
+        .ok()
+        .map(|u| u.origin().ascii_serialization())
+        .filter(|o| o != "null")
+        .unwrap_or_else(|| target_base.to_string());
+    let tok = match explicit_token {
+        Some(t) => t.to_string(),
+        None => match AuthManager::get_identity_token(&ctx, &http, &audience) {
+            Ok(t) => t,
+            Err(e) => {
+                let msg = format!("Proxy authentication error: {e}");
+                let hdr = format!(
+                    "HTTP/1.1 502 Bad Gateway\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    msg.len()
+                );
+                stream.write_all(hdr.as_bytes())?;
+                stream.write_all(msg.as_bytes())?;
+                return Ok(());
+            }
+        },
+    };
+    headers.insert("Authorization".into(), format!("Bearer {tok}"));
 
     let full_url = format!("{target_base}{path}");
     match http.execute(&HttpRequest {

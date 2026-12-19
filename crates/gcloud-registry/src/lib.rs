@@ -425,8 +425,20 @@ impl<'a> ShardedRegistryView<'a> {
             )));
         }
         let idx_len = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
-        let index: ShardIndex = bincode::deserialize(&bytes[12..12 + idx_len])?;
-        let payload = &bytes[12 + idx_len..];
+        let idx_end = 12usize.checked_add(idx_len).ok_or_else(|| {
+            RegistryError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Sharded registry index length overflow",
+            ))
+        })?;
+        let idx_slice = bytes.get(12..idx_end).ok_or_else(|| {
+            RegistryError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Truncated sharded registry index",
+            ))
+        })?;
+        let index: ShardIndex = bincode::deserialize(idx_slice)?;
+        let payload = &bytes[idx_end..];
         Ok(Self { index, payload })
     }
 
@@ -435,8 +447,19 @@ impl<'a> ShardedRegistryView<'a> {
         span: (u32, u32),
     ) -> Result<T, RegistryError> {
         let start = span.0 as usize;
-        let end = start + span.1 as usize;
-        let mut dec = zstd::Decoder::new(&self.payload[start..end])?;
+        let end = start.checked_add(span.1 as usize).ok_or_else(|| {
+            RegistryError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Shard span overflow",
+            ))
+        })?;
+        let slice = self.payload.get(start..end).ok_or_else(|| {
+            RegistryError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Shard span out of bounds",
+            ))
+        })?;
+        let mut dec = zstd::Decoder::new(slice)?;
         let mut raw = Vec::new();
         dec.read_to_end(&mut raw)?;
         Ok(bincode::deserialize(&raw)?)
@@ -582,8 +605,20 @@ impl<'a> ShardedHelpView<'a> {
             )));
         }
         let idx_len = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
-        let index: HelpShardIndex = bincode::deserialize(&bytes[12..12 + idx_len])?;
-        let payload = &bytes[12 + idx_len..];
+        let idx_end = 12usize.checked_add(idx_len).ok_or_else(|| {
+            RegistryError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Sharded help index length overflow",
+            ))
+        })?;
+        let idx_slice = bytes.get(12..idx_end).ok_or_else(|| {
+            RegistryError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Truncated sharded help index",
+            ))
+        })?;
+        let index: HelpShardIndex = bincode::deserialize(idx_slice)?;
+        let payload = &bytes[idx_end..];
         Ok(Self { index, payload })
     }
 
@@ -595,8 +630,9 @@ impl<'a> ShardedHelpView<'a> {
         };
         let span = *self.index.shards.get(top)?;
         let start = span.0 as usize;
-        let end = start + span.1 as usize;
-        let mut dec = zstd::Decoder::new(&self.payload[start..end]).ok()?;
+        let end = start.checked_add(span.1 as usize)?;
+        let slice = self.payload.get(start..end)?;
+        let mut dec = zstd::Decoder::new(slice).ok()?;
         let mut raw = Vec::new();
         dec.read_to_end(&mut raw).ok()?;
         let map: BTreeMap<String, String> = bincode::deserialize(&raw).ok()?;

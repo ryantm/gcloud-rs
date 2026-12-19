@@ -12,8 +12,8 @@ pub fn run_git_credential(args: &[String]) -> i32 {
     let mut input = String::new();
     let _ = std::io::stdin().read_to_string(&mut input);
 
-    // Fail-closed: ONLY emit GCP credentials when protocol is https (never cleartext http!)
-    // AND host (from `host=` or `url=`) matches an authorized Google Cloud Source Repositories host.
+    // Fail-closed: ONLY emit GCP credentials when protocol is strictly `https` (never omitted or http!)
+    // AND host (validated strictly via RFC 3986 without userinfo/query injection) is an authorized Google Git host.
     let mut protocol = String::new();
     let mut host = String::new();
     let mut url_val = String::new();
@@ -26,32 +26,44 @@ pub fn run_git_credential(args: &[String]) -> i32 {
             url_val = u.trim().to_string();
         }
     }
-    if protocol.is_empty()
-        && !url_val.is_empty()
-        && let Some((scheme, _)) = url_val.split_once("://")
-    {
-        protocol = scheme.trim().to_ascii_lowercase();
-    }
-    if !protocol.is_empty() && protocol != "https" {
-        return 0;
-    }
-    if host.is_empty() && !url_val.is_empty() {
-        let after_scheme = url_val
-            .split_once("://")
-            .map(|(_, r)| r)
-            .unwrap_or(&url_val);
-        let authority = after_scheme.split('/').next().unwrap_or("");
-        // Strip optional userinfo@
-        let host_port = authority.rsplit('@').next().unwrap_or("");
-        host = host_port.to_string();
-    }
-    // Strip optional :port (preserving IPv6 brackets if any)
-    let clean_host = if let Some(rest) = host.strip_prefix('[') {
-        rest.split(']').next().unwrap_or("")
+    let clean_host = if !url_val.is_empty() && host.is_empty() {
+        let Ok(parsed) = url::Url::parse(&url_val) else {
+            return 0;
+        };
+        if parsed.scheme() != "https" {
+            return 0;
+        }
+        if !protocol.is_empty() && protocol != "https" {
+            return 0;
+        }
+        match parsed.host_str() {
+            Some(h) => h.to_ascii_lowercase(),
+            None => return 0,
+        }
     } else {
-        host.split(':').next().unwrap_or("")
-    }
-    .to_ascii_lowercase();
+        // Strict fail-closed: `protocol=https` MUST be explicitly present
+        if protocol != "https" {
+            return 0;
+        }
+        // Reject userinfo (`@`), path/query/fragment (`/`/`?`/`#`), or whitespace in `host=`
+        if host.is_empty()
+            || host
+                .chars()
+                .any(|c| matches!(c, '@' | '/' | '?' | '#') || c.is_whitespace())
+        {
+            return 0;
+        }
+        let Ok(parsed) = url::Url::parse(&format!("https://{host}")) else {
+            return 0;
+        };
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return 0;
+        }
+        match parsed.host_str() {
+            Some(h) => h.to_ascii_lowercase(),
+            None => return 0,
+        }
+    };
 
     let is_google_git_host = clean_host == "source.developers.google.com"
         || clean_host == "source.cloud.google.com"

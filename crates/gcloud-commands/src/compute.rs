@@ -359,12 +359,12 @@ fn disks_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
     let (ver, hdrs) = compute_version_and_headers(ctx);
     let items = if let Some(zones) = args.flag("zones").or_else(|| args.flag("zone")) {
         let mut out = Vec::new();
-        for z in zones.split(',') {
+        for z in zones.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
             out.extend(api_list_paginated_with_headers(
                 ctx,
                 "compute",
                 COMPUTE_V1,
-                &format!("compute/{ver}/projects/{project}/zones/{}/disks", z.trim()),
+                &format!("compute/{ver}/projects/{project}/zones/{z}/disks"),
                 &[("alt", "json"), ("maxResults", "500")],
                 "items",
                 "pageToken",
@@ -374,15 +374,16 @@ fn disks_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
         out
     } else if let Some(regions) = args.flag("regions").or_else(|| args.flag("region")) {
         let mut out = Vec::new();
-        for r in regions.split(',') {
+        for r in regions
+            .split(',')
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
             out.extend(api_list_paginated_with_headers(
                 ctx,
                 "compute",
                 COMPUTE_V1,
-                &format!(
-                    "compute/{ver}/projects/{project}/regions/{}/disks",
-                    r.trim()
-                ),
+                &format!("compute/{ver}/projects/{project}/regions/{r}/disks"),
                 &[("alt", "json"), ("maxResults", "500")],
                 "items",
                 "pageToken",
@@ -400,7 +401,7 @@ fn disks_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
     };
     let opts = make_display_options(
         ctx,
-        "table(name, zone.basename():label=LOCATION, sizeGb:label=SIZE_GB, type.basename(), status)",
+        "table(name, firstof(zone, region).basename():label=LOCATION, sizeGb:label=SIZE_GB, type.basename(), status)",
     );
     Ok(format_list_with_opts(ctx, items, &opts))
 }
@@ -571,15 +572,16 @@ fn addresses_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandO
         )?
     } else if let Some(regions) = args.flag("regions").or_else(|| args.flag("region")) {
         let mut out = Vec::new();
-        for r in regions.split(',') {
+        for r in regions
+            .split(',')
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
             out.extend(api_list_paginated_with_headers(
                 ctx,
                 "compute",
                 COMPUTE_V1,
-                &format!(
-                    "compute/{ver}/projects/{project}/regions/{}/addresses",
-                    r.trim()
-                ),
+                &format!("compute/{ver}/projects/{project}/regions/{r}/addresses"),
                 &[("alt", "json"), ("maxResults", "500")],
                 "items",
                 "pageToken",

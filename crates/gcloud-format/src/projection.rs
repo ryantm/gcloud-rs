@@ -69,9 +69,12 @@ fn parse_single_column(raw: &str) -> ColumnSpec {
         }
     }
 
-    // Handle firstof(a, b)
-    if expr.starts_with("firstof(") && expr.ends_with(')') {
-        let inner = &expr[8..expr.len() - 1];
+    // Handle firstof(a, b) and chained transforms like firstof(a, b).upper().basename()
+    if let Some(after_open) = expr.strip_prefix("firstof(")
+        && let Some(close_rel) = find_matching_paren(after_open)
+    {
+        let inner = &after_open[..close_rel];
+        let trailing = &after_open[close_rel + 1..];
         let keys: Vec<String> = split_top_level(inner, ',')
             .into_iter()
             .map(|s| s.trim().to_string())
@@ -80,10 +83,15 @@ fn parse_single_column(raw: &str) -> ColumnSpec {
             .first()
             .map(|k| key_to_header(k))
             .unwrap_or_else(|| "VALUE".into());
+        let mut transforms = vec![Transform::FirstOf(keys.clone())];
+        if let Some(rest_chain) = trailing.strip_prefix('.') {
+            let (_, extra_transforms) = parse_key_and_transforms(rest_chain);
+            transforms.extend(extra_transforms);
+        }
         return ColumnSpec {
             key: keys.first().cloned().unwrap_or_default(),
             label: label.unwrap_or(default_label),
-            transforms: vec![Transform::FirstOf(keys)],
+            transforms,
             align_right,
             sort_order,
             reverse,
@@ -299,7 +307,7 @@ fn apply_transform(val: Value, t: &Transform) -> Value {
         Transform::Len => match val {
             Value::Array(arr) => Value::Number(arr.len().into()),
             Value::Object(map) => Value::Number(map.len().into()),
-            Value::String(s) => Value::Number(s.len().into()),
+            Value::String(s) => Value::Number(s.chars().count().into()),
             _ => Value::Number(0.into()),
         },
         Transform::Date => {
@@ -411,12 +419,193 @@ fn apply_transform(val: Value, t: &Transform) -> Value {
     }
 }
 
+fn find_matching_paren(after_open: &str) -> Option<usize> {
+    let mut depth = 1usize;
+    let mut in_quote: Option<char> = None;
+    let mut escaped = false;
+    for (idx, ch) in after_open.char_indices() {
+        if let Some(q) = in_quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                in_quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '\'' | '"' => in_quote = Some(ch),
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(idx);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn split_path_segments(path: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_quote: Option<char> = None;
+    let mut bracket_depth = 0usize;
+    let mut chars = path.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if let Some(q) = in_quote {
+            if ch == '\\' {
+                if let Some(n) = chars.next() {
+                    cur.push(n);
+                }
+            } else if ch == q {
+                in_quote = None;
+            } else {
+                cur.push(ch);
+            }
+            continue;
+        }
+        if ch == '\\' {
+            if let Some(n) = chars.next() {
+                cur.push(n);
+            }
+            continue;
+        }
+        match ch {
+            '\'' | '"' if bracket_depth == 0 => {
+                in_quote = Some(ch);
+            }
+            '\'' | '"' => {
+                cur.push(ch);
+                let q = ch;
+                while let Some(inner_ch) = chars.next() {
+                    cur.push(inner_ch);
+                    if inner_ch == '\\'
+                        && let Some(esc) = chars.next()
+                    {
+                        cur.push(esc);
+                    } else if inner_ch == q {
+                        break;
+                    }
+                }
+            }
+            '[' => {
+                bracket_depth += 1;
+                cur.push(ch);
+            }
+            ']' => {
+                bracket_depth = bracket_depth.saturating_sub(1);
+                cur.push(ch);
+            }
+            '.' if bracket_depth == 0 => {
+                out.push(std::mem::take(&mut cur));
+            }
+            _ => cur.push(ch),
+        }
+    }
+    if !cur.is_empty() || out.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
 pub fn lookup_single(res: &Value, path: &str) -> Option<Value> {
     if path.is_empty() || path == "." {
         return Some(res.clone());
     }
-    let segs: Vec<&str> = path.split('.').collect();
+    let owned = split_path_segments(path);
+    let segs: Vec<&str> = owned.iter().map(|s| s.as_str()).collect();
     lookup_segments(res, &segs)
+}
+
+fn extract_bracket_ops(seg: &str) -> (&str, Vec<&str>) {
+    let Some(first_b) = seg.find('[') else {
+        return (seg, Vec::new());
+    };
+    let field = &seg[..first_b];
+    let mut ops = Vec::new();
+    let mut rest = &seg[first_b..];
+    while let Some(after_open) = rest.strip_prefix('[') {
+        let mut in_q: Option<char> = None;
+        let mut esc = false;
+        let mut close_pos = None;
+        for (i, c) in after_open.char_indices() {
+            if let Some(q) = in_q {
+                if esc {
+                    esc = false;
+                } else if c == '\\' {
+                    esc = true;
+                } else if c == q {
+                    in_q = None;
+                }
+                continue;
+            }
+            if c == '\'' || c == '"' {
+                in_q = Some(c);
+            } else if c == ']' {
+                close_pos = Some(i);
+                break;
+            }
+        }
+        if let Some(cp) = close_pos {
+            ops.push(&after_open[..cp]);
+            rest = &after_open[cp + 1..];
+        } else {
+            ops.push(after_open);
+            break;
+        }
+    }
+    (field, ops)
+}
+
+fn apply_bracket_ops(target: &Value, ops: &[&str], rest: &[&str]) -> Option<Value> {
+    if ops.is_empty() {
+        return lookup_segments(target, rest);
+    }
+    let idx_raw = ops[0].trim();
+    let next_ops = &ops[1..];
+    if idx_raw.is_empty() {
+        if let Value::Array(arr) = target {
+            if next_ops.is_empty() && rest.is_empty() {
+                return Some(Value::Array(arr.clone()));
+            }
+            let collected: Vec<Value> = arr
+                .iter()
+                .filter_map(|elem| apply_bracket_ops(elem, next_ops, rest))
+                .collect();
+            return if collected.is_empty() {
+                None
+            } else {
+                Some(Value::Array(collected))
+            };
+        }
+        return None;
+    }
+    if let Ok(idx) = idx_raw.parse::<isize>() {
+        if let Value::Array(arr) = target {
+            let resolved = if idx < 0 {
+                let p = arr.len() as isize + idx;
+                if p < 0 {
+                    return None;
+                }
+                p as usize
+            } else {
+                idx as usize
+            };
+            let elem = arr.get(resolved)?;
+            return apply_bracket_ops(elem, next_ops, rest);
+        }
+        return None;
+    }
+    let map_key = unquote(idx_raw);
+    if let Value::Object(map) = target {
+        let val = map.get(map_key)?;
+        return apply_bracket_ops(val, next_ops, rest);
+    }
+    None
 }
 
 fn lookup_segments(current: &Value, segs: &[&str]) -> Option<Value> {
@@ -425,14 +614,12 @@ fn lookup_segments(current: &Value, segs: &[&str]) -> Option<Value> {
     }
     let seg = segs[0];
     let rest = &segs[1..];
-    if let Some(bracket) = seg.find('[') {
-        let field = &seg[..bracket];
-        let idx_str = seg[bracket + 1..].trim_end_matches(']');
+    if seg.contains('[') {
+        let (field, ops) = extract_bracket_ops(seg);
         let target = if !field.is_empty() {
             match current {
                 Value::Object(map) => map.get(field)?,
                 Value::Array(arr) => {
-                    // Map field[idx] over array items
                     let mut collected = Vec::new();
                     for item in arr {
                         if let Some(v) = lookup_segments(item, segs) {
@@ -450,29 +637,7 @@ fn lookup_segments(current: &Value, segs: &[&str]) -> Option<Value> {
         } else {
             current
         };
-        if idx_str.is_empty() {
-            // `[]` maps remaining segments over array elements
-            if let Value::Array(arr) = target {
-                if rest.is_empty() {
-                    return Some(Value::Array(arr.clone()));
-                }
-                let collected: Vec<Value> = arr
-                    .iter()
-                    .filter_map(|elem| lookup_segments(elem, rest))
-                    .collect();
-                return if collected.is_empty() {
-                    None
-                } else {
-                    Some(Value::Array(collected))
-                };
-            }
-            return None;
-        } else if let Ok(idx) = idx_str.parse::<usize>() {
-            let elem = target.get(idx)?;
-            return lookup_segments(elem, rest);
-        } else {
-            return None;
-        }
+        return apply_bracket_ops(target, &ops, rest);
     }
 
     match current {
@@ -574,13 +739,28 @@ pub fn split_top_level(input: &str, delim: char) -> Vec<String> {
     let mut cur = String::new();
     let mut depth = 0usize;
     let mut in_quote: Option<char> = None;
+    let mut escaped = false;
 
     for ch in input.chars() {
         if let Some(q) = in_quote {
             cur.push(ch);
-            if ch == q {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
                 in_quote = None;
             }
+            continue;
+        }
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            cur.push(ch);
+            escaped = true;
             continue;
         }
         match ch {

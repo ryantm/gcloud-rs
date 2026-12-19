@@ -33,8 +33,17 @@ pub fn run_gke_auth_plugin(args: &[String]) -> i32 {
                 use_adc = true;
             }
             Some(s) if s.starts_with("use_application_default_credentials=") => {
-                let v = s.split_once('=').map(|x| x.1).unwrap_or("true");
-                use_adc = matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "t");
+                let v = s.split_once('=').map(|x| x.1).unwrap_or("");
+                match v.to_ascii_lowercase().as_str() {
+                    "true" | "1" | "t" => use_adc = true,
+                    "false" | "0" | "f" => use_adc = false,
+                    _ => {
+                        eprintln!(
+                            "invalid boolean value \"{v}\" for -use_application_default_credentials: parse error"
+                        );
+                        return 2;
+                    }
+                }
             }
             Some("impersonate-service-account") if i + 1 < args.len() => {
                 i += 1;

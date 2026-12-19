@@ -58,7 +58,7 @@ pub fn run_bq(args: &[String]) -> i32 {
         }
         Err(e) => {
             eprintln!("{e}");
-            1
+            e.exit_code()
         }
     }
 }
@@ -153,17 +153,28 @@ fn execute_bq(
             };
 
             if let Some(ds) = target_ds {
-                let url = format!("{base}bigquery/v2/projects/{target_proj}/datasets/{ds}/tables?alt=json");
-                let resp = http.api_request(ctx, "GET", &url, Some(&tok), None, None)?;
-                if !resp.is_success() {
-                    return Err(format_api_error("bq.ls", &resp));
+                let mut items = Vec::new();
+                let mut page_token: Option<String> = None;
+                loop {
+                    let mut q = vec![("alt", "json")];
+                    if let Some(ref pt) = page_token {
+                        q.push(("pageToken", pt.as_str()));
+                    }
+                    let qs = build_query_string(&q);
+                    let url = format!("{base}bigquery/v2/projects/{target_proj}/datasets/{ds}/tables?{qs}");
+                    let resp = http.api_request(ctx, "GET", &url, Some(&tok), None, None)?;
+                    if !resp.is_success() {
+                        return Err(format_api_error("bq.ls", &resp));
+                    }
+                    let val = resp.json()?;
+                    if let Some(arr) = val.get("tables").and_then(|v| v.as_array()) {
+                        items.extend(arr.iter().cloned());
+                    }
+                    match val.get("nextPageToken").and_then(|v| v.as_str()) {
+                        Some(pt) if !pt.is_empty() => page_token = Some(pt.to_string()),
+                        _ => break,
+                    }
                 }
-                let val = resp.json()?;
-                let items = val
-                    .get("tables")
-                    .and_then(|v| v.as_array())
-                    .cloned()
-                    .unwrap_or_default();
                 let opts = DisplayOptions {
                     format: ctx.flags.format.clone(),
                     default_format: "table(tableReference.tableId:label=tableId, type:label=Type)"
@@ -172,17 +183,28 @@ fn execute_bq(
                 };
                 Ok(format_list(items, &opts))
             } else {
-                let url = format!("{base}bigquery/v2/projects/{target_proj}/datasets?alt=json");
-                let resp = http.api_request(ctx, "GET", &url, Some(&tok), None, None)?;
-                if !resp.is_success() {
-                    return Err(format_api_error("bq.ls", &resp));
+                let mut items = Vec::new();
+                let mut page_token: Option<String> = None;
+                loop {
+                    let mut q = vec![("alt", "json")];
+                    if let Some(ref pt) = page_token {
+                        q.push(("pageToken", pt.as_str()));
+                    }
+                    let qs = build_query_string(&q);
+                    let url = format!("{base}bigquery/v2/projects/{target_proj}/datasets?{qs}");
+                    let resp = http.api_request(ctx, "GET", &url, Some(&tok), None, None)?;
+                    if !resp.is_success() {
+                        return Err(format_api_error("bq.ls", &resp));
+                    }
+                    let val = resp.json()?;
+                    if let Some(arr) = val.get("datasets").and_then(|v| v.as_array()) {
+                        items.extend(arr.iter().cloned());
+                    }
+                    match val.get("nextPageToken").and_then(|v| v.as_str()) {
+                        Some(pt) if !pt.is_empty() => page_token = Some(pt.to_string()),
+                        _ => break,
+                    }
                 }
-                let val = resp.json()?;
-                let items = val
-                    .get("datasets")
-                    .and_then(|v| v.as_array())
-                    .cloned()
-                    .unwrap_or_default();
                 let opts = DisplayOptions {
                     format: ctx.flags.format.clone(),
                     default_format: "table(datasetReference.datasetId:label=datasetId, location)"
@@ -194,12 +216,14 @@ fn execute_bq(
         }
         "show" => {
             let proj = ctx.require_project()?;
-            let target = args
-                .iter()
-                .skip(1)
-                .find(|a| !a.starts_with('-'))
-                .map(|s| s.as_str())
-                .unwrap_or("");
+            let pos = bq_positionals(args, &["--format", "--project_id"]);
+            let target = pos.first().copied().filter(|s| !s.is_empty()).ok_or_else(|| {
+                gcloud_core::GcloudError::InvalidArgument {
+                    command: "bq.show".into(),
+                    flag: "RESOURCE".into(),
+                    message: "Must specify a dataset or table to show.".into(),
+                }
+            })?;
             let http = HttpClient::from_context(ctx)?;
             let tok = AuthManager::get_access_token(ctx, &http)?;
             let base = resolve_bq_base(ctx, api_override);
@@ -224,7 +248,13 @@ fn execute_bq(
         "mk" => {
             let proj = ctx.require_project()?;
             let pos = bq_positionals(args, &["--location", "--description", "--default_table_expiration", "--schema"]);
-            let raw = pos.first().copied().unwrap_or("dataset");
+            let raw = pos.first().copied().filter(|s| !s.is_empty()).ok_or_else(|| {
+                gcloud_core::GcloudError::InvalidArgument {
+                    command: "bq.mk".into(),
+                    flag: "DATASET_OR_TABLE".into(),
+                    message: "Must specify a dataset or table name.".into(),
+                }
+            })?;
             let (target_proj, res) = split_bq_project_resource(raw, &proj);
             let http = HttpClient::from_context(ctx)?;
             let tok = AuthManager::get_access_token(ctx, &http)?;
@@ -260,7 +290,13 @@ fn execute_bq(
                         && a.contains('r'))
             });
             let pos = bq_positionals(args, &[]);
-            let raw = pos.last().copied().unwrap_or("");
+            let raw = pos.last().copied().filter(|s| !s.is_empty()).ok_or_else(|| {
+                gcloud_core::GcloudError::InvalidArgument {
+                    command: "bq.rm".into(),
+                    flag: "DATASET_OR_TABLE".into(),
+                    message: "Must specify a dataset or table to remove.".into(),
+                }
+            })?;
             let (target_proj, res) = split_bq_project_resource(raw, &proj);
             let http = HttpClient::from_context(ctx)?;
             let tok = AuthManager::get_access_token(ctx, &http)?;
@@ -296,6 +332,13 @@ fn execute_bq(
                 ],
             );
             let sql = pos.join(" ");
+            if sql.trim().is_empty() {
+                return Err(gcloud_core::GcloudError::InvalidArgument {
+                    command: "bq.query".into(),
+                    flag: "SQL".into(),
+                    message: "Must specify a SQL query.".into(),
+                });
+            }
             let http = HttpClient::from_context(ctx)?;
             let tok = AuthManager::get_access_token(ctx, &http)?;
             let base = resolve_bq_base(ctx, api_override);
@@ -308,8 +351,69 @@ fn execute_bq(
             if !resp.is_success() {
                 return Err(format_api_error("bq.query", &resp));
             }
-            let val = resp.json()?;
-            let rows = parse_bq_rows(&val);
+            let mut val = resp.json()?;
+            let job_id = val
+                .pointer("/jobReference/jobId")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let job_loc = val
+                .pointer("/jobReference/location")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            // Poll getQueryResults until jobComplete == true
+            if val.get("jobComplete").and_then(|v| v.as_bool()) == Some(false)
+                && let Some(ref jid) = job_id
+            {
+                for _ in 0..120 {
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    let mut q = vec![("alt", "json")];
+                    if let Some(ref loc) = job_loc {
+                        q.push(("location", loc.as_str()));
+                    }
+                    let qs = build_query_string(&q);
+                    let poll_url = format!("{base}bigquery/v2/projects/{proj}/queries/{jid}?{qs}");
+                    let presp = http.api_request(ctx, "GET", &poll_url, Some(&tok), None, None)?;
+                    if !presp.is_success() {
+                        return Err(format_api_error("bq.query", &presp));
+                    }
+                    val = presp.json()?;
+                    if val.get("jobComplete").and_then(|v| v.as_bool()) == Some(true) {
+                        break;
+                    }
+                }
+            }
+            let mut rows = parse_bq_rows(&val);
+            let schema_val = val.get("schema").cloned();
+            let mut page_token = val
+                .get("pageToken")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string());
+            while let (Some(pt), Some(jid)) = (page_token.take(), job_id.as_deref()) {
+                let mut q = vec![("alt", "json"), ("pageToken", pt.as_str())];
+                if let Some(ref loc) = job_loc {
+                    q.push(("location", loc.as_str()));
+                }
+                let qs = build_query_string(&q);
+                let page_url = format!("{base}bigquery/v2/projects/{proj}/queries/{jid}?{qs}");
+                let presp = http.api_request(ctx, "GET", &page_url, Some(&tok), None, None)?;
+                if !presp.is_success() {
+                    return Err(format_api_error("bq.query", &presp));
+                }
+                let mut pval = presp.json()?;
+                if pval.get("schema").is_none()
+                    && let Some(ref sc) = schema_val
+                    && let Some(m) = pval.as_object_mut()
+                {
+                    m.insert("schema".into(), sc.clone());
+                }
+                rows.extend(parse_bq_rows(&pval));
+                page_token = pval
+                    .get("pageToken")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string());
+            }
             let opts = DisplayOptions {
                 format: ctx.flags.format.clone(),
                 default_format: "json".into(),
