@@ -464,3 +464,78 @@ fn test_iam_sa_keys_create_writes_decoded_key_with_0600_perms() {
         assert_eq!(mode, 0o600, "created SA key file must be 0600");
     }
 }
+
+#[test]
+fn test_find_sdk_root_follows_nested_wrapper_scripts_and_properties() {
+    let tmp = tempfile::tempdir().unwrap();
+    // Simulate Nix-style `<pkg>/google-cloud-sdk/{properties,.install/alpha.snapshot.json}`
+    // invoked via a two-hop shell wrapper in a separate `bin/` directory on PATH.
+    let sdk_pkg = tmp.path().join("nix-google-cloud-sdk-594");
+    let sdk_root = sdk_pkg.join("google-cloud-sdk");
+    std::fs::create_dir_all(sdk_root.join("bin")).unwrap();
+    std::fs::create_dir_all(sdk_root.join(".install")).unwrap();
+    std::fs::write(
+        sdk_root.join("properties"),
+        "[component_manager]\ndisable_update_check = true\n[core]\ndisable_usage_reporting = True\n",
+    )
+    .unwrap();
+    std::fs::write(
+        sdk_root.join(".install/alpha.snapshot.json"),
+        r#"{"components":[{"id":"alpha","is_hidden":false,"version":{"version_string":"2026.11.13"}}]}"#,
+    )
+    .unwrap();
+    std::fs::write(sdk_root.join("bin/gcloud"), "#!/bin/sh\nexit 0\n").unwrap();
+
+    let pkg_bin = sdk_pkg.join("bin");
+    std::fs::create_dir_all(&pkg_bin).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(sdk_root.join("bin/gcloud"), pkg_bin.join("gcloud")).unwrap();
+
+    let wrapper_dir = tmp.path().join("wrapper-bin");
+    std::fs::create_dir_all(&wrapper_dir).unwrap();
+    let wrapper_gcloud = wrapper_dir.join("gcloud");
+    std::fs::write(
+        &wrapper_gcloud,
+        format!(
+            "#!/bin/sh\nexec \"{}\" \"$@\"\n",
+            pkg_bin.join("gcloud").display()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&wrapper_gcloud, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let cfg_dir = tmp.path().join("cfg");
+    let out_cfg = Command::new(gcloud_bin())
+        .args(["config", "list"])
+        .env("CLOUDSDK_CONFIG", &cfg_dir)
+        .env("PATH", &wrapper_dir)
+        .env_remove("GCLOUD_SDK_ROOT")
+        .output()
+        .unwrap();
+    assert_eq!(out_cfg.status.code(), Some(0));
+    let cfg_stdout = String::from_utf8_lossy(&out_cfg.stdout);
+    assert!(
+        cfg_stdout.contains("disable_update_check = true")
+            && cfg_stdout.contains("disable_usage_reporting = True"),
+        "config list missed installation properties via wrapper script! stdout={cfg_stdout}"
+    );
+
+    let out_ver = Command::new(gcloud_bin())
+        .args(["version"])
+        .env("CLOUDSDK_CONFIG", &cfg_dir)
+        .env("PATH", &wrapper_dir)
+        .env_remove("GCLOUD_SDK_ROOT")
+        .env_remove("GCLOUD_RS_COMPONENT_VERSIONS")
+        .output()
+        .unwrap();
+    assert_eq!(out_ver.status.code(), Some(0));
+    let ver_stdout = String::from_utf8_lossy(&out_ver.stdout);
+    assert!(
+        ver_stdout.contains("alpha 2026.11.13"),
+        "version missed installed component via wrapper script! stdout={ver_stdout}"
+    );
+}

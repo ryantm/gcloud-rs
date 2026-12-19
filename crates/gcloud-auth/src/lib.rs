@@ -106,6 +106,19 @@ impl AuthManager {
                 .filter(|s| !s.is_empty())
                 .collect();
             if let Some(&final_sa) = parts.last() {
+                static IMPERSONATION_WARNED: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                let verbosity = ctx
+                    .config
+                    .get_property("core", "verbosity", &ctx.flags)
+                    .unwrap_or_default();
+                if !matches!(verbosity.as_str(), "error" | "critical" | "none")
+                    && !IMPERSONATION_WARNED.swap(true, std::sync::atomic::Ordering::Relaxed)
+                {
+                    eprintln!(
+                        "WARNING: This command is using service account impersonation. All API calls will be executed as [{final_sa}]."
+                    );
+                }
                 let base = ctx.resolve_api_base_url(
                     "iamcredentials",
                     "https://iamcredentials.googleapis.com/",
