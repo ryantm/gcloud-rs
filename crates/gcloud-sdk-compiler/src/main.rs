@@ -903,22 +903,32 @@ fn parse_surface(
 
             let tracks = match forced_track {
                 Some(t) => vec![t],
-                None => vec![
-                    ReleaseTrack::Ga,
-                    ReleaseTrack::Beta,
-                    ReleaseTrack::Alpha,
-                    ReleaseTrack::Preview,
-                ],
+                None => extract_python_release_tracks(&py_src).unwrap_or_else(|| {
+                    vec![
+                        ReleaseTrack::Ga,
+                        ReleaseTrack::Beta,
+                        ReleaseTrack::Alpha,
+                        ReleaseTrack::Preview,
+                    ]
+                }),
             };
             let kind = if py_decl.is_some() {
                 CommandKind::SynthesizedPython
             } else {
                 CommandKind::PythonSurface
             };
+            let is_yaml_authoritative = seen_yaml_cmds.contains(&cmd_path);
 
             reg.commands
                 .entry(cmd_path.clone())
                 .and_modify(|existing| {
+                    if !is_yaml_authoritative {
+                        for t in &tracks {
+                            if !existing.release_tracks.contains(t) {
+                                existing.release_tracks.push(*t);
+                            }
+                        }
+                    }
                     if existing.declarative.is_none()
                         && let Some(ref d) = py_decl
                     {
@@ -960,6 +970,32 @@ fn parse_surface(
     }
 
     Ok(())
+}
+
+fn extract_python_release_tracks(py_src: &str) -> Option<Vec<ReleaseTrack>> {
+    let mut tracks = Vec::new();
+    let mut search = py_src;
+    while let Some(pos) = search.find("ReleaseTracks(") {
+        let after = &search[pos + "ReleaseTracks(".len()..];
+        let end = after.find(')').unwrap_or(after.len());
+        let body = &after[..end];
+        for (needle, tr) in [
+            ("ReleaseTrack.GA", ReleaseTrack::Ga),
+            ("ReleaseTrack.BETA", ReleaseTrack::Beta),
+            ("ReleaseTrack.ALPHA", ReleaseTrack::Alpha),
+            ("ReleaseTrack.PREVIEW", ReleaseTrack::Preview),
+        ] {
+            if body.contains(needle) && !tracks.contains(&tr) {
+                tracks.push(tr);
+            }
+        }
+        search = &after[end..];
+    }
+    if tracks.is_empty() {
+        None
+    } else {
+        Some(tracks)
+    }
 }
 
 fn extract_tracks(map: &serde_yaml_ng::Mapping) -> Vec<ReleaseTrack> {

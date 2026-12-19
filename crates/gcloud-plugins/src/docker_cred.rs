@@ -15,7 +15,7 @@ pub const DEFAULT_GCR_REGISTRIES: &[&str] = &[
 
 fn is_supported_gcp_registry(server: &str) -> bool {
     let trimmed = server.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed.contains('\\') || trimmed.chars().any(char::is_whitespace) {
         return false;
     }
     let normalized = if trimmed.contains("://") {
@@ -26,7 +26,13 @@ fn is_supported_gcp_registry(server: &str) -> bool {
     let Ok(parsed) = url::Url::parse(&normalized) else {
         return false;
     };
-    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
+    if parsed.scheme() != "https"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || !matches!(parsed.path(), "" | "/")
+    {
         return false;
     }
     let Some(host) = parsed.host_str().map(|h| h.to_ascii_lowercase()) else {

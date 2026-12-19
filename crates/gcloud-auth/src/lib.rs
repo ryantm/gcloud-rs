@@ -103,6 +103,20 @@ impl AuthManager {
             if let Some(custom_scopes) = scopes
                 && !custom_scopes.is_empty()
             {
+                // Respect top-precedence static token overrides: fail closed instead of silently
+                // bypassing --access-token-file / CLOUDSDK_AUTH_ACCESS_TOKEN to a stored SA key.
+                let has_static_token = ctx
+                    .config
+                    .get_explicit_property("auth", "access_token_file", &ctx.flags)
+                    .is_some_and(|s| !s.is_empty())
+                    || std::env::var("CLOUDSDK_AUTH_ACCESS_TOKEN")
+                        .ok()
+                        .is_some_and(|s| !s.trim().is_empty());
+                if has_static_token {
+                    return Err(GcloudError::AuthError(
+                        "Custom [--scopes] cannot be applied to a static access token (--access-token-file / CLOUDSDK_AUTH_ACCESS_TOKEN).".into(),
+                    ));
+                }
                 if let Some(sa) = Self::load_active_service_account_key(ctx)? {
                     let scope_str = custom_scopes.join(" ");
                     let (tok, exp) =
@@ -142,14 +156,38 @@ impl AuthManager {
             }
             return Ok(None);
         }
-        if let Some(account) = ctx.account()
-            && let Some(cred_json) = Self::read_stored_credential(ctx, &account)?
-            && let Ok(val) = serde_json::from_str::<Value>(&cred_json)
-            && val.get("type").and_then(|v| v.as_str()) == Some("service_account")
-        {
-            return serde_json::from_value(val)
-                .map(Some)
-                .map_err(|e| GcloudError::AuthError(format!("Invalid service account JSON: {e}")));
+        if let Some(account) = ctx.account() {
+            if let Some(cred_json) = Self::read_stored_credential(ctx, &account)?
+                && let Ok(val) = serde_json::from_str::<Value>(&cred_json)
+                && val.get("type").and_then(|v| v.as_str()) == Some("service_account")
+            {
+                return serde_json::from_value(val).map(Some).map_err(|e| {
+                    GcloudError::AuthError(format!("Invalid service account JSON: {e}"))
+                });
+            }
+            // Explicit account is set; do not fall through to ADC for a different identity
+            return Ok(None);
+        }
+        // Fallback to ADC service account key (GOOGLE_APPLICATION_CREDENTIALS or default ADC file)
+        let adc_path = Self::adc_path(ctx);
+        if adc_path.exists() {
+            let raw = fs::read_to_string(&adc_path).map_err(|e| {
+                GcloudError::AuthError(format!(
+                    "Failed to read ADC credentials [{}]: {e}",
+                    adc_path.display()
+                ))
+            })?;
+            let val: Value = serde_json::from_str(&raw).map_err(|e| {
+                GcloudError::AuthError(format!(
+                    "Malformed JSON in ADC credentials [{}]: {e}",
+                    adc_path.display()
+                ))
+            })?;
+            if val.get("type").and_then(|v| v.as_str()) == Some("service_account") {
+                return serde_json::from_value(val).map(Some).map_err(|e| {
+                    GcloudError::AuthError(format!("Invalid service account JSON: {e}"))
+                });
+            }
         }
         Ok(None)
     }
@@ -681,13 +719,8 @@ impl AuthManager {
     }
 
     fn fetch_metadata_access_token_for(account: &str) -> Result<(String, DateTime<Utc>)> {
-        if account.contains('/')
-            || account.contains('?')
-            || account.contains('#')
-            || account.contains("..")
-        {
-            return Err(GcloudError::AuthError("Invalid metadata account".into()));
-        }
+        gcloud_http::validate_path_segment(account, "metadata account")
+            .map_err(|_| GcloudError::AuthError("Invalid metadata account".into()))?;
         let encoded = gcloud_http::encode_path_segment(account);
         let body = Self::fetch_metadata_raw(&format!(
             "/computeMetadata/v1/instance/service-accounts/{encoded}/token"
@@ -711,13 +744,8 @@ impl AuthManager {
     }
 
     fn fetch_metadata_identity_token_for(account: &str, audience: &str) -> Result<String> {
-        if account.contains('/')
-            || account.contains('?')
-            || account.contains('#')
-            || account.contains("..")
-        {
-            return Err(GcloudError::AuthError("Invalid metadata account".into()));
-        }
+        gcloud_http::validate_path_segment(account, "metadata account")
+            .map_err(|_| GcloudError::AuthError("Invalid metadata account".into()))?;
         let encoded = gcloud_http::encode_path_segment(account);
         let qs = gcloud_http::build_query_string(&[("audience", audience)]);
         let body = Self::fetch_metadata_raw(&format!(
@@ -1218,7 +1246,9 @@ impl AuthManager {
             GcloudError::AuthError(format!("Failed to parse service account RSA key: {e}"))
         })?;
         let signing_key = SigningKey::<Sha256>::new(priv_key);
-        let sig = signing_key.sign(signing_input.as_bytes());
+        let sig = signing_key
+            .try_sign(signing_input.as_bytes())
+            .map_err(|e| GcloudError::AuthError(format!("RSA JWT signing failed: {e}")))?;
         let assertion = format!("{signing_input}.{}", URL_SAFE_NO_PAD.encode(sig.to_bytes()));
         let form_body = format!(
             "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion={assertion}"
@@ -1304,7 +1334,9 @@ impl AuthManager {
             ))
         })?;
         let signing_key = SigningKey::<Sha256>::new(priv_key);
-        let sig = signing_key.sign(signing_input.as_bytes());
+        let sig = signing_key
+            .try_sign(signing_input.as_bytes())
+            .map_err(|e| GcloudError::AuthError(format!("RSA JWT signing failed: {e}")))?;
         let sig_b64 = URL_SAFE_NO_PAD.encode(sig.to_bytes());
         let assertion = format!("{signing_input}.{sig_b64}");
 

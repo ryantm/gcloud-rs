@@ -122,9 +122,11 @@ fn compare_gcloud_sort_values(a: &str, b: &str) -> std::cmp::Ordering {
 /// Merge format modifier expressions like `[box]` or `(id)` onto the command's `default_format`.
 fn resolve_effective_format(fmt: &str, default_format: &str) -> String {
     let f = fmt.trim();
-    if f.is_empty() || f == "default" {
+    if f.is_empty() {
         return default_format.trim().to_string();
     }
+    // In upstream Python gcloud, `--format=default` explicitly selects YAML (not the command's
+    // table/config default); only `[...]` and `(...)` modifier expressions merge onto `default_format`.
     if f.starts_with('[') || f.starts_with('(') {
         let (def_name, mut def_attrs, def_inner) = parse_format_expr(default_format.trim());
         let (_, add_attrs, add_inner) = parse_format_expr(f);
@@ -241,8 +243,13 @@ pub fn format_list(mut items: Vec<Value>, opts: &DisplayOptions) -> String {
                     .map(|s| Value::String(s.to_string()))
             })
             .collect();
-        if let Some(ref fmt) = opts.format {
-            return render_items(&uris, fmt.trim(), true, explicit_sort);
+        if let Some(fmt) = opts
+            .format
+            .as_deref()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            return render_items(&uris, fmt, true, explicit_sort);
         }
         let mut out = String::new();
         for u in uris {
@@ -455,8 +462,26 @@ fn sanitize_shell_var_name(name: &str) -> String {
 }
 
 fn render_config(items: &[Value], attrs: &[String]) -> String {
-    let is_export = attrs.iter().any(|a| a == "export");
-    let is_unset = attrs.iter().any(|a| a == "unset");
+    // Python gcloud ConfigPrinter evaluates `export`/`no-export` and `unset`/`no-unset`
+    // as independent last-wins boolean attributes, with `if export:` taking precedence over `elif unset:`.
+    let is_export = attrs
+        .iter()
+        .rev()
+        .find_map(|a| match a.as_str() {
+            "export" => Some(true),
+            "no-export" => Some(false),
+            _ => None,
+        })
+        .unwrap_or(false);
+    let is_unset = attrs
+        .iter()
+        .rev()
+        .find_map(|a| match a.as_str() {
+            "unset" => Some(true),
+            "no-unset" => Some(false),
+            _ => None,
+        })
+        .unwrap_or(false);
     let mut out = String::new();
     for item in items {
         if let Value::Object(map) = item {
@@ -676,13 +701,22 @@ fn render_flattened_projected(
     inner: &str,
     is_list: bool,
 ) -> String {
-    let no_pad = attrs.iter().any(|a| a == "no-pad");
+    let no_pad = attrs
+        .iter()
+        .rev()
+        .find_map(|a| match a.as_str() {
+            "no-pad" => Some(true),
+            "pad" => Some(false),
+            _ => None,
+        })
+        .unwrap_or(false);
     let sep = attrs
         .iter()
         .rev()
         .find_map(|a| a.strip_prefix("separator="))
         .map(unescape_format_attr)
         .unwrap_or_else(|| ":".to_string());
+    let default_sep = sep == ":";
     let cols = projection::parse_columns(inner);
     if cols.is_empty() {
         let mut out = String::new();
@@ -701,7 +735,6 @@ fn render_flattened_projected(
                 .map(|(k, _)| k.chars().count())
                 .max()
                 .unwrap_or(0);
-            let default_sep = sep == ":";
             for (k, v) in pairs {
                 let k_w = k.chars().count();
                 let pad = if no_pad {
@@ -736,6 +769,9 @@ fn render_flattened_projected(
             }
         }
         triples.sort_by(|a, b| a.0.cmp(&b.0));
+        if triples.is_empty() {
+            continue;
+        }
         if is_list {
             out.push_str("---\n");
         }
@@ -745,10 +781,13 @@ fn render_flattened_projected(
             .max()
             .unwrap_or(0);
         for (_, k, v) in triples {
+            let k_w = k.chars().count();
             let pad = if no_pad {
-                1
+                if default_sep { 1 } else { 0 }
+            } else if default_sep {
+                max_k.saturating_sub(k_w) + 1
             } else {
-                max_k + 1 - k.chars().count()
+                max_k.saturating_sub(k_w)
             };
             out.push_str(&format!("{k}{sep}{}{v}\n", " ".repeat(pad)));
         }
@@ -1021,18 +1060,25 @@ fn render_table(items: &[Value], attrs: &[String], inner: &str, explicit_sort: b
                 .join("┴")
         );
         if let Some(t) = title {
-            let t_w = t.chars().count();
-            let box_inner = inner_total_w.max(t_w + 2);
-            let pad_total = box_inner.saturating_sub(t_w);
-            let pad_left = pad_total / 2;
-            let pad_right = pad_total - pad_left;
+            let title_lines = split_cell_lines(&t);
+            let max_t_w = title_lines
+                .iter()
+                .map(|l| l.chars().count())
+                .max()
+                .unwrap_or(0);
+            let box_inner = inner_total_w.max(max_t_w + 2);
             out.push_str(&format!("┌{}┐\n", "─".repeat(box_inner)));
-            out.push_str(&format!(
-                "│{}{}{}│\n",
-                " ".repeat(pad_left),
-                t,
-                " ".repeat(pad_right)
-            ));
+            for tl in title_lines {
+                let pad_total = box_inner.saturating_sub(tl.chars().count());
+                let pad_left = pad_total / 2;
+                let pad_right = pad_total - pad_left;
+                out.push_str(&format!(
+                    "│{}{}{}│\n",
+                    " ".repeat(pad_left),
+                    tl,
+                    " ".repeat(pad_right)
+                ));
+            }
             out.push_str(&title_sep);
         } else {
             out.push_str(&top_no_title);
@@ -1102,14 +1148,17 @@ fn render_table(items: &[Value], attrs: &[String], inner: &str, explicit_sort: b
     }
 
     if !no_heading {
-        let header_line = format_plain_row(
-            &cols.iter().map(|c| c.label.clone()).collect::<Vec<_>>(),
-            &widths,
-            &cols,
-            pad,
-        );
-        out.push_str(header_line.trim_end());
-        out.push('\n');
+        let hdr_lines: Vec<Vec<String>> = cols.iter().map(|c| split_cell_lines(&c.label)).collect();
+        let max_hdr = hdr_lines.iter().map(|v| v.len()).max().unwrap_or(1);
+        for line_idx in 0..max_hdr {
+            let line_hdr: Vec<String> = hdr_lines
+                .iter()
+                .map(|hl| hl.get(line_idx).cloned().unwrap_or_default())
+                .collect();
+            let header_line = format_plain_row(&line_hdr, &widths, &cols, pad);
+            out.push_str(header_line.trim_end());
+            out.push('\n');
+        }
     }
     for row in &rows {
         let split_cells: Vec<Vec<String>> = row.iter().map(|c| split_cell_lines(c)).collect();
@@ -1234,8 +1283,24 @@ fn render_csv(items: &[Value], attrs: &[String], inner: &str) -> String {
         return String::new();
     }
     let cols = projection::parse_columns(inner);
-    let no_heading = attrs.iter().any(|a| a == "no-heading");
-    let no_quote = attrs.iter().any(|a| a == "no-quote");
+    let no_heading = attrs
+        .iter()
+        .rev()
+        .find_map(|a| match a.as_str() {
+            "no-heading" => Some(true),
+            "heading" => Some(false),
+            _ => None,
+        })
+        .unwrap_or(false);
+    let no_quote = attrs
+        .iter()
+        .rev()
+        .find_map(|a| match a.as_str() {
+            "no-quote" => Some(true),
+            "quote" => Some(false),
+            _ => None,
+        })
+        .unwrap_or(false);
     let sep = attrs
         .iter()
         .rev()
@@ -1317,6 +1382,55 @@ fn render_bullet_list(items: &[Value], inner: &str) -> String {
     out
 }
 
+/// Find the first `": "` separator outside single- or double-quoted YAML keys.
+fn find_unquoted_colon_space(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\'' && i == 0 {
+            in_single = true;
+            i += 1;
+            continue;
+        }
+        if b == b'"' && i == 0 {
+            in_double = true;
+            i += 1;
+            continue;
+        }
+        if b == b':' && i + 1 < bytes.len() && bytes[i + 1] == b' ' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
 fn format_yaml_single(item: &Value) -> String {
     let raw = serde_yaml_ng::to_string(item).unwrap_or_default();
     let ts_re = regex::Regex::new(
@@ -1328,21 +1442,21 @@ fn format_yaml_single(item: &Value) -> String {
     // Process line-by-line while tracking literal/folded YAML block scalars (`|` / `>`)
     // so multi-line string payloads are NEVER modified by timestamp quoting or wrapping!
     let mut out = String::with_capacity(raw.len() + 64);
-    let mut block_parent_indent: Option<usize> = None;
+    let mut block_parent_indent: Option<isize> = None;
     for line in raw.split_inclusive('\n') {
         let has_nl = line.ends_with('\n');
         let body = line.strip_suffix('\n').unwrap_or(line);
         let indent = body.len() - body.trim_start_matches(' ').len();
 
         if let Some(parent_indent) = block_parent_indent {
-            if body.trim().is_empty() || indent > parent_indent {
+            if body.trim().is_empty() || (indent as isize) > parent_indent {
                 out.push_str(line);
                 continue;
             }
             block_parent_indent = None;
         }
 
-        // Check if this line starts a YAML block scalar (`key: |`, `key: |2-`, `- |2+`, `key: >2`, etc.)
+        // Check if this line starts a YAML block scalar (`key: |`, `key: |2-`, `- - |2+`, root `|-`, etc.)
         let is_block_header = |s: &str| -> bool {
             let mut chars = s.chars();
             let Some(style) = chars.next() else {
@@ -1368,15 +1482,23 @@ fn format_yaml_single(item: &Value) -> String {
             }
         };
         let trimmed = &body[indent..];
-        let starts_block = if let Some(colon_pos) = trimmed.find(": ") {
-            is_block_header(trimmed[colon_pos + 2..].trim())
-        } else if let Some(after_dash) = trimmed.strip_prefix("- ") {
-            is_block_header(after_dash.trim())
-        } else {
-            false
-        };
+        let mut after_dashes = trimmed;
+        let mut dash_prefix_len = 0usize;
+        while let Some(rest) = after_dashes.strip_prefix("- ") {
+            dash_prefix_len += 2;
+            after_dashes = rest;
+        }
+        let starts_root_block = dash_prefix_len == 0 && is_block_header(trimmed);
+        let starts_block = starts_root_block
+            || (dash_prefix_len > 0 && is_block_header(after_dashes.trim()))
+            || find_unquoted_colon_space(after_dashes)
+                .is_some_and(|cp| is_block_header(after_dashes[cp + 2..].trim()));
         if starts_block {
-            block_parent_indent = Some(indent);
+            block_parent_indent = if starts_root_block {
+                Some(-1)
+            } else {
+                Some(indent as isize)
+            };
             out.push_str(line);
             continue;
         }
@@ -1405,9 +1527,16 @@ fn wrap_yaml_single_line(body: &str) -> String {
     }
     let indent = body.len() - body.trim_start_matches(' ').len();
     let trimmed = &body[indent..];
-    let Some(colon_pos) = trimmed.find(": ") else {
+    let mut after_dashes = trimmed;
+    let mut dash_prefix_len = 0usize;
+    while let Some(rest) = after_dashes.strip_prefix("- ") {
+        dash_prefix_len += 2;
+        after_dashes = rest;
+    }
+    let Some(rel_colon) = find_unquoted_colon_space(after_dashes) else {
         return body.to_string();
     };
+    let colon_pos = dash_prefix_len + rel_colon;
     let key_part = &trimmed[..colon_pos + 2];
     let val_part = &trimmed[colon_pos + 2..];
     // Only wrap plain or single-quoted scalar values containing single spaces (skip block/flow/double-quoted
@@ -1422,13 +1551,8 @@ fn wrap_yaml_single_line(body: &str) -> String {
     {
         return body.to_string();
     }
-    // For sequence mapping entries (`- key: value`), the mapping key starts at `indent + 2`,
-    // so scalar continuation lines MUST be indented strictly deeper (`indent + 4`) to remain valid YAML.
-    let cont_spaces = if trimmed.starts_with("- ") {
-        indent + 4
-    } else {
-        indent + 2
-    };
+    // Account for all leading `- ` sequence prefixes so continuation lines indent strictly past the mapping key.
+    let cont_spaces = indent + dash_prefix_len + 2;
     let mut out = String::with_capacity(body.len() + 16);
     let cont_indent = " ".repeat(cont_spaces);
     let prefix = format!("{}{}", &body[..indent], key_part);

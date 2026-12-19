@@ -192,6 +192,15 @@ pub fn validate_api_path(command: &str, path: &str) -> Result<()> {
         });
     }
     for seg in path.split('/') {
+        if seg.is_empty() {
+            return Err(gcloud_core::GcloudError::InvalidArgument {
+                command: command.to_string(),
+                flag: "RESOURCE".into(),
+                message: format!(
+                    "Invalid resource path '{path}': empty path segment is not allowed."
+                ),
+            });
+        }
         let decoded = percent_encoding::percent_decode_str(seg).decode_utf8_lossy();
         if gcloud_http::is_dot_segment(seg)
             || gcloud_http::is_dot_segment(&decoded)
@@ -359,10 +368,12 @@ fn api_list_paginated_inner(
     let http = HttpClient::from_context(ctx)?;
     let token = AuthManager::get_access_token(ctx, &http)?;
     let base = ctx.resolve_api_base_url(api_name, default_base);
+    const MAX_LIST_PAGES: usize = 10_000;
     let mut all_items = Vec::new();
     let mut page_token: Option<String> = None;
+    let mut seen_tokens: std::collections::HashSet<String> = std::collections::HashSet::new();
 
-    loop {
+    for _page in 0..MAX_LIST_PAGES {
         let mut q: Vec<(&str, &str)> = base_query.to_vec();
         if let Some(ref pt) = page_token {
             q.push((page_token_param, pt.as_str()));
@@ -402,7 +413,9 @@ fn api_list_paginated_inner(
             .and_then(|v| v.as_str())
             .or_else(|| json.pointer("/metadata/continue").and_then(|v| v.as_str()));
         match next_tok {
-            Some(tok) if !tok.is_empty() => page_token = Some(tok.to_string()),
+            Some(tok) if !tok.is_empty() && seen_tokens.insert(tok.to_string()) => {
+                page_token = Some(tok.to_string());
+            }
             _ => break,
         }
     }

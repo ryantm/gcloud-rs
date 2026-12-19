@@ -288,7 +288,9 @@ fn execute_gsutil(
                     let (b, pref) = strip_gs_preserve_slash(t);
                     let enc_b = encode_gs_bucket(b)?;
                     let mut page_token: Option<String> = None;
-                    loop {
+                    let mut seen_tokens: std::collections::HashSet<String> =
+                        std::collections::HashSet::new();
+                    for _page in 0..10_000usize {
                         let mut q = vec![("alt", "json"), ("delimiter", "/"), ("projection", "noAcl")];
                         if let Some(p) = pref {
                             q.push(("prefix", p));
@@ -318,7 +320,9 @@ fn execute_gsutil(
                             }
                         }
                         match val.get("nextPageToken").and_then(|v| v.as_str()) {
-                            Some(pt) if !pt.is_empty() => page_token = Some(pt.to_string()),
+                            Some(pt) if !pt.is_empty() && seen_tokens.insert(pt.to_string()) => {
+                                page_token = Some(pt.to_string());
+                            }
                             _ => break,
                         }
                     }
@@ -649,7 +653,17 @@ fn execute_gsutil(
                         "CommandException: Bucket URLs ({t}) require `gsutil rb` or `gsutil rm -r` to delete."
                     )));
                 }
+                if sub == "rm" && obj.is_some_and(|o| o.ends_with('/')) && !recursive {
+                    return Err(gcloud_core::GcloudError::Message(format!(
+                        "CommandException: Cannot delete directory prefix ({t}) without -r."
+                    )));
+                }
                 if sub == "rb" {
+                    if obj.is_some() {
+                        return Err(gcloud_core::GcloudError::Message(format!(
+                            "CommandException: \"rb\" command requires a bucket URL (gs://bucket), got {t}."
+                        )));
+                    }
                     let url = format!(
                         "{}?alt=json",
                         join_gcs_url(&base, &format!("storage/v1/b/{enc_b}"))
@@ -677,8 +691,10 @@ fn execute_gsutil(
                         before_star.split('?').next().unwrap_or(before_star)
                     });
                     let mut page_token: Option<String> = None;
+                    let mut seen_tokens: std::collections::HashSet<String> =
+                        std::collections::HashSet::new();
                     let mut deleted = 0usize;
-                    loop {
+                    for _page in 0..10_000usize {
                         let mut q = vec![("alt", "json"), ("projection", "noAcl")];
                         if all_versions || explicit_gen.is_some() {
                             q.push(("versions", "true"));
@@ -767,7 +783,9 @@ fn execute_gsutil(
                             }
                         }
                         match val.get("nextPageToken").and_then(|v| v.as_str()) {
-                            Some(pt) if !pt.is_empty() => page_token = Some(pt.to_string()),
+                            Some(pt) if !pt.is_empty() && seen_tokens.insert(pt.to_string()) => {
+                                page_token = Some(pt.to_string());
+                            }
                             _ => break,
                         }
                     }

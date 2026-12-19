@@ -710,7 +710,7 @@ pub fn execute_declarative(
     }
     if method.http_method == "PATCH"
         && let Some(ref lbl_field) = labels_modified_field
-        && !remove_label_keys.is_empty()
+        && (clear_labels_active || !remove_label_keys.is_empty() || !update_label_pairs.is_empty())
     {
         let mut merged_labels = Map::new();
         if !clear_labels_active {
@@ -1165,9 +1165,6 @@ fn validate_region_label(command: &str, flag: &str, val: &str) -> Result<()> {
 }
 
 fn encode_path_segment_checked(s: &str) -> Result<String> {
-    if s.is_empty() {
-        return Ok(String::new());
-    }
     gcloud_http::validate_path_segment(s, "resource parameter")?;
     Ok(gcloud_http::encode_path_segment(s))
 }
@@ -1220,7 +1217,12 @@ fn substitute_path_template(
         };
         let is_last_placeholder = !remaining_after.contains('{');
         if let Some(val) = lookup_path_var(vars, var_name) {
-            if is_reserved {
+            if var_name == "association" {
+                // `compute.hosts.list` uses optional multi-segment `{association}` (e.g. `""` or `"reservations/my-res"`)
+                if !val.is_empty() {
+                    out.push_str(&encode_reserved_path(val)?);
+                }
+            } else if is_reserved {
                 out.push_str(&encode_reserved_path(val)?);
             } else {
                 out.push_str(&encode_path_segment_checked(val)?);

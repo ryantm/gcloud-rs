@@ -2062,31 +2062,7 @@ fn format_invalid_choice_usage(
     };
     let mut out = format!("\nUsage: {cmd_str} [optional flags] <group | command>");
     if let Some(g) = reg.get_group(parent_key) {
-        let raw_subgroups = if track == ReleaseTrack::Ga && !g.public_ga_subgroups.is_empty() {
-            &g.public_ga_subgroups
-        } else {
-            &g.subgroups
-        };
-        let subgroups: Vec<String> = raw_subgroups
-            .iter()
-            .filter(|s| {
-                if parent_key.is_empty() {
-                    if track != ReleaseTrack::Ga {
-                        !matches!(s.as_str(), "alpha" | "beta" | "preview")
-                    } else {
-                        s.as_str() != "preview"
-                    }
-                } else {
-                    true
-                }
-            })
-            .cloned()
-            .collect();
-        let subcommands = if track == ReleaseTrack::Ga && !g.public_ga_subcommands.is_empty() {
-            &g.public_ga_subcommands
-        } else {
-            &g.subcommands
-        };
+        let (subgroups, subcommands) = filter_track_group_children(reg, parent_key, &g, track);
         if !subgroups.is_empty() {
             out.push_str(&format_wrapped_choices(
                 "  group may be           ",
@@ -2096,7 +2072,7 @@ fn format_invalid_choice_usage(
         if !subcommands.is_empty() {
             out.push_str(&format_wrapped_choices(
                 "  command may be         ",
-                subcommands,
+                &subcommands,
             ));
         }
     }
@@ -2293,6 +2269,103 @@ fn resolve_help_target(cmd_tokens: &[String], track: ReleaseTrack) -> Vec<String
     cmd_tokens.to_vec()
 }
 
+fn filter_track_group_children(
+    reg: &ShardedRegistryView<'_>,
+    parent_key: &str,
+    g: &gcloud_registry::GroupEntry,
+    track: ReleaseTrack,
+) -> (Vec<String>, Vec<String>) {
+    let raw_subgroups = if track == ReleaseTrack::Ga && !g.public_ga_subgroups.is_empty() {
+        &g.public_ga_subgroups
+    } else {
+        &g.subgroups
+    };
+    let subgroups: Vec<String> = raw_subgroups
+        .iter()
+        .filter(|s| {
+            if parent_key.is_empty() {
+                if track != ReleaseTrack::Ga {
+                    if matches!(
+                        s.as_str(),
+                        "alpha" | "beta" | "preview" | "components" | "info" | "version"
+                    ) {
+                        return false;
+                    }
+                } else if s.as_str() == "preview" {
+                    return false;
+                }
+            }
+            if track == ReleaseTrack::Ga && !g.public_ga_subgroups.is_empty() {
+                return true;
+            }
+            let full = if parent_key.is_empty() {
+                (*s).clone()
+            } else {
+                format!("{parent_key} {s}")
+            };
+            reg.get_group(&full)
+                .map(|sg| sg.release_tracks.is_empty() || sg.release_tracks.contains(&track))
+                .unwrap_or(true)
+        })
+        .cloned()
+        .collect();
+
+    let raw_subcommands = if track == ReleaseTrack::Ga && !g.public_ga_subcommands.is_empty() {
+        &g.public_ga_subcommands
+    } else {
+        &g.subcommands
+    };
+    let subcommands: Vec<String> = raw_subcommands
+        .iter()
+        .filter(|s| {
+            if parent_key.is_empty()
+                && track != ReleaseTrack::Ga
+                && matches!(s.as_str(), "components" | "info" | "version")
+            {
+                return false;
+            }
+            if track == ReleaseTrack::Ga && !g.public_ga_subcommands.is_empty() {
+                return true;
+            }
+            let full = if parent_key.is_empty() {
+                (*s).clone()
+            } else {
+                format!("{parent_key} {s}")
+            };
+            reg.get_command(&full)
+                .map(|sc| sc.release_tracks.is_empty() || sc.release_tracks.contains(&track))
+                .unwrap_or(true)
+        })
+        .cloned()
+        .collect();
+
+    (subgroups, subcommands)
+}
+
+fn format_invalid_help_choice_output(cmd_tokens: &[String], track: ReleaseTrack) -> CommandOutput {
+    let track_prefix = match track {
+        ReleaseTrack::Ga => "gcloud",
+        ReleaseTrack::Beta => "gcloud.beta",
+        ReleaseTrack::Alpha => "gcloud.alpha",
+        ReleaseTrack::Preview => "gcloud.preview",
+    };
+    let parent = if cmd_tokens.len() > 1 {
+        format!(
+            "{track_prefix}.{}",
+            cmd_tokens[..cmd_tokens.len() - 1].join(".")
+        )
+    } else {
+        track_prefix.to_string()
+    };
+    let bad = cmd_tokens.last().map(|s| s.as_str()).unwrap_or("");
+    CommandOutput {
+        stdout: String::new(),
+        stdout_bytes: None,
+        stderr: format!("ERROR: ({parent}) Invalid choice: '{bad}'.\n"),
+        exit_code: 2,
+    }
+}
+
 fn validate_help_track(
     reg: &ShardedRegistryView<'_>,
     cmd_tokens: &[String],
@@ -2324,6 +2397,28 @@ fn validate_help_track(
             ),
             exit_code: 2,
         });
+    }
+    // Check intermediate ancestor groups shallowest-first (matches execute_parsed & upstream gcloud)
+    for split in 1..cmd_tokens.len() {
+        let candidate = cmd_tokens[..split].join(" ");
+        if let Some(grp) = reg.get_group(&candidate)
+            && !grp.release_tracks.is_empty()
+            && !grp.release_tracks.contains(&track)
+        {
+            let parent = if split > 1 {
+                format!("{track_prefix}.{}", cmd_tokens[..split - 1].join("."))
+            } else {
+                track_prefix.to_string()
+            };
+            let leaf = &cmd_tokens[split - 1];
+            let alt = format_alternate_tracks(&cmd_tokens[..split], &grp.release_tracks);
+            return Some(CommandOutput {
+                stdout: String::new(),
+                stdout_bytes: None,
+                stderr: format!("ERROR: ({parent}) Invalid choice: '{leaf}'.{alt}\n"),
+                exit_code: 2,
+            });
+        }
     }
     if let Some(entry) = reg.get_command(key)
         && !entry.release_tracks.is_empty()
@@ -2392,31 +2487,7 @@ fn render_short_help(cmd_tokens: &[String], track: ReleaseTrack) -> CommandOutpu
 
     // Group short help: `Usage: gcloud <group> [optional flags] <group | command>`
     if let Some(g) = reg.get_group(&key) {
-        let raw_subgroups = if !g.public_ga_subgroups.is_empty() {
-            &g.public_ga_subgroups
-        } else {
-            &g.subgroups
-        };
-        let subgroups: Vec<String> = raw_subgroups
-            .iter()
-            .filter(|s| {
-                if key.is_empty() {
-                    if track != ReleaseTrack::Ga {
-                        !matches!(s.as_str(), "alpha" | "beta" | "preview")
-                    } else {
-                        s.as_str() != "preview"
-                    }
-                } else {
-                    true
-                }
-            })
-            .cloned()
-            .collect();
-        let subcommands = if !g.public_ga_subcommands.is_empty() {
-            &g.public_ga_subcommands
-        } else {
-            &g.subcommands
-        };
+        let (subgroups, subcommands) = filter_track_group_children(reg, &key, &g, track);
         let target_label = match (!subgroups.is_empty(), !subcommands.is_empty()) {
             (true, true) => "<group | command>",
             (true, false) => "<group>",
@@ -2437,7 +2508,7 @@ fn render_short_help(cmd_tokens: &[String], track: ReleaseTrack) -> CommandOutpu
         if !subcommands.is_empty() {
             out.push_str(&format_wrapped_choices(
                 "  command may be         ",
-                subcommands,
+                &subcommands,
             ));
         }
         out.push_str(&format!(
@@ -2460,13 +2531,7 @@ fn render_short_help(cmd_tokens: &[String], track: ReleaseTrack) -> CommandOutpu
         && reg.get_group(&key).is_none()
         && match_native_prefix(&token_refs_short, track).is_none()
     {
-        let bad = cmd_tokens.last().map(|s| s.as_str()).unwrap_or("");
-        return CommandOutput {
-            stdout: String::new(),
-            stdout_bytes: None,
-            stderr: format!("ERROR: (gcloud) Invalid choice: '{bad}'.\n"),
-            exit_code: 2,
-        };
+        return format_invalid_help_choice_output(cmd_tokens, track);
     }
     if let Some(page) = help_page_opt
         && let Some(syn_start) = page.find("SYNOPSIS\n")
@@ -2643,9 +2708,10 @@ fn render_help(cmd_tokens: &[String], track: ReleaseTrack) -> CommandOutput {
         let mut out = format!(
             "NAME\n    {title}\n\nSYNOPSIS\n    {full_cmd} GROUP | COMMAND [GCLOUD_WIDE_FLAG ...]\n\n"
         );
-        if !group.subgroups.is_empty() {
+        let (subgroups, subcommands) = filter_track_group_children(reg, &key, &group, track);
+        if !subgroups.is_empty() {
             out.push_str("GROUPS\n    GROUP is one of the following:\n\n");
-            for g in &group.subgroups {
+            for g in &subgroups {
                 out.push_str(&format!("     {g}\n"));
                 let sub_key = if key.is_empty() {
                     g.clone()
@@ -2660,9 +2726,9 @@ fn render_help(cmd_tokens: &[String], track: ReleaseTrack) -> CommandOutput {
                 out.push('\n');
             }
         }
-        if !group.subcommands.is_empty() {
+        if !subcommands.is_empty() {
             out.push_str("COMMANDS\n    COMMAND is one of the following:\n\n");
-            for c in &group.subcommands {
+            for c in &subcommands {
                 out.push_str(&format!("     {c}\n"));
                 let sub_key = if key.is_empty() {
                     c.clone()
@@ -2682,13 +2748,7 @@ fn render_help(cmd_tokens: &[String], track: ReleaseTrack) -> CommandOutput {
     }
 
     if !key.is_empty() {
-        let bad = cmd_tokens.last().map(|s| s.as_str()).unwrap_or("");
-        return CommandOutput {
-            stdout: String::new(),
-            stdout_bytes: None,
-            stderr: format!("ERROR: (gcloud) Invalid choice: '{bad}'.\n"),
-            exit_code: 2,
-        };
+        return format_invalid_help_choice_output(cmd_tokens, track);
     }
     CommandOutput::ok(format!("No help available for `{full_cmd}`.\n"))
 }

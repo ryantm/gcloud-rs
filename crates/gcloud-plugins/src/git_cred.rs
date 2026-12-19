@@ -27,6 +27,9 @@ pub fn run_git_credential(args: &[String]) -> i32 {
         }
     }
     let clean_host = if !url_val.is_empty() && host.is_empty() {
+        if url_val.contains('\\') || url_val.chars().any(char::is_whitespace) {
+            return 0;
+        }
         let Ok(parsed) = url::Url::parse(&url_val) else {
             return 0;
         };
@@ -45,11 +48,11 @@ pub fn run_git_credential(args: &[String]) -> i32 {
         if protocol != "https" {
             return 0;
         }
-        // Reject userinfo (`@`), path/query/fragment (`/`/`?`/`#`), or whitespace in `host=`
+        // Reject userinfo (`@`), path/query/fragment (`/`/`\`/`?`/`#`), or whitespace in `host=`
         if host.is_empty()
             || host
                 .chars()
-                .any(|c| matches!(c, '@' | '/' | '?' | '#') || c.is_whitespace())
+                .any(|c| matches!(c, '@' | '/' | '\\' | '?' | '#') || c.is_whitespace())
         {
             return 0;
         }

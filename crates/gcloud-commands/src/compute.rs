@@ -88,9 +88,11 @@ fn api_list_aggregated_with_headers(
     field: &str,
     hdrs: Option<&IndexMap<String, String>>,
 ) -> Result<Vec<Value>> {
+    const MAX_LIST_PAGES: usize = 10_000;
     let mut all = Vec::new();
     let mut page_token: Option<String> = None;
-    loop {
+    let mut seen_tokens: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for _page in 0..MAX_LIST_PAGES {
         let mut q = vec![
             ("alt", "json"),
             ("includeAllScopes", "True"),
@@ -117,8 +119,8 @@ fn api_list_aggregated_with_headers(
             .map(|s| s.to_string());
         all.extend(flatten_aggregated_items(val, field));
         match next {
-            Some(tok) => page_token = Some(tok),
-            None => break,
+            Some(tok) if seen_tokens.insert(tok.clone()) => page_token = Some(tok),
+            _ => break,
         }
     }
     Ok(all)
@@ -182,8 +184,11 @@ fn instances_action(
             message: "Must be specified.".into(),
         });
     }
+    gcloud_http::validate_path_segment(&project, "project")?;
+    gcloud_http::validate_path_segment(&zone, "zone")?;
     let mut vals = Vec::new();
     for name in &args.positionals {
+        gcloud_http::validate_path_segment(name, "INSTANCE_NAME")?;
         let val = api_mutate(
             ctx,
             "POST",
@@ -214,8 +219,11 @@ fn instances_delete(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comman
             message: "Must be specified.".into(),
         });
     }
+    gcloud_http::validate_path_segment(&project, "project")?;
+    gcloud_http::validate_path_segment(&zone, "zone")?;
     let mut vals = Vec::new();
     for name in &args.positionals {
+        gcloud_http::validate_path_segment(name, "INSTANCE_NAME")?;
         let val = api_mutate(
             ctx,
             "DELETE",
@@ -340,6 +348,9 @@ fn disks_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandO
                 flag: "NAME".into(),
                 message: "Must be specified.".into(),
             })?;
+        gcloud_http::validate_path_segment(&project, "project")?;
+        gcloud_http::validate_path_segment(region, "region")?;
+        gcloud_http::validate_path_segment(name, "NAME")?;
         let val = api_get_with_headers(
             ctx,
             "compute",
@@ -459,6 +470,8 @@ fn networks_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comma
             flag: "NAME".into(),
             message: "Must be specified.".into(),
         })?;
+    gcloud_http::validate_path_segment(&project, "project")?;
+    gcloud_http::validate_path_segment(name, "NAME")?;
     let mut val = api_get_with_headers(
         ctx,
         "compute",
@@ -734,6 +747,8 @@ fn simple_get(ctx: &RuntimeContext, args: &ParsedCmdArgs, resource: &str) -> Res
             flag: "NAME".into(),
             message: "Must be specified.".into(),
         })?;
+    gcloud_http::validate_path_segment(&project, "project")?;
+    gcloud_http::validate_path_segment(name, "NAME")?;
     let mut val = api_get_with_headers(
         ctx,
         "compute",
@@ -758,6 +773,8 @@ fn global_get(ctx: &RuntimeContext, args: &ParsedCmdArgs, resource: &str) -> Res
             flag: "NAME".into(),
             message: "Must be specified.".into(),
         })?;
+    gcloud_http::validate_path_segment(&project, "project")?;
+    gcloud_http::validate_path_segment(name, "NAME")?;
     let val = api_get_with_headers(
         ctx,
         "compute",
@@ -782,6 +799,9 @@ fn zonal_get(ctx: &RuntimeContext, args: &ParsedCmdArgs, resource: &str) -> Resu
             flag: "NAME".into(),
             message: "Must be specified.".into(),
         })?;
+    gcloud_http::validate_path_segment(&project, "project")?;
+    gcloud_http::validate_path_segment(&zone, "zone")?;
+    gcloud_http::validate_path_segment(name, "NAME")?;
     let val = api_get_with_headers(
         ctx,
         "compute",

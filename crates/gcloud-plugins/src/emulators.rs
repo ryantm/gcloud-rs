@@ -57,14 +57,44 @@ pub fn start_local_emulator(service: &str, host_port: &str) -> std::io::Result<(
     );
     let store: Arc<Mutex<BTreeMap<String, Value>>> = Arc::new(Mutex::new(BTreeMap::new()));
 
-    for stream in listener.incoming().flatten() {
+    const MAX_CONCURRENT_CONNS: usize = 128;
+    let active_conns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    for mut stream in listener.incoming().flatten() {
+        let cur = active_conns.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        if cur >= MAX_CONCURRENT_CONNS {
+            active_conns.fetch_sub(1, std::sync::atomic::Ordering::Release);
+            let _ = stream.write_all(
+                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            continue;
+        }
         let st = store.clone();
         let svc = service.to_string();
+        let counter = active_conns.clone();
         std::thread::spawn(move || {
             let _ = handle_emulator_req(stream, &svc, &st);
+            counter.fetch_sub(1, std::sync::atomic::Ordering::Release);
         });
     }
     Ok(())
+}
+
+fn read_line_bounded_emu<R: BufRead>(
+    reader: &mut R,
+    max_len: usize,
+) -> std::io::Result<Option<(String, bool)>> {
+    let mut buf = Vec::new();
+    let n = reader
+        .take((max_len + 1) as u64)
+        .read_until(b'\n', &mut buf)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    let truncated = buf.len() > max_len;
+    Ok(Some((
+        String::from_utf8_lossy(&buf).into_owned(),
+        truncated,
+    )))
 }
 
 fn handle_emulator_req(
@@ -72,9 +102,16 @@ fn handle_emulator_req(
     service: &str,
     store: &Arc<Mutex<BTreeMap<String, Value>>>,
 ) -> std::io::Result<()> {
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(30)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(30)));
     let mut reader = BufReader::new(stream.try_clone()?);
-    let mut req_line = String::new();
-    if reader.read_line(&mut req_line)? == 0 {
+    let Some((req_line, req_too_long)) = read_line_bounded_emu(&mut reader, 16_384)? else {
+        return Ok(());
+    };
+    if req_too_long {
+        let _ = stream.write_all(
+            b"HTTP/1.1 414 URI Too Long\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
         return Ok(());
     }
     let mut parts = req_line.trim().splitn(3, ' ');
@@ -82,28 +119,68 @@ fn handle_emulator_req(
     let path = parts.next().unwrap_or("/");
     let clean_path = path.split('?').next().unwrap_or(path);
 
-    let mut content_len = 0usize;
-    loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line)? == 0 || line.trim().is_empty() {
+    let mut content_len_opt: Option<usize> = None;
+    let mut header_count = 0usize;
+    while let Some((line, too_long)) = read_line_bounded_emu(&mut reader, 16_384)? {
+        if too_long {
+            let _ = stream.write_all(b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            return Ok(());
+        }
+        if line.trim().is_empty() {
             break;
+        }
+        header_count += 1;
+        if header_count > 128 {
+            let _ = stream.write_all(b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            return Ok(());
         }
         if let Some((k, v)) = line.split_once(':')
             && k.trim().eq_ignore_ascii_case("content-length")
         {
-            content_len = v.trim().parse().unwrap_or(0);
+            let vt = v.trim();
+            if vt.is_empty() || !vt.bytes().all(|b| b.is_ascii_digit()) {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                return Ok(());
+            }
+            let Ok(parsed_cl) = vt.parse::<usize>() else {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                return Ok(());
+            };
+            if let Some(prev) = content_len_opt
+                && prev != parsed_cl
+            {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                return Ok(());
+            }
+            content_len_opt = Some(parsed_cl);
         }
     }
     const MAX_EMULATOR_BODY: usize = 64 * 1024 * 1024;
+    let content_len = content_len_opt.unwrap_or(0);
     if content_len > MAX_EMULATOR_BODY {
         let _ = stream.write_all(
             b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
         );
         return Ok(());
     }
-    let mut body = vec![0u8; content_len];
+    let mut body = Vec::new();
     if content_len > 0 {
-        reader.read_exact(&mut body)?;
+        let read_n = reader
+            .by_ref()
+            .take(content_len as u64)
+            .read_to_end(&mut body)?;
+        if read_n < content_len {
+            let _ = stream.write_all(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            return Ok(());
+        }
     }
 
     let mut map = store.lock().unwrap_or_else(|e| e.into_inner());

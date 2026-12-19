@@ -83,10 +83,6 @@ fn validate_and_encode_object(ctx: &RuntimeContext, obj_name: &str) -> Result<St
     Ok(utf8_percent_encode(obj_name, GCS_OBJECT_ENCODE_SET).to_string())
 }
 
-fn encode_bucket(bucket: &str) -> String {
-    utf8_percent_encode(bucket, GCS_OBJECT_ENCODE_SET).to_string()
-}
-
 fn strip_gs_bucket(raw: &str) -> (&str, Option<&str>) {
     let trimmed = raw.strip_prefix("gs://").unwrap_or(raw);
     if let Some((b, o)) = trimmed.split_once('/') {
@@ -138,7 +134,7 @@ fn storage_ls(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
     let mut stdout = String::new();
     for target in &args.positionals {
         let (bucket, prefix_opt) = strip_gs_bucket(target);
-        let enc_bucket = encode_bucket(bucket);
+        let enc_bucket = validate_and_encode_bucket(ctx, bucket)?;
         let is_wildcard = prefix_opt.is_some_and(|p| p.contains('*') || p.contains('?'));
         let has_multi_seg_wild = prefix_opt.is_some_and(|p| {
             p.contains("**") || p.find(['*', '?']).is_some_and(|pos| p[pos..].contains('/'))
@@ -147,8 +143,10 @@ fn storage_ls(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
             let before_star = p.split('*').next().unwrap_or(p);
             before_star.split('?').next().unwrap_or(before_star)
         });
+        const MAX_LIST_PAGES: usize = 10_000;
         let mut page_token: Option<String> = None;
-        loop {
+        let mut seen_tokens: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for _page in 0..MAX_LIST_PAGES {
             let mut q = vec![("alt", "json"), ("projection", "noAcl")];
             if !recursive && !has_multi_seg_wild {
                 q.push(("delimiter", "/"));
@@ -222,6 +220,7 @@ fn storage_ls(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
                 .get("nextPageToken")
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.is_empty())
+                && seen_tokens.insert(next.to_string())
             {
                 page_token = Some(next.to_string());
             } else {
@@ -466,7 +465,7 @@ fn buckets_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comman
             message: "Must be specified.".into(),
         })?;
     let (bucket, _) = strip_gs_bucket(raw);
-    let enc_bucket = encode_bucket(bucket);
+    let enc_bucket = validate_and_encode_bucket(ctx, bucket)?;
     let val = api_get(
         ctx,
         "storage",
@@ -543,7 +542,14 @@ fn buckets_delete(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandO
     }
     let mut stderr = String::new();
     for raw in &args.positionals {
-        let (bucket, _) = strip_gs_bucket(raw);
+        let (bucket, obj) = strip_gs_bucket(raw);
+        if obj.is_some() {
+            return Err(GcloudError::InvalidArgument {
+                command: ctx.command_dot_path.clone(),
+                flag: "URLS".into(),
+                message: format!("Expected a bucket URL (gs://bucket), got object URL [{raw}]."),
+            });
+        }
         let enc_bucket = validate_and_encode_bucket(ctx, bucket)?;
         let _ = api_mutate(
             ctx,
@@ -610,7 +616,7 @@ fn objects_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
         if let Some(p) = effective_prefix {
             q.push(("prefix", p));
         }
-        let enc_bucket = encode_bucket(bucket);
+        let enc_bucket = validate_and_encode_bucket(ctx, bucket)?;
         let items = api_list_paginated(
             ctx,
             "storage",
@@ -664,8 +670,8 @@ fn objects_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comman
         message: "Object URL must include object name (gs://bucket/object).".into(),
     })?;
     let (obj_name, generation) = split_object_generation(obj);
-    let enc_bucket = encode_bucket(bucket);
-    let enc_obj = utf8_percent_encode(obj_name, GCS_OBJECT_ENCODE_SET).to_string();
+    let enc_bucket = validate_and_encode_bucket(ctx, bucket)?;
+    let enc_obj = validate_and_encode_object(ctx, obj_name)?;
     let mut q = vec![("alt", "json"), ("projection", "full")];
     if let Some(g) = generation {
         q.push(("generation", g));

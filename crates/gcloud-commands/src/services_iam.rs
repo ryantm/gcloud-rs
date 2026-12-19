@@ -90,11 +90,27 @@ fn sa_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
     Ok(format_list_with_opts(ctx, items, &opts))
 }
 
-fn sa_resource_path(email_or_name: &str) -> String {
+fn sa_resource_path(ctx: &RuntimeContext, email_or_name: &str) -> Result<String> {
     if email_or_name.starts_with("projects/") {
-        format!("v1/{email_or_name}")
+        let parts: Vec<&str> = email_or_name.split('/').collect();
+        if parts.len() != 4 || parts[0] != "projects" || parts[2] != "serviceAccounts" {
+            return Err(GcloudError::InvalidArgument {
+                command: ctx.command_dot_path.clone(),
+                flag: "SERVICE_ACCOUNT".into(),
+                message: format!(
+                    "Invalid service account resource name [{email_or_name}]: expected projects/<project>/serviceAccounts/<email>."
+                ),
+            });
+        }
+        gcloud_http::validate_path_segment(parts[1], "project")?;
+        gcloud_http::validate_path_segment(parts[3], "service account email")?;
+        Ok(format!(
+            "v1/projects/{}/serviceAccounts/{}",
+            parts[1], parts[3]
+        ))
     } else {
-        format!("v1/projects/-/serviceAccounts/{email_or_name}")
+        gcloud_http::validate_path_segment(email_or_name, "service account email")?;
+        Ok(format!("v1/projects/-/serviceAccounts/{email_or_name}"))
     }
 }
 
@@ -111,7 +127,7 @@ fn sa_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutp
         ctx,
         "iam",
         IAM_V1,
-        &sa_resource_path(email),
+        &sa_resource_path(ctx, email)?,
         &[("alt", "json")],
     )?;
     let opts = make_display_options(ctx, "yaml");
@@ -178,7 +194,7 @@ fn sa_delete(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput
         "DELETE",
         "iam",
         IAM_V1,
-        &sa_resource_path(email),
+        &sa_resource_path(ctx, email)?,
         &[("alt", "json")],
         None,
     )?;
@@ -219,7 +235,7 @@ fn sa_keys_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
         ctx,
         "iam",
         IAM_V1,
-        &format!("{}/keys", sa_resource_path(email)),
+        &format!("{}/keys", sa_resource_path(ctx, email)?),
         &query,
     )?;
     let mut items = val
@@ -316,7 +332,7 @@ fn sa_keys_create(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandO
         "POST",
         "iam",
         IAM_V1,
-        &format!("{}/keys", sa_resource_path(email)),
+        &format!("{}/keys", sa_resource_path(ctx, email)?),
         &[("alt", "json")],
         Some(&json!({
             "privateKeyType": proto_key_type
@@ -425,7 +441,7 @@ fn sa_keys_delete(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandO
         "DELETE",
         "iam",
         IAM_V1,
-        &format!("{}/keys/{key_id}", sa_resource_path(email)),
+        &format!("{}/keys/{key_id}", sa_resource_path(ctx, email)?),
         &[("alt", "json")],
         None,
     )?;
@@ -451,7 +467,7 @@ fn sa_get_iam_policy(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comma
         "POST",
         "iam",
         IAM_V1,
-        &format!("{}:getIamPolicy", sa_resource_path(email)),
+        &format!("{}:getIamPolicy", sa_resource_path(ctx, email)?),
         &[("alt", "json"), ("options.requestedPolicyVersion", "3")],
         Some(&json!({})),
     )?;
@@ -481,7 +497,7 @@ fn sa_set_iam_policy(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comma
         ctx,
         "iam",
         IAM_V1,
-        &format!("{}:setIamPolicy", sa_resource_path(email)),
+        &format!("{}:setIamPolicy", sa_resource_path(ctx, email)?),
         "serviceAccount",
         email,
         policy_file,
@@ -497,7 +513,7 @@ fn sa_add_iam_policy_binding(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Resu
             flag: "SERVICE_ACCOUNT".into(),
             message: "Must be specified.".into(),
         })?;
-    let base_path = sa_resource_path(email);
+    let base_path = sa_resource_path(ctx, email)?;
     crate::projects::iam_modify_policy_binding(
         ctx,
         "iam",
@@ -523,7 +539,7 @@ fn sa_remove_iam_policy_binding(
             flag: "SERVICE_ACCOUNT".into(),
             message: "Must be specified.".into(),
         })?;
-    let base_path = sa_resource_path(email);
+    let base_path = sa_resource_path(ctx, email)?;
     crate::projects::iam_modify_policy_binding(
         ctx,
         "iam",

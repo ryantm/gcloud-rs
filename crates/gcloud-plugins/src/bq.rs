@@ -250,7 +250,9 @@ fn execute_bq(
             if list_jobs {
                 let mut items = Vec::new();
                 let mut page_token: Option<String> = None;
-                loop {
+                let mut seen_tokens: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
+                for _page in 0..10_000usize {
                     let mut q = vec![("alt", "json")];
                     if let Some(mr) = max_results {
                         q.push(("maxResults", mr));
@@ -278,7 +280,9 @@ fn execute_bq(
                         break;
                     }
                     match val.get("nextPageToken").and_then(|v| v.as_str()) {
-                        Some(pt) if !pt.is_empty() => page_token = Some(pt.to_string()),
+                        Some(pt) if !pt.is_empty() && seen_tokens.insert(pt.to_string()) => {
+                            page_token = Some(pt.to_string());
+                        }
                         _ => break,
                     }
                 }
@@ -295,7 +299,9 @@ fn execute_bq(
                 let enc_ds = encode_bq_seg(ds, "bq.ls", "DATASET")?;
                 let mut items = Vec::new();
                 let mut page_token: Option<String> = None;
-                loop {
+                let mut seen_tokens: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
+                for _page in 0..10_000usize {
                     let mut q = vec![("alt", "json")];
                     if let Some(mr) = max_results {
                         q.push(("maxResults", mr));
@@ -320,7 +326,9 @@ fn execute_bq(
                         break;
                     }
                     match val.get("nextPageToken").and_then(|v| v.as_str()) {
-                        Some(pt) if !pt.is_empty() => page_token = Some(pt.to_string()),
+                        Some(pt) if !pt.is_empty() && seen_tokens.insert(pt.to_string()) => {
+                            page_token = Some(pt.to_string());
+                        }
                         _ => break,
                     }
                 }
@@ -334,7 +342,9 @@ fn execute_bq(
             } else {
                 let mut items = Vec::new();
                 let mut page_token: Option<String> = None;
-                loop {
+                let mut seen_tokens: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
+                for _page in 0..10_000usize {
                     let mut q = vec![("alt", "json")];
                     if let Some(mr) = max_results {
                         q.push(("maxResults", mr));
@@ -365,7 +375,9 @@ fn execute_bq(
                         break;
                     }
                     match val.get("nextPageToken").and_then(|v| v.as_str()) {
-                        Some(pt) if !pt.is_empty() => page_token = Some(pt.to_string()),
+                        Some(pt) if !pt.is_empty() && seen_tokens.insert(pt.to_string()) => {
+                            page_token = Some(pt.to_string());
+                        }
                         _ => break,
                     }
                 }
@@ -682,6 +694,16 @@ fn execute_bq(
                 return Err(format_api_error("bq.query", &resp));
             }
             let mut val = resp.json()?;
+            if let Some(err_obj) = val.pointer("/status/errorResult").filter(|v| !v.is_null()) {
+                let msg = err_obj
+                    .get("message")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("BigQuery job failed");
+                return Err(gcloud_core::GcloudError::CommandError {
+                    command: "bq.query".into(),
+                    message: msg.to_string(),
+                });
+            }
             let job_id = val
                 .pointer("/jobReference/jobId")
                 .and_then(|v| v.as_str())
@@ -694,10 +716,14 @@ fn execute_bq(
                 needs_results_fetch = true;
             }
             // Poll getQueryResults until jobComplete == true
-            if needs_results_fetch
-                && let Some(ref jid) = job_id
-            {
-                let enc_jid = gcloud_http::encode_path_segment(jid);
+            if needs_results_fetch {
+                let jid = job_id.as_deref().ok_or_else(|| {
+                    gcloud_core::GcloudError::CommandError {
+                        command: "bq.query".into(),
+                        message: "BigQuery job response missing jobReference.jobId".into(),
+                    }
+                })?;
+                let enc_jid = encode_bq_seg(jid, "bq.query", "JOB_ID")?;
                 let mut completed = false;
                 for attempt in 0..120 {
                     if attempt > 0 {
@@ -737,14 +763,21 @@ fn execute_bq(
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.is_empty())
                 .map(|s| s.to_string());
+            let mut seen_row_tokens: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            let mut row_pages = 0usize;
             while let (Some(pt), Some(jid)) = (page_token.take(), job_id.as_deref()) {
+                row_pages += 1;
+                if row_pages > 10_000 || !seen_row_tokens.insert(pt.clone()) {
+                    break;
+                }
                 if let Some(mr) = max_rows
                     && rows.len() >= mr
                 {
                     rows.truncate(mr);
                     break;
                 }
-                let enc_jid = gcloud_http::encode_path_segment(jid);
+                let enc_jid = encode_bq_seg(jid, "bq.query", "JOB_ID")?;
                 let mut q = vec![("alt", "json"), ("pageToken", pt.as_str())];
                 if let Some(ref loc) = job_loc {
                     q.push(("location", loc.as_str()));

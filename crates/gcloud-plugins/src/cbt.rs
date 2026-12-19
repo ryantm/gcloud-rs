@@ -93,7 +93,9 @@ fn execute_cbt(
             let base = resolve_bt_base(ctx);
             let mut out = String::from("Instance Name\tInfo\n-------------\t----\n");
             let mut page_token: Option<String> = None;
-            loop {
+            let mut seen_tokens: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            for _page in 0..10_000usize {
                 let mut q = vec![("alt", "json")];
                 if let Some(ref pt) = page_token {
                     q.push(("pageToken", pt.as_str()));
@@ -124,7 +126,9 @@ fn execute_cbt(
                     }
                 }
                 match val.get("nextPageToken").and_then(|v| v.as_str()) {
-                    Some(pt) if !pt.is_empty() => page_token = Some(pt.to_string()),
+                    Some(pt) if !pt.is_empty() && seen_tokens.insert(pt.to_string()) => {
+                        page_token = Some(pt.to_string());
+                    }
                     _ => break,
                 }
             }
@@ -138,7 +142,9 @@ fn execute_cbt(
             let base = resolve_bt_base(ctx);
             let mut out = String::new();
             let mut page_token: Option<String> = None;
-            loop {
+            let mut seen_tokens: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            for _page in 0..10_000usize {
                 let mut q = vec![("alt", "json")];
                 if let Some(ref pt) = page_token {
                     q.push(("pageToken", pt.as_str()));
@@ -163,7 +169,9 @@ fn execute_cbt(
                     }
                 }
                 match val.get("nextPageToken").and_then(|v| v.as_str()) {
-                    Some(pt) if !pt.is_empty() => page_token = Some(pt.to_string()),
+                    Some(pt) if !pt.is_empty() && seen_tokens.insert(pt.to_string()) => {
+                        page_token = Some(pt.to_string());
+                    }
                     _ => break,
                 }
             }

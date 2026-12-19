@@ -1,0 +1,81 @@
+suite = "round7_adversarial_parity"
+
+[[cases]]
+name = "config_list_format_default_is_yaml"
+args = ["config", "list", "--format=default"]
+seed_project = "demo-proj"
+check_stderr = true
+
+[[cases]]
+name = "config_configurations_list_format_default_is_yaml"
+args = ["config", "configurations", "list", "--format=default"]
+check_stderr = true
+
+[[cases]]
+name = "config_set_functions_gen2_bogus_rejected"
+args = ["config", "set", "functions/gen2", "bogus"]
+check_stderr = false
+
+[[cases]]
+name = "config_set_functions_gen2_true"
+args = ["config", "set", "functions/gen2", "true"]
+check_stderr = true
+
+[[cases]]
+name = "config_configurations_activate_none"
+args = ["config", "configurations", "activate", "NONE"]
+check_stderr = true
+
+[[cases]]
+name = "beta_managed_kafka_alpha_only_help_rejected_exit_2"
+args = ["beta", "managed-kafka", "schema-registries", "subjects", "describe", "--help"]
+check_stderr = false
+
+[[cases]]
+name = "beta_ids_operations_list_help_rejected_exit_2"
+args = ["beta", "ids", "operations", "list", "--help"]
+check_stderr = false
+
+[[cases]]
+name = "beta_bogus_help_rejected_exit_2"
+args = ["beta", "bogus", "--help"]
+check_stderr = false
+
+[[cases]]
+name = "filter_bare_eq_parens_rejected_exit_1"
+args = ["config", "configurations", "list", "--filter==()"]
+check_stderr = false
+
+[[cases]]
+name = "filter_spaced_eq_literal_rhs_valid"
+args = ["config", "configurations", "list", "--filter=name = = default"]
+check_stderr = true
+
+[[cases]]
+name = "filter_spaced_bang_eq_rejected_exit_1"
+args = ["config", "configurations", "list", "--filter=name ! = default"]
+check_stderr = false
+
+[[cases]]
+name = "config_configurations_flattened_nopad_sep_projected"
+args = ["config", "configurations", "list", "--format=flattened[no-pad,separator='='](name)"]
+check_stderr = true
+
+[[cases]]
+name = "config_list_export_then_no_export"
+args = ["config", "list", "--format=config[export,no-export]"]
+seed_project = "demo-proj"
+check_stderr = true
+
+[[cases]]
+name = "config_list_export_then_unset"
+args = ["config", "list", "--format=config[export,unset]"]
+seed_project = "demo-proj"
+check_stderr = true
+
+[[cases]]
+name = "projects_list_uri_with_empty_format"
+args = ["projects", "list", "--limit=2", "--uri", "--format="]
+seed_project = "demo-proj"
+use_token_file = true
+check_stderr = true

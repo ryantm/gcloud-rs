@@ -57,15 +57,23 @@ fn projects_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
     // Python gcloud passes limit as pageSize when set (default 500), and pushes simple `=`/`:`
     // filters to CRM v1 while keeping regex (`~`, `!~`), `!=`, and ordering (`<`, `>`) client-side.
     let page_size = ctx.flags.limit.unwrap_or(500).min(500).to_string();
-    let user_mentions_lifecycle = ctx
-        .flags
-        .filter
-        .as_deref()
-        .is_some_and(|f| f.contains("lifecycleState"));
+    let user_mentions_lifecycle_lhs = ctx.flags.filter.as_deref().is_some_and(|f| {
+        f.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')'))
+            .any(|tok| {
+                let t = tok.trim_start_matches('-');
+                t.starts_with("lifecycleState=")
+                    || t.starts_with("lifecycleState:")
+                    || t.starts_with("lifecycleState!=")
+                    || t.starts_with("lifecycleState~")
+                    || t.starts_with("lifecycleState!~")
+                    || t == "lifecycleState"
+            })
+    });
     let push_filter_to_server = ctx.flags.filter.as_deref().is_some_and(|f| {
         let bare = f.trim_matches(|c: char| c.is_whitespace() || c == '(' || c == ')');
         let f_upper = f.to_ascii_uppercase();
         if bare.is_empty()
+            || f.contains('\'')
             || f.contains('~')
             || f.contains("!=")
             || f.contains('<')
@@ -80,7 +88,12 @@ fn projects_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
         {
             return false;
         }
-        // Only push filters whose field names are supported by CRM v1 (`id`, `projectId`, `name`, `lifecycleState`, `labels.*`, `parent.*`)
+        // Reject unbalanced quotes or quoted strings containing whitespace (handled safely client-side)
+        if f.chars().filter(|&c| c == '"').count() % 2 != 0 {
+            return false;
+        }
+        // Only push filters whose every non-boolean token is a CRM v1 `key=val` or `key:val`
+        // for supported field names (`id`, `projectId`, `name`, `lifecycleState`, `labels.*`, `parent.*`)
         for tok in bare.split_whitespace() {
             let clean = tok.trim_matches(|c: char| c == '(' || c == ')');
             if matches!(clean, "AND" | "OR" | "") {
@@ -89,13 +102,18 @@ fn projects_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
             if clean.eq_ignore_ascii_case("NOT") {
                 return false;
             }
-            if let Some((lhs, _)) = clean.split_once('=').or_else(|| clean.split_once(':')) {
-                let supported = matches!(lhs, "id" | "projectId" | "name" | "lifecycleState")
-                    || lhs.starts_with("labels.")
-                    || lhs.starts_with("parent.");
-                if !supported {
-                    return false;
-                }
+            let Some((lhs, rhs)) = clean.split_once('=').or_else(|| clean.split_once(':')) else {
+                // Bare global term without `=` or `:` -> keep client-side
+                return false;
+            };
+            if lhs.contains('"') || rhs.is_empty() {
+                return false;
+            }
+            let supported = matches!(lhs, "id" | "projectId" | "name" | "lifecycleState")
+                || lhs.starts_with("labels.")
+                || lhs.starts_with("parent.");
+            if !supported {
+                return false;
             }
         }
         true
@@ -118,12 +136,12 @@ fn projects_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
             })
             .collect::<Vec<_>>()
             .join(" ");
-        if user_mentions_lifecycle {
+        if user_mentions_lifecycle_lhs {
             Some(rewritten)
         } else {
             Some(format!("lifecycleState:ACTIVE AND ({rewritten})"))
         }
-    } else if user_mentions_lifecycle {
+    } else if user_mentions_lifecycle_lhs {
         None
     } else {
         Some("lifecycleState:ACTIVE".to_string())
@@ -133,7 +151,7 @@ fn projects_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
         query.push(("filter", sf.as_str()));
     }
     query.push(("pageSize", page_size.as_str()));
-    let items = api_list_paginated(
+    let mut items = api_list_paginated(
         ctx,
         "cloudresourcemanager",
         CRM_V1,
@@ -142,6 +160,22 @@ fn projects_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
         "projects",
         "pageToken",
     )?;
+    if ctx.flags.uri {
+        for item in &mut items {
+            if let Some(obj) = item.as_object_mut()
+                && !obj.contains_key("selfLink")
+                && !obj.contains_key("uri")
+                && let Some(pid) = obj.get("projectId").and_then(|v| v.as_str())
+            {
+                obj.insert(
+                    "uri".into(),
+                    json!(format!(
+                        "https://cloudresourcemanager.googleapis.com/v1/projects/{pid}"
+                    )),
+                );
+            }
+        }
+    }
     let mut opts = make_display_options(
         ctx,
         "table(projectId:sort=1, name, projectNumber, tags.environment:label=ENVIRONMENT)",
@@ -166,6 +200,7 @@ fn projects_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comma
             arg: "PROJECT_ID_OR_NUMBER".into(),
             usage: "Usage: gcloud projects describe PROJECT_ID_OR_NUMBER [optional flags]\n  optional flags may be  --help\n\nFor detailed information on this command and its flags, run:\n  gcloud projects describe --help".into(),
         })?;
+    gcloud_http::validate_path_segment(project_id, "PROJECT_ID_OR_NUMBER")?;
     let val = api_get(
         ctx,
         "cloudresourcemanager",
@@ -236,6 +271,7 @@ fn projects_delete(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Command
             flag: "PROJECT_ID".into(),
             message: "Must be specified.".into(),
         })?;
+    gcloud_http::validate_path_segment(project_id, "PROJECT_ID")?;
     let _ = api_mutate(
         ctx,
         "DELETE",
@@ -264,6 +300,7 @@ fn projects_undelete(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comma
             flag: "PROJECT_ID".into(),
             message: "Must be specified.".into(),
         })?;
+    gcloud_http::validate_path_segment(project_id, "PROJECT_ID")?;
     let _ = api_mutate(
         ctx,
         "POST",
@@ -750,6 +787,7 @@ fn projects_get_iam_policy(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result
             flag: "PROJECT_ID".into(),
             message: "Must be specified.".into(),
         })?;
+    gcloud_http::validate_path_segment(project_id, "PROJECT_ID")?;
     let mut val = api_mutate(
         ctx,
         "POST",
@@ -773,6 +811,7 @@ fn projects_set_iam_policy(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result
             flag: "PROJECT_ID_OR_NUMBER".into(),
             message: "Must be specified.".into(),
         })?;
+    gcloud_http::validate_path_segment(project_id, "PROJECT_ID_OR_NUMBER")?;
     let policy_file = args
         .positionals
         .get(1)
@@ -804,6 +843,7 @@ fn projects_add_iam_policy_binding(
             flag: "PROJECT_ID_OR_NUMBER".into(),
             message: "Must be specified.".into(),
         })?;
+    gcloud_http::validate_path_segment(project_id, "PROJECT_ID_OR_NUMBER")?;
     iam_modify_policy_binding(
         ctx,
         "cloudresourcemanager",
@@ -829,6 +869,7 @@ fn projects_remove_iam_policy_binding(
             flag: "PROJECT_ID_OR_NUMBER".into(),
             message: "Must be specified.".into(),
         })?;
+    gcloud_http::validate_path_segment(project_id, "PROJECT_ID_OR_NUMBER")?;
     iam_modify_policy_binding(
         ctx,
         "cloudresourcemanager",
@@ -843,9 +884,11 @@ fn projects_remove_iam_policy_binding(
 }
 
 fn orgs_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
+    const MAX_LIST_PAGES: usize = 10_000;
     let mut items = Vec::new();
     let mut page_token: Option<String> = None;
-    loop {
+    let mut seen_tokens: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for _page in 0..MAX_LIST_PAGES {
         let mut body = serde_json::Map::new();
         if let Some(ref pt) = page_token {
             body.insert("pageToken".into(), json!(pt));
@@ -866,6 +909,7 @@ fn orgs_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
             .get("nextPageToken")
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
+            && seen_tokens.insert(next.to_string())
         {
             page_token = Some(next.to_string());
         } else {
@@ -888,11 +932,9 @@ fn orgs_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOu
             flag: "ID".into(),
             message: "Must be specified.".into(),
         })?;
-    let path = if org_id.starts_with("organizations/") {
-        format!("v1/{org_id}")
-    } else {
-        format!("v1/organizations/{org_id}")
-    };
+    let raw_id = org_id.strip_prefix("organizations/").unwrap_or(org_id);
+    gcloud_http::validate_path_segment(raw_id, "ORGANIZATION_ID")?;
+    let path = format!("v1/organizations/{raw_id}");
     let val = api_get(
         ctx,
         "cloudresourcemanager",
@@ -943,11 +985,9 @@ fn folders_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comman
             flag: "FOLDER_ID".into(),
             message: "Must be specified.".into(),
         })?;
-    let path = if id.starts_with("folders/") {
-        format!("v2/{id}")
-    } else {
-        format!("v2/folders/{id}")
-    };
+    let raw_id = id.strip_prefix("folders/").unwrap_or(id);
+    gcloud_http::validate_path_segment(raw_id, "FOLDER_ID")?;
+    let path = format!("v2/folders/{raw_id}");
     let val = api_get(
         ctx,
         "cloudresourcemanager",

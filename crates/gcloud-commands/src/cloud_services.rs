@@ -404,7 +404,7 @@ pub fn dispatch_pubsub(
         ["topics", "describe"] => {
             let project = ctx.require_project()?;
             let topic = req_pos(ctx, args, "TOPIC")?;
-            let full = full_resource(&format!("projects/{project}/topics"), topic);
+            let full = full_resource(ctx, &format!("projects/{project}/topics"), topic)?;
             let val = api_get(
                 ctx,
                 "pubsub",
@@ -423,7 +423,7 @@ pub fn dispatch_pubsub(
             let mut created = Vec::new();
             let mut stderr = String::new();
             for topic in &args.positionals {
-                let full = full_resource(&format!("projects/{project}/topics"), topic);
+                let full = full_resource(ctx, &format!("projects/{project}/topics"), topic)?;
                 let val = api_mutate(
                     ctx,
                     "PUT",
@@ -453,7 +453,7 @@ pub fn dispatch_pubsub(
             }
             let mut stderr = String::new();
             for topic in &args.positionals {
-                let full = full_resource(&format!("projects/{project}/topics"), topic);
+                let full = full_resource(ctx, &format!("projects/{project}/topics"), topic)?;
                 let _ = api_mutate(
                     ctx,
                     "DELETE",
@@ -472,7 +472,7 @@ pub fn dispatch_pubsub(
         ["topics", "publish"] => {
             let project = ctx.require_project()?;
             let topic = req_pos(ctx, args, "TOPIC")?;
-            let full = full_resource(&format!("projects/{project}/topics"), topic);
+            let full = full_resource(ctx, &format!("projects/{project}/topics"), topic)?;
             let mut attrs = serde_json::Map::new();
             for raw_attr in args.flag_values("attribute") {
                 for pair in raw_attr.split(',') {
@@ -519,7 +519,7 @@ pub fn dispatch_pubsub(
         ["subscriptions", "describe"] => {
             let project = ctx.require_project()?;
             let sub_name = req_pos(ctx, args, "SUBSCRIPTION")?;
-            let full = full_resource(&format!("projects/{project}/subscriptions"), sub_name);
+            let full = full_resource(ctx, &format!("projects/{project}/subscriptions"), sub_name)?;
             let val = api_get(
                 ctx,
                 "pubsub",
@@ -540,14 +540,15 @@ pub fn dispatch_pubsub(
                     message: "Must be specified.".into(),
                 })?;
             let topic_proj = args.flag("topic-project").unwrap_or(&project);
-            let full_topic = full_resource(&format!("projects/{topic_proj}/topics"), topic);
+            let full_topic = full_resource(ctx, &format!("projects/{topic_proj}/topics"), topic)?;
             if args.positionals.is_empty() {
                 let _ = req_pos(ctx, args, "SUBSCRIPTION")?;
             }
             let mut created = Vec::new();
             let mut stderr = String::new();
             for sub_name in &args.positionals {
-                let full = full_resource(&format!("projects/{project}/subscriptions"), sub_name);
+                let full =
+                    full_resource(ctx, &format!("projects/{project}/subscriptions"), sub_name)?;
                 let mut body = serde_json::Map::new();
                 body.insert("topic".into(), json!(full_topic));
                 if let Some(raw_ack) = args.flag("ack-deadline") {
@@ -629,7 +630,8 @@ pub fn dispatch_pubsub(
             }
             let mut stderr = String::new();
             for sub_name in &args.positionals {
-                let full = full_resource(&format!("projects/{project}/subscriptions"), sub_name);
+                let full =
+                    full_resource(ctx, &format!("projects/{project}/subscriptions"), sub_name)?;
                 let _ = api_mutate(
                     ctx,
                     "DELETE",
@@ -648,7 +650,7 @@ pub fn dispatch_pubsub(
         ["subscriptions", "pull"] => {
             let project = ctx.require_project()?;
             let sub_name = req_pos(ctx, args, "SUBSCRIPTION")?;
-            let full = full_resource(&format!("projects/{project}/subscriptions"), sub_name);
+            let full = full_resource(ctx, &format!("projects/{project}/subscriptions"), sub_name)?;
             let max_messages = if let Some(lim) = ctx.flags.limit {
                 lim
             } else if let Some(raw_mm) = args.flag("max-messages") {
@@ -951,9 +953,12 @@ pub fn dispatch_logging(
 
             let limit = ctx.flags.limit;
             let req_page_size = ctx.flags.page_size.or(limit).unwrap_or(50).clamp(1, 1000);
+            const MAX_LIST_PAGES: usize = 10_000;
             let mut items: Vec<serde_json::Value> = Vec::new();
             let mut page_token: Option<String> = None;
-            loop {
+            let mut seen_tokens: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            for _page in 0..MAX_LIST_PAGES {
                 let mut body = serde_json::Map::new();
                 body.insert("orderBy".into(), json!(order));
                 body.insert("pageSize".into(), json!(req_page_size));
@@ -985,6 +990,7 @@ pub fn dispatch_logging(
                     .get("nextPageToken")
                     .and_then(|v| v.as_str())
                     .filter(|s| !s.is_empty())
+                    && seen_tokens.insert(next.to_string())
                 {
                     page_token = Some(next.to_string());
                 } else {
@@ -1551,10 +1557,24 @@ fn req_pos<'a>(ctx: &RuntimeContext, args: &'a ParsedCmdArgs, label: &str) -> Re
         })
 }
 
-fn full_resource(prefix: &str, name: &str) -> String {
+fn full_resource(ctx: &RuntimeContext, prefix: &str, name: &str) -> Result<String> {
+    let expected_coll = prefix.rsplit('/').next().unwrap_or("");
     if name.starts_with("projects/") {
-        name.to_string()
+        let parts: Vec<&str> = name.split('/').collect();
+        if parts.len() != 4 || parts[0] != "projects" || parts[2] != expected_coll {
+            return Err(GcloudError::InvalidArgument {
+                command: ctx.command_dot_path.clone(),
+                flag: "RESOURCE".into(),
+                message: format!(
+                    "Invalid resource name [{name}]: expected projects/<project>/{expected_coll}/<id>."
+                ),
+            });
+        }
+        gcloud_http::validate_path_segment(parts[1], "project")?;
+        gcloud_http::validate_path_segment(parts[3], expected_coll)?;
+        Ok(name.to_string())
     } else {
-        format!("{prefix}/{name}")
+        gcloud_http::validate_path_segment(name, expected_coll)?;
+        Ok(format!("{prefix}/{name}"))
     }
 }

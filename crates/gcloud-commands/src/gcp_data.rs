@@ -113,6 +113,7 @@ pub fn dispatch_spanner(
         ["instances", "delete"] => {
             let project = ctx.require_project()?;
             let inst = req_pos(ctx, args, "INSTANCE")?;
+            gcloud_http::validate_path_segment(inst, "INSTANCE")?;
             let _ = api_mutate(
                 ctx,
                 "DELETE",
@@ -127,6 +128,7 @@ pub fn dispatch_spanner(
         ["instances", "describe"] => {
             let project = ctx.require_project()?;
             let inst = req_pos(ctx, args, "INSTANCE")?;
+            gcloud_http::validate_path_segment(inst, "INSTANCE")?;
             let val = api_get(
                 ctx,
                 "spanner",
@@ -140,6 +142,7 @@ pub fn dispatch_spanner(
         ["databases", "list"] => {
             let project = ctx.require_project()?;
             let inst = resolve_spanner_instance(ctx, args)?;
+            gcloud_http::validate_path_segment(&inst, "--instance")?;
             let items = api_list_paginated(
                 ctx,
                 "spanner",
@@ -222,6 +225,8 @@ pub fn dispatch_spanner(
             let project = ctx.require_project()?;
             let db = req_pos(ctx, args, "DATABASE")?;
             let inst = resolve_spanner_instance(ctx, args)?;
+            gcloud_http::validate_path_segment(&inst, "--instance")?;
+            gcloud_http::validate_path_segment(db, "DATABASE")?;
             let _ = api_mutate(
                 ctx,
                 "DELETE",
@@ -237,6 +242,8 @@ pub fn dispatch_spanner(
             let project = ctx.require_project()?;
             let db = req_pos(ctx, args, "DATABASE")?;
             let inst = resolve_spanner_instance(ctx, args)?;
+            gcloud_http::validate_path_segment(&inst, "--instance")?;
+            gcloud_http::validate_path_segment(db, "DATABASE")?;
             let val = api_get(
                 ctx,
                 "spanner",
@@ -857,6 +864,8 @@ fn split_sql_ddl_statements(raw: &str, is_postgres: bool) -> Vec<String> {
     let chars: Vec<char> = raw.chars().collect();
     let mut i = 0;
     let mut in_quote: Option<char> = None;
+    let mut in_triple_quote: Option<char> = None;
+    let mut in_dollar_tag: Option<String> = None;
     let mut in_line_comment = false;
     let mut in_block_comment = false;
     while i < chars.len() {
@@ -877,6 +886,40 @@ fn split_sql_ddl_statements(raw: &str, is_postgres: bool) -> Vec<String> {
                 i += 2;
                 continue;
             }
+            i += 1;
+            continue;
+        }
+        if let Some(ref tag) = in_dollar_tag {
+            let tag_chars: Vec<char> = tag.chars().collect();
+            if i + tag_chars.len() <= chars.len() && chars[i..i + tag_chars.len()] == tag_chars[..]
+            {
+                for tc in &tag_chars {
+                    cur.push(*tc);
+                }
+                i += tag_chars.len();
+                in_dollar_tag = None;
+                continue;
+            }
+            cur.push(c);
+            i += 1;
+            continue;
+        }
+        if let Some(tq) = in_triple_quote {
+            if !is_postgres && c == '\\' && i + 1 < chars.len() {
+                cur.push(c);
+                cur.push(chars[i + 1]);
+                i += 2;
+                continue;
+            }
+            if c == tq && i + 2 < chars.len() && chars[i + 1] == tq && chars[i + 2] == tq {
+                cur.push(tq);
+                cur.push(tq);
+                cur.push(tq);
+                in_triple_quote = None;
+                i += 3;
+                continue;
+            }
+            cur.push(c);
             i += 1;
             continue;
         }
@@ -917,6 +960,34 @@ fn split_sql_ddl_statements(raw: &str, is_postgres: bool) -> Vec<String> {
             cur.push('*');
             in_block_comment = true;
             i += 2;
+            continue;
+        }
+        // PostgreSQL dollar-quoted strings (`$$...$$` or `$tag$...$tag$`)
+        if is_postgres && c == '$' {
+            let mut j = i + 1;
+            while j < chars.len() && (chars[j].is_ascii_alphanumeric() || chars[j] == '_') {
+                j += 1;
+            }
+            if j < chars.len() && chars[j] == '$' {
+                let tag: String = chars[i..=j].iter().collect();
+                cur.push_str(&tag);
+                in_dollar_tag = Some(tag);
+                i = j + 1;
+                continue;
+            }
+        }
+        // GoogleSQL triple-quoted strings (`'''...'''` or `"""..."""`)
+        if !is_postgres
+            && matches!(c, '\'' | '"')
+            && i + 2 < chars.len()
+            && chars[i + 1] == c
+            && chars[i + 2] == c
+        {
+            in_triple_quote = Some(c);
+            cur.push(c);
+            cur.push(c);
+            cur.push(c);
+            i += 3;
             continue;
         }
         if matches!(c, '\'' | '"' | '`') {

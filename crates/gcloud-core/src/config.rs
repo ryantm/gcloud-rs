@@ -458,6 +458,7 @@ impl ConfigStore {
                 message: "Properties in configuration [NONE] cannot be unset.".into(),
             });
         }
+        self.validate_active_config()?;
         let path = self.active_config_file();
         let mut ini = Self::read_ini(&path);
         let removed = ini.get_mut(section).and_then(|m| m.remove(name)).is_some();
@@ -740,7 +741,9 @@ impl ConfigStore {
         if let Ok(entries) = fs::read_dir(&cfg_dir) {
             for e in entries.flatten() {
                 let fname = e.file_name().to_string_lossy().to_string();
-                if let Some(name) = fname.strip_prefix("config_") {
+                if let Some(name) = fname.strip_prefix("config_")
+                    && validate_config_name(name).is_ok()
+                {
                     let props = Self::read_ini(&e.path());
                     out.push(ConfigurationInfo {
                         name: name.to_string(),
@@ -750,7 +753,7 @@ impl ConfigStore {
                 }
             }
         }
-        if out.is_empty() {
+        if out.is_empty() && self.active_config_name != "NONE" {
             out.push(ConfigurationInfo {
                 name: self.active_config_name.clone(),
                 is_active: true,
@@ -781,6 +784,11 @@ impl ConfigStore {
     }
 
     pub fn activate_configuration(&self, name: &str) -> Result<()> {
+        if name == "NONE" {
+            fs::create_dir_all(&self.config_dir)?;
+            fs::write(self.config_dir.join("active_config"), "NONE")?;
+            return Ok(());
+        }
         validate_config_name(name)?;
         let path = self.config_file_path(name);
         if !path.exists() {

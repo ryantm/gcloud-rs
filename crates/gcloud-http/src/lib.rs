@@ -701,12 +701,18 @@ fn is_loopback_host(host: &str) -> bool {
     let clean = host
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(host);
-    clean.eq_ignore_ascii_case("localhost")
-        || clean
-            .parse::<std::net::IpAddr>()
-            .map(|ip| ip.is_loopback())
-            .unwrap_or(false)
+        .unwrap_or(host)
+        .trim_end_matches('.');
+    if clean.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    match clean.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => v4.is_loopback(),
+        Ok(std::net::IpAddr::V6(v6)) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+        Err(_) => false,
+    }
 }
 
 fn is_sensitive_header(name: &str) -> bool {
@@ -749,10 +755,7 @@ fn is_sensitive_body_key(key: &str) -> bool {
     )
 }
 
-pub fn redact_url_secrets(raw_url: &str) -> String {
-    let Ok(mut u) = Url::parse(raw_url) else {
-        return redact_form_secrets(raw_url);
-    };
+fn redact_parsed_url_in_place(u: &mut Url) {
     if !u.username().is_empty() || u.password().is_some() {
         let _ = u.set_username("---");
         let _ = u.set_password(Some("---"));
@@ -772,6 +775,7 @@ pub fn redact_url_secrets(raw_url: &str) -> String {
                         | "refresh_token"
                         | "code"
                         | "assertion"
+                        | "subject_token"
                         | "x-goog-signature"
                         | "x-goog-credential"
                         | "signature"
@@ -791,7 +795,26 @@ pub fn redact_url_secrets(raw_url: &str) -> String {
     if let Some(frag) = u.fragment().map(str::to_string) {
         u.set_fragment(Some(&redact_form_secrets(&frag)));
     }
-    u.to_string()
+}
+
+pub fn redact_url_secrets(raw_url: &str) -> String {
+    if let Ok(mut u) = Url::parse(raw_url) {
+        redact_parsed_url_in_place(&mut u);
+        return u.to_string();
+    }
+    // Handle relative URLs (e.g. `Location: /oauth/callback?code=SECRET#access_token=Y`)
+    const DUMMY_ORIGIN: &str = "http://relative.invalid";
+    if let Ok(base) = Url::parse(DUMMY_ORIGIN)
+        && let Ok(mut u) = base.join(raw_url)
+    {
+        redact_parsed_url_in_place(&mut u);
+        let full = u.to_string();
+        if let Some(rel) = full.strip_prefix(DUMMY_ORIGIN) {
+            return rel.to_string();
+        }
+        return full;
+    }
+    redact_form_secrets(raw_url)
 }
 
 fn redact_json_value(val: &mut Value) {
@@ -824,17 +847,8 @@ pub fn redact_body_secrets(raw_body: &str) -> String {
         redact_json_value(&mut val);
         return serde_json::to_string_pretty(&val).unwrap_or_else(|_| raw_body.to_string());
     }
-    if trimmed.contains('=')
-        && !trimmed.contains('\n')
-        && !trimmed.starts_with('{')
-        && !trimmed.starts_with('[')
-        && !trimmed.contains("\":")
-    {
-        return redact_form_secrets(trimmed);
-    }
-    // Fallback redaction for non-JSON / NDJSON / multipart / truncated bodies:
-    // always run inline JSON key redaction (even when base64 '=' padding is present)
-    // and also apply form redaction for URL-encoded lines.
+    // Fallback redaction for form-urlencoded, mixed form+JSON, NDJSON, multipart, or truncated bodies:
+    // always run case-insensitive inline JSON key redaction AND form key=value redaction.
     let mut out_lines = Vec::new();
     for line in raw_body.lines() {
         let lt = line.trim();
@@ -845,56 +859,40 @@ pub fn redact_body_secrets(raw_body: &str) -> String {
             out_lines.push(serde_json::to_string(&val).unwrap_or_else(|_| line.to_string()));
         } else {
             let step1 = redact_inline_json_keys(line);
-            if step1.contains('=') && !step1.contains("\":") && !step1.contains('{') {
-                out_lines.push(redact_form_secrets(&step1));
+            let step2 = if step1.contains('=') {
+                redact_form_secrets(&step1)
             } else {
-                out_lines.push(step1);
-            }
+                step1
+            };
+            out_lines.push(step2);
         }
     }
     out_lines.join("\n")
 }
 
 fn redact_inline_json_keys(line: &str) -> String {
+    // Case-insensitively redact any `"<sensitive_key>" : "<value>"` JSON pair on the line
     let mut out = line.to_string();
-    for key in [
-        "access_token",
-        "accessToken",
-        "id_token",
-        "idToken",
-        "refresh_token",
-        "refreshToken",
-        "client_secret",
-        "clientSecret",
-        "private_key",
-        "privateKey",
-        "privateKeyData",
-        "secretData",
-        "data",
-        "plaintext",
-        "signedJwt",
-        "signed_jwt",
-        "signedBlob",
-        "signed_blob",
-        "keyString",
-        "key_string",
-        "subject_token",
-        "password",
-        "assertion",
-        "token",
-        "code",
-    ] {
-        let needle = format!("\"{key}\"");
-        let mut start = 0;
-        while let Some(pos) = out[start..].find(&needle) {
-            let abs = start + pos + needle.len();
-            if let Some(colon_rel) = out[abs..].find(':') {
-                let val_start = abs + colon_rel + 1;
-                let rest = &out[val_start..];
-                let ws_len = rest.len() - rest.trim_start().len();
-                let q_pos = val_start + ws_len;
+    let mut idx = 0usize;
+    while idx < out.len() {
+        let Some(rel_open) = out[idx..].find('"') else {
+            break;
+        };
+        let key_open = idx + rel_open;
+        let Some(rel_close) = out[key_open + 1..].find('"') else {
+            break;
+        };
+        let key_close = key_open + 1 + rel_close;
+        let key = &out[key_open + 1..key_close];
+        if !key.is_empty() && !key.contains('\\') && is_sensitive_body_key(key) {
+            let after_key = &out[key_close + 1..];
+            let ws_before_colon = after_key.len() - after_key.trim_start().len();
+            let colon_pos = key_close + 1 + ws_before_colon;
+            if out.as_bytes().get(colon_pos) == Some(&b':') {
+                let after_colon = &out[colon_pos + 1..];
+                let ws_after_colon = after_colon.len() - after_colon.trim_start().len();
+                let q_pos = colon_pos + 1 + ws_after_colon;
                 if out.as_bytes().get(q_pos) == Some(&b'"') {
-                    // Find closing unescaped quote
                     let bytes = out.as_bytes();
                     let mut i = q_pos + 1;
                     let mut escaped = false;
@@ -910,12 +908,12 @@ fn redact_inline_json_keys(line: &str) -> String {
                     }
                     let end = (i + 1).min(out.len());
                     out.replace_range(q_pos..end, "\"---\"");
-                    start = q_pos + 5;
+                    idx = q_pos + 5;
                     continue;
                 }
             }
-            start = abs;
         }
+        idx = key_close + 1;
     }
     out
 }
@@ -924,10 +922,17 @@ fn redact_form_secrets(body: &str) -> String {
     let mut out = Vec::new();
     for pair in body.split('&') {
         if let Some((k, _)) = pair.split_once('=') {
-            let decoded_k = percent_encoding::percent_decode_str(k.trim())
+            let trimmed_k = k.trim();
+            let decoded_k = percent_encoding::percent_decode_str(trimmed_k)
                 .decode_utf8_lossy()
                 .into_owned();
-            if is_sensitive_body_key(k.trim()) || is_sensitive_body_key(&decoded_k) {
+            if is_sensitive_body_key(trimmed_k)
+                || is_sensitive_body_key(&decoded_k)
+                || matches!(
+                    decoded_k.to_ascii_lowercase().as_str(),
+                    "key" | "signature" | "x-goog-signature" | "x-goog-credential"
+                )
+            {
                 out.push(format!("{k}=---"));
                 continue;
             }
@@ -1006,9 +1011,11 @@ fn read_http1_response<R: Read>(stream: &mut R, method: &str) -> Result<(HttpRes
 
         let mut headers: IndexMap<String, String> = IndexMap::new();
         let mut header_count = 0usize;
+        let mut saw_header_terminator = false;
         while let Some(line) = read_line_bounded(&mut reader, MAX_HEADER_LINE_BYTES)? {
             let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
             if trimmed.is_empty() {
+                saw_header_terminator = true;
                 break;
             }
             header_count += 1;
@@ -1027,6 +1034,11 @@ fn read_http1_response<R: Read>(stream: &mut R, method: &str) -> Result<(HttpRes
                     headers.insert(key, val);
                 }
             }
+        }
+        if !saw_header_terminator {
+            return Err(GcloudError::Message(
+                "Unexpected EOF reading HTTP response headers".into(),
+            ));
         }
         // RFC 9110: skip 1xx interim responses (e.g. `100 Continue`) and read the final response
         if (100..200).contains(&status) && status != 101 {
@@ -1163,8 +1175,10 @@ fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>> {
         if len == 0 {
             // Drain any optional HTTP trailers until the terminating blank CRLF line
             let mut trailer_count = 0usize;
+            let mut saw_trailer_end = false;
             while let Some(end) = read_line_bounded(reader, MAX_HEADER_LINE_BYTES)? {
                 if end == "\r\n" || end == "\n" {
+                    saw_trailer_end = true;
                     break;
                 }
                 trailer_count += 1;
@@ -1173,6 +1187,11 @@ fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>> {
                         "HTTP chunked trailers exceeded maximum count".into(),
                     ));
                 }
+            }
+            if !saw_trailer_end {
+                return Err(GcloudError::Message(
+                    "Unexpected EOF reading HTTP chunked terminator".into(),
+                ));
             }
             break;
         }
@@ -1329,11 +1348,15 @@ fn resolve_proxy_config_for_scheme(
                         .into(),
                 )
             })?;
-            let port = port_str.parse::<u16>().map_err(|_| {
-                GcloudError::Message(format!(
-                    "Invalid [proxy/port] value '{port_str}': expected integer 1..=65535."
-                ))
-            })?;
+            let port = port_str
+                .parse::<u16>()
+                .ok()
+                .filter(|&p| p >= 1)
+                .ok_or_else(|| {
+                    GcloudError::Message(format!(
+                        "Invalid [proxy/port] value '{port_str}': expected integer 1..=65535."
+                    ))
+                })?;
             let clean_addr = addr
                 .strip_prefix('[')
                 .and_then(|s| s.strip_suffix(']'))
@@ -1347,7 +1370,7 @@ fn resolve_proxy_config_for_scheme(
             }));
         }
         if let Some(ref port_str) = proxy_port_raw
-            && port_str.parse::<u16>().is_err()
+            && port_str.parse::<u16>().ok().filter(|&p| p >= 1).is_none()
         {
             return Err(GcloudError::Message(format!(
                 "Invalid [proxy/port] value '{port_str}': expected integer 1..=65535."
@@ -1383,9 +1406,14 @@ fn resolve_proxy_config_for_scheme(
             let h = u.host_str().ok_or_else(|| {
                 GcloudError::Message(format!("Proxy URL in {env_var} is missing host"))
             })?;
-            let p = u.port_or_known_default().ok_or_else(|| {
-                GcloudError::Message(format!("Proxy URL in {env_var} is missing port"))
-            })?;
+            let p = u
+                .port_or_known_default()
+                .filter(|&p| p >= 1)
+                .ok_or_else(|| {
+                    GcloudError::Message(format!(
+                        "Proxy URL in {env_var} has missing or invalid port"
+                    ))
+                })?;
             let clean_h = h
                 .strip_prefix('[')
                 .and_then(|s| s.strip_suffix(']'))

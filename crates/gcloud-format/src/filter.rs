@@ -168,6 +168,9 @@ pub fn validate_filter(expr: &str) -> Result<(), String> {
                     if rhs_raw.is_empty() {
                         return Err(format!("Term operand expected in filter [{trimmed}]."));
                     }
+                    if op == "=" && rhs_raw.starts_with('=') {
+                        return Err(format!("Invalid operator [==] in filter [{trimmed}]."));
+                    }
                     if matches!(op, "~" | "!~") {
                         let pat = unquote_unescape(rhs_raw);
                         if let Err(e) = Regex::new(&pat) {
@@ -282,10 +285,13 @@ fn merge_spaced_operators(tokens: Vec<Token>) -> Vec<Token> {
     let mut i = 0;
     while i < tokens.len() {
         // Expand `key=(v1, v2)` or `key = (v1, v2)` or `key:(v1, v2)` into `(key=v1 OR key=v2)`.
-        // Only `=` and `:` allow list operands (`!=` is NOT expanded into a tautology!).
+        // Only `=` and `:` with a non-empty key LHS allow list operands (`!=` is NOT expanded, and `=()` / `< = ()` must stay invalid!).
+        let is_bare_op =
+            |s: &str| matches!(s, "=" | "!=" | ":" | "~" | "!~" | "<" | "<=" | ">" | ">=");
         let in_list = if i + 1 < tokens.len()
             && let Token::Word(lhs) = &tokens[i]
             && tokens[i + 1] == Token::LParen
+            && !is_bare_op(lhs)
             && ends_with_dangling_operator(lhs)
             && ((lhs.ends_with('=')
                 && !lhs.ends_with("!=")
@@ -296,7 +302,9 @@ fn merge_spaced_operators(tokens: Vec<Token>) -> Vec<Token> {
             Some((lhs.clone(), i + 2))
         } else if i + 2 < tokens.len()
             && let Token::Word(lhs) = &tokens[i]
+            && !is_bare_op(lhs)
             && !has_completed_operator(lhs)
+            && !ends_with_dangling_operator(lhs)
             && let Token::Word(op) = &tokens[i + 1]
             && matches!(op.as_str(), "=" | ":")
             && tokens[i + 2] == Token::LParen
@@ -355,7 +363,14 @@ fn merge_spaced_operators(tokens: Vec<Token>) -> Vec<Token> {
             )
             && let Token::Word(rhs) = &tokens[i + 2]
         {
-            out.push(Token::Word(format!("{lhs}{op}{rhs}")));
+            // Quote a literal rhs starting with `=` (e.g. `name = = foo` -> `name="=" foo`)
+            // so it matches Python's literal RHS parsing rather than turning into `==`/`<=`/`>=`.
+            let safe_rhs = if rhs.starts_with('=') {
+                format!("\"{}\"", rhs.replace('"', "\\\""))
+            } else {
+                rhs.clone()
+            };
+            out.push(Token::Word(format!("{lhs}{op}{safe_rhs}")));
             i += 3;
             continue;
         }
@@ -365,7 +380,12 @@ fn merge_spaced_operators(tokens: Vec<Token>) -> Vec<Token> {
             && ends_with_dangling_operator(lhs)
             && let Token::Word(rhs) = &tokens[i + 1]
         {
-            out.push(Token::Word(format!("{lhs}{rhs}")));
+            let safe_rhs = if rhs.starts_with('=') {
+                format!("\"{}\"", rhs.replace('"', "\\\""))
+            } else {
+                rhs.clone()
+            };
+            out.push(Token::Word(format!("{lhs}{safe_rhs}")));
             i += 2;
             continue;
         }
@@ -425,7 +445,6 @@ fn tokenize(input: &str) -> Vec<Token> {
                 out.last(),
                 Some(Token::Word(w))
                     if matches!(w.as_str(), "=" | "!=" | ":" | "~" | "!~" | "<" | "<=" | ">" | ">=")
-                        || w.ends_with(',')
                         || ends_with_dangling_operator(w)
             );
         if chars[i] == '-'

@@ -92,11 +92,23 @@ pub fn run_cloud_run_proxy(args: &[String]) -> i32 {
     };
     eprintln!("Proxying to Cloud Run service [{host_url}] on http://{bind}");
 
-    for conn in listener.incoming().flatten() {
+    const MAX_CONCURRENT_CONNS: usize = 128;
+    let active_conns = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    for mut conn in listener.incoming().flatten() {
+        let cur = active_conns.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        if cur >= MAX_CONCURRENT_CONNS {
+            active_conns.fetch_sub(1, std::sync::atomic::Ordering::Release);
+            let _ = conn.write_all(
+                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            continue;
+        }
         let target_base = host_url.trim_end_matches('/').to_string();
         let tok_ov = explicit_token.clone();
+        let counter = active_conns.clone();
         std::thread::spawn(move || {
             let _ = handle_proxy_client(conn, &target_base, tok_ov.as_deref());
+            counter.fetch_sub(1, std::sync::atomic::Ordering::Release);
         });
     }
     0
@@ -197,7 +209,7 @@ fn handle_proxy_client(
                     let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                     return Ok(());
                 }
-            } else if kl == "transfer-encoding" && val.to_ascii_lowercase().contains("chunked") {
+            } else if kl == "transfer-encoding" {
                 is_chunked = true;
             }
             // Strip hop-by-hop, Host, Authorization, Content-Length (re-emitted by HttpClient), and Accept-Encoding (prevent Brotli/Zstd corruption)
@@ -221,9 +233,14 @@ fn handle_proxy_client(
         }
     }
     if is_chunked {
-        let msg = "Chunked request transfer-encoding is not supported by cloud-run-proxy";
+        let status_line = if content_len_opt.is_some() {
+            "HTTP/1.1 400 Bad Request"
+        } else {
+            "HTTP/1.1 501 Not Implemented"
+        };
+        let msg = "Request transfer-encoding is not supported by cloud-run-proxy";
         let hdr = format!(
-            "HTTP/1.1 501 Not Implemented\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "{status_line}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             msg.len()
         );
         stream.write_all(hdr.as_bytes())?;
@@ -246,9 +263,19 @@ fn handle_proxy_client(
         return Ok(());
     }
 
-    let mut body = vec![0u8; content_len];
+    // Read body incrementally instead of pre-allocating `vec![0u8; content_len]` before receiving bytes
+    let mut body = Vec::new();
     if content_len > 0 {
-        reader.read_exact(&mut body)?;
+        let read_n = reader
+            .by_ref()
+            .take(content_len as u64)
+            .read_to_end(&mut body)?;
+        if read_n < content_len {
+            let _ = stream.write_all(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            return Ok(());
+        }
     }
 
     let ctx = RuntimeContext::new(GlobalFlags::default(), "cloud-run-proxy".into());
@@ -287,7 +314,8 @@ fn handle_proxy_client(
     }
 
     let full_url = format!("{target_base}{path}");
-    match http.execute(&HttpRequest {
+    let is_head = method.eq_ignore_ascii_case("HEAD");
+    match http.execute_no_redirects(&HttpRequest {
         method,
         url: full_url,
         headers,
@@ -296,21 +324,31 @@ fn handle_proxy_client(
         Ok(resp) => {
             use std::fmt::Write as _;
             let mut hdr = format!("HTTP/1.1 {} {}\r\n", resp.status, resp.reason);
+            let mut upstream_cl: Option<&str> = None;
             for (k, v) in &resp.headers {
-                if !matches!(
+                if k.eq_ignore_ascii_case("content-length") {
+                    upstream_cl = Some(v.as_str());
+                } else if !matches!(
                     k.to_ascii_lowercase().as_str(),
-                    "content-length" | "transfer-encoding" | "connection" | "content-encoding"
+                    "transfer-encoding" | "connection" | "content-encoding"
                 ) {
                     let _ = write!(hdr, "{k}: {v}\r\n");
                 }
             }
-            let _ = write!(
-                hdr,
-                "Content-Length: {}\r\nConnection: close\r\n\r\n",
-                resp.body.len()
-            );
+            if resp.status != 204 && resp.status != 304 && !(100..200).contains(&resp.status) {
+                if is_head {
+                    if let Some(cl) = upstream_cl {
+                        let _ = write!(hdr, "Content-Length: {cl}\r\n");
+                    }
+                } else {
+                    let _ = write!(hdr, "Content-Length: {}\r\n", resp.body.len());
+                }
+            }
+            hdr.push_str("Connection: close\r\n\r\n");
             stream.write_all(hdr.as_bytes())?;
-            stream.write_all(&resp.body)?;
+            if !is_head && resp.status != 204 && resp.status != 304 {
+                stream.write_all(&resp.body)?;
+            }
         }
         Err(e) => {
             let msg = format!("Proxy error: {e}");
