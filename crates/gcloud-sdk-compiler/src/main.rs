@@ -623,8 +623,20 @@ fn parse_all_resource_specs(
             continue;
         };
         let cleaned = preprocess_gcloud_yaml(&raw);
-        let Ok(doc) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&cleaned) else {
-            continue;
+        let doc = match serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&cleaned) {
+            Ok(d) => d,
+            Err(_) if cleaned.contains("*location") => {
+                // Upstream `command_lib/ai/resources.yaml` uses `*location` without defining `&location`.
+                let patched = cleaned.replace(
+                    "- *location",
+                    "- parameter_name: locationsId\n    attribute_name: region\n    property: ai/region",
+                );
+                let Ok(d) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&patched) else {
+                    continue;
+                };
+                d
+            }
+            Err(_) => continue,
         };
         let Some(map) = doc.as_mapping() else {
             continue;
@@ -701,21 +713,25 @@ fn extract_resource_spec(val: &serde_yaml_ng::Value) -> Option<ResourceSpec> {
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
         parse_attrs(map, &mut attributes);
+        let leaf_attribute = attributes.last().map(|a| a.attribute_name.clone());
         return Some(ResourceSpec {
             name,
             collection: collection.to_string(),
             request_id_field,
             attributes,
+            leaf_attribute,
         });
     }
     // Multitype resource specs (`resources: [ { collection: ..., attributes: [...] }, ... ]`):
-    // take primary collection/request_id_field from first sub-resource and union all attributes.
+    // take primary collection/request_id_field from first sub-resource, union all attributes,
+    // and keep the first sub-resource's leaf attribute at the END of `attributes` + in `leaf_attribute`.
     let multi = map.get("resources").and_then(|v| v.as_sequence())?;
     let mut primary_collection: Option<String> = None;
     let mut request_id_field: Option<String> = map
         .get("request_id_field")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
+    let mut first_leaf_name: Option<String> = None;
     for entry in multi {
         if let Some(emap) = entry.as_mapping() {
             if primary_collection.is_none()
@@ -728,14 +744,26 @@ fn extract_resource_spec(val: &serde_yaml_ng::Value) -> Option<ResourceSpec> {
             {
                 request_id_field = Some(r.to_string());
             }
+            let before = attributes.len();
             parse_attrs(emap, &mut attributes);
+            if first_leaf_name.is_none() && attributes.len() > before {
+                first_leaf_name = attributes.last().map(|a| a.attribute_name.clone());
+            }
         }
+    }
+    if let Some(ref leaf) = first_leaf_name
+        && let Some(pos) = attributes.iter().position(|a| a.attribute_name == *leaf)
+        && pos + 1 < attributes.len()
+    {
+        let leaf_attr = attributes.remove(pos);
+        attributes.push(leaf_attr);
     }
     Some(ResourceSpec {
         name,
         collection: primary_collection?,
         request_id_field,
         attributes,
+        leaf_attribute: first_leaf_name,
     })
 }
 
@@ -1094,6 +1122,25 @@ fn parse_surface(
                             for (t, ver) in secondary.track_api_versions {
                                 primary.track_api_versions.entry(t).or_insert(ver);
                             }
+                            for (t, coll) in secondary.track_collections {
+                                primary.track_collections.entry(t).or_insert(coll);
+                            }
+                            for (t, rref) in secondary.track_resource_refs {
+                                primary.track_resource_refs.entry(t).or_insert(rref);
+                            }
+                            for (t, rinline) in secondary.track_resource_inlines {
+                                primary.track_resource_inlines.entry(t).or_insert(rinline);
+                            }
+                            for (t, acoll) in secondary.track_async_collections {
+                                primary.track_async_collections.entry(t).or_insert(acoll);
+                            }
+                            for ac in secondary.alt_collections {
+                                if ac != primary.collection
+                                    && !primary.alt_collections.contains(&ac)
+                                {
+                                    primary.alt_collections.push(ac);
+                                }
+                            }
                             for p in secondary.params {
                                 push_or_merge_param(&mut primary.params, p);
                             }
@@ -1292,14 +1339,23 @@ fn extract_declarative(
     explicit_no_repeat: &mut BTreeSet<(String, String)>,
 ) -> Option<DeclarativeCommandSpec> {
     let req = map.get("request")?.as_mapping()?;
-    let collection = lookup_req_track_or_top(req, tracks, "collection").and_then(|v| {
-        v.as_str().map(|s| s.to_string()).or_else(|| {
-            v.as_sequence()
-                .and_then(|seq| seq.first())
-                .and_then(|first| first.as_str())
-                .map(|s| s.to_string())
-        })
-    })?;
+    let (collection, alt_collections) = {
+        let val = lookup_req_track_or_top(req, tracks, "collection")?;
+        if let Some(s) = val.as_str() {
+            (s.to_string(), Vec::new())
+        } else {
+            let seq = val.as_sequence()?;
+            let mut all: Vec<String> = seq
+                .iter()
+                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                .collect();
+            if all.is_empty() {
+                return None;
+            }
+            let first = all.remove(0);
+            (first, all)
+        }
+    };
     let api_version = lookup_req_track_or_top(req, tracks, "api_version")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
@@ -1501,6 +1557,46 @@ fn extract_declarative(
         }
     }
 
+    // Register implicit command-type flags matching upstream `yaml_command_schema.py`:
+    // ADD/REMOVE_IAM_POLICY_BINDING (`--member`, `--role`, `--condition`, `--condition-from-file`, `--all`),
+    // IMPORT (`--source`), EXPORT (`--destination`).
+    {
+        let push_implicit =
+            |params: &mut Vec<DeclarativeParam>, arg_name: &str, required: bool, ptype: &str| {
+                if !params.iter().any(|p| p.arg_name == arg_name) {
+                    params.push(DeclarativeParam {
+                        arg_name: arg_name.to_string(),
+                        api_field: String::new(),
+                        required,
+                        repeated: false,
+                        param_type: ptype.to_string(),
+                        default_value: None,
+                        help_text: String::new(),
+                        choices: BTreeMap::new(),
+                        is_positional: false,
+                        release_tracks: Vec::new(),
+                    });
+                }
+            };
+        let ct = command_type.as_deref().unwrap_or("");
+        if ct == "ADD_IAM_POLICY_BINDING" || cmd_leaf == "add-iam-policy-binding" {
+            push_implicit(&mut params, "member", true, "str");
+            push_implicit(&mut params, "role", true, "str");
+            push_implicit(&mut params, "condition", false, "dict");
+            push_implicit(&mut params, "condition-from-file", false, "str");
+        } else if ct == "REMOVE_IAM_POLICY_BINDING" || cmd_leaf == "remove-iam-policy-binding" {
+            push_implicit(&mut params, "member", true, "str");
+            push_implicit(&mut params, "role", true, "str");
+            push_implicit(&mut params, "condition", false, "dict");
+            push_implicit(&mut params, "condition-from-file", false, "str");
+            push_implicit(&mut params, "all", false, "bool");
+        } else if ct == "IMPORT" || cmd_leaf == "import" {
+            push_implicit(&mut params, "source", false, "str");
+        } else if ct == "EXPORT" || cmd_leaf == "export" {
+            push_implicit(&mut params, "destination", false, "str");
+        }
+    }
+
     let output_format = map
         .get("output")
         .and_then(|v| v.as_mapping())
@@ -1528,10 +1624,32 @@ fn extract_declarative(
             })
         });
 
+    let mut track_collections: BTreeMap<ReleaseTrack, String> = BTreeMap::new();
+    let mut track_resource_refs: BTreeMap<ReleaseTrack, String> = BTreeMap::new();
+    let mut track_resource_inlines: BTreeMap<ReleaseTrack, ResourceSpec> = BTreeMap::new();
+    let mut track_async_collections: BTreeMap<ReleaseTrack, String> = BTreeMap::new();
+    for &t in tracks {
+        track_collections.insert(t, collection.clone());
+        if let Some(ref rr) = resource_ref {
+            track_resource_refs.insert(t, rr.clone());
+        }
+        if let Some(ref ri) = resource_inline {
+            track_resource_inlines.insert(t, ri.clone());
+        }
+        if let Some(ref ac) = async_collection {
+            track_async_collections.insert(t, ac.clone());
+        }
+    }
+
     Some(DeclarativeCommandSpec {
         api_version,
         track_api_versions,
         collection,
+        alt_collections,
+        track_collections,
+        track_resource_refs,
+        track_resource_inlines,
+        track_async_collections,
         method,
         static_fields,
         resource_ref,
@@ -1687,6 +1805,64 @@ fn collect_params(
                     item_tracks.clone()
                 }
             };
+            // Support `group:` with `clearable: true` or `settable: true` (emits `--clear-<name>` / `--<name>`)
+            let grp_arg_name = group
+                .get("arg_name")
+                .or_else(|| pmap.get("arg_name"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.replace('_', "-"));
+            let grp_api_field = group
+                .get("api_field")
+                .or_else(|| pmap.get("api_field"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let grp_clearable = group
+                .get("clearable")
+                .or_else(|| pmap.get("clearable"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let grp_settable = group
+                .get("settable")
+                .or_else(|| pmap.get("settable"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if let Some(ref gname) = grp_arg_name {
+                if grp_clearable {
+                    push_or_merge_param(
+                        out,
+                        DeclarativeParam {
+                            arg_name: format!("clear-{gname}"),
+                            api_field: format!("__clear_scalar__:{grp_api_field}"),
+                            required: false,
+                            repeated: false,
+                            param_type: "bool".to_string(),
+                            default_value: None,
+                            help_text: String::new(),
+                            choices: BTreeMap::new(),
+                            is_positional: false,
+                            release_tracks: grp_tracks.clone(),
+                        },
+                    );
+                }
+                if grp_settable {
+                    push_or_merge_param(
+                        out,
+                        DeclarativeParam {
+                            arg_name: gname.clone(),
+                            api_field: grp_api_field,
+                            required: false,
+                            repeated: false,
+                            param_type: "str".to_string(),
+                            default_value: None,
+                            help_text: String::new(),
+                            choices: BTreeMap::new(),
+                            is_positional: false,
+                            release_tracks: grp_tracks.clone(),
+                        },
+                    );
+                }
+            }
             if let Some(nested) = group.get("params").and_then(|v| v.as_sequence()) {
                 collect_params(
                     nested,
@@ -1703,7 +1879,7 @@ fn collect_params(
             continue;
         }
         // Support param-level track sub-mappings (`GA:`, `BETA:`, `ALPHA:`, `PREVIEW:`)
-        // that override `api_field`, `type`, `default`, `choices`, `required`, etc. per track.
+        // that override `api_field`, `type`, `default`, `choices`, `required`, `help_text`, etc. per track.
         const TRACK_KEYS: [(&str, ReleaseTrack); 4] = [
             ("GA", ReleaseTrack::Ga),
             ("BETA", ReleaseTrack::Beta),
@@ -1712,6 +1888,7 @@ fn collect_params(
         ];
         let mut track_variants: Vec<(serde_yaml_ng::Mapping, Vec<ReleaseTrack>)> = Vec::new();
         let mut overridden_tracks: Vec<ReleaseTrack> = Vec::new();
+        let mut submap_sets_api_field = false;
         let effective_scope: &[ReleaseTrack] = if !item_tracks.is_empty() {
             &item_tracks
         } else {
@@ -1722,6 +1899,11 @@ fn collect_params(
             .any(|(tk_str, _)| pmap.get(*tk_str).and_then(|v| v.as_mapping()).is_some());
         for (tk_str, tk_enum) in TRACK_KEYS {
             if let Some(sub_map) = pmap.get(tk_str).and_then(|v| v.as_mapping()) {
+                if sub_map.get("api_field").is_some()
+                    || sub_map.get("resource_method_params").is_some()
+                {
+                    submap_sets_api_field = true;
+                }
                 overridden_tracks.push(tk_enum);
                 if !effective_scope.is_empty() && !effective_scope.contains(&tk_enum) {
                     continue;
@@ -1737,11 +1919,11 @@ fn collect_params(
             }
         }
         if has_any_track_submap {
-            // If the base param also specifies an `api_field` / `resource_method_params`,
-            // preserve it for any tracks in `effective_scope` not explicitly overridden above.
+            // Preserve the base param on all non-overridden tracks unless sub-mappings exclusively
+            // define track-specific `api_field`s and the base param omits `api_field`.
             let has_base_field = pmap.get("api_field").and_then(|v| v.as_str()).is_some()
                 || pmap.get("resource_method_params").is_some();
-            if has_base_field {
+            if has_base_field || !submap_sets_api_field {
                 let candidate_tracks: Vec<ReleaseTrack> = if effective_scope.is_empty() {
                     TRACK_KEYS.iter().map(|(_, t)| *t).collect()
                 } else {
@@ -1882,13 +2064,71 @@ fn collect_params(
             let mut choices = BTreeMap::new();
             if let Some(cseq) = pmap.get("choices").and_then(|v| v.as_sequence()) {
                 for c in cseq {
-                    if let Some(cm) = c.as_mapping()
-                        && let (Some(arg), Some(ev)) = (
-                            cm.get("arg_value").and_then(|v| v.as_str()),
-                            cm.get("enum_value").and_then(|v| v.as_str()),
-                        )
-                    {
-                        choices.insert(arg.to_string(), ev.to_string());
+                    if let Some(cm) = c.as_mapping() {
+                        let arg_opt = cm.get("arg_value").and_then(|v| {
+                            v.as_str()
+                                .map(|s| s.to_string())
+                                .or_else(|| {
+                                    v.as_bool()
+                                        .map(|b| if b { "true" } else { "false" }.to_string())
+                                })
+                                .or_else(|| v.as_i64().map(|n| n.to_string()))
+                        });
+                        if let Some(arg) = arg_opt {
+                            let ev = cm
+                                .get("enum_value")
+                                .and_then(|v| {
+                                    v.as_str()
+                                        .map(|s| s.to_string())
+                                        .or_else(|| {
+                                            v.as_bool().map(|b| {
+                                                if b { "true" } else { "false" }.to_string()
+                                            })
+                                        })
+                                        .or_else(|| v.as_i64().map(|n| n.to_string()))
+                                })
+                                .unwrap_or_else(|| arg.clone());
+                            choices.insert(arg, ev);
+                        }
+                    }
+                }
+            }
+            // Register parent attribute flags for secondary `resource_spec` params (e.g. `--key-ring` for `--kms-key`).
+            if !is_primary_res && let Some(sec_rs_val) = pmap.get("resource_spec") {
+                let resolved_rs = if let Some(s) = sec_rs_val.as_str() {
+                    s.strip_prefix("__REF__:")
+                        .and_then(|rk| resolve_yaml_ref(yaml_refs, rk))
+                        .and_then(extract_resource_spec)
+                } else {
+                    extract_resource_spec(sec_rs_val)
+                };
+                if let Some(rs) = resolved_rs {
+                    let attr_len = rs.attributes.len();
+                    for (aidx, attr) in rs.attributes.iter().enumerate() {
+                        if aidx + 1 == attr_len {
+                            continue;
+                        }
+                        let parent_flag = attr.attribute_name.replace('_', "-");
+                        if matches!(parent_flag.as_str(), "project" | "projects-id") {
+                            continue;
+                        }
+                        if !out.iter().any(|p| p.arg_name == parent_flag) {
+                            push_or_merge_param(
+                                out,
+                                DeclarativeParam {
+                                    arg_name: parent_flag,
+                                    api_field: String::new(),
+                                    required: false,
+                                    repeated: false,
+                                    param_type: "str".to_string(),
+                                    default_value: None,
+                                    help_text: String::new(),
+                                    choices: BTreeMap::new(),
+                                    is_positional: false,
+                                    release_tracks: item_tracks.clone(),
+                                },
+                            );
+                        }
                     }
                 }
             }
@@ -2236,6 +2476,11 @@ fn parse_static_completion_cli_tree(sdk_root: &Path, reg: &mut SdkRegistry) {
             }
             if !synced_tracks.is_empty() {
                 entry.release_tracks = synced_tracks;
+            } else if cmd_path == "meta" || cmd_path.starts_with("meta ") {
+                // Hidden GA `meta` utility commands remain available in GA
+                if !entry.release_tracks.contains(&ReleaseTrack::Ga) {
+                    entry.release_tracks.push(ReleaseTrack::Ga);
+                }
             } else {
                 // Command is hidden or absent from all public completion trees: strip GA so public GA rejects it
                 entry.release_tracks.retain(|t| *t != ReleaseTrack::Ga);
@@ -2256,11 +2501,125 @@ fn parse_static_completion_cli_tree(sdk_root: &Path, reg: &mut SdkRegistry) {
             }
             if !synced_tracks.is_empty() {
                 group.release_tracks = synced_tracks;
+            } else if grp_path == "meta" || grp_path.starts_with("meta ") {
+                if !group.release_tracks.contains(&ReleaseTrack::Ga) {
+                    group.release_tracks.push(ReleaseTrack::Ga);
+                }
             } else {
                 group.release_tracks.retain(|t| *t != ReleaseTrack::Ga);
                 if group.release_tracks.is_empty() {
                     group.release_tracks.push(ReleaseTrack::Alpha);
                 }
+            }
+        }
+    }
+
+    // Collect exact argparse enum choice lists per (cmd_path, flag_name) across all tracks
+    // from STATIC_COMPLETION_CLI_TREE so both YAML and synthesized Python commands validate
+    // all 5,784+ upstream enum flags with exit 2 BEFORE project lookup / auth / network I/O.
+    type TreeChoiceMap = BTreeMap<(String, String), (BTreeSet<String>, Vec<ReleaseTrack>)>;
+    fn collect_tree_choices(
+        prefix: &str,
+        node: &serde_json::Value,
+        skip_root_tracks: bool,
+        track: ReleaseTrack,
+        out: &mut TreeChoiceMap,
+    ) {
+        let Some(cmds) = node.get("commands").and_then(|v| v.as_object()) else {
+            return;
+        };
+        for (name, child) in cmds {
+            if skip_root_tracks
+                && prefix.is_empty()
+                && matches!(name.as_str(), "alpha" | "beta" | "preview")
+            {
+                continue;
+            }
+            let path = if prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{prefix} {name}")
+            };
+            let has_children = child
+                .get("commands")
+                .and_then(|v| v.as_object())
+                .map(|m| !m.is_empty())
+                .unwrap_or(false);
+            if has_children {
+                collect_tree_choices(&path, child, skip_root_tracks, track, out);
+            } else if let Some(flags) = child.get("flags").and_then(|v| v.as_object()) {
+                for (raw_flag, val) in flags {
+                    let Some(arr) = val.as_array() else {
+                        continue;
+                    };
+                    let Some(stripped) = raw_flag.strip_prefix("--") else {
+                        continue;
+                    };
+                    let vals: Vec<String> = arr
+                        .iter()
+                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    if vals.is_empty() {
+                        continue;
+                    }
+                    let flag_key = stripped.replace('_', "-");
+                    let entry = out.entry((path.clone(), flag_key)).or_default();
+                    for v in vals {
+                        entry.0.insert(v);
+                    }
+                    if !entry.1.contains(&track) {
+                        entry.1.push(track);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut tree_choices: BTreeMap<(String, String), (BTreeSet<String>, Vec<ReleaseTrack>)> =
+        BTreeMap::new();
+    for &(track, root_key) in track_specs {
+        let sub_node = match root_key {
+            None => Some(&root_val),
+            Some(k) => root_val.get("commands").and_then(|c| c.get(k)),
+        };
+        if let Some(node) = sub_node {
+            collect_tree_choices("", node, root_key.is_none(), track, &mut tree_choices);
+        }
+    }
+    for ((cmd_path, flag_name), (choice_set, tracks)) in tree_choices {
+        if let Some(entry) = reg.commands.get_mut(&cmd_path)
+            && let Some(ref mut decl) = entry.declarative
+        {
+            if let Some(existing) = decl
+                .params
+                .iter_mut()
+                .find(|p| !p.is_positional && p.arg_name.replace('_', "-") == flag_name)
+            {
+                if existing.choices.is_empty() {
+                    for c in choice_set {
+                        let mapped = c.to_ascii_uppercase().replace('-', "_");
+                        existing.choices.insert(c, mapped);
+                    }
+                }
+            } else {
+                let mut choices = BTreeMap::new();
+                for c in choice_set {
+                    let mapped = c.to_ascii_uppercase().replace('-', "_");
+                    choices.insert(c, mapped);
+                }
+                decl.params.push(DeclarativeParam {
+                    arg_name: flag_name,
+                    api_field: String::new(),
+                    param_type: "string".to_string(),
+                    required: false,
+                    repeated: false,
+                    is_positional: false,
+                    default_value: None,
+                    choices,
+                    release_tracks: tracks,
+                    help_text: String::new(),
+                });
             }
         }
     }
@@ -2629,6 +2988,12 @@ fn synthesize_python_command(
                     score += 80;
                 }
             }
+            // Prefer `projects.*` collections over `publishers.*` unless the command itself names `publishers`
+            if coll_segs.iter().any(|cs| cs == "projects")
+                && !middle.iter().any(|m| m.contains("publisher"))
+            {
+                score += 20;
+            }
             // Prefer shorter/canonical paths (e.g. projects.locations.* over deeply nested)
             score -= coll_segs.len() as i32 * 2;
 
@@ -2653,6 +3018,11 @@ fn synthesize_python_command(
             api_version: Some(ver),
             track_api_versions: BTreeMap::new(),
             collection: coll,
+            alt_collections: Vec::new(),
+            track_collections: BTreeMap::new(),
+            track_resource_refs: BTreeMap::new(),
+            track_resource_inlines: BTreeMap::new(),
+            track_async_collections: BTreeMap::new(),
             method,
             static_fields: BTreeMap::new(),
             resource_ref: None,

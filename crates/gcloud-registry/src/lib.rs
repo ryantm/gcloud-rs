@@ -91,6 +91,10 @@ pub struct ResourceSpec {
     pub collection: String,
     pub request_id_field: Option<String>,
     pub attributes: Vec<ResourceAttribute>,
+    /// For multitype resource specs (`resources: [...]`), explicit name of the positional leaf attribute
+    /// so unioned parent attributes (organization/folder/project) are never mistaken for the leaf.
+    #[serde(default)]
+    pub leaf_attribute: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -162,6 +166,18 @@ pub struct DeclarativeCommandSpec {
     #[serde(default)]
     pub track_api_versions: BTreeMap<ReleaseTrack, String>,
     pub collection: String,
+    /// Additional collections for multitype YAML commands (`request.collection: [c1, c2, ...]`).
+    #[serde(default)]
+    pub alt_collections: Vec<String>,
+    /// Per-track overrides preserved across multi-doc YAML / `_PARTIALS_` merging.
+    #[serde(default)]
+    pub track_collections: BTreeMap<ReleaseTrack, String>,
+    #[serde(default)]
+    pub track_resource_refs: BTreeMap<ReleaseTrack, String>,
+    #[serde(default)]
+    pub track_resource_inlines: BTreeMap<ReleaseTrack, ResourceSpec>,
+    #[serde(default)]
+    pub track_async_collections: BTreeMap<ReleaseTrack, String>,
     pub method: String,
     /// JSON-serialized static field values (stored as strings for fast zero-any bincode decoding)
     pub static_fields: BTreeMap<String, String>,
@@ -525,22 +541,7 @@ impl<'a> ShardedRegistryView<'a> {
         let ver = if let Some(v) = version {
             v.to_string()
         } else {
-            let def = self.index.default_api_versions.get(api_name).cloned()?;
-            // Prefer stable GA version (v1/v2/v3) when the compiler recorded an alpha/beta default
-            // while a stable GA shard exists for the same API.
-            if def.contains("alpha") || def.contains("beta") {
-                ["v1", "v2", "v3"]
-                    .iter()
-                    .find(|ga| {
-                        self.index
-                            .api_shards
-                            .contains_key(&format!("{api_name}/{ga}"))
-                    })
-                    .map(|ga| (*ga).to_string())
-                    .unwrap_or(def)
-            } else {
-                def
-            }
+            self.index.default_api_versions.get(api_name).cloned()?
         };
         let key = format!("{api_name}/{ver}");
         let span = *self.index.api_shards.get(&key)?;

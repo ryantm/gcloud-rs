@@ -84,6 +84,17 @@ fn resolve_bt_base(ctx: &RuntimeContext) -> String {
     }
 }
 
+fn validate_bt_resource_id(seg: &str, label: &str) -> gcloud_core::Result<()> {
+    gcloud_http::validate_path_segment(seg, label)?;
+    let decoded = percent_encoding::percent_decode_str(seg).decode_utf8_lossy();
+    if seg.contains(':') || decoded.contains(':') {
+        return Err(gcloud_core::GcloudError::Message(format!(
+            "Invalid {label} identifier '{seg}': must not contain ':'."
+        )));
+    }
+    Ok(())
+}
+
 fn execute_cbt(
     ctx: &RuntimeContext,
     instance: Option<&str>,
@@ -161,7 +172,7 @@ fn execute_cbt(
                 }
                 let qs = gcloud_http::build_query_string(&q);
                 gcloud_http::validate_path_segment(&proj, "project")?;
-                gcloud_http::validate_path_segment(inst, "instance")?;
+                validate_bt_resource_id(inst, "instance")?;
                 let enc_proj = gcloud_http::encode_path_segment(&proj);
                 let enc_inst = gcloud_http::encode_path_segment(inst);
                 let url = format!("{base}v2/projects/{enc_proj}/instances/{enc_inst}/tables?{qs}");
@@ -197,8 +208,8 @@ fn execute_cbt(
             let tok = AuthManager::get_access_token(ctx, &http)?;
             let base = resolve_bt_base(ctx);
             gcloud_http::validate_path_segment(&proj, "project")?;
-            gcloud_http::validate_path_segment(inst, "instance")?;
-            gcloud_http::validate_path_segment(tbl, "table")?;
+            validate_bt_resource_id(inst, "instance")?;
+            validate_bt_resource_id(tbl, "table")?;
             let enc_proj = gcloud_http::encode_path_segment(&proj);
             let enc_inst = gcloud_http::encode_path_segment(inst);
             let url = format!("{base}v2/projects/{enc_proj}/instances/{enc_inst}/tables?alt=json");
@@ -219,8 +230,8 @@ fn execute_cbt(
             let tok = AuthManager::get_access_token(ctx, &http)?;
             let base = resolve_bt_base(ctx);
             gcloud_http::validate_path_segment(&proj, "project")?;
-            gcloud_http::validate_path_segment(inst, "instance")?;
-            gcloud_http::validate_path_segment(tbl, "table")?;
+            validate_bt_resource_id(inst, "instance")?;
+            validate_bt_resource_id(tbl, "table")?;
             let enc_proj = gcloud_http::encode_path_segment(&proj);
             let enc_inst = gcloud_http::encode_path_segment(inst);
             let enc_tbl = gcloud_http::encode_path_segment(tbl);

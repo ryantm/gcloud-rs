@@ -662,6 +662,15 @@ fn roles_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandO
         crate::validate_resource_id(parts[3], "ROLE_ID")?;
         format!("v1/{}/{}/roles/{}", parts[0], parts[1], parts[3])
     } else if role.starts_with("roles/") {
+        if args.flag("organization").is_some()
+            || args.flag("project").is_some()
+            || ctx.flags.project.is_some()
+        {
+            return Err(GcloudError::CommandError {
+                command: ctx.command_dot_path.clone(),
+                message: "The role id that starts with 'roles/' only stands for predefined role. Should not specify the project or organization for predefined roles.".into(),
+            });
+        }
         let parts: Vec<&str> = role.split('/').collect();
         if parts.len() != 2 {
             return Err(GcloudError::InvalidArgument {
@@ -691,6 +700,13 @@ fn roles_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandO
 }
 
 fn services_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
+    crate::reject_mutex_flags(
+        ctx,
+        &[
+            ("--available", args.bool_flag("available")),
+            ("--enabled", args.bool_flag("enabled")),
+        ],
+    )?;
     let project = ctx.require_project()?;
     gcloud_http::validate_path_segment(&project, "project")?;
     let page_size = ctx

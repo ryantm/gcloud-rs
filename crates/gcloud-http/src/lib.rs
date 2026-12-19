@@ -54,6 +54,9 @@ pub struct ProxyConfig {
     pub port: u16,
     pub username: Option<String>,
     pub password: Option<String>,
+    /// True when configured via explicit gcloud `proxy/{type,address,port}` properties
+    /// (which set `trust_env = False` upstream and therefore ignore `NO_PROXY`).
+    pub from_gcloud_config: bool,
 }
 
 const MAX_HEADER_LINE_BYTES: usize = 64 * 1024;
@@ -63,8 +66,7 @@ const MAX_REDIRECTS: usize = 5;
 
 pub struct HttpClient {
     tls_config: Arc<ClientConfig>,
-    http_proxy: Option<ProxyConfig>,
-    https_proxy: Option<ProxyConfig>,
+    gcloud_proxy: Option<ProxyConfig>,
     log_http: bool,
     timeout: Duration,
     tls_pool: Mutex<HashMap<(String, u16), StreamOwned<ClientConnection, TcpStream>>>,
@@ -82,20 +84,46 @@ impl HttpClient {
             ctx.config
                 .get_bool("auth", "disable_ssl_validation", &ctx.flags);
         let tls_config = build_tls_config(custom_ca.as_deref(), disable_ssl_validation)?;
-        let http_proxy = resolve_proxy_config_for_scheme(ctx, false)?;
-        let https_proxy = resolve_proxy_config_for_scheme(ctx, true)?;
+        let gcloud_proxy = resolve_gcloud_proxy_config(ctx)?;
+        if gcloud_proxy.is_none() {
+            let has_no_proxy = std::env::var("no_proxy")
+                .ok()
+                .is_some_and(|s| !s.trim().is_empty())
+                || std::env::var("NO_PROXY")
+                    .ok()
+                    .is_some_and(|s| !s.trim().is_empty());
+            if !has_no_proxy {
+                let _ = resolve_env_proxy_for_scheme(true)?;
+                let _ = resolve_env_proxy_for_scheme(false)?;
+            }
+        }
         let log_http = ctx.config.get_bool("core", "log_http", &ctx.flags);
-        let timeout_secs = ctx
-            .config
-            .get_property("core", "http_timeout", &ctx.flags)
-            .and_then(|v| v.trim().parse::<f64>().ok())
-            .filter(|v| v.is_finite() && *v > 0.0)
-            .unwrap_or(60.0)
-            .clamp(1.0, 3600.0);
+        let timeout_secs = match ctx.config.get_property("core", "http_timeout", &ctx.flags) {
+            Some(raw) if !raw.trim().is_empty() => {
+                let parsed = raw
+                    .trim()
+                    .parse::<i64>()
+                    .map_err(|_| GcloudError::CommandError {
+                        command: ctx.command_dot_path.clone(),
+                        message: format!(
+                            "The property [core/http_timeout] must have an integer value: [{raw}]."
+                        ),
+                    })?;
+                if parsed < 1 {
+                    return Err(GcloudError::CommandError {
+                        command: ctx.command_dot_path.clone(),
+                        message: format!(
+                            "The property [core/http_timeout] must be a positive integer: [{raw}]."
+                        ),
+                    });
+                }
+                (parsed as f64).clamp(1.0, 3600.0)
+            }
+            _ => 300.0,
+        };
         Ok(Self {
             tls_config: Arc::new(tls_config),
-            http_proxy,
-            https_proxy,
+            gcloud_proxy,
             log_http,
             timeout: Duration::from_secs_f64(timeout_secs),
             tls_pool: Mutex::new(HashMap::new()),
@@ -405,6 +433,24 @@ impl HttpClient {
             // redacted in --log-http and stripped on cross-origin redirects).
             upsert_header_ci(&mut headers, "Cookie".to_string(), trace_tok);
         }
+        if let Some(reason) = ctx
+            .config
+            .get_property("core", "request_reason", &ctx.flags)
+            .filter(|s| !s.is_empty())
+        {
+            upsert_header_ci(&mut headers, "X-Goog-Request-Reason".to_string(), reason);
+        }
+        if let Some(org_restr) = ctx
+            .config
+            .get_property("resource_policy", "org_restriction_header", &ctx.flags)
+            .filter(|s| !s.is_empty())
+        {
+            upsert_header_ci(
+                &mut headers,
+                "X-Goog-Allowed-Resources".to_string(),
+                org_restr,
+            );
+        }
         if let Some(extra) = extra_headers {
             for (k, v) in extra {
                 if k.eq_ignore_ascii_case("transfer-encoding")
@@ -437,12 +483,16 @@ impl HttpClient {
                     headers.retain(|k, _| !k.eq_ignore_ascii_case("x-goog-user-project"));
                 }
                 "CURRENT_PROJECT" => {
-                    if let Some(p) = ctx.project() {
+                    if is_user_account_active(ctx)
+                        && let Some(p) = ctx.project()
+                    {
                         upsert_header_ci(&mut headers, "X-Goog-User-Project".to_string(), p);
                     }
                 }
                 "CURRENT_PROJECT_WITH_FALLBACK" => {
-                    if let Some(p) = ctx.project() {
+                    if is_user_account_active(ctx)
+                        && let Some(p) = ctx.project()
+                    {
                         upsert_header_ci(&mut headers, "X-Goog-User-Project".to_string(), p);
                         quota_fallback = true;
                     }
@@ -508,11 +558,15 @@ impl HttpClient {
         wire_bytes: &[u8],
         req: &HttpRequest,
     ) -> Result<HttpResponse> {
-        let use_proxy = self
-            .http_proxy
-            .as_ref()
-            .filter(|_| !should_bypass_proxy(host, port));
-        let (mut stream, bytes_to_send) = if let Some(proxy) = use_proxy {
+        let use_proxy: Option<ProxyConfig> = if let Some(ref p) = self.gcloud_proxy {
+            // Explicit gcloud `proxy/*` properties ignore NO_PROXY (`trust_env = False` upstream).
+            Some(p.clone())
+        } else if !should_bypass_proxy(host, port) {
+            resolve_env_proxy_for_scheme(false)?
+        } else {
+            None
+        };
+        let (mut stream, bytes_to_send) = if let Some(ref proxy) = use_proxy {
             let s = connect_with_timeout(&proxy.host, proxy.port, self.timeout).map_err(|e| {
                 GcloudError::Message(format!(
                     "Failed to connect to proxy {}:{}: {e}",
@@ -598,11 +652,14 @@ impl HttpClient {
             }
         }
 
-        let use_proxy = self
-            .https_proxy
-            .as_ref()
-            .filter(|_| !should_bypass_proxy(host, port));
-        let tcp = if let Some(proxy) = use_proxy {
+        let use_proxy: Option<ProxyConfig> = if let Some(ref p) = self.gcloud_proxy {
+            Some(p.clone())
+        } else if !should_bypass_proxy(host, port) {
+            resolve_env_proxy_for_scheme(true)?
+        } else {
+            None
+        };
+        let tcp = if let Some(ref proxy) = use_proxy {
             let mut s =
                 connect_with_timeout(&proxy.host, proxy.port, self.timeout).map_err(|e| {
                     GcloudError::Message(format!(
@@ -1499,10 +1556,7 @@ fn build_tls_config(
     Ok(config)
 }
 
-fn resolve_proxy_config_for_scheme(
-    ctx: &RuntimeContext,
-    is_https: bool,
-) -> Result<Option<ProxyConfig>> {
+fn resolve_gcloud_proxy_config(ctx: &RuntimeContext) -> Result<Option<ProxyConfig>> {
     let proxy_addr = ctx
         .config
         .get_property("proxy", "address", &ctx.flags)
@@ -1554,9 +1608,13 @@ fn resolve_proxy_config_for_scheme(
             port,
             username: ctx.config.get_property("proxy", "username", &ctx.flags),
             password: ctx.config.get_property("proxy", "password", &ctx.flags),
+            from_gcloud_config: true,
         }));
     }
+    Ok(None)
+}
 
+fn resolve_env_proxy_for_scheme(is_https: bool) -> Result<Option<ProxyConfig>> {
     let env_vars: &[&str] = if is_https {
         &["https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"]
     } else {
@@ -1615,10 +1673,42 @@ fn resolve_proxy_config_for_scheme(
                         .decode_utf8_lossy()
                         .into_owned()
                 }),
+                from_gcloud_config: false,
             }));
         }
     }
     Ok(None)
+}
+
+fn is_user_account_active(ctx: &RuntimeContext) -> bool {
+    if std::env::var("CLOUDSDK_AUTH_ACCESS_TOKEN")
+        .ok()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return false;
+    }
+    if ctx
+        .config
+        .get_explicit_property("auth", "access_token_file", &ctx.flags)
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return false;
+    }
+    if ctx
+        .config
+        .get_explicit_property("auth", "impersonate_service_account", &ctx.flags)
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return false;
+    }
+    if let Some(acct) = ctx
+        .config
+        .get_explicit_property("core", "account", &ctx.flags)
+        && !acct.trim().is_empty()
+    {
+        return !acct.trim().ends_with(".gserviceaccount.com");
+    }
+    false
 }
 
 fn ip_in_cidr(ip: std::net::IpAddr, cidr: &str) -> bool {

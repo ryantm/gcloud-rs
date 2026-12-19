@@ -657,16 +657,15 @@ pub(crate) fn iam_modify_policy_binding(
             flag: "--role".into(),
             message: "Must be specified.".into(),
         })?;
-    if args.flag("condition").is_some() && args.flag("condition-from-file").is_some() {
+    if args.has_flag("condition") && args.has_flag("condition-from-file") {
         return Err(GcloudError::InvalidArgument {
             command: ctx.command_dot_path.clone(),
             flag: "--condition / --condition-from-file".into(),
             message: "At most one of --condition | --condition-from-file may be specified.".into(),
         });
     }
-    let condition = parse_iam_condition(ctx, args)?;
     let remove_all = !is_add && args.bool_flag("all");
-    if remove_all && condition.is_some() {
+    if remove_all && (args.has_flag("condition") || args.has_flag("condition-from-file")) {
         return Err(GcloudError::InvalidArgument {
             command: ctx.command_dot_path.clone(),
             flag: "--all".into(),
@@ -674,6 +673,7 @@ pub(crate) fn iam_modify_policy_binding(
                 .into(),
         });
     }
+    let condition = parse_iam_condition(ctx, args)?;
     if is_add
         && condition.is_some()
         && matches!(role, "roles/editor" | "roles/owner" | "roles/viewer")

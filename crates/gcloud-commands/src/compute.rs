@@ -36,16 +36,16 @@ pub fn dispatch(
         ["instances", "stop"] => Ok(Some(instances_action(ctx, args, "stop")?)),
         ["instances", "reset"] => Ok(Some(instances_action(ctx, args, "reset")?)),
         ["instances", "delete"] => Ok(Some(instances_delete(ctx, args)?)),
-        ["zones", "list"] => Ok(Some(zones_list(ctx)?)),
+        ["zones", "list"] => Ok(Some(zones_list(ctx, args)?)),
         ["zones", "describe"] => Ok(Some(simple_get(ctx, args, "zones")?)),
-        ["regions", "list"] => Ok(Some(regions_list(ctx)?)),
+        ["regions", "list"] => Ok(Some(regions_list(ctx, args)?)),
         ["regions", "describe"] => Ok(Some(simple_get(ctx, args, "regions")?)),
         ["disks", "list"] => Ok(Some(disks_list(ctx, args)?)),
         ["disks", "describe"] => Ok(Some(disks_describe(ctx, args)?)),
-        ["networks", "list"] => Ok(Some(networks_list(ctx)?)),
+        ["networks", "list"] => Ok(Some(networks_list(ctx, args)?)),
         ["networks", "describe"] => Ok(Some(networks_describe(ctx, args)?)),
         ["networks", "subnets", "list"] => Ok(Some(subnets_list(ctx, args)?)),
-        ["firewall-rules", "list"] => Ok(Some(firewalls_list(ctx)?)),
+        ["firewall-rules", "list"] => Ok(Some(firewalls_list(ctx, args)?)),
         ["firewall-rules", "describe"] => Ok(Some(global_get(ctx, args, "firewalls")?)),
         ["addresses", "list"] => Ok(Some(addresses_list(ctx, args)?)),
         ["routers", "list"] => Ok(Some(routers_list(ctx, args)?)),
@@ -129,11 +129,69 @@ fn api_list_aggregated_with_headers(
     Ok(all)
 }
 
+fn compile_compute_regexp(
+    ctx: &RuntimeContext,
+    args: &ParsedCmdArgs,
+) -> Result<Option<regex::Regex>> {
+    let Some(pat) = args.flag("regexp") else {
+        return Ok(None);
+    };
+    let anchored = format!("^(?:{pat})$");
+    let re = regex::Regex::new(&anchored).map_err(|e| GcloudError::InvalidArgument {
+        command: ctx.command_dot_path.clone(),
+        flag: "--regexp".into(),
+        message: format!("Invalid regular expression '{pat}': {e}"),
+    })?;
+    Ok(Some(re))
+}
+
+fn apply_compute_regexp(re: Option<&regex::Regex>, items: &mut Vec<Value>) {
+    if let Some(re) = re {
+        items.retain(|item| {
+            item.get("name")
+                .and_then(|v| v.as_str())
+                .is_some_and(|n| re.is_match(n))
+        });
+    }
+}
+
+fn compute_list_page(
+    ctx: &RuntimeContext,
+    fetch_all: bool,
+    path: &str,
+    hdrs: Option<&IndexMap<String, String>>,
+) -> Result<Vec<Value>> {
+    if fetch_all {
+        crate::api_list_paginated_with_headers_all(
+            ctx,
+            "compute",
+            COMPUTE_V1,
+            path,
+            &[("alt", "json"), ("maxResults", "500")],
+            "items",
+            "pageToken",
+            hdrs,
+        )
+    } else {
+        api_list_paginated_with_headers(
+            ctx,
+            "compute",
+            COMPUTE_V1,
+            path,
+            &[("alt", "json"), ("maxResults", "500")],
+            "items",
+            "pageToken",
+            hdrs,
+        )
+    }
+}
+
 fn instances_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
+    let re = compile_compute_regexp(ctx, args)?;
     let project = ctx.require_project()?;
     gcloud_http::validate_path_segment(&project, "project")?;
     let (ver, hdrs) = compute_version_and_headers(ctx);
-    let items = if let Some(zones) = args.flag("zones").or_else(|| args.flag("zone")) {
+    let mut items = if let Some(zones) = args.flag("zones").or_else(|| args.flag("zone")) {
         let mut out = Vec::new();
         for z in zones.split(',') {
             let z = z.trim();
@@ -141,14 +199,10 @@ fn instances_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandO
                 continue;
             }
             crate::validate_resource_id(z, "zone")?;
-            let part = api_list_paginated_with_headers(
+            let part = compute_list_page(
                 ctx,
-                "compute",
-                COMPUTE_V1,
+                re.is_some(),
                 &format!("compute/{ver}/projects/{project}/zones/{z}/instances"),
-                &[("alt", "json"), ("maxResults", "500")],
-                "items",
-                "pageToken",
                 hdrs.as_ref(),
             )?;
             out.extend(part);
@@ -162,6 +216,7 @@ fn instances_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandO
             hdrs.as_ref(),
         )?
     };
+    apply_compute_regexp(re.as_ref(), &mut items);
 
     let opts = make_display_options(
         ctx,
@@ -272,20 +327,18 @@ fn instances_delete(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comman
     }
 }
 
-fn zones_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
+fn zones_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
+    let re = compile_compute_regexp(ctx, args)?;
     let project = ctx.require_project()?;
     gcloud_http::validate_path_segment(&project, "project")?;
     let (ver, hdrs) = compute_version_and_headers(ctx);
-    let items = api_list_paginated_with_headers(
+    let mut items = compute_list_page(
         ctx,
-        "compute",
-        COMPUTE_V1,
+        re.is_some(),
         &format!("compute/{ver}/projects/{project}/zones"),
-        &[("alt", "json"), ("maxResults", "500")],
-        "items",
-        "pageToken",
         hdrs.as_ref(),
     )?;
+    apply_compute_regexp(re.as_ref(), &mut items);
     let opts = make_display_options(
         ctx,
         "table(name, region.basename(), status, maintenanceWindows.nextWindowTime:label=NEXT_MAINTENANCE, deprecated.deleted:label=TURNDOWN_DATE)",
@@ -293,20 +346,18 @@ fn zones_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
     Ok(format_list_with_opts(ctx, items, &opts))
 }
 
-fn regions_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
+fn regions_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
+    let re = compile_compute_regexp(ctx, args)?;
     let project = ctx.require_project()?;
     gcloud_http::validate_path_segment(&project, "project")?;
     let (ver, hdrs) = compute_version_and_headers(ctx);
-    let mut items = api_list_paginated_with_headers(
+    let mut items = compute_list_page(
         ctx,
-        "compute",
-        COMPUTE_V1,
+        re.is_some(),
         &format!("compute/{ver}/projects/{project}/regions"),
-        &[("alt", "json"), ("maxResults", "500")],
-        "items",
-        "pageToken",
         hdrs.as_ref(),
     )?;
+    apply_compute_regexp(re.as_ref(), &mut items);
     for item in &mut items {
         normalize_compute_quotas_to_float(item);
     }
@@ -334,10 +385,11 @@ fn normalize_compute_quotas_to_float(val: &mut Value) {
 }
 
 fn routers_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
+    let re = compile_compute_regexp(ctx, args)?;
     let project = ctx.require_project()?;
     gcloud_http::validate_path_segment(&project, "project")?;
     let (ver, hdrs) = compute_version_and_headers(ctx);
-    let items = if let Some(region) = args.flag("region").or_else(|| args.flag("regions")) {
+    let mut items = if let Some(region) = args.flag("region").or_else(|| args.flag("regions")) {
         let mut out = Vec::new();
         for r in region
             .split(',')
@@ -345,14 +397,10 @@ fn routers_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
             .filter(|s| !s.is_empty())
         {
             crate::validate_resource_id(r, "region")?;
-            out.extend(api_list_paginated_with_headers(
+            out.extend(compute_list_page(
                 ctx,
-                "compute",
-                COMPUTE_V1,
+                re.is_some(),
                 &format!("compute/{ver}/projects/{project}/regions/{r}/routers"),
-                &[("alt", "json"), ("maxResults", "500")],
-                "items",
-                "pageToken",
                 hdrs.as_ref(),
             )?);
         }
@@ -365,6 +413,7 @@ fn routers_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
             hdrs.as_ref(),
         )?
     };
+    apply_compute_regexp(re.as_ref(), &mut items);
     let opts = make_display_options(ctx, "table(name, region.basename(), network.basename())");
     Ok(format_list_with_opts(ctx, items, &opts))
 }
@@ -419,21 +468,18 @@ fn disks_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
             ),
         ],
     )?;
+    let re = compile_compute_regexp(ctx, args)?;
     let project = ctx.require_project()?;
     gcloud_http::validate_path_segment(&project, "project")?;
     let (ver, hdrs) = compute_version_and_headers(ctx);
-    let items = if let Some(zones) = args.flag("zones").or_else(|| args.flag("zone")) {
+    let mut items = if let Some(zones) = args.flag("zones").or_else(|| args.flag("zone")) {
         let mut out = Vec::new();
         for z in zones.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
             crate::validate_resource_id(z, "zone")?;
-            out.extend(api_list_paginated_with_headers(
+            out.extend(compute_list_page(
                 ctx,
-                "compute",
-                COMPUTE_V1,
+                re.is_some(),
                 &format!("compute/{ver}/projects/{project}/zones/{z}/disks"),
-                &[("alt", "json"), ("maxResults", "500")],
-                "items",
-                "pageToken",
                 hdrs.as_ref(),
             )?);
         }
@@ -446,14 +492,10 @@ fn disks_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
             .filter(|s| !s.is_empty())
         {
             crate::validate_resource_id(r, "region")?;
-            out.extend(api_list_paginated_with_headers(
+            out.extend(compute_list_page(
                 ctx,
-                "compute",
-                COMPUTE_V1,
+                re.is_some(),
                 &format!("compute/{ver}/projects/{project}/regions/{r}/disks"),
-                &[("alt", "json"), ("maxResults", "500")],
-                "items",
-                "pageToken",
                 hdrs.as_ref(),
             )?);
         }
@@ -466,6 +508,7 @@ fn disks_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
             hdrs.as_ref(),
         )?
     };
+    apply_compute_regexp(re.as_ref(), &mut items);
     let opts = make_display_options(
         ctx,
         "table(name, firstof(zone, region).basename():label=LOCATION, sizeGb:label=SIZE_GB, type.basename(), status)",
@@ -473,20 +516,18 @@ fn disks_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
     Ok(format_list_with_opts(ctx, items, &opts))
 }
 
-fn networks_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
+fn networks_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
+    let re = compile_compute_regexp(ctx, args)?;
     let project = ctx.require_project()?;
     gcloud_http::validate_path_segment(&project, "project")?;
     let (ver, hdrs) = compute_version_and_headers(ctx);
-    let mut items = api_list_paginated_with_headers(
+    let mut items = compute_list_page(
         ctx,
-        "compute",
-        COMPUTE_V1,
+        re.is_some(),
         &format!("compute/{ver}/projects/{project}/global/networks"),
-        &[("alt", "json"), ("maxResults", "500")],
-        "items",
-        "pageToken",
         hdrs.as_ref(),
     )?;
+    apply_compute_regexp(re.as_ref(), &mut items);
     for item in &mut items {
         if let Some(obj) = item.as_object_mut() {
             let subnet_mode = if obj
@@ -562,10 +603,11 @@ fn networks_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comma
 }
 
 fn subnets_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
+    let re = compile_compute_regexp(ctx, args)?;
     let project = ctx.require_project()?;
     gcloud_http::validate_path_segment(&project, "project")?;
     let (ver, hdrs) = compute_version_and_headers(ctx);
-    let has_network_filter = args.flag("network").is_some();
+    let has_client_filter = args.flag("network").is_some() || re.is_some();
     let mut items = if let Some(regions) = args.flag("regions").or_else(|| args.flag("region")) {
         let mut out = Vec::new();
         for r in regions
@@ -575,30 +617,12 @@ fn subnets_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
         {
             crate::validate_resource_id(r, "region")?;
             let path = format!("compute/{ver}/projects/{project}/regions/{r}/subnetworks");
-            let page = if has_network_filter {
-                crate::api_list_paginated_with_headers_all(
-                    ctx,
-                    "compute",
-                    COMPUTE_V1,
-                    &path,
-                    &[("alt", "json"), ("maxResults", "500")],
-                    "items",
-                    "pageToken",
-                    hdrs.as_ref(),
-                )?
-            } else {
-                api_list_paginated_with_headers(
-                    ctx,
-                    "compute",
-                    COMPUTE_V1,
-                    &path,
-                    &[("alt", "json"), ("maxResults", "500")],
-                    "items",
-                    "pageToken",
-                    hdrs.as_ref(),
-                )?
-            };
-            out.extend(page);
+            out.extend(compute_list_page(
+                ctx,
+                has_client_filter,
+                &path,
+                hdrs.as_ref(),
+            )?);
         }
         out
     } else {
@@ -624,6 +648,7 @@ fn subnets_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
                 })
         });
     }
+    apply_compute_regexp(re.as_ref(), &mut items);
     let opts = make_display_options(
         ctx,
         "table(name, region.basename(), network.basename(), ipCidrRange:label=RANGE, stackType:label=STACK_TYPE)",
@@ -631,20 +656,18 @@ fn subnets_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
     Ok(format_list_with_opts(ctx, items, &opts))
 }
 
-fn firewalls_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
+fn firewalls_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
+    let re = compile_compute_regexp(ctx, args)?;
     let project = ctx.require_project()?;
     gcloud_http::validate_path_segment(&project, "project")?;
     let (ver, hdrs) = compute_version_and_headers(ctx);
-    let items = api_list_paginated_with_headers(
+    let mut items = compute_list_page(
         ctx,
-        "compute",
-        COMPUTE_V1,
+        re.is_some(),
         &format!("compute/{ver}/projects/{project}/global/firewalls"),
-        &[("alt", "json"), ("maxResults", "500")],
-        "items",
-        "pageToken",
         hdrs.as_ref(),
     )?;
+    apply_compute_regexp(re.as_ref(), &mut items);
     let opts = make_display_options(
         ctx,
         "table(name, network.basename(), direction, priority, sourceRanges.list():label=SRC_RANGES, disabled)",
@@ -663,18 +686,15 @@ fn addresses_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandO
             ),
         ],
     )?;
+    let re = compile_compute_regexp(ctx, args)?;
     let project = ctx.require_project()?;
     gcloud_http::validate_path_segment(&project, "project")?;
     let (ver, hdrs) = compute_version_and_headers(ctx);
-    let items = if args.bool_flag("global") {
-        api_list_paginated_with_headers(
+    let mut items = if args.bool_flag("global") {
+        compute_list_page(
             ctx,
-            "compute",
-            COMPUTE_V1,
+            re.is_some(),
             &format!("compute/{ver}/projects/{project}/global/addresses"),
-            &[("alt", "json"), ("maxResults", "500")],
-            "items",
-            "pageToken",
             hdrs.as_ref(),
         )?
     } else if let Some(regions) = args.flag("regions").or_else(|| args.flag("region")) {
@@ -685,14 +705,10 @@ fn addresses_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandO
             .filter(|s| !s.is_empty())
         {
             crate::validate_resource_id(r, "region")?;
-            out.extend(api_list_paginated_with_headers(
+            out.extend(compute_list_page(
                 ctx,
-                "compute",
-                COMPUTE_V1,
+                re.is_some(),
                 &format!("compute/{ver}/projects/{project}/regions/{r}/addresses"),
-                &[("alt", "json"), ("maxResults", "500")],
-                "items",
-                "pageToken",
                 hdrs.as_ref(),
             )?);
         }
@@ -705,26 +721,24 @@ fn addresses_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandO
             hdrs.as_ref(),
         )?
     };
+    apply_compute_regexp(re.as_ref(), &mut items);
     let opts = make_display_options(ctx, "table(name, address, region.basename(), status)");
     Ok(format_list_with_opts(ctx, items, &opts))
 }
 
 fn machine_types_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
+    let re = compile_compute_regexp(ctx, args)?;
     let project = ctx.require_project()?;
     gcloud_http::validate_path_segment(&project, "project")?;
     let (ver, hdrs) = compute_version_and_headers(ctx);
-    let items = if let Some(zones) = args.flag("zones").or_else(|| args.flag("zone")) {
+    let mut items = if let Some(zones) = args.flag("zones").or_else(|| args.flag("zone")) {
         let mut out = Vec::new();
         for z in zones.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
             crate::validate_resource_id(z, "zone")?;
-            out.extend(api_list_paginated_with_headers(
+            out.extend(compute_list_page(
                 ctx,
-                "compute",
-                COMPUTE_V1,
+                re.is_some(),
                 &format!("compute/{ver}/projects/{project}/zones/{z}/machineTypes"),
-                &[("alt", "json"), ("maxResults", "500")],
-                "items",
-                "pageToken",
                 hdrs.as_ref(),
             )?);
         }
@@ -737,6 +751,7 @@ fn machine_types_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comm
             hdrs.as_ref(),
         )?
     };
+    apply_compute_regexp(re.as_ref(), &mut items);
     let opts = make_display_options(
         ctx,
         "table(name, zone.basename(), guestCpus:label=CPUS, memoryMb.size(units_in=MiB, units_out=GiB, precision=2):label=MEMORY_GB, deprecated.state:label=DEPRECATED)",
@@ -784,32 +799,25 @@ fn operations_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Command
             ("--regions", !regions.is_empty()),
         ],
     )?;
+    let re = compile_compute_regexp(ctx, args)?;
     let project = ctx.require_project()?;
     gcloud_http::validate_path_segment(&project, "project")?;
     let (ver, hdrs) = compute_version_and_headers(ctx);
-    let items = if args.bool_flag("global") {
-        api_list_paginated_with_headers(
+    let mut items = if args.bool_flag("global") {
+        compute_list_page(
             ctx,
-            "compute",
-            COMPUTE_V1,
+            re.is_some(),
             &format!("compute/{ver}/projects/{project}/global/operations"),
-            &[("alt", "json"), ("maxResults", "500")],
-            "items",
-            "pageToken",
             hdrs.as_ref(),
         )?
     } else if !zones.is_empty() {
         let mut out = Vec::new();
         for z in zones {
             crate::validate_resource_id(&z, "zone")?;
-            out.extend(api_list_paginated_with_headers(
+            out.extend(compute_list_page(
                 ctx,
-                "compute",
-                COMPUTE_V1,
+                re.is_some(),
                 &format!("compute/{ver}/projects/{project}/zones/{z}/operations"),
-                &[("alt", "json"), ("maxResults", "500")],
-                "items",
-                "pageToken",
                 hdrs.as_ref(),
             )?);
         }
@@ -818,14 +826,10 @@ fn operations_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Command
         let mut out = Vec::new();
         for r in regions {
             crate::validate_resource_id(&r, "region")?;
-            out.extend(api_list_paginated_with_headers(
+            out.extend(compute_list_page(
                 ctx,
-                "compute",
-                COMPUTE_V1,
+                re.is_some(),
                 &format!("compute/{ver}/projects/{project}/regions/{r}/operations"),
-                &[("alt", "json"), ("maxResults", "500")],
-                "items",
-                "pageToken",
                 hdrs.as_ref(),
             )?);
         }
@@ -838,6 +842,7 @@ fn operations_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Command
             hdrs.as_ref(),
         )?
     };
+    apply_compute_regexp(re.as_ref(), &mut items);
     let opts = make_display_options(
         ctx,
         "table(name, operationType:label=TYPE, targetLink.basename():label=TARGET, status, insertTime:label=TIMESTAMP)",

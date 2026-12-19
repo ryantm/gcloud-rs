@@ -53,6 +53,96 @@ fn is_valid_http_header_value(val: &str) -> bool {
     val.bytes().all(|b| b == b'\t' || (b >= 0x20 && b != 0x7f))
 }
 
+fn is_valid_byte_range(r: &str) -> bool {
+    let Some((start, end)) = r.split_once('-') else {
+        return false;
+    };
+    if end.contains('-') {
+        return false;
+    }
+    match (start.is_empty(), end.is_empty()) {
+        (true, true) => false,
+        (true, false) => end.bytes().all(|b| b.is_ascii_digit()),
+        (false, true) => start.bytes().all(|b| b.is_ascii_digit()),
+        (false, false) => {
+            if let (Ok(s), Ok(e)) = (start.parse::<u64>(), end.parse::<u64>()) {
+                s <= e
+            } else {
+                false
+            }
+        }
+    }
+}
+
+/// Minimal RFC 1321 MD5 implementation (zero external crate dependencies).
+fn md5_digest(input: &[u8]) -> [u8; 16] {
+    const S: [u32; 64] = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
+        9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10,
+        15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    ];
+    const K: [u32; 64] = [
+        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613,
+        0xfd469501, 0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193,
+        0xa679438e, 0x49b40821, 0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d,
+        0x02441453, 0xd8a1e681, 0xe7d3fbc8, 0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed,
+        0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a, 0xfffa3942, 0x8771f681, 0x6d9d6122,
+        0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70, 0x289b7ec6, 0xeaa127fa,
+        0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665, 0xf4292244,
+        0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb,
+        0xeb86d391,
+    ];
+    let mut a0: u32 = 0x67452301;
+    let mut b0: u32 = 0xefcdab89;
+    let mut c0: u32 = 0x98badcfe;
+    let mut d0: u32 = 0x10325476;
+
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    let mut msg = input.to_vec();
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_le_bytes());
+
+    for chunk in msg.as_chunks::<64>().0 {
+        let mut m = [0u32; 16];
+        for (i, w) in m.iter_mut().enumerate() {
+            *w = u32::from_le_bytes([
+                chunk[4 * i],
+                chunk[4 * i + 1],
+                chunk[4 * i + 2],
+                chunk[4 * i + 3],
+            ]);
+        }
+        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
+        for i in 0..64 {
+            let (f, g) = match i {
+                0..=15 => ((b & c) | ((!b) & d), i),
+                16..=31 => ((d & b) | ((!d) & c), (5 * i + 1) % 16),
+                32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
+                _ => (c ^ (b | (!d)), (7 * i) % 16),
+            };
+            let f = f.wrapping_add(a).wrapping_add(K[i]).wrapping_add(m[g]);
+            a = d;
+            d = c;
+            c = b;
+            b = b.wrapping_add(f.rotate_left(S[i]));
+        }
+        a0 = a0.wrapping_add(a);
+        b0 = b0.wrapping_add(b);
+        c0 = c0.wrapping_add(c);
+        d0 = d0.wrapping_add(d);
+    }
+    let mut out = [0u8; 16];
+    out[0..4].copy_from_slice(&a0.to_le_bytes());
+    out[4..8].copy_from_slice(&b0.to_le_bytes());
+    out[8..12].copy_from_slice(&c0.to_le_bytes());
+    out[12..16].copy_from_slice(&d0.to_le_bytes());
+    out
+}
+
 /// Native Rust `gsutil` CLI plugin.
 pub fn run_gsutil(args: &[String]) -> i32 {
     // Parse leading global gsutil flags (`-q`, `-m`, `-D`, `-o key=val`, `-h Header:Val`, `-u proj`, `-i sa`)
@@ -119,12 +209,14 @@ pub fn run_gsutil(args: &[String]) -> i32 {
                 i += 1;
                 continue;
             }
-            if a == "-q" {
-                quiet = true;
-                i += 1;
-                continue;
-            }
-            if matches!(a.as_str(), "-m" | "-D" | "-DD" | "-d") {
+            if a.len() >= 2
+                && a.starts_with('-')
+                && !a.starts_with("--")
+                && a[1..].chars().all(|c| matches!(c, 'q' | 'm' | 'd' | 'D'))
+            {
+                if a[1..].contains('q') {
+                    quiet = true;
+                }
                 i += 1;
                 continue;
             }
@@ -284,14 +376,60 @@ fn execute_gsutil(
                 .to_vec(),
         ),
         "hash" => {
-            let mut out = String::new();
-            for path in collect_positionals_skipping_flags(args, &[]) {
-                let data = std::fs::read(path)?;
-                let c = crc32c(&data);
-                out.push_str(&format!(
-                    "Hashes [base64] for {path}:\n\tHash (crc32c):\t\t{}\n",
-                    crc32c_base64(c)
+            let mut use_hex = false;
+            let mut only_crc = false;
+            let mut only_md5 = false;
+            for a in args.iter().skip(1).take_while(|a| a.as_str() != "--") {
+                if a.starts_with('-') && !a.starts_with("--") && a.len() > 1 {
+                    for ch in a[1..].chars() {
+                        match ch {
+                            'h' => use_hex = true,
+                            'c' => only_crc = true,
+                            'm' => only_md5 = true,
+                            'z' => {}
+                            other => {
+                                return Err(gcloud_core::GcloudError::Message(format!(
+                                    "CommandException: Unrecognized option '-{other}' for hash command."
+                                )));
+                            }
+                        }
+                    }
+                }
+            }
+            let targets = collect_positionals_skipping_flags(args, &[]);
+            if targets.is_empty() {
+                return Err(gcloud_core::GcloudError::Message(
+                    "CommandException: The hash command requires at least 1 argument.".into(),
                 ));
+            }
+            // In upstream `gsutil hash`: `-c` calculates only CRC32C, `-m` calculates only MD5;
+            // if neither (or both) are specified, output both.
+            let show_crc = only_crc || !only_md5;
+            let show_md5 = only_md5 || !only_crc;
+            let fmt_label = if use_hex { "hex" } else { "base64" };
+            let mut out = String::new();
+            for path in targets {
+                let data = std::fs::read(path)?;
+                out.push_str(&format!("Hashes [{fmt_label}] for {path}:\n"));
+                if show_crc {
+                    let c = crc32c(&data);
+                    let c_str = if use_hex {
+                        format!("{c:08X}")
+                    } else {
+                        crc32c_base64(c)
+                    };
+                    out.push_str(&format!("\tHash (crc32c):\t\t{c_str}\n"));
+                }
+                if show_md5 {
+                    let digest = md5_digest(&data);
+                    let m_str = if use_hex {
+                        digest.iter().map(|b| format!("{b:02x}")).collect::<String>()
+                    } else {
+                        use base64::Engine;
+                        base64::engine::general_purpose::STANDARD.encode(digest)
+                    };
+                    out.push_str(&format!("\tHash (md5):\t\t{m_str}\n"));
+                }
             }
             Ok(out.into_bytes())
         }
@@ -302,6 +440,9 @@ fn execute_gsutil(
             let mut proj_override: Option<&str> = None;
             let mut idx = 1;
             while idx < args.len() {
+                if args[idx] == "--" {
+                    break;
+                }
                 if args[idx] == "-p" && idx + 1 < args.len() {
                     proj_override = Some(args[idx + 1].as_str());
                     idx += 2;
@@ -566,6 +707,9 @@ fn execute_gsutil(
             let mut range_val: Option<String> = None;
             let mut idx = 1;
             while idx < args.len() {
+                if args[idx] == "--" {
+                    break;
+                }
                 if args[idx] == "-r" && idx + 1 < args.len() {
                     range_val = Some(args[idx + 1].clone());
                     idx += 2;
@@ -581,7 +725,7 @@ fn execute_gsutil(
             }
             let mut extra_hdrs = global_headers.clone();
             if let Some(ref r) = range_val {
-                if !is_valid_http_header_value(r) {
+                if !is_valid_byte_range(r) {
                     return Err(gcloud_core::GcloudError::Message(format!(
                         "CommandException: Invalid -r range value '{r}'."
                     )));

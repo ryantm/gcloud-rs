@@ -516,13 +516,31 @@ fn render_items_depth(
         if !is_list {
             return items
                 .first()
-                .map(|v| format_yaml_single(&sort_json_keys(v)))
+                .map(|v| {
+                    let is_empty_container = match v {
+                        Value::Null => true,
+                        Value::Array(a) => a.is_empty(),
+                        Value::Object(m) => m.is_empty(),
+                        _ => false,
+                    };
+                    if is_empty_container {
+                        String::new()
+                    } else {
+                        format_yaml_single(&sort_json_keys(v))
+                    }
+                })
                 .unwrap_or_default();
         }
         let mut out = String::new();
         for item in items {
-            out.push_str("---\n");
-            out.push_str(&format_yaml_single(&sort_json_keys(item)));
+            match item {
+                Value::Object(m) if m.is_empty() => out.push_str("--- {}\n"),
+                Value::Array(a) if a.is_empty() => out.push_str("--- []\n"),
+                _ => {
+                    out.push_str("---\n");
+                    out.push_str(&format_yaml_single(&sort_json_keys(item)));
+                }
+            }
         }
         return out;
     }
@@ -885,8 +903,11 @@ fn render_python_object(items: &[Value], is_list: bool) -> String {
         }
     }
     if is_list {
-        let parts: Vec<String> = items.iter().map(repr_val).collect();
-        format!("[{}]", parts.join(", "))
+        let mut out = String::new();
+        for item in items {
+            out.push_str(&repr_val(item));
+        }
+        out
     } else if let Some(first) = items.first() {
         repr_val(first)
     } else {
@@ -1009,17 +1030,17 @@ fn insert_projected_path(
         ArrKind::None
     }
     fn resolve_arr_index(raw_idx: isize, src_arr_len: Option<usize>) -> Option<usize> {
-        if raw_idx >= 0 {
-            Some(raw_idx as usize)
+        let len = src_arr_len?;
+        let resolved = if raw_idx >= 0 {
+            raw_idx as usize
         } else {
-            let len = src_arr_len?;
-            let resolved = (len as isize).checked_add(raw_idx)?;
-            if resolved >= 0 {
-                Some(resolved as usize)
-            } else {
-                None
+            let p = (len as isize).checked_add(raw_idx)?;
+            if p < 0 {
+                return None;
             }
-        }
+            p as usize
+        };
+        if resolved < len { Some(resolved) } else { None }
     }
     fn insert_segs(
         map: &mut serde_json::Map<String, Value>,
@@ -1287,8 +1308,8 @@ fn render_flattened_projected(
                     collect_flattened_triples(&val, &c.key, &mut triples);
                 }
                 _ => {
-                    let v = projection::scalar_to_string(&val);
-                    if !v.is_empty() {
+                    if !val.is_null() {
+                        let v = projection::scalar_to_string(&val);
                         let display_key = c.label.to_ascii_lowercase();
                         let sort_key = camel_to_snake_key(&c.key);
                         triples.push((sort_key, display_key, v));
@@ -1503,7 +1524,15 @@ fn render_table(items: &[Value], attrs: &[String], inner: &str, explicit_sort: b
         let mut sort_cols: Vec<(usize, usize, bool)> = cols
             .iter()
             .enumerate()
-            .filter_map(|(idx, c)| c.sort_order.map(|o| (o, idx, c.reverse)))
+            .filter_map(|(idx, c)| {
+                if let Some(o) = c.sort_order {
+                    Some((o, idx, c.reverse))
+                } else if c.reverse {
+                    Some((usize::MAX, idx, true))
+                } else {
+                    None
+                }
+            })
             .collect();
         sort_cols.sort_by_key(|x| x.0);
         if !sort_cols.is_empty() {
@@ -1775,6 +1804,11 @@ fn eval_cell_with_delimiter(item: &Value, col: &projection::ColumnSpec, delimite
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>()
             .join(delimiter),
+        Value::Object(map) => map
+            .iter()
+            .map(|(k, v)| format!("{k}={}", projection::scalar_to_string(v)))
+            .collect::<Vec<_>>()
+            .join(delimiter),
         other => projection::scalar_to_string(&other),
     }
 }
@@ -1935,8 +1969,23 @@ fn render_bullet_list(items: &[Value], attrs: &[String], inner: &str) -> String 
     }
     for item in items {
         if cols.is_empty() {
-            let line = projection::scalar_to_string(item);
-            out.push_str(&format!(" - {line}\n"));
+            match item {
+                Value::Object(_) => {
+                    let yaml = format_yaml_single(&sort_json_keys(item));
+                    let lines: Vec<&str> = yaml.lines().collect();
+                    for (idx, l) in lines.into_iter().enumerate() {
+                        if idx == 0 {
+                            out.push_str(&format!(" - {l}\n"));
+                        } else {
+                            out.push_str(&format!("   {l}\n"));
+                        }
+                    }
+                }
+                _ => {
+                    let line = projection::scalar_to_string(item);
+                    out.push_str(&format!(" - {line}\n"));
+                }
+            }
         } else {
             let vals: Vec<String> = cols
                 .iter()

@@ -63,14 +63,27 @@ pub fn run_cli(args: &[String]) -> i32 {
             i += 1;
             continue;
         }
-        match args[i].as_str() {
-            "-h" | "--help" => {
+        let norm_flag = args[i].strip_prefix("--").map(|rest| format!("-{rest}"));
+        let tok = norm_flag.as_deref().unwrap_or(args[i].as_str());
+        match tok {
+            "-h" | "-help" => {
                 println!(
                     "Usage: gcloud-crc32c [-l LENGTH] [-o OFFSET] [-e] (-d DATA | FILE_PATH)\n  -d value\n    \toptional data chunk to hash. If not set, a file path must be provided.\n  -e\tencode hash as Base64 in big-endian byte order\n  -l int\n    \toptional length in bytes to hash\n  -o int\n    \toptional starting byte"
                 );
                 return 0;
             }
             "-e" => encode_b64 = true,
+            other if other.starts_with("-e=") => {
+                let raw = &other[3..];
+                match raw.to_ascii_lowercase().as_str() {
+                    "true" | "t" | "1" => encode_b64 = true,
+                    "false" | "f" | "0" => encode_b64 = false,
+                    _ => {
+                        eprintln!("invalid boolean value {:?} for -e: parse error", raw);
+                        return 2;
+                    }
+                }
+            }
             "-o" if i + 1 < args.len() => {
                 i += 1;
                 match args[i].parse() {
@@ -93,7 +106,8 @@ pub fn run_cli(args: &[String]) -> i32 {
             }
             "-l" if i + 1 < args.len() => {
                 i += 1;
-                match args[i].parse() {
+                match args[i].parse::<u64>() {
+                    Ok(0) => length = None,
                     Ok(v) => length = Some(v),
                     Err(_) => {
                         eprintln!("invalid value {:?} for flag -l: parse error", args[i]);
@@ -103,7 +117,8 @@ pub fn run_cli(args: &[String]) -> i32 {
             }
             other if other.starts_with("-l=") => {
                 let raw = &other[3..];
-                match raw.parse() {
+                match raw.parse::<u64>() {
+                    Ok(0) => length = None,
                     Ok(v) => length = Some(v),
                     Err(_) => {
                         eprintln!("invalid value {:?} for flag -l: parse error", raw);
@@ -121,8 +136,8 @@ pub fn run_cli(args: &[String]) -> i32 {
             other if !other.starts_with('-') => {
                 file_path = Some(other.to_string());
             }
-            other => {
-                eprintln!("Unknown flag: {other}");
+            _ => {
+                eprintln!("Unknown flag: {}", args[i]);
                 return 2;
             }
         }

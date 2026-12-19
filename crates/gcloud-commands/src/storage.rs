@@ -26,7 +26,7 @@ pub fn dispatch(
 ) -> Result<Option<CommandOutput>> {
     match sub {
         ["ls"] => Ok(Some(storage_ls(ctx, args)?)),
-        ["buckets", "list"] => Ok(Some(buckets_list(ctx)?)),
+        ["buckets", "list"] => Ok(Some(buckets_list(ctx, args)?)),
         ["buckets", "describe"] => Ok(Some(buckets_describe(ctx, args)?)),
         ["buckets", "create"] => Ok(Some(buckets_create(ctx, args)?)),
         ["buckets", "delete"] => Ok(Some(buckets_delete(ctx, args)?)),
@@ -258,7 +258,7 @@ fn storage_ls(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
             items_out = sub_items;
             prefixes_out = sub_prefixes;
         }
-        if items_out.is_empty() && prefixes_out.is_empty() {
+        if items_out.is_empty() && prefixes_out.is_empty() && prefix_opt.is_some() {
             unmatched = true;
         }
         for line in items_out {
@@ -268,7 +268,7 @@ fn storage_ls(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
             stdout.push_str(&line);
         }
     }
-    if unmatched || stdout.is_empty() {
+    if unmatched {
         return Ok(CommandOutput {
             stdout,
             stdout_bytes: None,
@@ -478,25 +478,92 @@ fn transform_object_display(raw: &serde_json::Value) -> serde_json::Value {
     serde_json::Value::Object(out)
 }
 
-fn buckets_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
-    let project = ctx.require_project()?;
-    let items: Vec<serde_json::Value> = api_list_paginated(
-        ctx,
-        "storage",
-        STORAGE_V1,
-        "storage/v1/b",
-        &[
-            ("alt", "json"),
-            ("maxResults", "1000"),
-            ("project", project.as_str()),
-            ("projection", "full"),
-        ],
-        "items",
-        "pageToken",
-    )?
-    .into_iter()
-    .map(|b| transform_bucket_display(&b))
-    .collect();
+fn buckets_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
+    let items: Vec<serde_json::Value> = if args.positionals.is_empty() {
+        let project = ctx.require_project()?;
+        api_list_paginated(
+            ctx,
+            "storage",
+            STORAGE_V1,
+            "storage/v1/b",
+            &[
+                ("alt", "json"),
+                ("maxResults", "1000"),
+                ("project", project.as_str()),
+                ("projection", "full"),
+            ],
+            "items",
+            "pageToken",
+        )?
+        .into_iter()
+        .map(|b| transform_bucket_display(&b))
+        .collect()
+    } else {
+        // Validate URLs first so invalid object URLs fail before making HTTP calls
+        let mut parsed_targets = Vec::with_capacity(args.positionals.len());
+        let mut has_wildcard = false;
+        for raw in &args.positionals {
+            let (bucket, obj) = strip_gs_bucket(raw);
+            if obj.is_some() {
+                return Err(GcloudError::InvalidArgument {
+                    command: ctx.command_dot_path.clone(),
+                    flag: "URLS".into(),
+                    message: format!("Expected cloud bucket URL, got: [{raw}]"),
+                });
+            }
+            let is_wild = bucket.contains('*') || bucket.contains('?');
+            if is_wild {
+                has_wildcard = true;
+            } else {
+                let _ = validate_and_encode_bucket(ctx, bucket)?;
+            }
+            parsed_targets.push((bucket, is_wild));
+        }
+        let all_project_buckets: Option<Vec<serde_json::Value>> = if has_wildcard {
+            let project = ctx.require_project()?;
+            Some(crate::api_list_paginated_all(
+                ctx,
+                "storage",
+                STORAGE_V1,
+                "storage/v1/b",
+                &[
+                    ("alt", "json"),
+                    ("maxResults", "1000"),
+                    ("project", project.as_str()),
+                    ("projection", "full"),
+                ],
+                "items",
+                "pageToken",
+            )?)
+        } else {
+            None
+        };
+        let mut out = Vec::new();
+        for (bucket, is_wild) in parsed_targets {
+            if is_wild {
+                if let Some(ref all_b) = all_project_buckets {
+                    for b in all_b {
+                        if let Some(name) = b.get("name").and_then(|v| v.as_str())
+                            && gcs_glob_match(bucket, name)
+                        {
+                            out.push(transform_bucket_display(b));
+                        }
+                    }
+                }
+            } else {
+                let enc_bucket = validate_and_encode_bucket(ctx, bucket)?;
+                let val = api_get(
+                    ctx,
+                    "storage",
+                    STORAGE_V1,
+                    &format!("storage/v1/b/{enc_bucket}"),
+                    &[("alt", "json"), ("projection", "full")],
+                )?;
+                out.push(transform_bucket_display(&val));
+            }
+        }
+        out
+    };
     Ok(format_list_output(ctx, items, "yaml"))
 }
 
@@ -532,30 +599,25 @@ fn buckets_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comman
 
 fn buckets_create(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
     let project = ctx.require_project()?;
-    let raw = args
-        .positionals
-        .first()
-        .ok_or_else(|| GcloudError::InvalidArgument {
-            command: ctx.command_dot_path.clone(),
-            flag: "URL".into(),
-            message: "Must be specified.".into(),
-        })?;
-    let (bucket, obj) = strip_gs_bucket(raw);
-    if obj.is_some() {
+    if args.positionals.is_empty() {
         return Err(GcloudError::InvalidArgument {
             command: ctx.command_dot_path.clone(),
             flag: "URL".into(),
-            message: format!("Expected cloud bucket URL, got: [{raw}]"),
+            message: "Must be specified.".into(),
         });
     }
-    let _ = validate_and_encode_bucket(ctx, bucket)?;
-    let mut body = serde_json::Map::new();
-    body.insert("name".into(), json!(bucket));
-    if let Some(loc) = args.flag("location") {
-        body.insert("location".into(), json!(loc));
-    }
-    if let Some(sc) = args.flag("default-storage-class") {
-        body.insert("storageClass".into(), json!(sc));
+    let mut bucket_names = Vec::with_capacity(args.positionals.len());
+    for raw in &args.positionals {
+        let (bucket, obj) = strip_gs_bucket(raw);
+        if obj.is_some() {
+            return Err(GcloudError::InvalidArgument {
+                command: ctx.command_dot_path.clone(),
+                flag: "URL".into(),
+                message: format!("Expected cloud bucket URL, got: [{raw}]"),
+            });
+        }
+        let _ = validate_and_encode_bucket(ctx, bucket)?;
+        bucket_names.push(bucket);
     }
     let mut iam_cfg = serde_json::Map::new();
     if args.has_flag("uniform-bucket-level-access")
@@ -566,29 +628,56 @@ fn buckets_create(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandO
             json!({"enabled": args.bool_flag("uniform-bucket-level-access")}),
         );
     }
-    if let Some(pap) = args.flag("public-access-prevention") {
-        iam_cfg.insert("publicAccessPrevention".into(), json!(pap));
+    if args.has_flag("public-access-prevention")
+        || args.has_flag("no-public-access-prevention")
+        || args.has_flag("pap")
+        || args.has_flag("no-pap")
+    {
+        let pap_val = match args
+            .flag("public-access-prevention")
+            .or_else(|| args.flag("pap"))
+        {
+            Some(v) if v.eq_ignore_ascii_case("enforced") => "enforced",
+            Some(v) if v.eq_ignore_ascii_case("inherited") => "inherited",
+            _ => {
+                if args.bool_flag("public-access-prevention") || args.bool_flag("pap") {
+                    "enforced"
+                } else {
+                    "inherited"
+                }
+            }
+        };
+        iam_cfg.insert("publicAccessPrevention".into(), json!(pap_val));
     }
-    if !iam_cfg.is_empty() {
-        body.insert(
-            "iamConfiguration".into(),
-            serde_json::Value::Object(iam_cfg),
-        );
+    let mut stderr = String::new();
+    for bucket in bucket_names {
+        let mut body = serde_json::Map::new();
+        body.insert("name".into(), json!(bucket));
+        if let Some(loc) = args.flag("location") {
+            body.insert("location".into(), json!(loc));
+        }
+        if let Some(sc) = args.flag("default-storage-class") {
+            body.insert("storageClass".into(), json!(sc));
+        }
+        if !iam_cfg.is_empty() {
+            body.insert(
+                "iamConfiguration".into(),
+                serde_json::Value::Object(iam_cfg.clone()),
+            );
+        }
+        let _ = api_mutate(
+            ctx,
+            "POST",
+            "storage",
+            STORAGE_V1,
+            "storage/v1/b",
+            &[("alt", "json"), ("project", project.as_str())],
+            Some(&serde_json::Value::Object(body)),
+        )?;
+        if ctx.user_output_enabled() {
+            stderr.push_str(&format!("Creating gs://{bucket}/...\n"));
+        }
     }
-    let _ = api_mutate(
-        ctx,
-        "POST",
-        "storage",
-        STORAGE_V1,
-        "storage/v1/b",
-        &[("alt", "json"), ("project", project.as_str())],
-        Some(&serde_json::Value::Object(body)),
-    )?;
-    let stderr = if ctx.user_output_enabled() {
-        format!("Creating gs://{bucket}/...\n")
-    } else {
-        String::new()
-    };
     Ok(CommandOutput::with_stderr(String::new(), stderr))
 }
 

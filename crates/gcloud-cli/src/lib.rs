@@ -1,3 +1,5 @@
+mod native_cli_meta;
+
 use gcloud_commands::{CommandOutput, dispatch_native};
 use gcloud_core::{GcloudError, GlobalFlags, RuntimeContext};
 use gcloud_declarative::{ParsedCmdArgs, execute_declarative};
@@ -185,9 +187,12 @@ fn validate_global_flags(
         .or_else(|| dot_path.strip_prefix("gcloud.preview."))
         .map(|rest| format!("gcloud.{rest}"))
         .unwrap_or_else(|| dot_path.to_string());
-    let is_logging_read = ga_dot_path == "gcloud.logging.read";
-    let is_list_like = if spec.is_some_and(|s| s.disable_paging_flags) || is_logging_read {
+    let native_meta = native_cli_meta::lookup_native_meta_by_dot(&ga_dot_path);
+    let is_help_cmd = ga_dot_path == "gcloud.help";
+    let is_list_like = if spec.is_some_and(|s| s.disable_paging_flags) {
         false
+    } else if let Some(nm) = native_meta {
+        nm.list_flags != 0
     } else {
         spec.is_some_and(|s| s.is_list)
             || cmd_leaf.is_some_and(|leaf| {
@@ -198,86 +203,100 @@ fn validate_global_flags(
                     )
             })
     };
+    let allows_limit = if is_help_cmd {
+        true
+    } else if let Some(nm) = native_meta {
+        (nm.list_flags & native_cli_meta::LF_LIMIT) != 0
+    } else {
+        is_list_like
+    };
+    let allows_page_size = if is_help_cmd {
+        true
+    } else if let Some(nm) = native_meta {
+        (nm.list_flags & native_cli_meta::LF_PAGE_SIZE) != 0
+    } else {
+        is_list_like
+    };
+    let allows_uri = if let Some(nm) = native_meta {
+        (nm.list_flags & native_cli_meta::LF_URI) != 0
+    } else {
+        is_list_like
+    };
+    let allows_filter = if is_help_cmd {
+        true
+    } else if let Some(nm) = native_meta {
+        (nm.list_flags & native_cli_meta::LF_FILTER) != 0
+    } else {
+        is_list_like
+    };
+    let allows_sort_by = if is_help_cmd {
+        true
+    } else if let Some(nm) = native_meta {
+        (nm.list_flags & native_cli_meta::LF_SORT_BY) != 0
+    } else {
+        is_list_like
+    };
     if let Some(ref raw_lim) = meta.raw_limit {
-        if !is_list_like && !is_logging_read && !spec_has_flag("limit") {
+        if !allows_limit && !spec_has_flag("limit") {
             return Err(GcloudError::UnrecognizedArguments {
                 command: dot_path.to_string(),
                 args: format!("--limit={raw_lim}"),
             });
         }
-        match raw_lim.parse::<i64>() {
-            Err(_) => {
-                return Err(GcloudError::InvalidArgument {
-                    command: dot_path.to_string(),
-                    flag: "--limit".to_string(),
-                    message: format!("Value must be an integer; received: {raw_lim}"),
-                });
+        if raw_lim != "unlimited" {
+            match raw_lim.parse::<i64>() {
+                Err(_) => {
+                    return Err(GcloudError::InvalidArgument {
+                        command: dot_path.to_string(),
+                        flag: "--limit".to_string(),
+                        message: format!("Value must be an integer; received: {raw_lim}"),
+                    });
+                }
+                Ok(n) if n < 1 => {
+                    return Err(GcloudError::InvalidArgument {
+                        command: dot_path.to_string(),
+                        flag: "--limit".to_string(),
+                        message: format!("Value must be greater than or equal to 1; received: {n}"),
+                    });
+                }
+                Ok(_) => {}
             }
-            Ok(n) if n < 1 => {
-                return Err(GcloudError::InvalidArgument {
-                    command: dot_path.to_string(),
-                    flag: "--limit".to_string(),
-                    message: format!("Value must be greater than or equal to 1; received: {n}"),
-                });
-            }
-            Ok(_) => {}
         }
     }
     if let Some(ref raw_ps) = meta.raw_page_size {
-        let disallowed_list = matches!(
-            ga_dot_path.as_str(),
-            "gcloud.config.list"
-                | "gcloud.config.configurations.list"
-                | "gcloud.components.list"
-                | "gcloud.iam.service-accounts.list"
-                | "gcloud.iam.roles.list"
-                | "gcloud.logging.logs.list"
-                | "gcloud.logging.sinks.list"
-                | "gcloud.logging.metrics.list"
-        );
-        if (!is_list_like || disallowed_list) && !spec_has_flag("page-size") {
+        if !allows_page_size && !spec_has_flag("page-size") {
             return Err(GcloudError::UnrecognizedArguments {
                 command: dot_path.to_string(),
                 args: format!("--page-size={raw_ps}"),
             });
         }
-        match raw_ps.parse::<i64>() {
-            Err(_) => {
-                return Err(GcloudError::InvalidArgument {
-                    command: dot_path.to_string(),
-                    flag: "--page-size".to_string(),
-                    message: format!("Value must be an integer; received: {raw_ps}"),
-                });
+        if raw_ps != "unlimited" {
+            match raw_ps.parse::<i64>() {
+                Err(_) => {
+                    return Err(GcloudError::InvalidArgument {
+                        command: dot_path.to_string(),
+                        flag: "--page-size".to_string(),
+                        message: format!("Value must be an integer; received: {raw_ps}"),
+                    });
+                }
+                Ok(n) if n < 1 => {
+                    return Err(GcloudError::InvalidArgument {
+                        command: dot_path.to_string(),
+                        flag: "--page-size".to_string(),
+                        message: format!("Value must be greater than or equal to 1; received: {n}"),
+                    });
+                }
+                Ok(_) => {}
             }
-            Ok(n) if n < 1 => {
-                return Err(GcloudError::InvalidArgument {
-                    command: dot_path.to_string(),
-                    flag: "--page-size".to_string(),
-                    message: format!("Value must be greater than or equal to 1; received: {n}"),
-                });
-            }
-            Ok(_) => {}
         }
     }
     if let Some(uri_flag) = meta.uri_flag_seen {
-        let uri_disallowed = matches!(
-            ga_dot_path.as_str(),
-            "gcloud.config.list"
-                | "gcloud.config.configurations.list"
-                | "gcloud.auth.list"
-                | "gcloud.components.list"
-                | "gcloud.services.list"
-                | "gcloud.logging.logs.list"
-                | "gcloud.logging.sinks.list"
-                | "gcloud.logging.metrics.list"
-                | "gcloud.artifacts.locations.list"
-        );
         let uri_allowed_by_spec = if uri_flag == "--no-uri" {
             spec_has_bool_flag("uri")
         } else {
             spec_has_flag("uri")
         };
-        if !uri_allowed_by_spec && (!is_list_like || uri_disallowed) {
+        if !uri_allowed_by_spec && !allows_uri {
             return Err(GcloudError::UnrecognizedArguments {
                 command: dot_path.to_string(),
                 args: uri_flag.to_string(),
@@ -285,7 +304,7 @@ fn validate_global_flags(
         }
     }
     if let Some(ref raw_sb) = meta.raw_sort_by
-        && !is_list_like
+        && !allows_sort_by
         && !spec_has_flag("sort-by")
     {
         return Err(GcloudError::UnrecognizedArguments {
@@ -294,7 +313,7 @@ fn validate_global_flags(
         });
     }
     if let Some(ref flt) = global.filter
-        && !is_list_like
+        && !allows_filter
         && !spec_has_flag("filter")
     {
         return Err(GcloudError::UnrecognizedArguments {
@@ -494,8 +513,10 @@ fn execute_parsed(
         if cmd_tokens.len() == 1 && !cmd_args.positionals.is_empty() {
             return Ok(search_help_terms(&cmd_args.positionals));
         }
+        // Upstream `gcloud [beta|alpha] help [COMMAND...]` always resolves `COMMAND...`
+        // from the root GA CLI tree unless `COMMAND[0]` explicitly names `alpha`/`beta`/`preview`.
         let mut rest = &cmd_tokens[1..];
-        let mut help_track = track;
+        let mut help_track = ReleaseTrack::Ga;
         if let Some(first) = rest.first().map(|s| s.as_str()) {
             match first {
                 "alpha" => {
@@ -1216,12 +1237,22 @@ fn validate_native_flags(
         _ => &[],
     };
 
+    let extra_allowed: &[&str] = native_cli_meta::lookup_native_meta(cmd)
+        .map(|m| m.allowed_flags)
+        .unwrap_or(&[]);
+    let extra_bools: &[&str] = native_cli_meta::lookup_native_meta(cmd)
+        .map(|m| m.bool_flags)
+        .unwrap_or(&[]);
+
     let mut unknown = Vec::new();
     for flag in args.flags.keys() {
         let base_flag = flag.strip_prefix("no-");
         let is_ok = allowed.contains(&flag.as_str())
+            || extra_allowed.contains(&flag.as_str())
             || base_flag.is_some_and(|bf| {
-                !bf.starts_with("no-") && allowed.contains(&bf) && is_known_bool_flag(bf)
+                !bf.starts_with("no-")
+                    && ((allowed.contains(&bf) && is_known_bool_flag(bf))
+                        || extra_bools.contains(&bf))
             });
         if !is_ok {
             unknown.push(format!("--{flag}"));
@@ -1241,58 +1272,9 @@ fn validate_native_arity(
     cmd: &[&str],
     args: &ParsedCmdArgs,
 ) -> gcloud_core::Result<()> {
-    let max_pos: Option<usize> = match cmd {
-        ["version"]
-        | ["info"]
-        | ["auth", "list"]
-        | ["auth", "application-default", "print-access-token"]
-        | ["config", "configurations", "list"]
-        | ["components", "list"]
-        | ["components", "repositories", "list"]
-        | ["projects", "list"]
-        | ["organizations", "list"]
-        | ["services", "list"]
-        | ["iam", "service-accounts", "list"]
-        | ["iam", "roles", "list"]
-        | ["billing", "accounts", "list"]
-        | ["billing", "projects", "list"]
-        | ["secrets", "list"]
-        | ["pubsub", "topics", "list"]
-        | ["pubsub", "subscriptions", "list"]
-        | ["logging", "logs", "list"]
-        | ["logging", "sinks", "list"]
-        | ["logging", "metrics", "list"]
-        | ["monitoring", "policies", "list"]
-        | ["monitoring", "dashboards", "list"]
-        | ["monitoring", "channels", "list"]
-        | ["run", "services", "list"]
-        | ["run", "jobs", "list"]
-        | ["sql", "instances", "list"]
-        | ["sql", "databases", "list"]
-        | ["spanner", "instance-configs", "list"]
-        | ["spanner", "instances", "list"]
-        | ["spanner", "databases", "list"]
-        | ["artifacts", "locations", "list"]
-        | ["artifacts", "repositories", "list"]
-        | ["scheduler", "locations", "list"]
-        | ["scheduler", "jobs", "list"]
-        | ["tasks", "queues", "list"]
-        | ["kms", "keyrings", "list"]
-        | ["kms", "keys", "list"]
-        | ["dns", "managed-zones", "list"]
-        | ["dns", "record-sets", "list"] => Some(0),
-        ["config", "list"]
-        | ["config", "get"]
-        | ["config", "get-value"]
-        | ["config", "unset"]
-        | ["config", "configurations", "create"]
-        | ["config", "configurations", "activate"]
-        | ["config", "configurations", "describe"]
-        | ["config", "configurations", "rename"]
-        | ["projects", "describe"] => Some(1),
-        ["config", "set"] => Some(2),
-        _ => None,
-    };
+    let max_pos: Option<usize> = native_cli_meta::lookup_native_meta(cmd)
+        .map(|m| m.max_positionals)
+        .unwrap_or(None);
     if let Some(max) = max_pos
         && args.positionals.len() > max
     {
@@ -1322,7 +1304,69 @@ fn validate_declarative_flags(
         return Ok(());
     }
     let mut allowed: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    if spec.async_collection.is_some() {
+    let res_spec = spec
+        .track_resource_inlines
+        .get(&track)
+        .cloned()
+        .or_else(|| {
+            spec.track_resource_refs
+                .get(&track)
+                .and_then(|r| reg.get_resource_spec(r))
+        })
+        .or_else(|| spec.resource_inline.clone())
+        .or_else(|| {
+            spec.resource_ref
+                .as_deref()
+                .and_then(|r| reg.get_resource_spec(r))
+        });
+    if let Some(rs) = res_spec {
+        let attr_len = rs.attributes.len();
+        for (idx, a) in rs.attributes.iter().enumerate() {
+            // When the primary resource is positional, its leaf attribute is passed positionally,
+            // NOT as `--<leaf>` (unless also explicitly declared as a non-positional flag below).
+            let is_leaf = rs
+                .leaf_attribute
+                .as_deref()
+                .map(|l| l == a.attribute_name)
+                .unwrap_or(idx + 1 == attr_len);
+            if spec.resource_is_positional && is_leaf {
+                continue;
+            }
+            allowed.insert(a.attribute_name.replace('_', "-"));
+        }
+    } else {
+        let eff_coll = spec
+            .track_collections
+            .get(&track)
+            .map(|s| s.as_str())
+            .unwrap_or(&spec.collection);
+        if let Some(api_name) = eff_coll.split('.').next()
+            && let Some(api) = reg.get_api(
+                api_name,
+                spec.track_api_versions
+                    .get(&track)
+                    .map(|s| s.as_str())
+                    .or(spec.api_version.as_deref()),
+            )
+        {
+            let full_mid = format!("{eff_coll}.{}", spec.method);
+            if let Some(m) = api.methods.get(&full_mid) {
+                for p in &m.path_params {
+                    if !matches!(p.as_str(), "parent" | "name" | "resource") {
+                        allowed.insert(p.replace('_', "-"));
+                    }
+                }
+            }
+        }
+    }
+
+    // Apply `resource.removed_flags` BEFORE adding explicit `spec.params` so flags re-declared
+    // in `arguments.params` (e.g. `network-connectivity transports create --region`) are kept.
+    for rf in &spec.removed_flags {
+        allowed.remove(rf.as_str());
+    }
+
+    if spec.async_collection.is_some() || spec.track_async_collections.contains_key(&track) {
         allowed.insert("async".into());
         allowed.insert("no-async".into());
     }
@@ -1338,43 +1382,6 @@ fn validate_declarative_flags(
         if p.param_type == "bool" {
             allowed.insert(format!("no-{norm}"));
         }
-    }
-    let res_spec = spec.resource_inline.clone().or_else(|| {
-        spec.resource_ref
-            .as_deref()
-            .and_then(|r| reg.get_resource_spec(r))
-    });
-    if let Some(rs) = res_spec {
-        let attr_len = rs.attributes.len();
-        for (idx, a) in rs.attributes.iter().enumerate() {
-            // When the primary resource is positional, its leaf attribute is passed positionally,
-            // NOT as `--<leaf>` (unless also explicitly declared as a non-positional flag above).
-            if spec.resource_is_positional && idx + 1 == attr_len {
-                continue;
-            }
-            allowed.insert(a.attribute_name.replace('_', "-"));
-        }
-    } else if let Some(api_name) = spec.collection.split('.').next()
-        && let Some(api) = reg.get_api(
-            api_name,
-            spec.track_api_versions
-                .get(&track)
-                .map(|s| s.as_str())
-                .or(spec.api_version.as_deref()),
-        )
-    {
-        let full_mid = format!("{}.{}", spec.collection, spec.method);
-        if let Some(m) = api.methods.get(&full_mid) {
-            for p in &m.path_params {
-                if !matches!(p.as_str(), "parent" | "name" | "resource") {
-                    allowed.insert(p.replace('_', "-"));
-                }
-            }
-        }
-    }
-
-    for rf in &spec.removed_flags {
-        allowed.remove(rf.as_str());
     }
 
     let mut unknown = Vec::new();
@@ -1545,8 +1552,11 @@ fn expand_flags_files_depth(raw: &[String], depth: usize) -> gcloud_core::Result
                                 push_yaml_kv(&mut out, ks, v);
                             }
                         }
-                    } else if let Some(s) = entry.as_str() {
-                        out.push(s.to_string());
+                    } else {
+                        return Err(GcloudError::CommandError {
+                            command: "gcloud".into(),
+                            message: "--flags-file file must contain a dictionary or list of dictionaries of flags.".into(),
+                        });
                     }
                 }
             } else if !doc.is_null() {
@@ -1967,17 +1977,25 @@ fn parse_argv(
             }
         }
 
-        // Handle documented command-level short flags (including combined clusters like `-la`, `-rL`),
-        // and reject any other unknown short flag like `-x` / `-z`.
-        if tok.starts_with('-') && tok.len() >= 2 && !tok.starts_with("--") {
+        // Handle documented single-char command-level short flags (upstream calliope rejects
+        // combined short-flag clusters like `-la`, `-rL`, `-ra`, `-rc` with exit 2).
+        // Match Python `argparse._negative_number_matcher` (`^-\d+$|^-\d*\.\d+$`):
+        // negative numeric literals like `-5` or `-1.5` are positional arguments, not short flags.
+        let is_neg_number = tok.strip_prefix('-').is_some_and(|rest| {
+            !rest.is_empty()
+                && rest.bytes().any(|b| b.is_ascii_digit())
+                && rest.bytes().filter(|&b| b == b'.').count() <= 1
+                && rest.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+                && !rest.ends_with('.')
+        });
+        if tok.starts_with('-') && tok.len() >= 2 && !tok.starts_with("--") && !is_neg_number {
             let is_storage_ls =
                 cmd_tokens.len() >= 2 && cmd_tokens[0] == "storage" && cmd_tokens[1] == "ls";
             let is_storage_rm =
                 cmd_tokens.len() >= 2 && cmd_tokens[0] == "storage" && cmd_tokens[1] == "rm";
-            let mut all_matched = true;
-            let mut mapped_flags: Vec<&str> = Vec::new();
-            for ch in tok[1..].chars() {
-                let m = if is_storage_ls {
+            let mapped = if tok.len() == 2 {
+                let ch = tok.as_bytes()[1] as char;
+                if is_storage_ls {
                     match ch {
                         'r' | 'R' => Some("recursive"),
                         'a' => Some("all-versions"),
@@ -1994,18 +2012,12 @@ fn parse_argv(
                     }
                 } else {
                     None
-                };
-                if let Some(long_flag) = m {
-                    mapped_flags.push(long_flag);
-                } else {
-                    all_matched = false;
-                    break;
                 }
-            }
-            if all_matched && !mapped_flags.is_empty() {
-                for long_flag in mapped_flags {
-                    cmd_args.push_flag(long_flag.to_string(), "true".to_string());
-                }
+            } else {
+                None
+            };
+            if let Some(long_flag) = mapped {
+                cmd_args.push_flag(long_flag.to_string(), "true".to_string());
             } else {
                 meta.unknown_short_flags.push(tok.clone());
             }
@@ -2181,7 +2193,14 @@ fn is_known_value_flag(name: &str) -> bool {
             | "regexp"
             | "network"
             | "default-storage-class"
-            | "public-access-prevention"
+            | "bucket"
+            | "view"
+            | "range"
+            | "tags"
+            | "order-by"
+            | "read-mask"
+            | "password-file"
+            | "check-certs"
             | "ddl"
             | "ddl-file"
             | "database-dialect"
@@ -2219,6 +2238,12 @@ fn is_known_bool_flag(name: &str) -> bool {
             | "recursive"
             | "force"
             | "uniform-bucket-level-access"
+            | "public-access-prevention"
+            | "pap"
+            | "anonymize"
+            | "display-url"
+            | "enable-cloud-apis"
+            | "prompt-for-password"
             | "auto-ack"
             | "return-immediately"
             | "enable-message-ordering"

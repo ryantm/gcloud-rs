@@ -58,6 +58,24 @@ pub fn dispatch_spanner(
                     ("--nodes", args.flag("nodes").is_some()),
                 ],
             )?;
+            let edition = if let Some(raw_ed) = args.flag("edition") {
+                let upper = raw_ed.trim().to_ascii_uppercase().replace('-', "_");
+                if !matches!(
+                    upper.as_str(),
+                    "STANDARD" | "ENTERPRISE" | "ENTERPRISE_PLUS" | "EDITION_UNSPECIFIED"
+                ) {
+                    return Err(GcloudError::InvalidArgument {
+                        command: ctx.command_dot_path.clone(),
+                        flag: "--edition".into(),
+                        message: format!(
+                            "Invalid choice: '{raw_ed}'. Expected one of: standard, enterprise, enterprise-plus."
+                        ),
+                    });
+                }
+                Some(upper)
+            } else {
+                None
+            };
             let project = ctx.require_project()?;
             let inst = req_pos(ctx, args, "INSTANCE")?;
             let config_raw = req_flag(ctx, args, "config")?;
@@ -70,6 +88,9 @@ pub fn dispatch_spanner(
             let mut instance_obj = serde_json::Map::new();
             instance_obj.insert("config".into(), json!(full_cfg));
             instance_obj.insert("displayName".into(), json!(desc));
+            if let Some(ed) = edition {
+                instance_obj.insert("edition".into(), json!(ed));
+            }
             if let Some(raw_pu) = args.flag("processing-units") {
                 let pu = raw_pu
                     .parse::<i64>()
@@ -174,6 +195,21 @@ pub fn dispatch_spanner(
             Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         ["databases", "create"] => {
+            let validated_dialect = if let Some(raw_d) = args.flag("database-dialect") {
+                let upper = raw_d.trim().to_ascii_uppercase().replace('-', "_");
+                if !matches!(upper.as_str(), "GOOGLE_STANDARD_SQL" | "POSTGRESQL") {
+                    return Err(GcloudError::InvalidArgument {
+                        command: ctx.command_dot_path.clone(),
+                        flag: "--database-dialect".into(),
+                        message: format!(
+                            "Invalid choice: '{raw_d}'. Expected one of: GOOGLE_STANDARD_SQL, POSTGRESQL."
+                        ),
+                    });
+                }
+                Some(upper)
+            } else {
+                None
+            };
             let project = ctx.require_project()?;
             let db = req_pos(ctx, args, "DATABASE")?;
             let inst = resolve_spanner_instance(ctx, args)?;
@@ -188,9 +224,7 @@ pub fn dispatch_spanner(
                 });
             }
             let mut body = serde_json::Map::new();
-            let is_postgres = args
-                .flag("database-dialect")
-                .is_some_and(|d| d.eq_ignore_ascii_case("POSTGRESQL"));
+            let is_postgres = validated_dialect.as_deref() == Some("POSTGRESQL");
             let create_stmt = if is_postgres {
                 format!("CREATE DATABASE \"{db}\"")
             } else {
@@ -216,7 +250,7 @@ pub fn dispatch_spanner(
             if !ddls.is_empty() {
                 body.insert("extraStatements".into(), json!(ddls));
             }
-            if let Some(dialect) = args.flag("database-dialect") {
+            if let Some(dialect) = validated_dialect {
                 body.insert("databaseDialect".into(), json!(dialect));
             }
             let mut val = api_mutate(
@@ -622,12 +656,16 @@ pub fn dispatch_dataproc(
                 .unwrap_or_else(|| "global".to_string());
             gcloud_http::validate_path_segment(&project, "project")?;
             crate::validate_resource_id(&region, "region")?;
+            let mut q = vec![("alt", "json"), ("pageSize", "100")];
+            if let Some(cluster) = args.flag("cluster") {
+                q.push(("clusterName", cluster));
+            }
             let items = api_list_paginated(
                 ctx,
                 "dataproc",
                 DATAPROC_V1,
                 &format!("v1/projects/{project}/regions/{region}/jobs"),
-                &[("alt", "json"), ("pageSize", "100")],
+                &q,
                 "jobs",
                 "pageToken",
             )?;

@@ -60,14 +60,6 @@ pub fn execute_declarative(
     spec: &DeclarativeCommandSpec,
     args: &ParsedCmdArgs,
 ) -> Result<String> {
-    let (api_name, coll_rest) =
-        spec.collection
-            .split_once('.')
-            .ok_or_else(|| GcloudError::CommandError {
-                command: ctx.command_dot_path.clone(),
-                message: format!("Malformed collection '{}'", spec.collection),
-            })?;
-
     let active_track = if ctx.command_dot_path.starts_with("gcloud.alpha.") {
         gcloud_registry::ReleaseTrack::Alpha
     } else if ctx.command_dot_path.starts_with("gcloud.beta.") {
@@ -77,6 +69,35 @@ pub fn execute_declarative(
     } else {
         gcloud_registry::ReleaseTrack::Ga
     };
+    let mut effective_collection: &str = spec
+        .track_collections
+        .get(&active_track)
+        .map(|s| s.as_str())
+        .unwrap_or(&spec.collection);
+    // For multitype YAML commands (`alt_collections`), pick the collection matching the supplied parent flag
+    if !spec.alt_collections.is_empty() {
+        let all_colls = std::iter::once(effective_collection)
+            .chain(spec.alt_collections.iter().map(|s| s.as_str()));
+        let matched = if args.flag("organization").is_some() {
+            all_colls.clone().find(|c| c.contains(".organizations."))
+        } else if args.flag("folder").is_some() {
+            all_colls.clone().find(|c| c.contains(".folders."))
+        } else if args.flag("project").is_some() || ctx.flags.project.is_some() {
+            all_colls.clone().find(|c| c.contains(".projects."))
+        } else {
+            None
+        };
+        if let Some(m) = matched {
+            effective_collection = m;
+        }
+    }
+    let (api_name, coll_rest) =
+        effective_collection
+            .split_once('.')
+            .ok_or_else(|| GcloudError::CommandError {
+                command: ctx.command_dot_path.clone(),
+                message: format!("Malformed collection '{effective_collection}'"),
+            })?;
     let effective_api_version = spec
         .track_api_versions
         .get(&active_track)
@@ -93,22 +114,33 @@ pub fn execute_declarative(
             ),
         })?;
 
-    let method = find_method(&api, &spec.collection, coll_rest, &spec.method).ok_or_else(|| {
-        GcloudError::CommandError {
-            command: ctx.command_dot_path.clone(),
-            message: format!(
-                "Method '{}.{}' not found in API {}/{}",
-                spec.collection, spec.method, api.name, api.version
-            ),
-        }
-    })?;
+    let method =
+        find_method(&api, effective_collection, coll_rest, &spec.method).ok_or_else(|| {
+            GcloudError::CommandError {
+                command: ctx.command_dot_path.clone(),
+                message: format!(
+                    "Method '{}.{}' not found in API {}/{}",
+                    effective_collection, spec.method, api.name, api.version
+                ),
+            }
+        })?;
 
-    // Resolve resource attributes
-    let res_spec: Option<ResourceSpec> = spec.resource_inline.clone().or_else(|| {
-        spec.resource_ref
-            .as_ref()
-            .and_then(|r| registry.get_resource_spec(r))
-    });
+    // Resolve resource attributes (preferring per-track resource spec when present)
+    let res_spec: Option<ResourceSpec> = spec
+        .track_resource_inlines
+        .get(&active_track)
+        .cloned()
+        .or_else(|| {
+            spec.track_resource_refs
+                .get(&active_track)
+                .and_then(|r| registry.get_resource_spec(r))
+        })
+        .or_else(|| spec.resource_inline.clone())
+        .or_else(|| {
+            spec.resource_ref
+                .as_ref()
+                .and_then(|r| registry.get_resource_spec(r))
+        });
 
     let mut path_vars: BTreeMap<String, String> = BTreeMap::new();
     let res_has_loc_or_region = res_spec.as_ref().is_some_and(|rs| {
@@ -236,10 +268,14 @@ pub fn execute_declarative(
     if let Some(rs) = &res_spec {
         for (idx, attr) in rs.attributes.iter().enumerate() {
             let flag_name = attr.attribute_name.replace('_', "-");
-            let is_last = idx + 1 == rs.attributes.len();
+            let is_leaf = rs
+                .leaf_attribute
+                .as_deref()
+                .map(|l| l == attr.attribute_name)
+                .unwrap_or(idx + 1 == rs.attributes.len());
             let val = if let Some(v) = args.flag(&flag_name) {
                 Some(v.to_string())
-            } else if is_last && spec.resource_is_positional && !args.positionals.is_empty() {
+            } else if is_leaf && spec.resource_is_positional && !args.positionals.is_empty() {
                 Some(args.positionals[0].clone())
             } else if let Some(prop) = &attr.property {
                 let (psec, pname) = gcloud_core::PropertyRegistry::parse_property_name(prop);
@@ -427,7 +463,10 @@ pub fn execute_declarative(
             }
         }
         // Validate dict / `__update_map__` `KEY=VALUE` syntax BEFORE auth / network I/O
-        if (param.param_type == "dict" || param.api_field.starts_with("__update_map__"))
+        if (param.param_type == "dict"
+            || param.api_field.starts_with("__update_map__")
+            || param.api_field.ends_with(".additionalProperties")
+            || matches!(param.arg_name.as_str(), "labels" | "update-labels"))
             && !pos_vals.is_empty()
         {
             for raw in &pos_vals {
@@ -497,6 +536,48 @@ pub fn execute_declarative(
         }
     }
 
+    // Also validate well-known dict flags (`--labels`, `--update-labels`, etc.) on synthesized
+    // Python commands where they appear in `extra_allowed_flags` rather than `active_params`.
+    for dict_flag in [
+        "labels",
+        "update-labels",
+        "set-env-vars",
+        "update-env-vars",
+        "set-user-env-vars",
+        "update-user-env-vars",
+        "update-annotations",
+        "tags",
+    ] {
+        let vals = args.flag_values(dict_flag);
+        for raw in vals {
+            if raw.is_empty() {
+                continue;
+            }
+            for pair in split_gcloud_list_value(&raw) {
+                if pair.is_empty() {
+                    continue;
+                }
+                match pair.split_once('=') {
+                    None => {
+                        return Err(GcloudError::InvalidArgument {
+                            command: ctx.command_dot_path.clone(),
+                            flag: format!("--{dict_flag}"),
+                            message: format!("Bad syntax for dict arg: [{pair}]."),
+                        });
+                    }
+                    Some((k, _)) if k.trim().is_empty() => {
+                        return Err(GcloudError::InvalidArgument {
+                            command: ctx.command_dot_path.clone(),
+                            flag: format!("--{dict_flag}"),
+                            message: format!("Invalid flag value [{pair}]"),
+                        });
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+    }
+
     // If the user passed a full resource name (`projects/p/locations/l/...`) as the positional
     // resource argument, extract its path segments into `path_vars` BEFORE regional endpoint
     // selection (so `ai models describe projects/p/locations/us-central1/models/m1` routes to
@@ -504,11 +585,18 @@ pub fn execute_declarative(
     // index 0 is actually a positional resource (never for non-resource positionals like search query).
     let first_pos_is_resource_slot = (res_spec.is_some() && spec.resource_is_positional)
         || (res_spec.is_none() && !active_params.iter().any(|p| p.is_positional));
+    let expected_first_coll = method.flat_path.as_deref().and_then(|fp| {
+        fp.split('/')
+            .find(|s| !s.is_empty() && !s.starts_with('{') && !s.starts_with('v'))
+    });
     let first_pos_is_full_resource = first_pos_is_resource_slot
         && args.positionals.first().is_some_and(|p| {
             p.starts_with("projects/")
                 || p.starts_with("organizations/")
                 || p.starts_with("folders/")
+                || p.starts_with("billingAccounts/")
+                || expected_first_coll
+                    .is_some_and(|c| p.starts_with(&format!("{c}/")) && p.matches('/').count() >= 2)
         });
     if first_pos_is_full_resource && let Some(full_name) = args.positionals.first() {
         let segs: Vec<&str> = full_name.split('/').collect();
@@ -1692,6 +1780,15 @@ fn substitute_path_template(
                         .trim_end_matches('s')
                         .replace('_', "-")
                 });
+            // Upstream raises `concepts.ResourceParseError` / `RequiredPropertyError` (exit 1)
+            // when the `project` attribute is missing (not argparse exit 2).
+            if matches!(var_name, "project" | "projectId" | "projectsId") || flag_hint == "project"
+            {
+                return Err(GcloudError::CommandError {
+                    command: ctx.command_dot_path.clone(),
+                    message: "Failed to find attribute [project]. The attribute can be set with --project or `gcloud config set core/project`.".into(),
+                });
+            }
             return Err(GcloudError::InvalidArgument {
                 command: ctx.command_dot_path.clone(),
                 flag: format!("--{flag_hint}"),

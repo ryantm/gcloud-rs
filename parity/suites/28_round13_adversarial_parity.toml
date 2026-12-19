@@ -1,0 +1,101 @@
+suite = "round13_adversarial_parity"
+
+[[cases]]
+name = "config_bogus_api_endpoint_override_exit_1"
+args = ["config", "get-value", "api_endpoint_overrides/nonexistent_fake_api"]
+check_stderr = false
+
+[[cases]]
+name = "config_proxy_type_invalid_choice_exit_1"
+args = ["config", "set", "proxy/type", "bogus_proto"]
+check_stderr = false
+
+[[cases]]
+name = "config_max_log_days_negative_exit_1"
+args = ["config", "set", "core/max_log_days", "-5"]
+check_stderr = false
+
+[[cases]]
+name = "config_configurations_list_limit_unlimited_exact"
+args = ["config", "configurations", "list", "--limit=unlimited"]
+check_stderr = true
+
+[[cases]]
+name = "config_configurations_list_rejects_page_size_exit_2"
+args = ["config", "configurations", "list", "--page-size=unlimited"]
+check_stderr = false
+
+[[cases]]
+name = "projects_list_extra_positional_exit_2"
+args = ["projects", "list", "unexpected-positional"]
+check_stderr = false
+
+[[cases]]
+name = "beta_help_projects_exit_0"
+args = ["beta", "help", "projects"]
+check_stderr = false
+
+[[cases]]
+name = "filter_implicit_and_with_or_exact"
+args = ["config", "configurations", "list", "--filter=name=default is_active=true OR name=other", "--format=value(name)"]
+check_stderr = true
+
+[[cases]]
+name = "filter_empty_in_list_comma_exit_1"
+args = ["config", "configurations", "list", "--filter=name=(,)"]
+check_stderr = false
+
+[[cases]]
+name = "filter_trailing_in_list_comma_exit_1"
+args = ["config", "configurations", "list", "--filter=name=(default,)"]
+check_stderr = false
+
+[[cases]]
+name = "format_huge_array_index_no_panic_exact"
+args = ["config", "configurations", "list", "--format=json(name[9223372036854775807].yesno(no='x'))"]
+check_stderr = true
+
+[[cases]]
+name = "format_sub_backref_exact"
+args = ["config", "configurations", "list", "--format=value(name.sub('^(def)(.*)$', '\\1-\\2'))"]
+check_stderr = true
+
+[[cases]]
+name = "container_clusters_list_mutex_zone_region_exit_2"
+args = ["container", "clusters", "list", "--zone=us-central1-a", "--region=us-central1"]
+check_stderr = false
+
+[[cases]]
+name = "services_list_mutex_available_enabled_exit_2"
+args = ["services", "list", "--available", "--enabled"]
+check_stderr = false
+
+[[cases]]
+name = "iam_roles_describe_predefined_with_project_exit_1"
+args = ["iam", "roles", "describe", "roles/viewer", "--project=p1"]
+check_stderr = false
+
+[[cases]]
+name = "logging_read_mutex_org_project_exit_2"
+args = ["logging", "read", "--organization=1", "--project=p1"]
+check_stderr = false
+
+[[cases]]
+name = "logging_read_partial_view_flags_exit_2"
+args = ["logging", "read", "--location=global"]
+check_stderr = false
+
+[[cases]]
+name = "projects_remove_iam_all_with_condition_none_exit_2"
+args = ["projects", "remove-iam-policy-binding", "p1", "--member=user:a@b.c", "--role=roles/viewer", "--all", "--condition=None"]
+check_stderr = false
+
+[[cases]]
+name = "spanner_databases_create_invalid_dialect_exit_2"
+args = ["spanner", "databases", "create", "db1", "--instance=i1", "--database-dialect=BOGUS"]
+check_stderr = false
+
+[[cases]]
+name = "spanner_instances_create_invalid_edition_exit_2"
+args = ["spanner", "instances", "create", "i1", "--config=c", "--description=d", "--edition=BOGUS"]
+check_stderr = false

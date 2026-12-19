@@ -123,8 +123,17 @@ impl AuthManager {
                         Self::exchange_service_account_with_scope(ctx, http, &sa, &scope_str)?;
                     return Ok((tok, Some(exp)));
                 }
+                if let Some(au) = Self::load_active_authorized_user(ctx)? {
+                    let (tok, exp, _) = Self::exchange_refresh_token_with_scopes(
+                        ctx,
+                        http,
+                        &au,
+                        Some(custom_scopes),
+                    )?;
+                    return Ok((tok, Some(exp)));
+                }
                 return Err(GcloudError::AuthError(
-                    "Custom [--scopes] requires a service account credential or --impersonate-service-account.".into(),
+                    "Custom [--scopes] requires a service account, authorized user credential, or --impersonate-service-account.".into(),
                 ));
             }
         }
@@ -168,6 +177,51 @@ impl AuthManager {
             return Ok(None);
         }
         // Standard gcloud CLI commands never fall back to GOOGLE_APPLICATION_CREDENTIALS or ADC.
+        Ok(None)
+    }
+
+    fn load_active_authorized_user(ctx: &RuntimeContext) -> Result<Option<AuthorizedUserCreds>> {
+        if let Some(cred_file) =
+            ctx.config
+                .get_explicit_property("auth", "credential_file_override", &ctx.flags)
+            && !cred_file.is_empty()
+        {
+            let raw = fs::read_to_string(&cred_file).map_err(|e| {
+                GcloudError::AuthError(format!(
+                    "Failed to read credential_file_override [{cred_file}]: {e}"
+                ))
+            })?;
+            let val: Value = serde_json::from_str(&raw).map_err(|e| {
+                GcloudError::AuthError(format!(
+                    "Malformed JSON in credential_file_override [{cred_file}]: {e}"
+                ))
+            })?;
+            if matches!(
+                val.get("type").and_then(|v| v.as_str()).unwrap_or(""),
+                "authorized_user" | ""
+            ) && val.get("refresh_token").is_some()
+            {
+                return serde_json::from_value(val).map(Some).map_err(|e| {
+                    GcloudError::AuthError(format!("Invalid authorized_user JSON: {e}"))
+                });
+            }
+            return Ok(None);
+        }
+        if let Some(account) = ctx.account() {
+            if let Some(cred_json) = Self::read_stored_credential(ctx, &account)?
+                && let Ok(val) = serde_json::from_str::<Value>(&cred_json)
+                && matches!(
+                    val.get("type").and_then(|v| v.as_str()).unwrap_or(""),
+                    "authorized_user" | ""
+                )
+                && val.get("refresh_token").is_some()
+            {
+                return serde_json::from_value(val).map(Some).map_err(|e| {
+                    GcloudError::AuthError(format!("Invalid authorized_user JSON: {e}"))
+                });
+            }
+            return Ok(None);
+        }
         Ok(None)
     }
 
@@ -551,6 +605,35 @@ impl AuthManager {
         } else {
             (scopes, lifetime_secs)
         };
+        // When CLI `--impersonate-service-account` is specified on an `impersonated_service_account`
+        // ADC file, upstream overrides the target principal directly from `source_credentials`
+        // (1 impersonation hop, never double-impersonating through the ADC's original target).
+        let exchange_adc_raw = |raw: &str| -> Result<(String, Option<DateTime<Utc>>)> {
+            if has_impersonation
+                && let Ok(val) = serde_json::from_str::<Value>(raw)
+                && val.get("type").and_then(|v| v.as_str()) == Some("impersonated_service_account")
+                && let Some(src) = val.get("source_credentials")
+            {
+                let src_raw = serde_json::to_string(src).unwrap_or_default();
+                let (src_tok, src_exp) = Self::exchange_credential_json(ctx, http, &src_raw)?;
+                return Self::maybe_impersonate(
+                    ctx,
+                    http,
+                    src_tok,
+                    Some(src_exp),
+                    lifetime_secs,
+                    scopes,
+                );
+            }
+            let (token, expiry, _) = Self::exchange_credential_json_with_options(
+                ctx,
+                http,
+                raw,
+                exch_scopes,
+                exch_lifetime,
+            )?;
+            Self::maybe_impersonate(ctx, http, token, Some(expiry), lifetime_secs, scopes)
+        };
         if let Ok(gac) = std::env::var("GOOGLE_APPLICATION_CREDENTIALS")
             && !gac.is_empty()
         {
@@ -562,27 +645,14 @@ impl AuthManager {
                     ),
                 }
             })?;
-            let (token, expiry, _) = Self::exchange_credential_json_with_options(
-                ctx,
-                http,
-                &raw,
-                exch_scopes,
-                exch_lifetime,
-            )?;
-            return Self::maybe_impersonate(ctx, http, token, Some(expiry), lifetime_secs, scopes);
+            return exchange_adc_raw(&raw);
         }
         let adc = Self::adc_path(ctx);
-        let (base_tok, base_exp) = if adc.exists() {
+        if adc.exists() {
             let raw = fs::read_to_string(&adc)?;
-            let (token, expiry, _) = Self::exchange_credential_json_with_options(
-                ctx,
-                http,
-                &raw,
-                exch_scopes,
-                exch_lifetime,
-            )?;
-            (token, Some(expiry))
-        } else if let Ok((tok, exp)) = Self::fetch_metadata_access_token() {
+            return exchange_adc_raw(&raw);
+        }
+        let (base_tok, base_exp) = if let Ok((tok, exp)) = Self::fetch_metadata_access_token() {
             if !has_impersonation && (scopes.is_some() || lifetime_secs.is_some()) {
                 return Err(GcloudError::CommandError {
                     command: ctx.command_dot_path.clone(),
@@ -1309,16 +1379,16 @@ impl AuthManager {
                 Ok((tok, exp, None))
             }
             "authorized_user" | "" => {
-                if scopes.is_some() || lifetime_secs.is_some() {
+                if lifetime_secs.is_some() {
                     return Err(GcloudError::CommandError {
                         command: ctx.command_dot_path.clone(),
-                        message: "Custom --scopes and --lifetime are not supported for authorized_user credentials without --impersonate-service-account.".into(),
+                        message: "Custom --lifetime is not supported for authorized_user credentials without --impersonate-service-account.".into(),
                     });
                 }
                 let au: AuthorizedUserCreds = serde_json::from_value(val).map_err(|e| {
                     GcloudError::AuthError(format!("Invalid authorized_user JSON: {e}"))
                 })?;
-                Self::exchange_refresh_token_full(ctx, http, &au)
+                Self::exchange_refresh_token_with_scopes(ctx, http, &au, scopes)
             }
             other => Err(GcloudError::AuthError(format!(
                 "Unsupported credential type: {other}"
@@ -1462,19 +1532,41 @@ impl AuthManager {
         Self::post_token_form(ctx, http, &token_uri, &form_body)
     }
 
+    fn exchange_refresh_token_with_scopes(
+        ctx: &RuntimeContext,
+        http: &HttpClient,
+        au: &AuthorizedUserCreds,
+        scopes: Option<&[String]>,
+    ) -> Result<(String, DateTime<Utc>, Option<String>)> {
+        let token_uri = Self::resolve_token_uri(ctx, au.token_uri.as_deref())?;
+        let mut pairs: Vec<(&str, String)> = vec![
+            ("client_id", au.client_id.clone()),
+            ("client_secret", au.client_secret.clone()),
+            ("grant_type", "refresh_token".to_string()),
+            ("refresh_token", au.refresh_token.clone()),
+        ];
+        if let Some(sc) = scopes
+            && !sc.is_empty()
+        {
+            let mut full_scopes: Vec<String> = sc.to_vec();
+            for extra in ["openid", "https://www.googleapis.com/auth/userinfo.email"] {
+                if !full_scopes.iter().any(|s| s == extra) {
+                    full_scopes.push(extra.to_string());
+                }
+            }
+            pairs.push(("scope", full_scopes.join(" ")));
+        }
+        let pair_refs: Vec<(&str, &str)> = pairs.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let form_body = gcloud_http::build_query_string(&pair_refs);
+        Self::post_token_form_full(ctx, http, &token_uri, &form_body)
+    }
+
     fn exchange_refresh_token_full(
         ctx: &RuntimeContext,
         http: &HttpClient,
         au: &AuthorizedUserCreds,
     ) -> Result<(String, DateTime<Utc>, Option<String>)> {
-        let token_uri = Self::resolve_token_uri(ctx, au.token_uri.as_deref())?;
-        let form_body = gcloud_http::build_query_string(&[
-            ("client_id", &au.client_id),
-            ("client_secret", &au.client_secret),
-            ("grant_type", "refresh_token"),
-            ("refresh_token", &au.refresh_token),
-        ]);
-        Self::post_token_form_full(ctx, http, &token_uri, &form_body)
+        Self::exchange_refresh_token_with_scopes(ctx, http, au, None)
     }
 
     fn post_token_form(

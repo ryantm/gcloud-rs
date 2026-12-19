@@ -119,26 +119,120 @@ pub fn validate_filter(expr: &str) -> Result<(), String> {
         }
     }
 
+    // Validate IN-list syntax (reject empty comma-separated elements like `id=(,)`, `id=(a,)`, `id=(a,,b)`)
+    {
+        let is_bare_op =
+            |s: &str| matches!(s, "=" | "!=" | ":" | "~" | "!~" | "<" | "<=" | ">" | ">=");
+        let mut ti = 0;
+        while ti < raw_tokens.len() {
+            let in_list_start = if let Token::Word(w) = &raw_tokens[ti]
+                && raw_tokens.get(ti + 1) == Some(&Token::LParen)
+                && !is_bare_op(w)
+                && ends_with_dangling_operator(w)
+                && ((w.ends_with('=')
+                    && !w.ends_with("!=")
+                    && !w.ends_with("<=")
+                    && !w.ends_with(">="))
+                    || w.ends_with(':'))
+            {
+                Some(ti + 2)
+            } else if let Token::Word(lhs) = &raw_tokens[ti]
+                && !is_bare_op(lhs)
+                && !has_completed_operator(lhs)
+                && !ends_with_dangling_operator(lhs)
+                && let Some(Token::Word(op)) = raw_tokens.get(ti + 1)
+                && raw_tokens.get(ti + 2) == Some(&Token::LParen)
+                && matches!(op.as_str(), "=" | ":")
+            {
+                Some(ti + 3)
+            } else {
+                None
+            };
+            if let Some(start) = in_list_start {
+                let mut j = start;
+                let mut prev_ended_comma = false;
+                let mut any_word = false;
+                while j < raw_tokens.len() && raw_tokens[j] != Token::RParen {
+                    if let Token::Word(w) = &raw_tokens[j] {
+                        let trimmed_w = w.trim();
+                        // Split outside quotes on `,` preserving empty slots
+                        let mut parts: Vec<String> = Vec::new();
+                        let mut cur = String::new();
+                        let mut in_q: Option<char> = None;
+                        let mut esc = false;
+                        for ch in trimmed_w.chars() {
+                            if esc {
+                                cur.push(ch);
+                                esc = false;
+                                continue;
+                            }
+                            if ch == '\\' && in_q.is_some() {
+                                cur.push(ch);
+                                esc = true;
+                                continue;
+                            }
+                            if let Some(q) = in_q {
+                                cur.push(ch);
+                                if ch == q {
+                                    in_q = None;
+                                }
+                                continue;
+                            }
+                            if ch == '"' || ch == '\'' {
+                                in_q = Some(ch);
+                                cur.push(ch);
+                                continue;
+                            }
+                            if ch == ',' {
+                                parts.push(std::mem::take(&mut cur));
+                            } else {
+                                cur.push(ch);
+                            }
+                        }
+                        parts.push(cur);
+                        if parts.len() > 1 {
+                            // Leading comma with nothing before it, or double comma
+                            if parts[0].trim().is_empty() && (!any_word || prev_ended_comma) {
+                                return Err(format!("Argument expected in filter [{trimmed}]."));
+                            }
+                            for p in &parts[1..parts.len() - 1] {
+                                if p.trim().is_empty() {
+                                    return Err(format!(
+                                        "Argument expected in filter [{trimmed}]."
+                                    ));
+                                }
+                            }
+                            prev_ended_comma = parts.last().is_some_and(|p| p.trim().is_empty());
+                            if parts.iter().any(|p| !p.trim().is_empty()) {
+                                any_word = true;
+                            }
+                        } else {
+                            prev_ended_comma = false;
+                            any_word = true;
+                        }
+                    }
+                    j += 1;
+                }
+                if prev_ended_comma {
+                    return Err(format!("Argument expected in filter [{trimmed}]."));
+                }
+                ti = j + 1;
+                continue;
+            }
+            ti += 1;
+        }
+    }
+
     let tokens = merge_spaced_operators(raw_tokens);
-    // Validate syntax structure: no empty `()`, no leading/trailing/consecutive binary ops, no dangling NOT
+    // Validate syntax structure: no empty `()`, no leading/trailing/consecutive binary ops, no dangling NOT.
+    // Note: in upstream `resource_filter.py`, mixing explicit `AND` and `OR` without parens is an error,
+    // whereas implicit whitespace conjunction (and `-term`) MAY be mixed with `OR` (with `OR` binding tighter).
     let mut prev_was_term = false;
     let mut scope_has_and: Vec<bool> = vec![false];
     let mut scope_has_or: Vec<bool> = vec![false];
     for (idx, tok) in tokens.iter().enumerate() {
         match tok {
             Token::LParen => {
-                if prev_was_term {
-                    if let Some(has_or) = scope_has_or.last()
-                        && *has_or
-                    {
-                        return Err(format!(
-                            "Parenthesis grouping is required when AND and OR are combined [{trimmed}]."
-                        ));
-                    }
-                    if let Some(has_and) = scope_has_and.last_mut() {
-                        *has_and = true;
-                    }
-                }
                 scope_has_and.push(false);
                 scope_has_or.push(false);
                 prev_was_term = false;
@@ -191,33 +285,9 @@ pub fn validate_filter(expr: &str) -> Result<(), String> {
                 prev_was_term = false;
             }
             Token::Not => {
-                if prev_was_term {
-                    if let Some(has_or) = scope_has_or.last()
-                        && *has_or
-                    {
-                        return Err(format!(
-                            "Parenthesis grouping is required when AND and OR are combined [{trimmed}]."
-                        ));
-                    }
-                    if let Some(has_and) = scope_has_and.last_mut() {
-                        *has_and = true;
-                    }
-                }
                 prev_was_term = false;
             }
             Token::Word(w) => {
-                if prev_was_term {
-                    if let Some(has_or) = scope_has_or.last()
-                        && *has_or
-                    {
-                        return Err(format!(
-                            "Parenthesis grouping is required when AND and OR are combined [{trimmed}]."
-                        ));
-                    }
-                    if let Some(has_and) = scope_has_and.last_mut() {
-                        *has_and = true;
-                    }
-                }
                 if let Some((pos, op)) = find_operator_outside_quotes(w) {
                     if pos == 0 {
                         return Err(format!(
@@ -250,13 +320,53 @@ pub fn validate_filter(expr: &str) -> Result<(), String> {
                     }
                 } else if !w.starts_with('"')
                     && !w.starts_with('\'')
-                    && w.contains('.')
                     && w.contains('(')
                     && w.ends_with(')')
                 {
-                    return Err(format!(
-                        "Operator expected after key transform [{w}] in filter [{trimmed}]."
-                    ));
+                    if w.contains('.') {
+                        return Err(format!(
+                            "Operator expected after key transform [{w}] in filter [{trimmed}]."
+                        ));
+                    }
+                    let fn_name = &w[..w.find('(').unwrap_or(0)];
+                    if !fn_name.is_empty()
+                        && fn_name
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                        && !matches!(
+                            fn_name,
+                            "firstof"
+                                | "basename"
+                                | "segment"
+                                | "scope"
+                                | "yesno"
+                                | "list"
+                                | "len"
+                                | "count"
+                                | "date"
+                                | "iso"
+                                | "lower"
+                                | "upper"
+                                | "slice"
+                                | "encode"
+                                | "decode"
+                                | "quota"
+                                | "sub"
+                                | "split"
+                                | "join"
+                                | "sort"
+                                | "size"
+                                | "duration"
+                                | "float"
+                                | "notnull"
+                                | "uri"
+                                | "format"
+                        )
+                    {
+                        return Err(format!(
+                            "Unknown transform function [{fn_name}] in filter [{trimmed}]."
+                        ));
+                    }
                 }
                 prev_was_term = true;
             }
@@ -670,33 +780,37 @@ fn tokenize(input: &str) -> Vec<Token> {
     out
 }
 
+// Upstream `resource_filter.py` precedence (lowest -> highest):
+//   implicit-AND (whitespace) < OR < explicit AND < NOT < primary
 fn eval_or(res: &Value, tokens: &[Token], pos: &mut usize, depth: usize) -> bool {
     if depth > MAX_FILTER_DEPTH {
         return false;
     }
-    let mut left = eval_and(res, tokens, pos, depth);
+    let mut left = eval_or_clause(res, tokens, pos, depth);
+    while *pos < tokens.len() && matches!(tokens[*pos], Token::Word(_) | Token::LParen | Token::Not)
+    {
+        let right = eval_or_clause(res, tokens, pos, depth);
+        left = left && right;
+    }
+    left
+}
+
+fn eval_or_clause(res: &Value, tokens: &[Token], pos: &mut usize, depth: usize) -> bool {
+    let mut left = eval_explicit_and(res, tokens, pos, depth);
     while *pos < tokens.len() && tokens[*pos] == Token::Or {
         *pos += 1;
-        let right = eval_and(res, tokens, pos, depth);
+        let right = eval_explicit_and(res, tokens, pos, depth);
         left = left || right;
     }
     left
 }
 
-fn eval_and(res: &Value, tokens: &[Token], pos: &mut usize, depth: usize) -> bool {
+fn eval_explicit_and(res: &Value, tokens: &[Token], pos: &mut usize, depth: usize) -> bool {
     let mut left = eval_not(res, tokens, pos, depth);
-    while *pos < tokens.len() {
-        if tokens[*pos] == Token::And {
-            *pos += 1;
-            let right = eval_not(res, tokens, pos, depth);
-            left = left && right;
-        } else if matches!(tokens[*pos], Token::Word(_) | Token::LParen | Token::Not) {
-            // Implicit AND between adjacent terms in gcloud filter syntax
-            let right = eval_not(res, tokens, pos, depth);
-            left = left && right;
-        } else {
-            break;
-        }
+    while *pos < tokens.len() && tokens[*pos] == Token::And {
+        *pos += 1;
+        let right = eval_not(res, tokens, pos, depth);
+        left = left && right;
     }
     left
 }
@@ -838,9 +952,10 @@ fn eval_comparison(res: &Value, path: &str, op: &str, rhs: &str) -> bool {
             return op == "!=";
         }
         return match op {
-            "=" => rhs.is_empty() || rhs.eq_ignore_ascii_case("null"),
+            "=" | ":" => rhs.is_empty() || rhs.eq_ignore_ascii_case("null"),
             "!=" => !(rhs.is_empty() || rhs.eq_ignore_ascii_case("null")),
-            "!~" => true,
+            "~" => Regex::new(rhs).map(|re| re.is_match("")).unwrap_or(false),
+            "!~" => Regex::new(rhs).map(|re| !re.is_match("")).unwrap_or(true),
             "<" | "<=" | ">" | ">=" => compare_ord(&Value::Null, rhs, op),
             _ => false,
         };
@@ -892,7 +1007,7 @@ fn value_matches_has(val: &Value, rhs: &str) -> bool {
 
 fn str_matches_has(s: &str, rhs: &str) -> bool {
     if rhs.contains('*') {
-        let pat = format!("(?is)^{}$", regex::escape(rhs).replace(r"\*", ".*"));
+        let pat = format!("(?im)^{}$", regex::escape(rhs).replace(r"\*", ".*"));
         Regex::new(&pat).map(|re| re.is_match(s)).unwrap_or(false)
     } else {
         s.to_ascii_lowercase().contains(&rhs.to_ascii_lowercase())
@@ -932,7 +1047,18 @@ fn value_matches_eq(val: &Value, rhs: &str) -> bool {
             .iter()
             .any(|(k, v)| k.eq_ignore_ascii_case(rhs) || value_matches_eq(v, rhs)),
         Value::Array(arr) => arr.iter().any(|item| value_matches_eq(item, rhs)),
-        Value::String(s) => s.eq_ignore_ascii_case(rhs),
+        Value::String(s) => {
+            if s.eq_ignore_ascii_case(rhs) {
+                return true;
+            }
+            if let (Ok(dt_a), Ok(dt_b)) = (
+                chrono::DateTime::parse_from_rfc3339(s),
+                chrono::DateTime::parse_from_rfc3339(rhs),
+            ) {
+                return dt_a == dt_b;
+            }
+            false
+        }
     }
 }
 
@@ -951,12 +1077,11 @@ fn compare_ord(val: &Value, rhs: &str, op: &str) -> bool {
             let a: i128 = if *b { 1 } else { 0 };
             if let Some(bv) = parse_bool_i128(rhs).or_else(|| rhs.parse::<i128>().ok()) {
                 a.cmp(&bv)
-            } else if let Ok(bf) = rhs.parse::<f64>()
-                && bf.is_finite()
-            {
-                (a as f64)
-                    .partial_cmp(&bf)
-                    .unwrap_or(std::cmp::Ordering::Equal)
+            } else if let Ok(bf) = rhs.parse::<f64>() {
+                match (a as f64).partial_cmp(&bf) {
+                    Some(o) => o,
+                    None => return false,
+                }
             } else {
                 value_to_string(val).as_str().cmp(rhs)
             }
@@ -970,11 +1095,11 @@ fn compare_ord(val: &Value, rhs: &str, op: &str) -> bool {
                 a.cmp(&b)
             } else if let (Ok(a), Ok(b)) = (s.parse::<u128>(), rhs.parse::<u128>()) {
                 a.cmp(&b)
-            } else if let (Ok(a), Ok(b)) = (s.parse::<f64>(), rhs.parse::<f64>())
-                && a.is_finite()
-                && b.is_finite()
-            {
-                a.partial_cmp(&b).unwrap_or(std::cmp::Ordering::Equal)
+            } else if let (Ok(a), Ok(b)) = (s.parse::<f64>(), rhs.parse::<f64>()) {
+                match a.partial_cmp(&b) {
+                    Some(o) => o,
+                    None => return false,
+                }
             } else if let (Ok(dt_a), Ok(dt_b)) = (
                 chrono::DateTime::parse_from_rfc3339(&s),
                 chrono::DateTime::parse_from_rfc3339(rhs),

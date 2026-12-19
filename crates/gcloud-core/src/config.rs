@@ -330,15 +330,15 @@ impl ConfigStore {
         }
 
         // 2. Environment variables: CLOUDSDK_<SECTION>_<NAME>
+        // An explicit empty env var (`CLOUDSDK_FOO_BAR=""`) clears/overrides any persisted INI,
+        // installation, or default value (matches upstream `core/properties`).
         let env_key = format!(
             "CLOUDSDK_{}_{}",
             section.to_ascii_uppercase(),
             name.to_ascii_uppercase()
         );
-        if let Ok(val) = std::env::var(&env_key)
-            && !val.is_empty()
-        {
-            return Some(val);
+        if let Ok(val) = std::env::var(&env_key) {
+            return if val.is_empty() { None } else { Some(val) };
         }
 
         // 3. Active configuration INI file
@@ -413,10 +413,8 @@ impl ConfigStore {
             section.to_ascii_uppercase(),
             name.to_ascii_uppercase()
         );
-        if let Ok(val) = std::env::var(&env_key)
-            && !val.is_empty()
-        {
-            return Some(val);
+        if let Ok(val) = std::env::var(&env_key) {
+            return if val.is_empty() { None } else { Some(val) };
         }
 
         if self.active_config_name != "NONE" && self.validate_active_config().is_ok() {
@@ -468,6 +466,13 @@ impl ConfigStore {
             return Err(GcloudError::CommandError {
                 command: "gcloud.config.set".into(),
                 message: format!("Invalid property name [{section}/{name}]."),
+            });
+        }
+        if section == "core" && name == "project" && value.is_empty() {
+            return Err(GcloudError::CommandError {
+                command: "gcloud.config.set".into(),
+                message: "The project property is set to the empty string, which is invalid."
+                    .into(),
             });
         }
         if section == "core" && name == "universe_domain" && !is_valid_universe_domain(value.trim())
@@ -709,10 +714,8 @@ impl ConfigStore {
         }
 
         // 3. Apply CLOUDSDK_* environment overrides for known properties/override sections
+        // (including empty strings, which override persisted INI values to `""`).
         for (k, v) in std::env::vars() {
-            if v.is_empty() {
-                continue;
-            }
             if let Some(rest) = k.strip_prefix("CLOUDSDK_") {
                 if rest == "CONFIG"
                     || rest == "ACTIVE_CONFIG_NAME"
@@ -722,17 +725,7 @@ impl ConfigStore {
                     continue;
                 }
                 if let Some((sec, name)) = split_env_property(rest)
-                    && (sec == "api_endpoint_overrides"
-                        || sec == "api_client_overrides"
-                        || (sec == "metrics"
-                            && matches!(
-                                name.as_str(),
-                                "environment" | "environment_version" | "command_name"
-                            ))
-                        || self.registry.get(&sec, &name).is_some()
-                        || crate::upstream_properties::UPSTREAM_ALL_PROPERTIES
-                            .iter()
-                            .any(|&(s, p)| s == sec && p == name))
+                    && self.registry.is_valid_property(&sec, &name)
                 {
                     props.entry(sec).or_default().insert(name, Some(v));
                 }
@@ -802,11 +795,14 @@ impl ConfigStore {
         }
 
         if include_all {
-            for &(sec, name) in crate::upstream_properties::UPSTREAM_ALL_PROPERTIES {
+            for spec in crate::upstream_properties::UPSTREAM_ALL_PROPERTIES {
+                if spec.is_hidden {
+                    continue;
+                }
                 props
-                    .entry(sec.to_string())
+                    .entry(spec.section.to_string())
                     .or_default()
-                    .entry(name.to_string())
+                    .entry(spec.name.to_string())
                     .or_insert(None);
             }
         }
@@ -1006,33 +1002,16 @@ fn validate_config_name(name: &str) -> Result<()> {
 }
 
 fn split_env_property(rest: &str) -> Option<(String, String)> {
-    // Known multi-word section prefixes
-    const MULTI_SECTIONS: &[&str] = &[
-        "API_ENDPOINT_OVERRIDES",
-        "API_CLIENT_OVERRIDES",
-        "ACCESS_CONTEXT_MANAGER",
-        "AI_PLATFORM",
-        "APP_ENGINE",
-        "CLOUD_SQL",
-        "COMPONENT_MANAGER",
-        "CONTAINER_ATTACHED",
-        "CONTAINER_AWS",
-        "CONTAINER_AZURE",
-        "CONTAINER_BARE_METAL",
-        "CONTAINER_VMWARE",
-        "CONTEXT_AWARE",
-        "DEPLOYMENT_MANAGER",
-        "MEDIA_ASSET",
-        "ML_ENGINE",
-        "VECTOR_SEARCH",
-    ];
-    for sec in MULTI_SECTIONS {
-        let prefix = format!("{sec}_");
-        if let Some(prop) = rest.strip_prefix(&prefix) {
+    // Match all 18 upstream multi-word section prefixes (longest-first).
+    for sec in crate::upstream_properties::UPSTREAM_MULTI_SECTIONS {
+        let upper = sec.to_ascii_uppercase();
+        if let Some(after_sec) = rest.strip_prefix(&upper)
+            && let Some(prop) = after_sec.strip_prefix('_')
+        {
             if prop.is_empty() {
                 return None;
             }
-            return Some((sec.to_ascii_lowercase(), prop.to_ascii_lowercase()));
+            return Some(((*sec).to_string(), prop.to_ascii_lowercase()));
         }
     }
     if let Some((sec, prop)) = rest.split_once('_') {

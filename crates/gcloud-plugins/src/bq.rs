@@ -13,8 +13,31 @@ pub fn run_bq(args: &[String]) -> i32 {
     let mut api_override: Option<String> = None;
     let mut sub_args: Vec<String> = Vec::new();
 
+    const SUBCMD_VALUE_FLAGS: &[&str] = &[
+        "-n",
+        "--max_results",
+        "--max_rows",
+        "--filter",
+        "--location",
+        "--description",
+        "--default_table_expiration",
+        "--default_partition_expiration",
+        "--expiration",
+        "--schema",
+        "--view",
+        "--label",
+        "--time_partitioning_type",
+        "--time_partitioning_field",
+        "--time_partitioning_expiration",
+        "--clustering_fields",
+        "--destination_kms_key",
+        "--destination_table",
+        "--parameter",
+        "--maximum_bytes_billed",
+    ];
     let mut i = 0;
     let mut after_double_dash = false;
+    let mut seen_sub = false;
     while i < args.len() {
         let a = &args[i];
         if after_double_dash {
@@ -26,6 +49,12 @@ pub fn run_bq(args: &[String]) -> i32 {
             after_double_dash = true;
             sub_args.push(a.clone());
             i += 1;
+            continue;
+        }
+        if seen_sub && SUBCMD_VALUE_FLAGS.contains(&a.as_str()) && i + 1 < args.len() {
+            sub_args.push(a.clone());
+            sub_args.push(args[i + 1].clone());
+            i += 2;
             continue;
         }
         if let Some(p) = a
@@ -50,6 +79,9 @@ pub fn run_bq(args: &[String]) -> i32 {
             println!("This is BigQuery CLI 2.1.42");
             return 0;
         } else {
+            if !a.starts_with('-') {
+                seen_sub = true;
+            }
             sub_args.push(a.clone());
         }
         i += 1;
@@ -1002,17 +1034,62 @@ fn execute_bq(
             Ok(String::new())
         }
         "query" => {
-            let proj = ctx.require_project()?;
-            let enc_proj = encode_bq_seg(&proj, "bq.query", "PROJECT_ID")?;
             let query_value_flags = [
                 "-n",
                 "--max_rows",
                 "--location",
                 "--destination_table",
                 "--parameter",
+                "--maximum_bytes_billed",
                 "--project_id",
                 "--format",
             ];
+            let query_bool_flags = [
+                "--use_legacy_sql",
+                "--nouse_legacy_sql",
+                "--dry_run",
+                "--nodry_run",
+            ];
+            // Reject unrecognized flags before `--` so typos never get concatenated into SQL!
+            let mut qi = 1;
+            while qi < args.len() {
+                let a = args[qi].as_str();
+                if a == "--" {
+                    break;
+                }
+                if query_value_flags.contains(&a) {
+                    if qi + 1 >= args.len() {
+                        return Err(gcloud_core::GcloudError::InvalidArgument {
+                            command: "bq.query".into(),
+                            flag: a.to_string(),
+                            message: format!("Flag '{a}' requires a value."),
+                        });
+                    }
+                    qi += 2;
+                    continue;
+                }
+                if let Some((flag_name, _)) = a.split_once('=')
+                    && (query_value_flags.contains(&flag_name)
+                        || query_bool_flags.contains(&flag_name))
+                {
+                    qi += 1;
+                    continue;
+                }
+                if query_bool_flags.contains(&a) {
+                    qi += 1;
+                    continue;
+                }
+                if a.starts_with('-') {
+                    return Err(gcloud_core::GcloudError::InvalidArgument {
+                        command: "bq.query".into(),
+                        flag: a.to_string(),
+                        message: format!("Unsupported or unrecognized flag '{a}' in bq query."),
+                    });
+                }
+                qi += 1;
+            }
+            let proj = ctx.require_project()?;
+            let enc_proj = encode_bq_seg(&proj, "bq.query", "PROJECT_ID")?;
             let pos = bq_positionals(args, &query_value_flags);
             let mut sql = pos.join(" ");
             if sql.trim().is_empty() {
@@ -1041,6 +1118,24 @@ fn execute_bq(
                 }
                 None => None,
             };
+            let max_bytes_billed =
+                match bq_flag_val(args, &["--maximum_bytes_billed"], &query_value_flags) {
+                    Some(raw) => {
+                        let parsed = raw.trim().parse::<i64>().map_err(|_| {
+                            gcloud_core::GcloudError::InvalidArgument {
+                                command: "bq.query".into(),
+                                flag: "--maximum_bytes_billed".into(),
+                                message: format!(
+                                    "Invalid integer value for --maximum_bytes_billed: '{raw}'."
+                                ),
+                            }
+                        })?;
+                        Some(parsed)
+                    }
+                    None => None,
+                };
+            let dry_run =
+                bq_bool_flag(args, &["--dry_run"], &query_value_flags).unwrap_or(false);
             let loc = bq_flag_val(args, &["--location"], &query_value_flags);
             let dest_tbl = bq_flag_val(args, &["--destination_table"], &query_value_flags);
             let use_legacy_sql =
@@ -1126,20 +1221,34 @@ fn execute_bq(
                     qcfg.insert("parameterMode".into(), json!(param_mode));
                     qcfg.insert("queryParameters".into(), json!(qp));
                 }
+                if let Some(mbb) = max_bytes_billed {
+                    qcfg.insert("maximumBytesBilled".into(), json!(mbb.to_string()));
+                }
+                let mut cfg_obj = serde_json::Map::new();
+                cfg_obj.insert("query".into(), Value::Object(qcfg));
+                if dry_run {
+                    cfg_obj.insert("dryRun".into(), json!(true));
+                }
                 let mut job_body = serde_json::Map::new();
-                job_body.insert("configuration".into(), json!({"query": qcfg}));
+                job_body.insert("configuration".into(), Value::Object(cfg_obj));
                 if let Some(l) = loc {
                     job_body.insert("jobReference".into(), json!({"location": l}));
                 }
                 (
                     format!("{base}bigquery/v2/projects/{enc_proj}/jobs?alt=json"),
                     serde_json::Value::Object(job_body),
-                    true,
+                    !dry_run,
                 )
             } else {
                 let mut body_map = serde_json::Map::new();
                 body_map.insert("query".into(), json!(sql));
                 body_map.insert("useLegacySql".into(), json!(use_legacy_sql));
+                if dry_run {
+                    body_map.insert("dryRun".into(), json!(true));
+                }
+                if let Some(mbb) = max_bytes_billed {
+                    body_map.insert("maximumBytesBilled".into(), json!(mbb.to_string()));
+                }
                 if let Some(mr) = max_rows {
                     body_map.insert("maxResults".into(), json!(mr));
                 }

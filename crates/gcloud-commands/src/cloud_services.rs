@@ -120,6 +120,14 @@ pub fn dispatch_container(
 ) -> Result<Option<CommandOutput>> {
     match sub {
         ["clusters", "list"] => {
+            crate::reject_mutex_flags(
+                ctx,
+                &[
+                    ("--zone", args.flag("zone").is_some()),
+                    ("--region", args.flag("region").is_some()),
+                    ("--location", args.flag("location").is_some()),
+                ],
+            )?;
             let project = ctx.require_project()?;
             gcloud_http::validate_path_segment(&project, "project")?;
             let loc = args
@@ -149,6 +157,14 @@ pub fn dispatch_container(
             Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         ["clusters", "describe"] => {
+            crate::reject_mutex_flags(
+                ctx,
+                &[
+                    ("--zone", args.flag("zone").is_some()),
+                    ("--region", args.flag("region").is_some()),
+                    ("--location", args.flag("location").is_some()),
+                ],
+            )?;
             let project = ctx.require_project()?;
             let name = req_pos(ctx, args, "NAME")?;
             let loc = args
@@ -177,6 +193,14 @@ pub fn dispatch_container(
             Ok(Some(CommandOutput::ok(format_single(&val, &opts))))
         }
         ["clusters", "get-credentials"] => {
+            crate::reject_mutex_flags(
+                ctx,
+                &[
+                    ("--zone", args.flag("zone").is_some()),
+                    ("--region", args.flag("region").is_some()),
+                    ("--location", args.flag("location").is_some()),
+                ],
+            )?;
             let project = ctx.require_project()?;
             let name = req_pos(ctx, args, "NAME")?;
             let loc = args
@@ -968,27 +992,64 @@ pub fn dispatch_logging(
             crate::reject_mutex_flags(
                 ctx,
                 &[
-                    ("--resource-names", args.flag("resource-names").is_some()),
-                    ("--organization", args.flag("organization").is_some()),
+                    ("--billing-account", args.flag("billing-account").is_some()),
                     ("--folder", args.flag("folder").is_some()),
+                    ("--organization", args.flag("organization").is_some()),
+                    (
+                        "--project",
+                        args.flag("project").is_some() || ctx.flags.project.is_some(),
+                    ),
                 ],
             )?;
+            let has_loc = args.flag("location").is_some();
+            let has_bucket = args.flag("bucket").is_some();
+            let has_view = args.flag("view").is_some();
+            let any_view_flag = has_loc || has_bucket || has_view;
+            if args.flag("resource-names").is_some() && any_view_flag {
+                return Err(GcloudError::InvalidArgument {
+                    command: ctx.command_dot_path.clone(),
+                    flag: "--resource-names".into(),
+                    message: "argument --resource-names: At most one of --resource-names | (--bucket --location --view) may be specified.".into(),
+                });
+            }
+            if any_view_flag && !(has_loc && has_bucket && has_view) {
+                return Err(GcloudError::InvalidArgument {
+                    command: ctx.command_dot_path.clone(),
+                    flag: "--location / --bucket / --view".into(),
+                    message: "All of (--location, --bucket, --view) must be specified together."
+                        .into(),
+                });
+            }
             let resource_names: Vec<String> = if let Some(raw_rns) = args.flag("resource-names") {
                 raw_rns
                     .split(',')
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
                     .collect()
-            } else if let Some(org) = args.flag("organization") {
-                vec![format!(
-                    "organizations/{}",
-                    org.trim_start_matches("organizations/")
-                )]
-            } else if let Some(folder) = args.flag("folder") {
-                vec![format!("folders/{}", folder.trim_start_matches("folders/"))]
             } else {
-                let project = ctx.require_project()?;
-                vec![format!("projects/{project}")]
+                let parent = if let Some(ba) = args.flag("billing-account") {
+                    format!(
+                        "billingAccounts/{}",
+                        ba.trim_start_matches("billingAccounts/")
+                    )
+                } else if let Some(org) = args.flag("organization") {
+                    format!("organizations/{}", org.trim_start_matches("organizations/"))
+                } else if let Some(folder) = args.flag("folder") {
+                    format!("folders/{}", folder.trim_start_matches("folders/"))
+                } else {
+                    let project = ctx.require_project()?;
+                    format!("projects/{project}")
+                };
+                if any_view_flag {
+                    let loc = args.flag("location").unwrap();
+                    let bucket = args.flag("bucket").unwrap();
+                    let view = args.flag("view").unwrap();
+                    vec![format!(
+                        "{parent}/locations/{loc}/buckets/{bucket}/views/{view}"
+                    )]
+                } else {
+                    vec![parent]
+                }
             };
 
             let mut filter_parts: Vec<String> = Vec::new();
@@ -1159,8 +1220,15 @@ pub fn dispatch_dns(
             gcloud_http::validate_path_segment(&project, "project")?;
             crate::validate_resource_id(zone, "zone")?;
             let mut q = vec![("alt", "json")];
-            if let Some(name) = args.flag("name") {
-                q.push(("name", name));
+            let norm_name = args.flag("name").map(|n| {
+                if n.ends_with('.') {
+                    n.to_string()
+                } else {
+                    format!("{n}.")
+                }
+            });
+            if let Some(ref name) = norm_name {
+                q.push(("name", name.as_str()));
             }
             if let Some(rtype) = args.flag("type") {
                 q.push(("type", rtype));
@@ -1527,18 +1595,22 @@ pub fn dispatch_builds(
                 .unwrap_or_else(|| "global".to_string());
             gcloud_http::validate_path_segment(&project, "project")?;
             crate::validate_resource_id(&region, "region")?;
+            let mut q = vec![("alt", "json"), ("pageSize", "20")];
+            if args.bool_flag("ongoing") {
+                q.push(("filter", "status=\"WORKING\" OR status=\"QUEUED\""));
+            }
             let items = api_list_paginated(
                 ctx,
                 "cloudbuild",
                 BUILD_V1,
                 &format!("v1/projects/{project}/locations/{region}/builds"),
-                &[("alt", "json"), ("pageSize", "20")],
+                &q,
                 "builds",
                 "pageToken",
             )?;
             let opts = make_display_options(
                 ctx,
-                "table(id, createTime.iso():label=CREATE_TIME, firstof(duration, '-'):label=DURATION, firstof(source, '-'):label=SOURCE, firstof(images, '-'):label=IMAGES, status)",
+                "table(id, createTime.date('%Y-%m-%dT%H:%M:%S%Oz', undefined='-'):label=CREATE_TIME, firstof(duration, '-'):label=DURATION, firstof(source, '-'):label=SOURCE, firstof(images, '-'):label=IMAGES, status)",
             );
             Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }

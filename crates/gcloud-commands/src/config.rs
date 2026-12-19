@@ -248,20 +248,65 @@ fn cmd_set(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> 
         });
     }
     let val = &args.positionals[1];
-    // Validate boolean and enum properties matching Python gcloud
-    if let Some(def) = reg.get(sec, prop)
-        && def.is_bool
-        && !matches!(
-            val.to_ascii_lowercase().as_str(),
-            "true" | "1" | "on" | "yes" | "y" | "false" | "0" | "off" | "no" | "n"
-        )
-    {
-        return Err(GcloudError::CommandError {
-            command: ctx.command_dot_path.clone(),
-            message: format!(
-                "Invalid value for property [{sec}/{prop}]: The [{prop}] value [{val}] is not valid. Possible values: [true, 1, on, yes, y, false, 0, off, no, n] (case insensitive)."
-            ),
-        });
+    // Validate boolean, integer, and enum choice properties matching upstream SDK 594.0.0
+    if let Some(def) = reg.get(sec, prop) {
+        if def.is_bool
+            && !matches!(
+                val.to_ascii_lowercase().as_str(),
+                "true"
+                    | "1"
+                    | "on"
+                    | "yes"
+                    | "y"
+                    | "false"
+                    | "0"
+                    | "off"
+                    | "no"
+                    | "n"
+                    | ""
+                    | "none"
+            )
+        {
+            return Err(GcloudError::CommandError {
+                command: ctx.command_dot_path.clone(),
+                message: format!(
+                    "Invalid value for property [{sec}/{prop}]: The [{prop}] value [{val}] is not valid. Possible values: [true, 1, on, yes, y, false, 0, off, no, n, '', none] (case insensitive)."
+                ),
+            });
+        }
+        if def.is_nonneg_int
+            && !val.is_empty()
+            && !val.eq_ignore_ascii_case("none")
+            && val.parse::<i64>().map(|n| n < 0).unwrap_or(true)
+        {
+            return Err(GcloudError::CommandError {
+                command: ctx.command_dot_path.clone(),
+                message: format!(
+                    "Invalid value for property [{sec}/{prop}]: The [{prop}] property must be a non-negative integer value: [{val}]."
+                ),
+            });
+        }
+        if def.is_pos_int
+            && !val.is_empty()
+            && !val.eq_ignore_ascii_case("none")
+            && val.parse::<i64>().map(|n| n < 1).unwrap_or(true)
+        {
+            return Err(GcloudError::CommandError {
+                command: ctx.command_dot_path.clone(),
+                message: format!(
+                    "Invalid value for property [{sec}/{prop}]: The [{prop}] property must be a positive integer value: [{val}]."
+                ),
+            });
+        }
+        if !def.choices.is_empty() && !val.is_empty() && !def.choices.contains(&val.as_str()) {
+            return Err(GcloudError::CommandError {
+                command: ctx.command_dot_path.clone(),
+                message: format!(
+                    "Invalid value for property [{sec}/{prop}]: The [{prop}] value [{val}] is not valid. Possible values: [{}].",
+                    def.choices.join(", ")
+                ),
+            });
+        }
     }
     if sec == "core"
         && prop == "verbosity"
@@ -340,11 +385,14 @@ fn cmd_configs_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
                 String,
                 std::collections::BTreeMap<String, serde_json::Value>,
             > = std::collections::BTreeMap::new();
-            for &(sec, prop) in gcloud_core::UPSTREAM_ALL_PROPERTIES {
+            for spec in gcloud_core::UPSTREAM_ALL_PROPERTIES {
+                if spec.is_hidden {
+                    continue;
+                }
                 full_props
-                    .entry(sec.to_string())
+                    .entry(spec.section.to_string())
                     .or_default()
-                    .insert(prop.to_string(), serde_json::Value::Null);
+                    .insert(spec.name.to_string(), serde_json::Value::Null);
             }
             for (sec, sec_map) in &c.properties {
                 let entry = full_props.entry(sec.clone()).or_default();
@@ -446,11 +494,14 @@ fn cmd_configs_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Co
             String,
             std::collections::BTreeMap<String, serde_json::Value>,
         > = std::collections::BTreeMap::new();
-        for &(sec, prop) in gcloud_core::UPSTREAM_ALL_PROPERTIES {
+        for spec in gcloud_core::UPSTREAM_ALL_PROPERTIES {
+            if spec.is_hidden {
+                continue;
+            }
             full_props
-                .entry(sec.to_string())
+                .entry(spec.section.to_string())
                 .or_default()
-                .insert(prop.to_string(), serde_json::Value::Null);
+                .insert(spec.name.to_string(), serde_json::Value::Null);
         }
         for (sec, sec_map) in &found.properties {
             let entry = full_props.entry(sec.clone()).or_default();

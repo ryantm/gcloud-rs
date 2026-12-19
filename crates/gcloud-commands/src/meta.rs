@@ -88,7 +88,7 @@ pub fn cmd_version(ctx: &RuntimeContext) -> Result<CommandOutput> {
             map.insert(k.clone(), json!(v));
         }
         let val = serde_json::Value::Object(map);
-        let opts = make_display_options(ctx, "yaml");
+        let opts = make_display_options(ctx, "flattened[no-pad,separator=\" \"]");
         return Ok(CommandOutput::ok(format_single(&val, &opts)));
     }
     let mut stdout = format!("Google Cloud SDK {}\n", ctx.sdk_version);
@@ -207,9 +207,12 @@ pub fn cmd_info(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
         if let Some(latest) = log_files.last()
             && let Ok(content) = std::fs::read_to_string(latest)
         {
-            return Ok(CommandOutput::ok(content));
+            return Ok(CommandOutput::ok(format!(
+                "\nContents of log file: [{}]\n==========================================================\n{content}\n\n",
+                latest.display()
+            )));
         }
-        return Ok(CommandOutput::ok("No log files found.\n".to_string()));
+        return Ok(CommandOutput::ok(String::new()));
     }
     if ctx
         .flags

@@ -242,8 +242,12 @@ fn parse_duration_secs(raw: &str) -> Option<u64> {
     if raw.is_empty() {
         return None;
     }
-    if let Ok(v) = raw.parse::<u64>() {
-        return Some(v);
+    if let Ok(v) = raw.parse::<f64>()
+        && v.is_finite()
+        && v >= 0.0
+        && v <= u64::MAX as f64
+    {
+        return Some(v.round() as u64);
     }
     let up = raw.to_ascii_uppercase();
     let mut rem = up.as_str();
@@ -254,7 +258,7 @@ fn parse_duration_secs(raw: &str) -> Option<u64> {
         false
     };
     let mut in_time = !is_iso;
-    let mut total: u64 = 0;
+    let mut total = 0.0f64;
     let mut saw_part = false;
     while !rem.is_empty() {
         if is_iso
@@ -265,24 +269,36 @@ fn parse_duration_secs(raw: &str) -> Option<u64> {
             rem = after_t;
             continue;
         }
-        let num_end = rem.find(|c: char| !c.is_ascii_digit()).unwrap_or(rem.len());
+        let num_end = rem
+            .find(|c: char| !c.is_ascii_digit() && c != '.')
+            .unwrap_or(rem.len());
         if num_end == 0 || num_end == rem.len() {
             return None;
         }
-        let val: u64 = rem[..num_end].parse().ok()?;
+        let val: f64 = rem[..num_end].parse().ok()?;
+        if !val.is_finite() || val < 0.0 {
+            return None;
+        }
         let unit = rem[num_end..].chars().next()?;
-        let mult: u64 = match unit {
-            'D' if !is_iso || !in_time => 86_400,
-            'H' if in_time => 3_600,
-            'M' if in_time => 60,
-            'S' if in_time => 1,
+        let mult: f64 = match unit {
+            'D' if !is_iso || !in_time => 86_400.0,
+            'H' if in_time => 3_600.0,
+            'M' if in_time => 60.0,
+            'S' if in_time => 1.0,
             _ => return None,
         };
-        total = total.checked_add(val.checked_mul(mult)?)?;
+        total += val * mult;
+        if !total.is_finite() || total > u64::MAX as f64 {
+            return None;
+        }
         rem = &rem[num_end + 1..];
         saw_part = true;
     }
-    if saw_part { Some(total) } else { None }
+    if saw_part {
+        Some(total.round() as u64)
+    } else {
+        None
+    }
 }
 
 fn cmd_configure_docker(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
