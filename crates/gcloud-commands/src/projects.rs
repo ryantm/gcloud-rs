@@ -53,21 +53,70 @@ pub fn dispatch_resource_manager(
     }
 }
 
+/// Quote-aware tokenizer for CRM v1 `projects list --filter` inspection.
+/// Returns `None` if quotes are unbalanced or a quoted string contains whitespace.
+fn split_projects_filter_tokens(f: &str) -> Option<Vec<String>> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_double = false;
+    let mut escaped = false;
+    for ch in f.chars() {
+        if in_double {
+            if escaped {
+                escaped = false;
+                cur.push(ch);
+            } else if ch == '\\' {
+                escaped = true;
+                cur.push(ch);
+            } else if ch == '"' {
+                in_double = false;
+                cur.push(ch);
+            } else {
+                cur.push(ch);
+            }
+            continue;
+        }
+        if ch == '"' {
+            in_double = true;
+            cur.push(ch);
+        } else if ch.is_whitespace() {
+            if !cur.is_empty() {
+                tokens.push(std::mem::take(&mut cur));
+            }
+        } else {
+            cur.push(ch);
+        }
+    }
+    if in_double {
+        return None;
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    Some(tokens)
+}
+
 fn projects_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
-    // Python gcloud passes limit as pageSize when set (default 500), and pushes simple `=`/`:`
-    // filters to CRM v1 while keeping regex (`~`, `!~`), `!=`, and ordering (`<`, `>`) client-side.
-    let page_size = ctx.flags.limit.unwrap_or(500).min(500).to_string();
-    let user_mentions_lifecycle_lhs = ctx.flags.filter.as_deref().is_some_and(|f| {
-        f.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')'))
-            .any(|tok| {
-                let t = tok.trim_start_matches('-');
-                t.starts_with("lifecycleState=")
-                    || t.starts_with("lifecycleState:")
-                    || t.starts_with("lifecycleState!=")
-                    || t.starts_with("lifecycleState~")
-                    || t.starts_with("lifecycleState!~")
-                    || t == "lifecycleState"
-            })
+    // Python gcloud passes limit as pageSize when set (default 500) unless client-side filtering
+    // is required, and pushes simple `=`/`:` filters to CRM v1 while keeping regex (`~`, `!~`),
+    // `!=`, ordering (`<`, `>`), and quoted-whitespace filters client-side.
+    let parsed_tokens = ctx
+        .flags
+        .filter
+        .as_deref()
+        .and_then(split_projects_filter_tokens);
+    let user_mentions_lifecycle_lhs = parsed_tokens.as_ref().is_some_and(|toks| {
+        toks.iter().any(|tok| {
+            let t = tok
+                .trim_matches(|c: char| matches!(c, '(' | ')'))
+                .trim_start_matches('-');
+            t.starts_with("lifecycleState=")
+                || t.starts_with("lifecycleState:")
+                || t.starts_with("lifecycleState!=")
+                || t.starts_with("lifecycleState~")
+                || t.starts_with("lifecycleState!~")
+                || t == "lifecycleState"
+        })
     });
     let push_filter_to_server = ctx.flags.filter.as_deref().is_some_and(|f| {
         let bare = f.trim_matches(|c: char| c.is_whitespace() || c == '(' || c == ')');
@@ -88,18 +137,25 @@ fn projects_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
         {
             return false;
         }
-        // Reject unbalanced quotes or quoted strings containing whitespace (handled safely client-side)
-        if f.chars().filter(|&c| c == '"').count() % 2 != 0 {
+        let Some(toks) = parsed_tokens.as_ref() else {
+            return false;
+        };
+        if toks.is_empty() {
             return false;
         }
         // Only push filters whose every non-boolean token is a CRM v1 `key=val` or `key:val`
         // for supported field names (`id`, `projectId`, `name`, `lifecycleState`, `labels.*`, `parent.*`)
-        for tok in bare.split_whitespace() {
+        // with no whitespace inside quoted values and no unspaced boolean junctions like `)AND(`.
+        for tok in toks {
             let clean = tok.trim_matches(|c: char| c == '(' || c == ')');
             if matches!(clean, "AND" | "OR" | "") {
                 continue;
             }
-            if clean.eq_ignore_ascii_case("NOT") {
+            if clean.eq_ignore_ascii_case("NOT")
+                || tok.chars().any(|c| c.is_whitespace())
+                || clean.contains('(')
+                || clean.contains(')')
+            {
                 return false;
             }
             let Some((lhs, rhs)) = clean.split_once('=').or_else(|| clean.split_once(':')) else {
@@ -118,11 +174,16 @@ fn projects_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
         }
         true
     });
+    let page_size = if ctx.flags.filter.is_some() && !push_filter_to_server {
+        "500".to_string()
+    } else {
+        ctx.flags.limit.unwrap_or(500).min(500).to_string()
+    };
     let server_filter: Option<String> = if push_filter_to_server {
-        let f = ctx.flags.filter.as_deref().unwrap();
+        let toks = parsed_tokens.as_deref().unwrap_or(&[]);
         // Rewrite `projectId` ONLY when it is the field LHS (not inside RHS values!)
-        let rewritten = f
-            .split_whitespace()
+        let rewritten = toks
+            .iter()
             .map(|tok| {
                 let lead_parens = tok.chars().take_while(|&c| c == '(').count();
                 let rest = &tok[lead_parens..];
@@ -539,7 +600,23 @@ pub(crate) fn iam_modify_policy_binding(
             flag: "--role".into(),
             message: "Must be specified.".into(),
         })?;
+    if args.flag("condition").is_some() && args.flag("condition-from-file").is_some() {
+        return Err(GcloudError::InvalidArgument {
+            command: ctx.command_dot_path.clone(),
+            flag: "--condition / --condition-from-file".into(),
+            message: "At most one of --condition | --condition-from-file may be specified.".into(),
+        });
+    }
     let condition = parse_iam_condition(ctx, args)?;
+    let remove_all = !is_add && args.bool_flag("all");
+    if remove_all && condition.is_some() {
+        return Err(GcloudError::InvalidArgument {
+            command: ctx.command_dot_path.clone(),
+            flag: "--all".into(),
+            message: "At most one of --all | --condition | --condition-from-file may be specified."
+                .into(),
+        });
+    }
     if is_add
         && condition.is_some()
         && matches!(role, "roles/editor" | "roles/owner" | "roles/viewer")
@@ -549,7 +626,6 @@ pub(crate) fn iam_modify_policy_binding(
             message: "Binding with a condition and a basic role is not allowed. Basic roles are `roles/editor`, `roles/owner`, and `roles/viewer`.".into(),
         });
     }
-    let remove_all = !is_add && args.bool_flag("all");
 
     let mut last_err = None;
     for attempt in 0..3 {

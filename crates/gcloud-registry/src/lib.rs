@@ -172,6 +172,8 @@ pub struct DeclarativeCommandSpec {
     pub async_collection: Option<String>,
     #[serde(default)]
     pub removed_flags: Vec<String>,
+    #[serde(default)]
+    pub is_list: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

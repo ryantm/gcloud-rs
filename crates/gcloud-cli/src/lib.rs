@@ -152,17 +152,18 @@ fn validate_global_flags(
             });
         }
     }
-    let is_list_like = cmd_leaf.is_some_and(|leaf| {
-        leaf.starts_with("list")
-            || matches!(
-                leaf,
-                "ls" | "read"
-                    | "pull"
-                    | "search"
-                    | "search-all-resources"
-                    | "search-all-iam-policies"
-            )
-    });
+    let is_list_like = spec.is_some_and(|s| s.is_list)
+        || cmd_leaf.is_some_and(|leaf| {
+            leaf.starts_with("list")
+                || matches!(
+                    leaf,
+                    "ls" | "read"
+                        | "pull"
+                        | "search"
+                        | "search-all-resources"
+                        | "search-all-iam-policies"
+                )
+        });
     if let Some(ref raw_lim) = meta.raw_limit {
         if !is_list_like && !spec_has_flag("limit") {
             return Err(GcloudError::UnrecognizedArguments {
@@ -296,7 +297,8 @@ fn execute_parsed(
                 args: "--version (did you mean '--verbosity'?)".into(),
             });
         }
-        validate_global_flags("gcloud.version", None, &global_flags, &meta, None)?;
+        // Bare `gcloud --version` short-circuits in Python gcloud before flag validation
+        // (e.g. `gcloud --version -x`, `gcloud --version --verbosity=invalid` exit 0).
         let ctx = RuntimeContext::new(global_flags, "gcloud.version".into());
         return gcloud_commands::meta::cmd_version(&ctx);
     }
@@ -353,6 +355,17 @@ fn execute_parsed(
         });
     }
     if cmd_tokens.first().map(|s| s.as_str()) == Some("topic") {
+        if track == ReleaseTrack::Preview {
+            let alt = format_alternate_tracks(
+                &cmd_tokens[..1],
+                &[ReleaseTrack::Ga, ReleaseTrack::Beta, ReleaseTrack::Alpha],
+            );
+            return Err(GcloudError::InvalidChoice {
+                command: "gcloud.preview".to_string(),
+                choice: "topic".to_string(),
+                detail: alt,
+            });
+        }
         let track_dot = match track {
             ReleaseTrack::Ga => "gcloud.topic".to_string(),
             ReleaseTrack::Beta => "gcloud.beta.topic".to_string(),
@@ -360,6 +373,17 @@ fn execute_parsed(
             ReleaseTrack::Preview => "gcloud.preview.topic".to_string(),
         };
         if cmd_tokens.len() == 1 {
+            if !meta.unknown_short_flags.is_empty() || !cmd_args.flags.is_empty() {
+                let mut bad = meta.unknown_short_flags.clone();
+                for k in cmd_args.flags.keys() {
+                    bad.push(format!("--{k}"));
+                }
+                return Err(GcloudError::UnrecognizedArguments {
+                    command: track_dot,
+                    args: bad.join(" "),
+                });
+            }
+            validate_global_flags(&track_dot, Some("topic"), &global_flags, &meta, None)?;
             let reg = get_registry();
             if let Some(group) = reg.get_group("topic") {
                 return Ok(CommandOutput {
@@ -404,6 +428,23 @@ fn execute_parsed(
         }
     }
     if cmd_tokens.first().map(|s| s.as_str()) == Some("help") {
+        let help_dot = match track {
+            ReleaseTrack::Ga => "gcloud.help",
+            ReleaseTrack::Beta => "gcloud.beta.help",
+            ReleaseTrack::Alpha => "gcloud.alpha.help",
+            ReleaseTrack::Preview => "gcloud.preview.help",
+        };
+        if !meta.unknown_short_flags.is_empty() || !cmd_args.flags.is_empty() {
+            let mut bad = meta.unknown_short_flags.clone();
+            for k in cmd_args.flags.keys() {
+                bad.push(format!("--{k}"));
+            }
+            return Err(GcloudError::UnrecognizedArguments {
+                command: help_dot.to_string(),
+                args: bad.join(" "),
+            });
+        }
+        validate_global_flags(help_dot, Some("help"), &global_flags, &meta, None)?;
         // Support `gcloud help -- SEARCH_TERMS` advertised in every CLI error
         if cmd_tokens.len() == 1 && !cmd_args.positionals.is_empty() {
             return Ok(search_help_terms(&cmd_args.positionals));
@@ -543,7 +584,7 @@ fn execute_parsed(
                         },
                         other => other,
                     })?;
-                let is_list = token_refs.get(split - 1).copied() == Some("list");
+                let is_list = spec.is_list || token_refs.get(split - 1).copied() == Some("list");
                 let stderr = if is_list
                     && stdout.is_empty()
                     && ctx.flags.format.is_none()
@@ -592,6 +633,23 @@ fn execute_parsed(
                 detail: alt,
             });
         }
+        if !meta.unknown_short_flags.is_empty() || !cmd_args.flags.is_empty() {
+            let mut bad = meta.unknown_short_flags.clone();
+            for k in cmd_args.flags.keys() {
+                bad.push(format!("--{k}"));
+            }
+            return Err(GcloudError::UnrecognizedArguments {
+                command: dot_path,
+                args: bad.join(" "),
+            });
+        }
+        validate_global_flags(
+            &dot_path,
+            token_refs.last().copied(),
+            &global_flags,
+            &meta,
+            None,
+        )?;
         return Ok(CommandOutput {
             stdout: String::new(),
             stdout_bytes: None,
@@ -701,19 +759,13 @@ fn match_native_prefix(tokens: &[&str], track: ReleaseTrack) -> Option<(usize, S
         &["components", "remove"],
         &["components", "update"],
         &["emulators", "pubsub", "env-init"],
-        &["emulators", "pubsub", "env-unset"],
         &["emulators", "pubsub", "start"],
-        &["emulators", "firestore", "env-init"],
-        &["emulators", "firestore", "env-unset"],
         &["emulators", "firestore", "start"],
         &["emulators", "datastore", "env-init"],
         &["emulators", "datastore", "env-unset"],
         &["emulators", "datastore", "start"],
         &["emulators", "bigtable", "env-init"],
-        &["emulators", "bigtable", "env-unset"],
         &["emulators", "bigtable", "start"],
-        &["emulators", "spanner", "env-init"],
-        &["emulators", "spanner", "env-unset"],
         &["emulators", "spanner", "start"],
         &["projects", "list"],
         &["projects", "describe"],
@@ -870,7 +922,6 @@ fn match_native_prefix(tokens: &[&str], track: ReleaseTrack) -> Option<(usize, S
         &["app", "versions", "list"],
         &["ai", "models", "list"],
         &["ai", "endpoints", "list"],
-        &["ai", "datasets", "list"],
         &["ai", "custom-jobs", "list"],
         &["asset", "search-all-resources"],
         &["org-policies", "list"],
@@ -921,20 +972,10 @@ fn match_native_prefix(tokens: &[&str], track: ReleaseTrack) -> Option<(usize, S
                     | "auth print-identity-token"
             ) {
                 let reg = get_registry();
-                if let Some(entry) = reg.get_command(&pat_key) {
-                    if !entry.release_tracks.contains(&track) {
-                        return None;
-                    }
-                } else {
-                    for len in (1..pat.len()).rev() {
-                        let grp_key = pat[..len].join(" ");
-                        if let Some(grp) = reg.get_group(&grp_key) {
-                            if !grp.release_tracks.contains(&track) {
-                                return None;
-                            }
-                            break;
-                        }
-                    }
+                // Command path must exist in SDK 594.0.0 registry and support this release track.
+                let entry = reg.get_command(&pat_key)?;
+                if !entry.release_tracks.contains(&track) {
+                    return None;
                 }
             }
             let dot = match track {
@@ -1688,12 +1729,13 @@ fn parse_argv(
                             });
                         }
                     } else {
-                        let lookup_tokens = if cmd_tokens.is_empty() {
-                            &prescanned
+                        let decl_is_bool = if !cmd_tokens.is_empty() {
+                            lookup_declarative_flag_is_bool(&cmd_tokens, name)
+                                .or_else(|| lookup_declarative_flag_is_bool(&prescanned, name))
                         } else {
-                            &cmd_tokens
+                            lookup_declarative_flag_is_bool(&prescanned, name)
                         };
-                        match lookup_declarative_flag_is_bool(lookup_tokens, name) {
+                        match decl_is_bool {
                             Some(true) => "true".to_string(),
                             Some(false) => {
                                 if i + 1 < args.len() && is_flag_value_token(&args[i + 1]) {
@@ -1816,44 +1858,47 @@ fn lookup_declarative_flag_is_bool(cmd_tokens: &[String], flag_name: &str) -> Op
         return None;
     }
     let reg = get_registry();
-    for split in (1..=cmd_tokens.len()).rev() {
-        let candidate = cmd_tokens[..split].join(" ");
-        if let Some(entry) = reg.get_command(&candidate)
-            && let Some(spec) = &entry.declarative
-        {
-            if flag_name == "async" || flag_name == "no-async" {
-                return Some(true);
-            }
-            if let Some(pos_name) = flag_name.strip_prefix("no-")
-                && spec
-                    .params
-                    .iter()
-                    .any(|p| p.arg_name == pos_name && p.param_type == "bool")
+    for start in 0..cmd_tokens.len() {
+        let max_end = (start + 6).min(cmd_tokens.len());
+        for split in ((start + 1)..=max_end).rev() {
+            let candidate = cmd_tokens[start..split].join(" ");
+            if let Some(entry) = reg.get_command(&candidate)
+                && let Some(spec) = &entry.declarative
             {
-                return Some(true);
+                if flag_name == "async" || flag_name == "no-async" {
+                    return Some(true);
+                }
+                if let Some(pos_name) = flag_name.strip_prefix("no-")
+                    && spec
+                        .params
+                        .iter()
+                        .any(|p| p.arg_name == pos_name && p.param_type == "bool")
+                {
+                    return Some(true);
+                }
+                if let Some(p) = spec.params.iter().find(|p| p.arg_name == flag_name) {
+                    return Some(p.param_type == "bool");
+                }
+                // Resource attribute flags (e.g. --location, --address-group) always take a value
+                if let Some(ref rref) = spec.resource_ref
+                    && let Some(rs) = reg.get_resource_spec(rref)
+                    && rs
+                        .attributes
+                        .iter()
+                        .any(|a| a.attribute_name.replace('_', "-") == flag_name)
+                {
+                    return Some(false);
+                }
+                if let Some(ref rs) = spec.resource_inline
+                    && rs
+                        .attributes
+                        .iter()
+                        .any(|a| a.attribute_name.replace('_', "-") == flag_name)
+                {
+                    return Some(false);
+                }
+                return None;
             }
-            if let Some(p) = spec.params.iter().find(|p| p.arg_name == flag_name) {
-                return Some(p.param_type == "bool");
-            }
-            // Resource attribute flags (e.g. --location, --address-group) always take a value
-            if let Some(ref rref) = spec.resource_ref
-                && let Some(rs) = reg.get_resource_spec(rref)
-                && rs
-                    .attributes
-                    .iter()
-                    .any(|a| a.attribute_name.replace('_', "-") == flag_name)
-            {
-                return Some(false);
-            }
-            if let Some(ref rs) = spec.resource_inline
-                && rs
-                    .attributes
-                    .iter()
-                    .any(|a| a.attribute_name.replace('_', "-") == flag_name)
-            {
-                return Some(false);
-            }
-            return None;
         }
     }
     None

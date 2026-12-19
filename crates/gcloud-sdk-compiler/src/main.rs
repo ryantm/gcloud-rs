@@ -136,11 +136,13 @@ fn compile_sdk(sdk_root: &Path) -> Result<SdkRegistry> {
     // 0. Parse installed upstream component versions (.install/*.snapshot.json)
     parse_installed_component_versions(sdk_root, &mut reg.component_versions);
 
-    // 1. Parse all generated API clients & collections
+    // 1. Parse all generated API clients & collections + apitools message field types
     let apis_dir = sdk_root.join("lib/googlecloudsdk/generated_clients/apis");
+    let mut msg_types: ApiMessageTypes = BTreeMap::new();
     if apis_dir.exists() {
         parse_apis_map(&apis_dir.join("apis_map.py"), &mut reg.default_api_versions);
         parse_all_apis(&apis_dir, &mut reg)?;
+        msg_types = parse_all_message_types(&apis_dir);
     }
 
     // 2. Parse all command_lib YAML specs for !REF resolution (resources + reusable param defs)
@@ -150,11 +152,13 @@ fn compile_sdk(sdk_root: &Path) -> Result<SdkRegistry> {
         parse_all_resource_specs(&cmd_lib_dir, &mut reg.resource_specs, &mut yaml_refs);
     }
 
-    // 3. Parse all surface YAML and Python commands
+    // 3. Parse all surface YAML and Python commands, then infer implicit bool/int/float param types
+    //    from apitools `*_messages.py` definitions for YAML params that omit explicit type/action/default.
     let surface_dir = sdk_root.join("lib/surface");
     if surface_dir.exists() {
         parse_surface(&surface_dir, &yaml_refs, &mut reg)?;
     }
+    infer_implicit_param_types(&mut reg, &msg_types);
 
     // 4. Build command group tree & overlay exact public GA tree from STATIC_COMPLETION_CLI_TREE
     build_groups(&mut reg);
@@ -1050,8 +1054,37 @@ fn infer_default_method(cmd_leaf: &str) -> String {
         "update" => "patch".to_string(),
         "get-iam-policy" => "getIamPolicy".to_string(),
         "set-iam-policy" => "setIamPolicy".to_string(),
-        other => other.replace('-', ""),
+        other => to_camel_case(other),
     }
+}
+
+fn track_keys_for(tracks: &[ReleaseTrack]) -> &'static [&'static str] {
+    if tracks.contains(&ReleaseTrack::Ga) {
+        &["GA"]
+    } else if tracks.contains(&ReleaseTrack::Beta) {
+        &["BETA", "ALPHA", "PREVIEW"]
+    } else if tracks.contains(&ReleaseTrack::Alpha) {
+        &["ALPHA", "PREVIEW"]
+    } else {
+        &["PREVIEW"]
+    }
+}
+
+fn lookup_req_track_or_top<'a>(
+    req: &'a serde_yaml_ng::Mapping,
+    tracks: &[ReleaseTrack],
+    key: &str,
+) -> Option<&'a serde_yaml_ng::Value> {
+    for tk in track_keys_for(tracks) {
+        if let Some(v) = req
+            .get(*tk)
+            .and_then(|m| m.as_mapping())
+            .and_then(|m| m.get(key))
+        {
+            return Some(v);
+        }
+    }
+    req.get(key)
 }
 
 fn extract_declarative(
@@ -1061,7 +1094,7 @@ fn extract_declarative(
     yaml_refs: &BTreeMap<String, serde_yaml_ng::Value>,
 ) -> Option<DeclarativeCommandSpec> {
     let req = map.get("request")?.as_mapping()?;
-    let collection = req.get("collection").and_then(|v| {
+    let collection = lookup_req_track_or_top(req, tracks, "collection").and_then(|v| {
         v.as_str().map(|s| s.to_string()).or_else(|| {
             v.as_sequence()
                 .and_then(|seq| seq.first())
@@ -1069,56 +1102,43 @@ fn extract_declarative(
                 .map(|s| s.to_string())
         })
     })?;
-    // Track-specific api_version overrides top-level api_version (e.g. `api_version: v1beta1`
-    // with `GA: { api_version: v1 }`). Never fall back to BETA/ALPHA versions for a GA command!
-    let api_version = if tracks.contains(&ReleaseTrack::Ga) {
-        req.get("GA")
-            .and_then(|m| m.as_mapping())
-            .and_then(|m| m.get("api_version"))
-            .and_then(|v| v.as_str())
-            .or_else(|| req.get("api_version").and_then(|v| v.as_str()))
-    } else {
-        let track_keys: &[&str] = if tracks.contains(&ReleaseTrack::Beta) {
-            &["BETA", "ALPHA", "PREVIEW"]
-        } else if tracks.contains(&ReleaseTrack::Alpha) {
-            &["ALPHA", "PREVIEW"]
-        } else {
-            &["PREVIEW"]
-        };
-        track_keys
-            .iter()
-            .find_map(|tk| {
-                req.get(*tk)
-                    .and_then(|m| m.as_mapping())
-                    .and_then(|m| m.get("api_version"))
-                    .and_then(|v| v.as_str())
-            })
-            .or_else(|| req.get("api_version").and_then(|v| v.as_str()))
-    }
-    .map(|s| s.to_string());
-    let method = req
-        .get("method")
+    let api_version = lookup_req_track_or_top(req, tracks, "api_version")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let command_type = map
+        .get("command_type")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_ascii_uppercase());
+    let method = lookup_req_track_or_top(req, tracks, "method")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string())
         .or_else(|| {
-            map.get("command_type")
-                .and_then(|v| v.as_str())
-                .and_then(|ct| match ct.to_ascii_uppercase().as_str() {
-                    "CREATE" => Some("create".to_string()),
-                    "UPDATE" => Some("patch".to_string()),
-                    "LIST" => Some("list".to_string()),
-                    "DESCRIBE" => Some("get".to_string()),
-                    "DELETE" => Some("delete".to_string()),
-                    "GET_IAM_POLICY" => Some("getIamPolicy".to_string()),
-                    "SET_IAM_POLICY" => Some("setIamPolicy".to_string()),
-                    "WAIT" => Some("get".to_string()),
-                    _ => None,
-                })
+            command_type.as_deref().and_then(|ct| match ct {
+                "CREATE" => Some("create".to_string()),
+                "UPDATE" => Some("patch".to_string()),
+                "LIST" => Some("list".to_string()),
+                "DESCRIBE" => Some("get".to_string()),
+                "DELETE" => Some("delete".to_string()),
+                "GET_IAM_POLICY" => Some("getIamPolicy".to_string()),
+                "SET_IAM_POLICY" => Some("setIamPolicy".to_string()),
+                "WAIT" => Some("get".to_string()),
+                _ => None,
+            })
         })
         .unwrap_or_else(|| infer_default_method(cmd_leaf));
+    let is_list = command_type.as_deref() == Some("LIST")
+        || method == "list"
+        || method == "aggregatedList"
+        || method == "search"
+        || method.starts_with("list")
+        || cmd_leaf == "list"
+        || cmd_leaf.starts_with("list-")
+        || cmd_leaf == "search";
 
     let mut static_fields = BTreeMap::new();
-    if let Some(sf) = req.get("static_fields").and_then(|v| v.as_mapping()) {
+    if let Some(sf) =
+        lookup_req_track_or_top(req, tracks, "static_fields").and_then(|v| v.as_mapping())
+    {
         for (k, v) in sf {
             if let (Some(ks), Ok(jv)) = (k.as_str(), serde_json::to_value(v))
                 && let Ok(js) = serde_json::to_string(&jv)
@@ -1218,9 +1238,10 @@ fn extract_declarative(
                 }
             };
             if matches!(cmd_leaf, "update" | "edit" | "modify") {
-                push_if_missing(&mut params, "update-labels", &api_field, "dict", false);
-                let rm_field = format!("__remove_labels__:{api_field}");
-                let clr_field = format!("__clear_labels__:{api_field}");
+                let upd_field = format!("__update_map__:{api_field}");
+                let rm_field = format!("__remove_map__:{api_field}");
+                let clr_field = format!("__clear_map__:{api_field}");
+                push_if_missing(&mut params, "update-labels", &upd_field, "dict", false);
                 push_if_missing(&mut params, "remove-labels", &rm_field, "str", true);
                 push_if_missing(&mut params, "clear-labels", &clr_field, "bool", false);
             } else {
@@ -1263,6 +1284,7 @@ fn extract_declarative(
         response_id_field,
         async_collection,
         removed_flags,
+        is_list,
     })
 }
 
@@ -1368,8 +1390,17 @@ fn collect_params(
         let api_field = pmap
             .get("api_field")
             .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
+            .map(|s| s.to_string())
+            .or_else(|| {
+                // Support `resource_method_params: { '<api_field>': '{__relative_name__}' }`
+                // used by 162 autogenerated YAML resource flags that omit top-level `api_field`.
+                pmap.get("resource_method_params")
+                    .and_then(|v| v.as_mapping())
+                    .and_then(|rmp| rmp.keys().next())
+                    .and_then(|k| k.as_str())
+                    .map(|s| s.to_string())
+            })
+            .unwrap_or_default();
         let required = !in_group
             && pmap
                 .get("required")
@@ -1377,9 +1408,29 @@ fn collect_params(
                 .unwrap_or(false);
         let action = pmap.get("action").and_then(|v| v.as_str()).unwrap_or("");
         let raw_type = pmap.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        // Autogenerated map params use `spec: [{api_field: key}, {api_field: value}]`
+        let spec_is_kv_map = pmap
+            .get("spec")
+            .and_then(|v| v.as_sequence())
+            .is_some_and(|seq| {
+                seq.len() == 2
+                    && seq.iter().any(|s| {
+                        s.as_mapping()
+                            .and_then(|m| m.get("api_field"))
+                            .and_then(|v| v.as_str())
+                            == Some("key")
+                    })
+                    && seq.iter().any(|s| {
+                        s.as_mapping()
+                            .and_then(|m| m.get("api_field"))
+                            .and_then(|v| v.as_str())
+                            == Some("value")
+                    })
+            });
         let type_is_dict = raw_type.eq_ignore_ascii_case("arg_dict")
             || raw_type.contains("ArgDict")
             || api_field.ends_with(".additionalProperties")
+            || spec_is_kv_map
             || (pmap.get("type").and_then(|v| v.as_mapping()).is_some()
                 && pmap
                     .get("type")
@@ -1446,7 +1497,7 @@ fn collect_params(
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
         if is_clearable && (type_is_dict || norm_arg_name == "labels") {
-            // Autogenerated `clearable: true` map/labels params expose `--update-<name>`,
+            // Autogenerated `clearable: true` map params expose `--update-<name>`,
             // `--remove-<name>`, `--clear-<name>` (in addition to `--<name>`).
             let base_field = api_field
                 .strip_suffix(".additionalProperties")
@@ -1456,7 +1507,7 @@ fn collect_params(
                 out,
                 DeclarativeParam {
                     arg_name: format!("update-{norm_arg_name}"),
-                    api_field: base_field.clone(),
+                    api_field: format!("__update_map__:{base_field}"),
                     required: false,
                     repeated: false,
                     param_type: "dict".to_string(),
@@ -1469,7 +1520,7 @@ fn collect_params(
                 out,
                 DeclarativeParam {
                     arg_name: format!("remove-{norm_arg_name}"),
-                    api_field: format!("__remove_labels__:{base_field}"),
+                    api_field: format!("__remove_map__:{base_field}"),
                     required: false,
                     repeated: true,
                     param_type: "str".to_string(),
@@ -1482,13 +1533,53 @@ fn collect_params(
                 out,
                 DeclarativeParam {
                     arg_name: format!("clear-{norm_arg_name}"),
-                    api_field: format!("__clear_labels__:{base_field}"),
+                    api_field: format!("__clear_map__:{base_field}"),
                     required: false,
                     repeated: false,
                     param_type: "bool".to_string(),
                     default_value: None,
                     help_text: String::new(),
                     choices: BTreeMap::new(),
+                },
+            );
+        } else if is_clearable && repeated {
+            push_or_merge_param(
+                out,
+                DeclarativeParam {
+                    arg_name: format!("clear-{norm_arg_name}"),
+                    api_field: format!("__clear_list__:{api_field}"),
+                    required: false,
+                    repeated: false,
+                    param_type: "bool".to_string(),
+                    default_value: None,
+                    help_text: String::new(),
+                    choices: BTreeMap::new(),
+                },
+            );
+            push_or_merge_param(
+                out,
+                DeclarativeParam {
+                    arg_name: format!("add-{norm_arg_name}"),
+                    api_field: format!("__add_list__:{api_field}"),
+                    required: false,
+                    repeated: true,
+                    param_type: param_type.clone(),
+                    default_value: None,
+                    help_text: help_text.clone(),
+                    choices: choices.clone(),
+                },
+            );
+            push_or_merge_param(
+                out,
+                DeclarativeParam {
+                    arg_name: format!("remove-{norm_arg_name}"),
+                    api_field: format!("__remove_list__:{api_field}"),
+                    required: false,
+                    repeated: true,
+                    param_type: param_type.clone(),
+                    default_value: None,
+                    help_text: String::new(),
+                    choices: choices.clone(),
                 },
             );
         } else if is_clearable {
@@ -1496,7 +1587,7 @@ fn collect_params(
                 out,
                 DeclarativeParam {
                     arg_name: format!("clear-{norm_arg_name}"),
-                    api_field: format!("__clear_labels__:{api_field}"),
+                    api_field: format!("__clear_scalar__:{api_field}"),
                     required: false,
                     repeated: false,
                     param_type: "bool".to_string(),
@@ -1505,34 +1596,6 @@ fn collect_params(
                     choices: BTreeMap::new(),
                 },
             );
-            if repeated {
-                push_or_merge_param(
-                    out,
-                    DeclarativeParam {
-                        arg_name: format!("add-{norm_arg_name}"),
-                        api_field: api_field.clone(),
-                        required: false,
-                        repeated: true,
-                        param_type: param_type.clone(),
-                        default_value: None,
-                        help_text: help_text.clone(),
-                        choices: choices.clone(),
-                    },
-                );
-                push_or_merge_param(
-                    out,
-                    DeclarativeParam {
-                        arg_name: format!("remove-{norm_arg_name}"),
-                        api_field: format!("__remove_labels__:{api_field}"),
-                        required: false,
-                        repeated: true,
-                        param_type: param_type.clone(),
-                        default_value: None,
-                        help_text: String::new(),
-                        choices: choices.clone(),
-                    },
-                );
-            }
         }
         push_or_merge_param(
             out,
@@ -2158,19 +2221,26 @@ fn synthesize_python_command(
         }
     }
 
-    let decl = best.map(|(_, _api, ver, coll, method)| DeclarativeCommandSpec {
-        api_version: Some(ver),
-        collection: coll,
-        method,
-        static_fields: BTreeMap::new(),
-        resource_ref: None,
-        resource_inline: None,
-        resource_is_positional: true,
-        params: params.clone(),
-        output_format: output_format.clone(),
-        response_id_field: None,
-        async_collection: None,
-        removed_flags: Vec::new(),
+    let decl = best.map(|(_, _api, ver, coll, method)| {
+        let is_list = method == "list"
+            || method == "aggregatedList"
+            || method == "search"
+            || method.starts_with("list");
+        DeclarativeCommandSpec {
+            api_version: Some(ver),
+            collection: coll,
+            method,
+            static_fields: BTreeMap::new(),
+            resource_ref: None,
+            resource_inline: None,
+            resource_is_positional: true,
+            params: params.clone(),
+            output_format: output_format.clone(),
+            response_id_field: None,
+            async_collection: None,
+            removed_flags: Vec::new(),
+            is_list,
+        }
     });
 
     (brief, output_format, params, decl)
@@ -2341,4 +2411,172 @@ fn resolve_candidate_apis(
         push_if(a);
     }
     out
+}
+
+#[derive(Debug, Clone)]
+enum MsgFieldKind {
+    Bool,
+    Int,
+    Float,
+    Message(String),
+}
+
+type ApiMessageTypes = BTreeMap<(String, String), BTreeMap<String, BTreeMap<String, MsgFieldKind>>>;
+
+fn parse_all_message_types(apis_dir: &Path) -> ApiMessageTypes {
+    let mut out: ApiMessageTypes = BTreeMap::new();
+    let class_re = Regex::new(r"^(\s*)class\s+([A-Za-z0-9_]+)\(_messages\.Message\):").unwrap();
+    let scalar_re = Regex::new(
+        r"^\s+([A-Za-z0-9_]+)\s*=\s*_messages\.(BooleanField|IntegerField|FloatField)\(",
+    )
+    .unwrap();
+    let msg_re = Regex::new(
+        r#"^\s+([A-Za-z0-9_]+)\s*=\s*_messages\.MessageField\(\s*['"]([A-Za-z0-9_.]+)['"]"#,
+    )
+    .unwrap();
+
+    let Ok(api_entries) = fs::read_dir(apis_dir) else {
+        return out;
+    };
+    for api_entry in api_entries.flatten() {
+        if !api_entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            continue;
+        }
+        let api_name = api_entry.file_name().to_string_lossy().to_string();
+        if api_name.starts_with('_') {
+            continue;
+        }
+        let Ok(ver_entries) = fs::read_dir(api_entry.path()) else {
+            continue;
+        };
+        for ver_entry in ver_entries.flatten() {
+            if !ver_entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                continue;
+            }
+            let ver_name = ver_entry.file_name().to_string_lossy().to_string();
+            if ver_name.starts_with('_') {
+                continue;
+            }
+            let msg_path = ver_entry
+                .path()
+                .join(format!("{api_name}_{ver_name}_messages.py"));
+            let Ok(src) = fs::read_to_string(&msg_path) else {
+                continue;
+            };
+            let mut api_msgs: BTreeMap<String, BTreeMap<String, MsgFieldKind>> = BTreeMap::new();
+            let mut class_stack: Vec<(usize, String)> = Vec::new();
+            for line in src.lines() {
+                if let Some(cap) = class_re.captures(line) {
+                    let indent = cap[1].len();
+                    let name = cap[2].to_string();
+                    while class_stack.last().is_some_and(|(ci, _)| *ci >= indent) {
+                        class_stack.pop();
+                    }
+                    class_stack.push((indent, name));
+                    continue;
+                }
+                let trimmed = line.trim();
+                if trimmed.is_empty() || trimmed.starts_with('#') {
+                    continue;
+                }
+                let line_indent = line.len() - line.trim_start().len();
+                while class_stack.last().is_some_and(|(ci, _)| *ci >= line_indent) {
+                    class_stack.pop();
+                }
+                let Some((_, cur_class)) = class_stack.last() else {
+                    continue;
+                };
+                if let Some(cap) = scalar_re.captures(line) {
+                    let field_name = cap[1].to_string();
+                    let kind = match &cap[2] {
+                        "BooleanField" => MsgFieldKind::Bool,
+                        "IntegerField" => MsgFieldKind::Int,
+                        _ => MsgFieldKind::Float,
+                    };
+                    api_msgs
+                        .entry(cur_class.clone())
+                        .or_default()
+                        .insert(field_name, kind);
+                } else if let Some(cap) = msg_re.captures(line) {
+                    let field_name = cap[1].to_string();
+                    let target = cap[2].rsplit('.').next().unwrap_or(&cap[2]).to_string();
+                    api_msgs
+                        .entry(cur_class.clone())
+                        .or_default()
+                        .insert(field_name, MsgFieldKind::Message(target));
+                }
+            }
+            if !api_msgs.is_empty() {
+                out.insert((api_name.clone(), ver_name), api_msgs);
+            }
+        }
+    }
+    out
+}
+
+fn infer_implicit_param_types(reg: &mut SdkRegistry, msg_types: &ApiMessageTypes) {
+    for entry in reg.commands.values_mut() {
+        let Some(ref mut spec) = entry.declarative else {
+            continue;
+        };
+        let Some((api_name, _)) = spec.collection.split_once('.') else {
+            continue;
+        };
+        let ver = spec
+            .api_version
+            .clone()
+            .or_else(|| reg.default_api_versions.get(api_name).cloned());
+        let Some(ver) = ver else {
+            continue;
+        };
+        let api_key = format!("{api_name}/{ver}");
+        let Some(api) = reg.apis.get(&api_key) else {
+            continue;
+        };
+        let method_id = format!("{}.{}", spec.collection, spec.method);
+        let Some(method) = api.methods.get(&method_id) else {
+            continue;
+        };
+        let Some(req_type) = method.request_type_name.as_deref() else {
+            continue;
+        };
+        let Some(api_msgs) = msg_types.get(&(api_name.to_string(), ver)) else {
+            continue;
+        };
+        for param in &mut spec.params {
+            if param.param_type != "str"
+                || param.api_field.is_empty()
+                || param.api_field.starts_with("__")
+                || !param.choices.is_empty()
+            {
+                continue;
+            }
+            let mut cur_msg = req_type;
+            let segs: Vec<&str> = param.api_field.split('.').collect();
+            let mut resolved: Option<&'static str> = None;
+            for (idx, &seg) in segs.iter().enumerate() {
+                let Some(fields) = api_msgs.get(cur_msg) else {
+                    break;
+                };
+                let Some(fk) = fields.get(seg) else {
+                    break;
+                };
+                if idx + 1 == segs.len() {
+                    resolved = match fk {
+                        MsgFieldKind::Bool => Some("bool"),
+                        MsgFieldKind::Int => Some("int"),
+                        MsgFieldKind::Float => Some("float"),
+                        MsgFieldKind::Message(_) => None,
+                    };
+                } else if let MsgFieldKind::Message(next_msg) = fk {
+                    cur_msg = next_msg.as_str();
+                } else {
+                    break;
+                }
+            }
+            if let Some(ty) = resolved {
+                param.param_type = ty.to_string();
+            }
+        }
+    }
 }

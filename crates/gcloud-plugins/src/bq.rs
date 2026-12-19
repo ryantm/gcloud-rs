@@ -427,7 +427,63 @@ fn execute_bq(
         }
         "mk" => {
             let proj = ctx.require_project()?;
-            let pos = bq_positionals(args, &["--location", "--description", "--default_table_expiration", "--schema"]);
+            let mut want_table = false;
+            let mut want_dataset = false;
+            for a in args.iter().skip(1).take_while(|a| a.as_str() != "--") {
+                match a.as_str() {
+                    "-t" | "--table" | "--table=true" => want_table = true,
+                    "-d" | "--dataset" | "--dataset=true" => want_dataset = true,
+                    "-m" | "--model" | "--routine" | "--connection" | "--reservation"
+                    | "--transfer_config" | "--capacity_commitment" => {
+                        return Err(gcloud_core::GcloudError::InvalidArgument {
+                            command: "bq.mk".into(),
+                            flag: a.clone(),
+                            message: format!(
+                                "Unsupported BigQuery resource type flag '{a}' in bq mk."
+                            ),
+                        });
+                    }
+                    s if s.starts_with('-') && !s.starts_with("--") && !s.contains('=') && s.len() > 2 => {
+                        for ch in s[1..].chars() {
+                            match ch {
+                                't' => want_table = true,
+                                'd' => want_dataset = true,
+                                'f' => {}
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if want_table && want_dataset {
+                return Err(gcloud_core::GcloudError::InvalidArgument {
+                    command: "bq.mk".into(),
+                    flag: "--table / --dataset".into(),
+                    message: "Cannot specify both --table (-t) and --dataset (-d).".into(),
+                });
+            }
+            let pos = bq_positionals(
+                args,
+                &[
+                    "--location",
+                    "--description",
+                    "--default_table_expiration",
+                    "--default_partition_expiration",
+                    "--expiration",
+                    "--schema",
+                    "--view",
+                    "--materialized_view",
+                    "--external_table_definition",
+                    "--time_partitioning_type",
+                    "--time_partitioning_field",
+                    "--time_partitioning_expiration",
+                    "--clustering_fields",
+                    "--label",
+                    "--destination_kms_key",
+                    "--project_id",
+                ],
+            );
             let raw = pos.first().copied().filter(|s| !s.is_empty()).ok_or_else(|| {
                 gcloud_core::GcloudError::InvalidArgument {
                     command: "bq.mk".into(),
@@ -440,6 +496,20 @@ fn execute_bq(
             let exp = bq_flag_val(args, &["--default_table_expiration"]);
             let schema_arg = bq_flag_val(args, &["--schema"]).or_else(|| pos.get(1).copied());
             let (target_proj, res) = split_bq_project_resource(raw, &proj);
+            if want_table && !res.contains('.') {
+                return Err(gcloud_core::GcloudError::InvalidArgument {
+                    command: "bq.mk".into(),
+                    flag: "--table".into(),
+                    message: format!("Expected DATASET.TABLE for --table (-t), got '{raw}'."),
+                });
+            }
+            if want_dataset && res.contains('.') {
+                return Err(gcloud_core::GcloudError::InvalidArgument {
+                    command: "bq.mk".into(),
+                    flag: "--dataset".into(),
+                    message: format!("Expected DATASET (without '.') for --dataset (-d), got '{raw}'."),
+                });
+            }
             let enc_proj = encode_bq_seg(target_proj, "bq.mk", "PROJECT_ID")?;
             let http = HttpClient::from_context(ctx)?;
             let tok = AuthManager::get_access_token(ctx, &http)?;
@@ -521,20 +591,58 @@ fn execute_bq(
         }
         "rm" => {
             let proj = ctx.require_project()?;
-            let recursive = args
-                .iter()
-                .skip(1)
-                .take_while(|a| a.as_str() != "--")
-                .any(|a| {
-                    a == "-r"
-                        || a == "--recursive"
-                        || a == "--recursive=true"
-                        || (a.starts_with('-')
-                            && !a.starts_with("--")
-                            && !a.contains('=')
-                            && a[1..].chars().all(|c| matches!(c, 'r' | 'f' | 'd' | 't'))
-                            && a.contains('r'))
+            let mut recursive = false;
+            let mut want_table = false;
+            let mut want_dataset = false;
+            for a in args.iter().skip(1).take_while(|a| a.as_str() != "--") {
+                match a.as_str() {
+                    "-r" | "--recursive" | "--recursive=true" => recursive = true,
+                    "-t" | "--table" | "--table=true" => want_table = true,
+                    "-d" | "--dataset" | "--dataset=true" => want_dataset = true,
+                    "-f" | "--force" | "--force=true" | "--force=false" | "--recursive=false"
+                    | "--table=false" | "--dataset=false" => {}
+                    s if s.starts_with('-')
+                        && !s.starts_with("--")
+                        && !s.contains('=')
+                        && s.len() > 2 =>
+                    {
+                        for ch in s[1..].chars() {
+                            match ch {
+                                'r' => recursive = true,
+                                'f' => {}
+                                't' => want_table = true,
+                                'd' => want_dataset = true,
+                                other => {
+                                    return Err(gcloud_core::GcloudError::InvalidArgument {
+                                        command: "bq.rm".into(),
+                                        flag: format!("-{other}"),
+                                        message: format!(
+                                            "Unsupported or unrecognized flag '-{other}' in bq rm."
+                                        ),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    s if s.starts_with('-') => {
+                        return Err(gcloud_core::GcloudError::InvalidArgument {
+                            command: "bq.rm".into(),
+                            flag: s.to_string(),
+                            message: format!(
+                                "Unsupported or unrecognized flag '{s}' in bq rm."
+                            ),
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            if want_table && want_dataset {
+                return Err(gcloud_core::GcloudError::InvalidArgument {
+                    command: "bq.rm".into(),
+                    flag: "--table / --dataset".into(),
+                    message: "Cannot specify both --table (-t) and --dataset (-d).".into(),
                 });
+            }
             let pos = bq_positionals(args, &[]);
             if pos.is_empty() {
                 return Err(gcloud_core::GcloudError::InvalidArgument {
@@ -555,6 +663,34 @@ fn execute_bq(
                     });
                 }
                 let (target_proj, res) = split_bq_project_resource(raw, &proj);
+                let is_table = res.contains('.');
+                if want_table && !is_table {
+                    return Err(gcloud_core::GcloudError::InvalidArgument {
+                        command: "bq.rm".into(),
+                        flag: "--table".into(),
+                        message: format!(
+                            "Refusing to delete dataset '{raw}' when --table (-t) is specified."
+                        ),
+                    });
+                }
+                if want_dataset && is_table {
+                    return Err(gcloud_core::GcloudError::InvalidArgument {
+                        command: "bq.rm".into(),
+                        flag: "--dataset".into(),
+                        message: format!(
+                            "Refusing to delete table '{raw}' when --dataset (-d) is specified."
+                        ),
+                    });
+                }
+                if recursive && is_table {
+                    return Err(gcloud_core::GcloudError::InvalidArgument {
+                        command: "bq.rm".into(),
+                        flag: "--recursive".into(),
+                        message: format!(
+                            "Cannot specify --recursive (-r) when deleting a table ('{raw}')."
+                        ),
+                    });
+                }
                 let enc_proj = encode_bq_seg(target_proj, "bq.rm", "PROJECT_ID")?;
                 let url = if let Some((ds, tbl)) = res.split_once('.') {
                     let enc_ds = encode_bq_seg(ds, "bq.rm", "DATASET")?;

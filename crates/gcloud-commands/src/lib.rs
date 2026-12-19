@@ -204,7 +204,8 @@ pub fn validate_api_path(command: &str, path: &str) -> Result<()> {
         let decoded = percent_encoding::percent_decode_str(seg).decode_utf8_lossy();
         if gcloud_http::is_dot_segment(seg)
             || gcloud_http::is_dot_segment(&decoded)
-            || decoded.contains('\\')
+            || decoded.contains(['\\', '?', '#'])
+            || decoded.split('/').any(gcloud_http::is_dot_segment)
         {
             return Err(gcloud_core::GcloudError::InvalidArgument {
                 command: command.to_string(),
@@ -401,6 +402,8 @@ fn api_list_paginated_inner(
         if let Some(arr) = json.get(items_field).and_then(|v| v.as_array()) {
             all_items.extend(arr.iter().cloned());
         }
+        // Match Python `list_pager.YieldFromList(..., limit=args.limit)`: stop paginating once
+        // `limit` items are collected (even with `--sort-by`, since Python sorts the yielded page).
         if let Some(lim) = ctx.flags.limit
             && ctx.flags.filter.is_none()
             && ctx.flags.flatten.is_empty()

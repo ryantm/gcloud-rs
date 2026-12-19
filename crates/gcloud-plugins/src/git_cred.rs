@@ -80,7 +80,12 @@ pub fn run_git_credential(args: &[String]) -> i32 {
     let Ok(http) = HttpClient::from_context(&ctx) else {
         return 1;
     };
-    let account = ctx.account().unwrap_or_else(|| "None".to_string());
+    let account = if clean_host == "googlesource.com" || clean_host.ends_with(".googlesource.com") {
+        // Upstream git_helper.py:156-165: *.googlesource.com OAuth2 Basic auth requires `git-account`
+        "git-account".to_string()
+    } else {
+        ctx.account().unwrap_or_else(|| "None".to_string())
+    };
     match AuthManager::get_access_token(&ctx, &http) {
         Ok(tok) => {
             println!("username={account}");

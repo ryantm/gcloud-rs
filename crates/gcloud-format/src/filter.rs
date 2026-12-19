@@ -51,6 +51,9 @@ pub fn validate_filter(expr: &str) -> Result<(), String> {
 
     let raw_tokens = tokenize(trimmed);
     let mut in_list_depth: usize = 0;
+    let is_valid_bare_op =
+        |s: &str| matches!(s, "=" | "!=" | ":" | "~" | "!~" | "<" | "<=" | ">" | ">=");
+    let mut prev_was_value_pos = false;
     for i in 0..raw_tokens.len() {
         if raw_tokens[i] == Token::LParen {
             let starts_list = i > 0
@@ -67,16 +70,26 @@ pub fn validate_filter(expr: &str) -> Result<(), String> {
             if starts_list || in_list_depth > 0 {
                 in_list_depth += 1;
             }
+            prev_was_value_pos = false;
             continue;
         }
         if raw_tokens[i] == Token::RParen {
             in_list_depth = in_list_depth.saturating_sub(1);
+            prev_was_value_pos = false;
             continue;
         }
         if let Token::Word(w) = &raw_tokens[i] {
-            if in_list_depth == 0 && has_malformed_operator(w) {
+            let in_rhs_value_pos = !prev_was_value_pos
+                && i > 0
+                && matches!(
+                    &raw_tokens[i - 1],
+                    Token::Word(prev)
+                        if is_valid_bare_op(prev) || ends_with_dangling_operator(prev)
+                );
+            if in_list_depth == 0 && !in_rhs_value_pos && has_malformed_operator(w) {
                 return Err(format!("Malformed operator in filter [{trimmed}]."));
             }
+            prev_was_value_pos = in_rhs_value_pos;
             // Only `=` and `:` allow list operands `(...)`; `!=`, `<`, `<=`, `>`, `>=`, `~`, `!~` before `(` are invalid
             let is_bad_op_before_list = i + 1 < raw_tokens.len()
                 && raw_tokens[i + 1] == Token::LParen
@@ -87,6 +100,22 @@ pub fn validate_filter(expr: &str) -> Result<(), String> {
             if is_bad_op_before_list {
                 return Err(format!("Term operand expected in filter [{trimmed}]."));
             }
+        } else {
+            // Unquoted logical keyword (AND/OR/NOT) immediately after `key=` / `key =` is invalid
+            // outside IN-lists (unless quoted, in which case it is Token::Word).
+            if in_list_depth == 0
+                && i > 0
+                && matches!(
+                    &raw_tokens[i - 1],
+                    Token::Word(prev)
+                        if is_valid_bare_op(prev) || ends_with_dangling_operator(prev)
+                )
+            {
+                return Err(format!(
+                    "Logical operator not expected in filter [{trimmed}]."
+                ));
+            }
+            prev_was_value_pos = false;
         }
     }
 
@@ -199,6 +228,11 @@ pub fn validate_filter(expr: &str) -> Result<(), String> {
                     if rhs_raw.is_empty() {
                         return Err(format!("Term operand expected in filter [{trimmed}]."));
                     }
+                    if matches!(rhs_raw, "AND" | "OR" | "NOT") {
+                        return Err(format!(
+                            "Logical operator not expected in filter [{trimmed}]."
+                        ));
+                    }
                     if op == "=" && rhs_raw.starts_with('=') {
                         return Err(format!("Invalid operator [==] in filter [{trimmed}]."));
                     }
@@ -214,6 +248,15 @@ pub fn validate_filter(expr: &str) -> Result<(), String> {
                             return Err(format!("Filter expression RE pattern [{pat}]: {e}"));
                         }
                     }
+                } else if !w.starts_with('"')
+                    && !w.starts_with('\'')
+                    && w.contains('.')
+                    && w.contains('(')
+                    && w.ends_with(')')
+                {
+                    return Err(format!(
+                        "Operator expected after key transform [{w}] in filter [{trimmed}]."
+                    ));
                 }
                 prev_was_term = true;
             }
@@ -772,22 +815,31 @@ fn unquote_unescape(s: &str) -> String {
 }
 
 fn eval_comparison(res: &Value, path: &str, op: &str, rhs: &str) -> bool {
-    let values: Vec<Value> = if path.contains('(') {
+    let (values, is_empty_array): (Vec<Value>, bool) = if path.contains('(') {
         let cols = crate::projection::parse_columns(path);
         if let Some(col) = cols.first() {
-            let s = crate::projection::eval_column(res, col);
-            if s.is_empty() {
-                Vec::new()
-            } else {
-                vec![Value::String(s)]
+            match crate::projection::eval_column_value(res, col) {
+                Value::Null => (Vec::new(), false),
+                Value::Array(arr) if arr.is_empty() => (Vec::new(), true),
+                Value::Array(arr) => (arr, false),
+                other => (vec![other], false),
             }
         } else {
-            Vec::new()
+            (Vec::new(), false)
         }
     } else {
-        crate::projection::lookup_values(res, path)
+        let vals = crate::projection::lookup_values(res, path);
+        let empty_arr = vals.is_empty()
+            && matches!(
+                crate::projection::lookup_single(res, path),
+                Some(Value::Array(a)) if a.is_empty()
+            );
+        (vals, empty_arr)
     };
     if values.is_empty() {
+        if is_empty_array {
+            return matches!(op, "!=" | "!~");
+        }
         return match op {
             "=" => rhs.is_empty() || rhs.eq_ignore_ascii_case("null"),
             "!=" => !(rhs.is_empty() || rhs.eq_ignore_ascii_case("null")),
@@ -843,7 +895,7 @@ fn value_matches_has(val: &Value, rhs: &str) -> bool {
 
 fn str_matches_has(s: &str, rhs: &str) -> bool {
     if rhs.contains('*') {
-        let pat = format!("(?i)^{}$", regex::escape(rhs).replace(r"\*", ".*"));
+        let pat = format!("(?is)^{}$", regex::escape(rhs).replace(r"\*", ".*"));
         Regex::new(&pat).map(|re| re.is_match(s)).unwrap_or(false)
     } else {
         s.to_ascii_lowercase().contains(&rhs.to_ascii_lowercase())
@@ -888,18 +940,48 @@ fn value_matches_eq(val: &Value, rhs: &str) -> bool {
 }
 
 fn compare_ord(val: &Value, rhs: &str, op: &str) -> bool {
-    let s = value_to_string(val);
-    let ord = if let (Ok(a), Ok(b)) = (s.parse::<i128>(), rhs.parse::<i128>()) {
-        a.cmp(&b)
-    } else if let (Ok(a), Ok(b)) = (s.parse::<u128>(), rhs.parse::<u128>()) {
-        a.cmp(&b)
-    } else if let (Ok(a), Ok(b)) = (s.parse::<f64>(), rhs.parse::<f64>())
-        && a.is_finite()
-        && b.is_finite()
-    {
-        a.partial_cmp(&b).unwrap_or(std::cmp::Ordering::Equal)
-    } else {
-        s.as_str().cmp(rhs)
+    let parse_bool_i128 = |s: &str| -> Option<i128> {
+        if s.eq_ignore_ascii_case("true") {
+            Some(1)
+        } else if s.eq_ignore_ascii_case("false") {
+            Some(0)
+        } else {
+            None
+        }
+    };
+    let ord = match val {
+        Value::Bool(b) => {
+            let a: i128 = if *b { 1 } else { 0 };
+            if let Some(bv) = parse_bool_i128(rhs).or_else(|| rhs.parse::<i128>().ok()) {
+                a.cmp(&bv)
+            } else if let Ok(bf) = rhs.parse::<f64>()
+                && bf.is_finite()
+            {
+                (a as f64)
+                    .partial_cmp(&bf)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            } else {
+                value_to_string(val).as_str().cmp(rhs)
+            }
+        }
+        _ => {
+            let s = value_to_string(val);
+            if let (Ok(a), Some(b)) = (
+                s.parse::<i128>(),
+                rhs.parse::<i128>().ok().or_else(|| parse_bool_i128(rhs)),
+            ) {
+                a.cmp(&b)
+            } else if let (Ok(a), Ok(b)) = (s.parse::<u128>(), rhs.parse::<u128>()) {
+                a.cmp(&b)
+            } else if let (Ok(a), Ok(b)) = (s.parse::<f64>(), rhs.parse::<f64>())
+                && a.is_finite()
+                && b.is_finite()
+            {
+                a.partial_cmp(&b).unwrap_or(std::cmp::Ordering::Equal)
+            } else {
+                s.as_str().cmp(rhs)
+            }
+        }
     };
     match op {
         "<" => ord == std::cmp::Ordering::Less,

@@ -78,6 +78,7 @@ pub fn dispatch_spanner(
                     })?;
                 instance_obj.insert("nodeCount".into(), json!(n));
             }
+            gcloud_http::validate_path_segment(&project, "project")?;
             let mut val = api_mutate(
                 ctx,
                 "POST",
@@ -113,6 +114,7 @@ pub fn dispatch_spanner(
         ["instances", "delete"] => {
             let project = ctx.require_project()?;
             let inst = req_pos(ctx, args, "INSTANCE")?;
+            gcloud_http::validate_path_segment(&project, "project")?;
             gcloud_http::validate_path_segment(inst, "INSTANCE")?;
             let _ = api_mutate(
                 ctx,
@@ -128,6 +130,7 @@ pub fn dispatch_spanner(
         ["instances", "describe"] => {
             let project = ctx.require_project()?;
             let inst = req_pos(ctx, args, "INSTANCE")?;
+            gcloud_http::validate_path_segment(&project, "project")?;
             gcloud_http::validate_path_segment(inst, "INSTANCE")?;
             let val = api_get(
                 ctx,
@@ -237,6 +240,7 @@ pub fn dispatch_spanner(
             let project = ctx.require_project()?;
             let db = req_pos(ctx, args, "DATABASE")?;
             let inst = resolve_spanner_instance(ctx, args)?;
+            gcloud_http::validate_path_segment(&project, "project")?;
             gcloud_http::validate_path_segment(&inst, "--instance")?;
             gcloud_http::validate_path_segment(db, "DATABASE")?;
             let _ = api_mutate(
@@ -254,6 +258,7 @@ pub fn dispatch_spanner(
             let project = ctx.require_project()?;
             let db = req_pos(ctx, args, "DATABASE")?;
             let inst = resolve_spanner_instance(ctx, args)?;
+            gcloud_http::validate_path_segment(&project, "project")?;
             gcloud_http::validate_path_segment(&inst, "--instance")?;
             gcloud_http::validate_path_segment(db, "DATABASE")?;
             let val = api_get(
@@ -780,6 +785,9 @@ pub fn dispatch_scheduler(
             let project = ctx.require_project()?;
             let job = req_pos(ctx, args, "JOB")?;
             let loc = req_flag(ctx, args, "location")?;
+            gcloud_http::validate_path_segment(&project, "project")?;
+            gcloud_http::validate_path_segment(loc, "--location")?;
+            gcloud_http::validate_path_segment(job, "JOB")?;
             let action = sub[1];
             let val = api_mutate(
                 ctx,

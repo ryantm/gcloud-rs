@@ -155,6 +155,7 @@ fn sa_create(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput
         "accountId": name,
         "serviceAccount": sa_obj
     });
+    gcloud_http::validate_path_segment(&project, "project")?;
     let val = api_mutate(
         ctx,
         "POST",
@@ -428,14 +429,46 @@ fn sa_keys_delete(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandO
             flag: "--iam-account".into(),
             message: "Must be specified.".into(),
         })?;
-    let key_id = key_raw.rsplit('/').next().unwrap_or(key_raw);
-    gcloud_http::validate_path_segment(key_id, "KEY-ID").map_err(|_| {
-        GcloudError::InvalidArgument {
-            command: ctx.command_dot_path.clone(),
-            flag: "KEY-ID".into(),
-            message: format!("Invalid service account key ID: '{key_raw}'."),
+    let key_id = if key_raw.contains('/') {
+        let parts: Vec<&str> = key_raw.split('/').collect();
+        if parts.len() != 6
+            || parts[0] != "projects"
+            || parts[2] != "serviceAccounts"
+            || parts[4] != "keys"
+        {
+            return Err(GcloudError::InvalidArgument {
+                command: ctx.command_dot_path.clone(),
+                flag: "KEY-ID".into(),
+                message: format!(
+                    "Invalid service account key resource: '{key_raw}'. Expected KEY-ID or projects/<project>/serviceAccounts/<email>/keys/<key-id>."
+                ),
+            });
         }
-    })?;
+        gcloud_http::validate_path_segment(parts[1], "project")?;
+        gcloud_http::validate_path_segment(parts[3], "service account email")?;
+        gcloud_http::validate_path_segment(parts[5], "KEY-ID")?;
+        let target_email = email.rsplit('/').next().unwrap_or(email);
+        if parts[3] != target_email {
+            return Err(GcloudError::InvalidArgument {
+                command: ctx.command_dot_path.clone(),
+                flag: "KEY-ID".into(),
+                message: format!(
+                    "Key resource service account [{}] does not match --iam-account [{email}].",
+                    parts[3]
+                ),
+            });
+        }
+        parts[5]
+    } else {
+        gcloud_http::validate_path_segment(key_raw, "KEY-ID").map_err(|_| {
+            GcloudError::InvalidArgument {
+                command: ctx.command_dot_path.clone(),
+                flag: "KEY-ID".into(),
+                message: format!("Invalid service account key ID: '{key_raw}'."),
+            }
+        })?;
+        key_raw.as_str()
+    };
     let _ = api_mutate(
         ctx,
         "DELETE",
@@ -676,7 +709,11 @@ fn services_toggle(
             message: "Must be specified.".into(),
         });
     }
+    gcloud_http::validate_path_segment(&project, "project")?;
     if action == "enable" && args.positionals.len() > 1 {
+        for svc in &args.positionals {
+            gcloud_http::validate_path_segment(svc, "SERVICE")?;
+        }
         let val = api_mutate(
             ctx,
             "POST",
@@ -691,6 +728,7 @@ fn services_toggle(
     }
     let mut vals = Vec::new();
     for svc in &args.positionals {
+        gcloud_http::validate_path_segment(svc, "SERVICE")?;
         let req_body = if action == "disable" && args.bool_flag("force") {
             json!({"disableDependentServices": true})
         } else {

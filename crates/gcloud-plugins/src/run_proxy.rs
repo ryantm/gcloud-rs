@@ -325,12 +325,24 @@ fn handle_proxy_client(
             use std::fmt::Write as _;
             let mut hdr = format!("HTTP/1.1 {} {}\r\n", resp.status, resp.reason);
             let mut upstream_cl: Option<&str> = None;
+            let did_decompress = !is_head
+                && !resp.body.is_empty()
+                && resp
+                    .headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
+                    .is_some_and(|(_, v)| {
+                        let low = v.to_ascii_lowercase();
+                        low.contains("gzip") || low.contains("deflate")
+                    });
             for (k, v) in &resp.headers {
                 if k.eq_ignore_ascii_case("content-length") {
                     upstream_cl = Some(v.as_str());
+                } else if k.eq_ignore_ascii_case("content-encoding") && did_decompress {
+                    continue;
                 } else if !matches!(
                     k.to_ascii_lowercase().as_str(),
-                    "transfer-encoding" | "connection" | "content-encoding"
+                    "transfer-encoding" | "connection"
                 ) {
                     let _ = write!(hdr, "{k}: {v}\r\n");
                 }

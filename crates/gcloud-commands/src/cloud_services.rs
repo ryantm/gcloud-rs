@@ -770,8 +770,26 @@ pub fn dispatch_secrets(
         ["versions", "access"] => {
             let ver = req_pos(ctx, args, "VERSION")?;
             let path = if ver.starts_with("projects/") {
+                let parts: Vec<&str> = ver.split('/').collect();
+                if parts.len() != 6
+                    || parts[0] != "projects"
+                    || parts[2] != "secrets"
+                    || parts[4] != "versions"
+                {
+                    return Err(GcloudError::InvalidArgument {
+                        command: ctx.command_dot_path.clone(),
+                        flag: "VERSION".into(),
+                        message: format!(
+                            "Invalid secret version resource [{ver}]: expected projects/<project>/secrets/<secret>/versions/<version>."
+                        ),
+                    });
+                }
+                gcloud_http::validate_path_segment(parts[1], "project")?;
+                gcloud_http::validate_path_segment(parts[3], "secret")?;
+                gcloud_http::validate_path_segment(parts[5], "VERSION")?;
                 format!("v1/{ver}:access")
             } else {
+                gcloud_http::validate_path_segment(ver, "VERSION")?;
                 let secret = args
                     .flag("secret")
                     .ok_or_else(|| GcloudError::InvalidArgument {
@@ -780,9 +798,23 @@ pub fn dispatch_secrets(
                         message: "Must be specified.".into(),
                     })?;
                 let secret_path = if secret.starts_with("projects/") {
+                    let parts: Vec<&str> = secret.split('/').collect();
+                    if parts.len() != 4 || parts[0] != "projects" || parts[2] != "secrets" {
+                        return Err(GcloudError::InvalidArgument {
+                            command: ctx.command_dot_path.clone(),
+                            flag: "--secret".into(),
+                            message: format!(
+                                "Invalid secret resource [{secret}]: expected projects/<project>/secrets/<secret>."
+                            ),
+                        });
+                    }
+                    gcloud_http::validate_path_segment(parts[1], "project")?;
+                    gcloud_http::validate_path_segment(parts[3], "--secret")?;
                     secret.to_string()
                 } else {
                     let project = ctx.require_project()?;
+                    gcloud_http::validate_path_segment(&project, "project")?;
+                    gcloud_http::validate_path_segment(secret, "--secret")?;
                     format!("projects/{project}/secrets/{secret}")
                 };
                 format!("v1/{secret_path}/versions/{ver}:access")
@@ -1309,41 +1341,52 @@ pub fn dispatch_artifacts(
                                 .map(|s| s.to_string())
                         })
                         .collect();
+                    gcloud_http::validate_path_segment(&project, "project")?;
+                    let valid_locs: Vec<String> = loc_ids
+                        .into_iter()
+                        .filter(|loc| gcloud_http::validate_path_segment(loc, "location").is_ok())
+                        .collect();
                     let mut all_repos: Vec<serde_json::Value> = Vec::new();
-                    let results: Vec<Result<Vec<serde_json::Value>>> = std::thread::scope(|s| {
-                        let handles: Vec<_> = loc_ids
-                            .iter()
-                            .map(|loc| {
-                                let proj_ref = project.as_str();
-                                s.spawn(move || {
-                                    api_list_paginated_eager(
-                                        ctx,
-                                        "artifactregistry",
-                                        AR_V1,
-                                        &format!(
-                                            "v1/projects/{proj_ref}/locations/{loc}/repositories"
-                                        ),
-                                        &[("alt", "json")],
-                                        "repositories",
-                                        "pageToken",
-                                    )
-                                })
-                            })
-                            .collect();
-                        handles
-                            .into_iter()
-                            .map(|h| {
-                                h.join().unwrap_or_else(|_| {
-                                    Err(GcloudError::Message(
-                                        "Artifact Registry worker thread panicked".into(),
-                                    ))
-                                })
-                            })
-                            .collect()
-                    });
-                    for res in results {
-                        let mut chunk = res?;
-                        all_repos.append(&mut chunk);
+                    // Cap concurrency to 16 workers so a malicious/large locations list never exhausts OS threads.
+                    const MAX_AR_WORKERS: usize = 16;
+                    for batch in valid_locs.chunks(MAX_AR_WORKERS) {
+                        let results: Vec<Result<Vec<serde_json::Value>>> = std::thread::scope(
+                            |s| {
+                                let handles: Vec<_> = batch
+                                    .iter()
+                                    .map(|loc| {
+                                        let proj_ref = project.as_str();
+                                        s.spawn(move || {
+                                            api_list_paginated_eager(
+                                                ctx,
+                                                "artifactregistry",
+                                                AR_V1,
+                                                &format!(
+                                                    "v1/projects/{proj_ref}/locations/{loc}/repositories"
+                                                ),
+                                                &[("alt", "json")],
+                                                "repositories",
+                                                "pageToken",
+                                            )
+                                        })
+                                    })
+                                    .collect();
+                                handles
+                                    .into_iter()
+                                    .map(|h| {
+                                        h.join().unwrap_or_else(|_| {
+                                            Err(GcloudError::Message(
+                                                "Artifact Registry worker thread panicked".into(),
+                                            ))
+                                        })
+                                    })
+                                    .collect()
+                            },
+                        );
+                        for res in results {
+                            let mut chunk = res?;
+                            all_repos.append(&mut chunk);
+                        }
                     }
                     let err = if ctx.user_output_enabled() {
                         format!("Listing items under project {project}, across all locations.\n\n")
@@ -1600,6 +1643,9 @@ fn full_resource(ctx: &RuntimeContext, prefix: &str, name: &str) -> Result<Strin
         gcloud_http::validate_path_segment(parts[3], expected_coll)?;
         Ok(name.to_string())
     } else {
+        for seg in prefix.split('/') {
+            gcloud_http::validate_path_segment(seg, "resource prefix")?;
+        }
         gcloud_http::validate_path_segment(name, expected_coll)?;
         Ok(format!("{prefix}/{name}"))
     }

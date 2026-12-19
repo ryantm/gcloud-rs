@@ -438,27 +438,19 @@ fn cmd_configs_delete(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comm
             usage: "Usage: gcloud config configurations delete CONFIGURATION_NAMES [CONFIGURATION_NAMES ...] [optional flags]\n  optional flags may be  --help\n\nFor detailed information on this command and its flags, run:\n  gcloud config configurations delete --help".into(),
         });
     }
-    // Pre-validate all target configurations before deleting any file on disk
-    // so an invalid or active configuration later in the list never causes partial deletion.
+    // Deduplicate (preserving order) and pre-validate every target configuration
+    // (syntax, active_config_name, persisted active_config, existence) before deleting any file.
+    let mut unique_names: Vec<&str> = Vec::new();
     for name in &args.positionals {
-        if name == &ctx.config.active_config_name {
-            return Err(GcloudError::CommandError {
-                command: ctx.command_dot_path.clone(),
-                message: format!(
-                    "Deleting named configuration failed because configuration [{name}] is set as active. Use `gcloud config configurations activate` to change the active configuration."
-                ),
-            });
-        }
-        let path = ctx.config.config_file_path(name);
-        if !path.exists() {
-            return Err(GcloudError::CommandError {
-                command: ctx.command_dot_path.clone(),
-                message: format!("Cannot delete configuration [{name}], it does not exist."),
-            });
+        if !unique_names.contains(&name.as_str()) {
+            unique_names.push(name.as_str());
         }
     }
+    for name in &unique_names {
+        ctx.config.can_delete_configuration(name)?;
+    }
     let mut stderr = String::new();
-    for name in &args.positionals {
+    for name in &unique_names {
         ctx.config.delete_configuration(name)?;
         if ctx.user_output_enabled() {
             stderr.push_str(&format!("Deleted [{name}].\n"));

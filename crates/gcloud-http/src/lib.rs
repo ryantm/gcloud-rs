@@ -122,10 +122,17 @@ impl HttpClient {
             if hop == MAX_REDIRECTS {
                 return Err(GcloudError::Message("Too many HTTP redirects".into()));
             }
-            let prev_url = Url::parse(&current.url)
-                .map_err(|e| GcloudError::Message(format!("Invalid URL '{}': {e}", current.url)))?;
+            let prev_url = Url::parse(&current.url).map_err(|e| {
+                GcloudError::Message(format!(
+                    "Invalid URL '{}': {e}",
+                    redact_url_secrets(&current.url)
+                ))
+            })?;
             let next_url = prev_url.join(&location).map_err(|e| {
-                GcloudError::Message(format!("Invalid redirect Location '{location}': {e}"))
+                GcloudError::Message(format!(
+                    "Invalid redirect Location '{}': {e}",
+                    redact_url_secrets(&location)
+                ))
             })?;
             if prev_url.scheme() == "https" && next_url.scheme() != "https" {
                 return Err(GcloudError::Message(format!(
@@ -188,12 +195,19 @@ impl HttpClient {
                 "Invalid URL: contains control characters".into(),
             ));
         }
-        let parsed = Url::parse(&req.url)
-            .map_err(|e| GcloudError::Message(format!("Invalid URL '{}': {e}", req.url)))?;
+        let parsed = Url::parse(&req.url).map_err(|e| {
+            GcloudError::Message(format!(
+                "Invalid URL '{}': {e}",
+                redact_url_secrets(&req.url)
+            ))
+        })?;
         let scheme = parsed.scheme();
-        let host_raw = parsed
-            .host_str()
-            .ok_or_else(|| GcloudError::Message(format!("URL missing host: {}", req.url)))?;
+        let host_raw = parsed.host_str().ok_or_else(|| {
+            GcloudError::Message(format!(
+                "URL missing host: {}",
+                redact_url_secrets(&req.url)
+            ))
+        })?;
         // Strip IPv6 brackets (`[::1]` -> `::1`) for socket connect, TLS ServerName, and NO_PROXY
         let host = host_raw
             .strip_prefix('[')
@@ -728,7 +742,13 @@ fn build_http1_request_bytes(
                     "Duplicate Content-Length header in HTTP/1.1 request".into(),
                 ));
             }
-            let parsed = v.trim().parse::<usize>().map_err(|_| {
+            let vt = v.trim();
+            if vt.is_empty() || !vt.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(GcloudError::Message(format!(
+                    "Invalid Content-Length request header: '{v}'"
+                )));
+            }
+            let parsed = vt.parse::<usize>().map_err(|_| {
                 GcloudError::Message(format!("Invalid Content-Length request header: '{v}'"))
             })?;
             if parsed != body.len() {
@@ -756,6 +776,11 @@ fn build_http1_request_bytes(
         out.extend_from_slice(k.as_bytes());
         out.extend_from_slice(b": ");
         out.extend_from_slice(v.as_bytes());
+        out.extend_from_slice(b"\r\n");
+    }
+    if cl_count == 0 && !body.is_empty() {
+        out.extend_from_slice(b"Content-Length: ");
+        out.extend_from_slice(body.len().to_string().as_bytes());
         out.extend_from_slice(b"\r\n");
     }
     out.extend_from_slice(b"\r\n");
@@ -989,8 +1014,14 @@ fn redact_inline_json_keys(line: &str) -> String {
                 None => break,
             }
         };
-        let key = &out[key_open + 1..key_close];
-        if !key.is_empty() && !key.contains('\\') && is_sensitive_body_key(key) {
+        let raw_key = &out[key_open + 1..key_close];
+        let decoded_key: Option<String> = if raw_key.contains('\\') {
+            serde_json::from_str::<String>(&out[key_open..=key_close]).ok()
+        } else {
+            None
+        };
+        let key_to_check = decoded_key.as_deref().unwrap_or(raw_key);
+        if !key_to_check.is_empty() && is_sensitive_body_key(key_to_check) {
             let after_key = &out[key_close + 1..];
             let ws_before_colon = after_key.len() - after_key.trim_start().len();
             let colon_pos = key_close + 1 + ws_before_colon;
@@ -1139,7 +1170,10 @@ fn read_http1_response<R: Read>(stream: &mut R, method: &str) -> Result<(HttpRes
             if let Some((k, v)) = trimmed.split_once(':') {
                 let key = k.trim().to_ascii_lowercase();
                 let val = v.trim().to_string();
-                if let Some(existing) = headers.get_mut(&key) {
+                if key == "location" {
+                    // RFC 9110: Location is a singleton URI-reference, never comma-joined.
+                    headers.entry(key).or_insert(val);
+                } else if let Some(existing) = headers.get_mut(&key) {
                     existing.push_str(", ");
                     existing.push_str(&val);
                 } else {
@@ -1235,6 +1269,10 @@ fn read_http1_response<R: Read>(stream: &mut R, method: &str) -> Result<(HttpRes
         should_close = true;
         read_to_end_bounded(&mut reader, MAX_HTTP_BODY_BYTES)?
     };
+    if !reader.buffer().is_empty() {
+        // Unconsumed trailing bytes in BufReader would desynchronize a pooled keep-alive socket.
+        should_close = true;
+    }
 
     let body = if raw_body.is_empty() {
         raw_body

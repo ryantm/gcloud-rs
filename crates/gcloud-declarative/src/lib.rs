@@ -500,9 +500,8 @@ pub fn execute_declarative(
 
     // Build query parameters & JSON body
     let mut query_pairs: Vec<(String, String)> = vec![("alt".into(), "json".into())];
-    if api_name == "compute"
-        && spec.method == "list"
-        && method.query_params.iter().any(|q| q == "maxResults")
+    let is_list_cmd = spec.is_list || spec.method == "list" || spec.method == "aggregatedList";
+    if api_name == "compute" && is_list_cmd && method.query_params.iter().any(|q| q == "maxResults")
     {
         let max_res = ctx.flags.page_size.unwrap_or(500);
         query_pairs.push(("maxResults".into(), max_res.to_string()));
@@ -583,31 +582,13 @@ pub fn execute_declarative(
             }
             continue;
         }
-        // Handle special labels pseudo-fields BEFORE neg_wins so `--no-clear-labels` is a safe no-op
-        // and never injects `"__clear_labels__": false` into the JSON body.
-        if let Some(rest) = param
-            .api_field
-            .strip_prefix("__clear_labels__")
-            .map(|r| r.strip_prefix(':').unwrap_or("labels"))
-        {
-            let neg_wins = has_neg
-                && match (
-                    args.flags.get_index_of(&param.arg_name),
-                    args.flags.get_index_of(&neg_arg),
-                ) {
-                    (Some(p), Some(n)) => n > p,
-                    (None, Some(_)) => true,
-                    _ => false,
-                };
-            if !neg_wins && args.bool_flag(&param.arg_name) {
-                let target_field = if rest.is_empty() { "labels" } else { rest };
-                insert_dotted_json(&mut body_root, target_field, Value::Object(Map::new()));
-            }
-            continue;
-        }
-        if param.api_field == "__remove_labels__"
-            || param.api_field.starts_with("__remove_labels__:")
-            || param.api_field.is_empty()
+        // Skip clearable/patch pseudo-fields here; they are applied per-api_field in the
+        // unified read-modify-write block below (so `--no-clear-*` is always a safe no-op).
+        if param.api_field.is_empty()
+            || param.api_field.starts_with("__clear_")
+            || param.api_field.starts_with("__remove_")
+            || param.api_field.starts_with("__update_map__")
+            || param.api_field.starts_with("__add_list__")
         {
             continue;
         }
@@ -687,110 +668,230 @@ pub fn execute_declarative(
         }
     }
 
-    // Perform read-modify-write for PATCH `--remove-labels` (and `--update-labels` without `--clear-labels`)
-    // so removing one label never wipes all existing labels on the resource.
-    let mut labels_modified_field: Option<String> = None;
-    let mut clear_labels_active = false;
-    let mut remove_label_keys: Vec<String> = Vec::new();
-    let mut update_label_pairs: Vec<(String, String)> = Vec::new();
-    for param in &spec.params {
-        if let Some(rest) = param
-            .api_field
-            .strip_prefix("__clear_labels__")
-            .map(|r| r.strip_prefix(':').unwrap_or("labels"))
-        {
-            let neg_arg = format!("no-{}", param.arg_name);
-            let neg_wins = args.has_flag(&neg_arg)
-                && match (
-                    args.flags.get_index_of(&param.arg_name),
-                    args.flags.get_index_of(&neg_arg),
-                ) {
-                    (Some(p), Some(n)) => n > p,
-                    (None, Some(_)) => true,
-                    _ => false,
-                };
-            if !neg_wins && args.bool_flag(&param.arg_name) {
-                clear_labels_active = true;
-                labels_modified_field = Some(if rest.is_empty() { "labels" } else { rest }.into());
+    // Unified per-`api_field` clearable / read-modify-write PATCH handling for maps, repeated lists,
+    // and scalars (prevents cross-field state mixing, handles arbitrary `--update-<map>`, `--add-<list>`,
+    // `--remove-<list>`, `--clear-<list>`, and `--clear-<scalar>` cleanly).
+    #[derive(Default)]
+    struct MapPatch {
+        clear: bool,
+        remove_keys: Vec<String>,
+        update_pairs: Vec<(String, String)>,
+    }
+    #[derive(Default)]
+    struct ListPatch {
+        clear: bool,
+        remove_vals: Vec<String>,
+        add_vals: Vec<(String, String)>, // (mapped_val, param_type)
+    }
+    let mut map_patches: BTreeMap<String, MapPatch> = BTreeMap::new();
+    let mut list_patches: BTreeMap<String, ListPatch> = BTreeMap::new();
+    let mut scalar_clears: Vec<String> = Vec::new();
+    let is_bool_active = |arg_name: &str| -> bool {
+        let neg_arg = format!("no-{arg_name}");
+        let neg_wins = args.has_flag(&neg_arg)
+            && match (
+                args.flags.get_index_of(arg_name),
+                args.flags.get_index_of(&neg_arg),
+            ) {
+                (Some(p), Some(n)) => n > p,
+                (None, Some(_)) => true,
+                _ => false,
+            };
+        !neg_wins && args.bool_flag(arg_name)
+    };
+    let strip_pseudo = |api_field: &str, prefix: &str, default_f: &str| -> Option<String> {
+        api_field.strip_prefix(prefix).map(|r| {
+            let trimmed = r.strip_prefix(':').unwrap_or(r);
+            if trimmed.is_empty() {
+                default_f.to_string()
+            } else {
+                trimmed.to_string()
             }
-        } else if let Some(rest) = param
-            .api_field
-            .strip_prefix("__remove_labels__")
-            .map(|r| r.strip_prefix(':').unwrap_or("labels"))
+        })
+    };
+    for param in &spec.params {
+        if let Some(target) = strip_pseudo(&param.api_field, "__clear_map__", "labels")
+            .or_else(|| strip_pseudo(&param.api_field, "__clear_labels__", "labels"))
+        {
+            if is_bool_active(&param.arg_name) {
+                map_patches.entry(target).or_default().clear = true;
+            }
+        } else if let Some(target) = strip_pseudo(&param.api_field, "__remove_map__", "labels")
+            .or_else(|| strip_pseudo(&param.api_field, "__remove_labels__", "labels"))
         {
             let vals = args.flag_values(&param.arg_name);
             if !vals.is_empty() {
+                let entry = map_patches.entry(target).or_default();
                 for raw in &vals {
                     for k in split_gcloud_list_value(raw) {
                         let kt = k.trim();
                         if !kt.is_empty() {
-                            remove_label_keys.push(kt.to_string());
+                            entry.remove_keys.push(kt.to_string());
                         }
                     }
                 }
-                labels_modified_field = Some(if rest.is_empty() { "labels" } else { rest }.into());
             }
-        } else if param.arg_name == "update-labels" {
+        } else if let Some(target) = strip_pseudo(&param.api_field, "__update_map__", "labels") {
             let vals = args.flag_values(&param.arg_name);
             if !vals.is_empty() {
+                let entry = map_patches.entry(target).or_default();
                 for raw in &vals {
-                    for entry in split_gcloud_list_value(raw) {
-                        if let Some((k, v)) = entry.split_once('=') {
-                            update_label_pairs.push((k.trim().to_string(), v.trim().to_string()));
+                    for pair in split_gcloud_list_value(raw) {
+                        if let Some((k, v)) = pair.split_once('=') {
+                            entry
+                                .update_pairs
+                                .push((k.trim().to_string(), v.trim().to_string()));
                         }
                     }
                 }
-                let f = param
-                    .api_field
-                    .strip_suffix(".additionalProperties")
-                    .unwrap_or(&param.api_field);
-                if !f.is_empty() {
-                    labels_modified_field = Some(f.to_string());
+            }
+        } else if let Some(target) = strip_pseudo(&param.api_field, "__clear_list__", "") {
+            if !target.is_empty() && is_bool_active(&param.arg_name) {
+                list_patches.entry(target).or_default().clear = true;
+            }
+        } else if let Some(target) = strip_pseudo(&param.api_field, "__remove_list__", "") {
+            let vals = args.flag_values(&param.arg_name);
+            if !target.is_empty() && !vals.is_empty() {
+                let entry = list_patches.entry(target).or_default();
+                for raw in &vals {
+                    for v in split_gcloud_list_value(raw) {
+                        let vt = v.trim();
+                        if !vt.is_empty() {
+                            entry.remove_vals.push(map_choice_value(param, vt));
+                        }
+                    }
+                }
+            }
+        } else if let Some(target) = strip_pseudo(&param.api_field, "__add_list__", "") {
+            let vals = args.flag_values(&param.arg_name);
+            if !target.is_empty() && !vals.is_empty() {
+                let entry = list_patches.entry(target).or_default();
+                for raw in &vals {
+                    for v in split_gcloud_list_value(raw) {
+                        let vt = v.trim();
+                        if !vt.is_empty() {
+                            entry
+                                .add_vals
+                                .push((map_choice_value(param, vt), param.param_type.clone()));
+                        }
+                    }
+                }
+            }
+        } else if let Some(target) = strip_pseudo(&param.api_field, "__clear_scalar__", "")
+            && !target.is_empty()
+            && is_bool_active(&param.arg_name)
+        {
+            scalar_clears.push(target);
+        }
+    }
+    // If a direct map param (e.g. `--labels=a=1`) was provided alongside `--clear-labels`,
+    // preserve its entries as updates on top of the clear instead of clobbering them to `{}`.
+    for param in &spec.params {
+        let is_direct_dict = param.param_type == "dict"
+            && !param.api_field.starts_with("__")
+            && !param.api_field.is_empty();
+        if is_direct_dict {
+            let target = param
+                .api_field
+                .strip_suffix(".additionalProperties")
+                .unwrap_or(&param.api_field);
+            if let Some(mp) = map_patches.get_mut(target) {
+                for raw in args.flag_values(&param.arg_name) {
+                    for pair in split_gcloud_list_value(&raw) {
+                        if let Some((k, v)) = pair.split_once('=') {
+                            mp.update_pairs
+                                .push((k.trim().to_string(), v.trim().to_string()));
+                        }
+                    }
                 }
             }
         }
     }
-    if method.http_method == "PATCH"
-        && let Some(ref lbl_field) = labels_modified_field
-        && (clear_labels_active || !remove_label_keys.is_empty() || !update_label_pairs.is_empty())
-    {
-        let mut merged_labels = Map::new();
-        if !clear_labels_active {
-            // Fetch current resource labels via GET before patching
-            let get_base = ctx.resolve_api_base_url(api_name, &default_base);
-            let get_url = format!(
-                "{}?alt=json",
-                join_declarative_url(&get_base, &resolved_path)
-            );
-            let get_resp = http.api_request(ctx, "GET", &get_url, Some(&token), None, None)?;
-            if !get_resp.is_success() {
-                return Err(format_api_error(&ctx.command_dot_path, &get_resp));
-            }
-            let cur_json = get_resp.json()?;
-            let rel_field = if let Some(rf) = &method.request_field {
-                lbl_field
-                    .strip_prefix(&format!("{rf}."))
-                    .unwrap_or(lbl_field)
-            } else {
-                lbl_field.as_str()
-            };
-            let mut cur_ptr = &cur_json;
-            for seg in rel_field.split('.') {
-                cur_ptr = cur_ptr.get(seg).unwrap_or(&Value::Null);
-            }
-            if let Some(existing_map) = cur_ptr.as_object() {
-                for (k, v) in existing_map {
-                    merged_labels.insert(k.clone(), v.clone());
-                }
+
+    let needs_get = method.http_method == "PATCH"
+        && (map_patches
+            .values()
+            .any(|p| !p.clear && (!p.remove_keys.is_empty() || !p.update_pairs.is_empty()))
+            || list_patches
+                .values()
+                .any(|p| !p.clear && (!p.remove_vals.is_empty() || !p.add_vals.is_empty())));
+    let cur_resource: Option<Value> = if needs_get {
+        let get_base = ctx.resolve_api_base_url(api_name, &default_base);
+        let get_url = format!(
+            "{}?alt=json",
+            join_declarative_url(&get_base, &resolved_path)
+        );
+        let get_resp = http.api_request(ctx, "GET", &get_url, Some(&token), None, None)?;
+        if !get_resp.is_success() {
+            return Err(format_api_error(&ctx.command_dot_path, &get_resp));
+        }
+        Some(get_resp.json()?)
+    } else {
+        None
+    };
+
+    fn lookup_cur_field<'a>(cur: &'a Value, req_field: Option<&str>, api_f: &str) -> &'a Value {
+        let rel = if let Some(rf) = req_field {
+            api_f.strip_prefix(&format!("{rf}.")).unwrap_or(api_f)
+        } else {
+            api_f
+        };
+        let mut ptr = cur;
+        for seg in rel.split('.') {
+            ptr = ptr.get(seg).unwrap_or(&Value::Null);
+        }
+        ptr
+    }
+
+    for (field, patch) in &map_patches {
+        let mut merged = Map::new();
+        if !patch.clear
+            && let Some(ref cur) = cur_resource
+            && let Some(existing) =
+                lookup_cur_field(cur, method.request_field.as_deref(), field).as_object()
+        {
+            for (k, v) in existing {
+                merged.insert(k.clone(), v.clone());
             }
         }
-        for rk in &remove_label_keys {
-            merged_labels.remove(rk);
+        for rk in &patch.remove_keys {
+            merged.remove(rk);
         }
-        for (uk, uv) in &update_label_pairs {
-            merged_labels.insert(uk.clone(), Value::String(uv.clone()));
+        for (uk, uv) in &patch.update_pairs {
+            merged.insert(uk.clone(), Value::String(uv.clone()));
         }
-        insert_dotted_json(&mut body_root, lbl_field, Value::Object(merged_labels));
+        insert_dotted_json(&mut body_root, field, Value::Object(merged));
+    }
+
+    for (field, patch) in &list_patches {
+        let mut merged: Vec<Value> = Vec::new();
+        if !patch.clear
+            && let Some(ref cur) = cur_resource
+            && let Some(existing) =
+                lookup_cur_field(cur, method.request_field.as_deref(), field).as_array()
+        {
+            merged.extend(existing.iter().cloned());
+        }
+        if !patch.remove_vals.is_empty() {
+            merged.retain(|item| {
+                let s = match item {
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                };
+                !patch.remove_vals.iter().any(|r| r == &s)
+            });
+        }
+        for (v, ptype) in &patch.add_vals {
+            let parsed = parse_typed_value(v, ptype);
+            if !merged.contains(&parsed) {
+                merged.push(parsed);
+            }
+        }
+        insert_dotted_json(&mut body_root, field, Value::Array(merged));
+    }
+
+    for field in &scalar_clears {
+        insert_dotted_json(&mut body_root, field, Value::Null);
     }
 
     // Auto-compute `updateMask` query parameter on PATCH mutations if supported by the API method
@@ -799,65 +900,38 @@ pub fn execute_declarative(
         && !query_pairs.iter().any(|(k, _)| k == "updateMask")
     {
         let mut mask_fields: Vec<String> = Vec::new();
+        let mut push_mask = |raw_field: &str| {
+            let cleaned = raw_field
+                .strip_suffix(".additionalProperties")
+                .unwrap_or(raw_field);
+            let field = if let Some(rf) = &method.request_field {
+                cleaned.strip_prefix(&format!("{rf}.")).unwrap_or(cleaned)
+            } else {
+                cleaned
+            };
+            if !field.is_empty() && !mask_fields.contains(&field.to_string()) {
+                mask_fields.push(field.to_string());
+            }
+        };
+        for field in map_patches.keys() {
+            push_mask(field);
+        }
+        for field in list_patches.keys() {
+            push_mask(field);
+        }
+        for field in &scalar_clears {
+            push_mask(field);
+        }
         for param in &spec.params {
             let neg_arg = format!("no-{}", param.arg_name);
             let provided = !args.flag_values(&param.arg_name).is_empty() || args.has_flag(&neg_arg);
-            if provided && !param.api_field.is_empty() {
-                if let Some(rest) = param
-                    .api_field
-                    .strip_prefix("__clear_labels__")
-                    .map(|r| r.strip_prefix(':').unwrap_or("labels"))
-                {
-                    if clear_labels_active {
-                        let raw_lbl = if rest.is_empty() { "labels" } else { rest };
-                        let field = if let Some(rf) = &method.request_field {
-                            raw_lbl.strip_prefix(&format!("{rf}.")).unwrap_or(raw_lbl)
-                        } else {
-                            raw_lbl
-                        };
-                        if !field.is_empty() && !mask_fields.contains(&field.to_string()) {
-                            mask_fields.push(field.to_string());
-                        }
-                    }
-                    continue;
-                }
-                if let Some(rest) = param
-                    .api_field
-                    .strip_prefix("__remove_labels__")
-                    .map(|r| r.strip_prefix(':').unwrap_or("labels"))
-                {
-                    if !remove_label_keys.is_empty() {
-                        let raw_lbl = if rest.is_empty() { "labels" } else { rest };
-                        let field = if let Some(rf) = &method.request_field {
-                            raw_lbl.strip_prefix(&format!("{rf}.")).unwrap_or(raw_lbl)
-                        } else {
-                            raw_lbl
-                        };
-                        if !field.is_empty() && !mask_fields.contains(&field.to_string()) {
-                            mask_fields.push(field.to_string());
-                        }
-                    }
-                    continue;
-                }
-                if method.query_params.iter().any(|q| q == &param.api_field)
-                    || method.path_params.iter().any(|p| p == &param.api_field)
-                {
-                    continue;
-                }
-                let cleaned_api_field = param
-                    .api_field
-                    .strip_suffix(".additionalProperties")
-                    .unwrap_or(&param.api_field);
-                let field = if let Some(rf) = &method.request_field {
-                    cleaned_api_field
-                        .strip_prefix(&format!("{rf}."))
-                        .unwrap_or(cleaned_api_field)
-                } else {
-                    cleaned_api_field
-                };
-                if !field.is_empty() && !mask_fields.contains(&field.to_string()) {
-                    mask_fields.push(field.to_string());
-                }
+            if provided
+                && !param.api_field.is_empty()
+                && !param.api_field.starts_with("__")
+                && !method.query_params.iter().any(|q| q == &param.api_field)
+                && !method.path_params.iter().any(|p| p == &param.api_field)
+            {
+                push_mask(&param.api_field);
             }
         }
         if !mask_fields.is_empty() {
@@ -934,7 +1008,7 @@ pub fn execute_declarative(
         None
     };
 
-    if spec.method == "list" {
+    if is_list_cmd {
         // Full `nextPageToken` pagination loop for declarative list commands (with cycle/page guard)
         const MAX_LIST_PAGES: usize = 10_000;
         let mut all_items = Vec::new();
@@ -1447,6 +1521,22 @@ fn extract_list_items(json: &Value) -> Vec<Value> {
         return arr.clone();
     }
     if let Some(map) = json.as_object() {
+        // Compute aggregatedList returns `{"items": {"zones/us-central1-a": {"storagePools": [...]}}}`
+        if let Some(Value::Object(scope_map)) = map.get("items") {
+            let mut flattened = Vec::new();
+            for scope_val in scope_map.values() {
+                if let Some(scope_obj) = scope_val.as_object() {
+                    for (sk, sv) in scope_obj {
+                        if sk != "warning"
+                            && let Some(arr) = sv.as_array()
+                        {
+                            flattened.extend(arr.iter().cloned());
+                        }
+                    }
+                }
+            }
+            return flattened;
+        }
         for (k, v) in map {
             if !matches!(
                 k.as_str(),

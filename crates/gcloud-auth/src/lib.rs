@@ -362,6 +362,18 @@ impl AuthManager {
                     )
                 });
         }
+        // 1b. Static access-token overrides take top precedence and cannot mint OIDC identity
+        // tokens without impersonation — fail closed instead of falling through to ambient SA/ADC/metadata.
+        if ctx
+            .config
+            .get_explicit_property("auth", "access_token_file", &ctx.flags)
+            .is_some_and(|p| !p.trim().is_empty())
+            || std::env::var("CLOUDSDK_AUTH_ACCESS_TOKEN").is_ok_and(|t| !t.trim().is_empty())
+        {
+            return Err(GcloudError::AuthError(
+                "Static access tokens (auth/access_token_file or CLOUDSDK_AUTH_ACCESS_TOKEN) cannot mint OIDC identity tokens without --impersonate-service-account.".into(),
+            ));
+        }
         // 2. credential_file_override (fail closed — never fall through to active account / ADC / metadata)
         if let Some(cred_file) =
             ctx.config
@@ -1522,8 +1534,10 @@ fn safe_expiry_from_secs(secs: i64) -> Result<DateTime<Utc>> {
 }
 
 fn validate_token_endpoint_url(url: &str) -> Result<()> {
-    let parsed = url::Url::parse(url)
-        .map_err(|e| GcloudError::AuthError(format!("Invalid token endpoint URL '{url}': {e}")))?;
+    let safe_url = gcloud_http::redact_url_secrets(url);
+    let parsed = url::Url::parse(url).map_err(|e| {
+        GcloudError::AuthError(format!("Invalid token endpoint URL '{safe_url}': {e}"))
+    })?;
     match parsed.scheme() {
         "https" => Ok(()),
         "http" => {
@@ -1532,12 +1546,12 @@ fn validate_token_endpoint_url(url: &str) -> Result<()> {
                 Ok(())
             } else {
                 Err(GcloudError::AuthError(format!(
-                    "Refusing cleartext HTTP token endpoint '{url}': HTTPS is required"
+                    "Refusing cleartext HTTP token endpoint '{safe_url}': HTTPS is required"
                 )))
             }
         }
         other => Err(GcloudError::AuthError(format!(
-            "Unsupported token endpoint scheme '{other}' in '{url}'"
+            "Unsupported token endpoint scheme '{other}' in '{safe_url}'"
         ))),
     }
 }

@@ -109,8 +109,18 @@ fn join_gcs_url(base: &str, path: &str) -> String {
         let after_scheme = &base_slash[scheme_end + 3..];
         if let Some(slash_idx) = after_scheme.find('/') {
             let base_path = after_scheme[slash_idx + 1..].trim_start_matches('/');
-            if !base_path.is_empty() && rel.starts_with(base_path) {
-                return format!("{}{}", base_slash, &rel[base_path.len()..]);
+            if !base_path.is_empty() {
+                if let Some(stripped) = rel.strip_prefix(base_path) {
+                    return format!("{base_slash}{stripped}");
+                }
+                // Handle versioned storage override (`http://host/storage/v1/`) with upload path
+                // (`upload/storage/v1/b/...`) -> `http://host/upload/storage/v1/b/...`
+                if let Some(after_upload) = rel.strip_prefix("upload/")
+                    && after_upload.starts_with(base_path)
+                {
+                    let origin = &base_slash[..scheme_end + 3 + slash_idx + 1];
+                    return format!("{origin}{rel}");
+                }
             }
         }
     }

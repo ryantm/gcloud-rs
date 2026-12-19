@@ -114,13 +114,15 @@ impl ConfigStore {
         if !cfg_dir.exists() {
             fs::create_dir_all(&cfg_dir)?;
         }
-        let default_file = self.config_file_path(&self.active_config_name);
+        let default_file = self.config_file_path("default");
         if !default_file.exists() {
             fs::write(&default_file, "")?;
         }
         let active_path = self.config_dir.join("active_config");
         if !active_path.exists() {
-            fs::write(&active_path, &self.active_config_name)?;
+            // Only initialize `active_config` with `"default"`, never persisting an ephemeral
+            // `--configuration` / `CLOUDSDK_ACTIVE_CONFIG_NAME` override!
+            fs::write(&active_path, "default")?;
         }
         Ok(())
     }
@@ -416,7 +418,9 @@ impl ConfigStore {
                 ),
             });
         }
-        self.ensure_default_config()?;
+        if self.active_config_name == "default" {
+            self.ensure_default_config()?;
+        }
         let mut ini = Self::read_ini(&path);
         ini.entry(section.to_string())
             .or_default()
@@ -780,16 +784,24 @@ impl ConfigStore {
     pub fn create_configuration(&self, name: &str, activate: bool) -> Result<()> {
         validate_config_name(name)?;
         let path = self.config_file_path(name);
-        if path.exists() {
-            return Err(GcloudError::CommandError {
-                command: "gcloud.config.configurations.create".into(),
-                message: format!("Cannot create configuration [{name}], it already exists."),
-            });
-        }
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::write(&path, "")?;
+        // Atomic O_CREAT|O_EXCL prevents TOCTOU races and dangling-symlink arbitrary file creation.
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(GcloudError::CommandError {
+                    command: "gcloud.config.configurations.create".into(),
+                    message: format!("Cannot create configuration [{name}], it already exists."),
+                });
+            }
+            Err(e) => return Err(e.into()),
+        }
         if activate {
             self.activate_configuration(name)?;
         }
@@ -815,7 +827,7 @@ impl ConfigStore {
         Ok(())
     }
 
-    pub fn delete_configuration(&self, name: &str) -> Result<()> {
+    pub fn can_delete_configuration(&self, name: &str) -> Result<()> {
         validate_config_name(name)?;
         let persisted_active = fs::read_to_string(self.config_dir.join("active_config"))
             .ok()
@@ -836,7 +848,12 @@ impl ConfigStore {
                 message: format!("Cannot delete configuration [{name}], it does not exist."),
             });
         }
-        fs::remove_file(&path)?;
+        Ok(())
+    }
+
+    pub fn delete_configuration(&self, name: &str) -> Result<()> {
+        self.can_delete_configuration(name)?;
+        fs::remove_file(self.config_file_path(name))?;
         Ok(())
     }
 

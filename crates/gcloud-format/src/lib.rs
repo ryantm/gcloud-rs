@@ -15,8 +15,20 @@ pub struct DisplayOptions {
     pub uri: bool,
 }
 
-/// Validate a `--format` specification string, rejecting unknown format names and unbalanced brackets.
+const MAX_FORMAT_DEPTH: usize = 64;
+
+/// Validate a `--format` specification string, rejecting unknown format names, unbalanced brackets,
+/// invalid `multi(...)` sub-formats, and excessive nesting depth.
 pub fn validate_format(fmt: &str) -> Result<(), String> {
+    validate_format_depth(fmt, 0)
+}
+
+fn validate_format_depth(fmt: &str, depth: usize) -> Result<(), String> {
+    if depth > MAX_FORMAT_DEPTH {
+        return Err(format!(
+            "Format expression nesting depth exceeded maximum ({MAX_FORMAT_DEPTH})."
+        ));
+    }
     let trimmed = fmt.trim();
     if trimmed.is_empty() {
         return Ok(());
@@ -103,6 +115,21 @@ pub fn validate_format(fmt: &str) -> Result<(), String> {
         return Err(format!(
             "Format [{parsed_name}] requires a non-empty projection [{trimmed}]."
         ));
+    }
+    if parsed_name == "multi" {
+        for raw_spec in projection::split_top_level(&parsed_inner, ',') {
+            let s = raw_spec.trim();
+            if s.is_empty() {
+                continue;
+            }
+            if let Some((_, rest)) = s.split_once(":format=") {
+                let sub_fmt = strip_one_quote_pair(rest);
+                if sub_fmt.trim().is_empty() {
+                    return Err(format!("Empty sub-format in multi expression [{trimmed}]."));
+                }
+                validate_format_depth(sub_fmt, depth + 1)?;
+            }
+        }
     }
     Ok(())
 }
@@ -338,6 +365,19 @@ pub fn format_single(item: &Value, opts: &DisplayOptions) -> String {
 }
 
 fn render_items(items: &[Value], fmt: &str, is_list: bool, explicit_sort: bool) -> String {
+    render_items_depth(items, fmt, is_list, explicit_sort, 0)
+}
+
+fn render_items_depth(
+    items: &[Value],
+    fmt: &str,
+    is_list: bool,
+    explicit_sort: bool,
+    depth: usize,
+) -> String {
+    if depth > MAX_FORMAT_DEPTH {
+        return String::new();
+    }
     if fmt == "none" || fmt == "disable" {
         return String::new();
     }
@@ -393,7 +433,7 @@ fn render_items(items: &[Value], fmt: &str, is_list: bool, explicit_sort: bool) 
                 render_config(&projected, &attrs)
             }
         }
-        "multi" => render_multi(items, &inner),
+        "multi" => render_multi(items, &inner, depth),
         "text" | "flattened" => render_flattened_projected(items, &attrs, &inner, is_list),
         "json" => {
             let base_items: Vec<Value> = if inner.is_empty() {
@@ -501,6 +541,9 @@ fn project_object(item: &Value, inner: &str) -> Value {
             }
         }
     }
+    if root.is_empty() && !cols.is_empty() {
+        return Value::Null;
+    }
     Value::Object(root)
 }
 
@@ -550,6 +593,67 @@ fn render_config(items: &[Value], attrs: &[String]) -> String {
             _ => None,
         })
         .unwrap_or(false);
+    fn emit_config_array(
+        arr: &[Value],
+        section_prefix: &str,
+        is_export: bool,
+        is_unset: bool,
+        out: &mut String,
+    ) {
+        if arr.is_empty() {
+            return;
+        }
+        let has_scalars = arr
+            .iter()
+            .any(|v| !matches!(v, Value::Object(_) | Value::Array(_)));
+        if has_scalars && !is_export && !is_unset && !section_prefix.is_empty() {
+            out.push_str(&format!("[{section_prefix}]\n"));
+        }
+        for (idx, elem) in arr.iter().enumerate() {
+            let env_name = sanitize_shell_var_name(&format!("{section_prefix}_I{idx}"));
+            match elem {
+                Value::Object(sub) => {
+                    let next = if section_prefix.is_empty() {
+                        format!("{idx}")
+                    } else {
+                        format!("{section_prefix}.{idx}")
+                    };
+                    emit_config_map(sub, &next, is_export, is_unset, out);
+                }
+                Value::Array(sub_arr) => {
+                    let next = if section_prefix.is_empty() {
+                        format!("{idx}")
+                    } else {
+                        format!("{section_prefix}.{idx}")
+                    };
+                    emit_config_array(sub_arr, &next, is_export, is_unset, out);
+                }
+                Value::Null => {
+                    if is_export {
+                        out.push_str(&format!("{env_name} (unset)\n"));
+                    } else if is_unset {
+                        out.push_str(&format!("unset {env_name}\n"));
+                    } else {
+                        out.push_str(&format!("{idx} (unset)\n"));
+                    }
+                }
+                other => {
+                    if is_export {
+                        let val = shell_quote_config_value(&projection::scalar_to_string(other));
+                        out.push_str(&format!("export {env_name}={val}\n"));
+                    } else if is_unset {
+                        out.push_str(&format!("unset {env_name}\n"));
+                    } else {
+                        out.push_str(&format!(
+                            "{idx} = {}\n",
+                            projection::scalar_to_string(other)
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
     fn emit_config_map(
         map: &serde_json::Map<String, Value>,
         section_prefix: &str,
@@ -562,7 +666,7 @@ fn render_config(items: &[Value], attrs: &[String]) -> String {
         let mut scalar_keys = Vec::new();
         let mut sub_keys = Vec::new();
         for k in keys {
-            if matches!(map[k], Value::Object(_)) {
+            if matches!(map[k], Value::Object(_) | Value::Array(_)) {
                 sub_keys.push(k);
             } else {
                 scalar_keys.push(k);
@@ -581,9 +685,11 @@ fn render_config(items: &[Value], attrs: &[String]) -> String {
                 };
                 match v {
                     Value::Null => {
-                        if is_unset && !is_export {
+                        if is_export {
+                            out.push_str(&format!("{env_name} (unset)\n"));
+                        } else if is_unset {
                             out.push_str(&format!("unset {env_name}\n"));
-                        } else if !is_export {
+                        } else {
                             out.push_str(&format!("{k} (unset)\n"));
                         }
                     }
@@ -605,13 +711,19 @@ fn render_config(items: &[Value], attrs: &[String]) -> String {
             }
         }
         for k in sub_keys {
-            if let Value::Object(sub) = &map[k] {
-                let next_prefix = if section_prefix.is_empty() {
-                    k.clone()
-                } else {
-                    format!("{section_prefix}.{k}")
-                };
-                emit_config_map(sub, &next_prefix, is_export, is_unset, out);
+            let next_prefix = if section_prefix.is_empty() {
+                k.clone()
+            } else {
+                format!("{section_prefix}.{k}")
+            };
+            match &map[k] {
+                Value::Object(sub) => {
+                    emit_config_map(sub, &next_prefix, is_export, is_unset, out);
+                }
+                Value::Array(arr) => {
+                    emit_config_array(arr, &next_prefix, is_export, is_unset, out);
+                }
+                _ => {}
             }
         }
     }
@@ -678,7 +790,10 @@ fn strip_one_quote_pair(s: &str) -> &str {
     }
 }
 
-fn render_multi(items: &[Value], inner: &str) -> String {
+fn render_multi(items: &[Value], inner: &str, depth: usize) -> String {
+    if depth >= MAX_FORMAT_DEPTH {
+        return String::new();
+    }
     let mut out = String::new();
     let specs = projection::split_top_level(inner, ',');
     for item in items {
@@ -690,11 +805,22 @@ fn render_multi(items: &[Value], inner: &str) -> String {
             if let Some((key_part, rest)) = s.split_once(":format=") {
                 let key = key_part.trim();
                 let sub_fmt = strip_one_quote_pair(rest);
-                let val = projection::lookup_single(item, key).unwrap_or(Value::Null);
+                let Some(val) = projection::lookup_single(item, key) else {
+                    continue;
+                };
+                if val.is_null() {
+                    continue;
+                }
                 if let Value::Array(arr) = val {
-                    out.push_str(&render_items(&arr, sub_fmt, true, false));
+                    out.push_str(&render_items_depth(&arr, sub_fmt, true, false, depth + 1));
                 } else {
-                    out.push_str(&render_items(&[val], sub_fmt, false, false));
+                    out.push_str(&render_items_depth(
+                        &[val],
+                        sub_fmt,
+                        false,
+                        false,
+                        depth + 1,
+                    ));
                 }
             }
         }
@@ -703,24 +829,27 @@ fn render_multi(items: &[Value], inner: &str) -> String {
 }
 
 fn insert_projected_path(map: &mut serde_json::Map<String, Value>, path: &str, val: Value) {
-    let parts: Vec<&str> = path.split('.').collect();
-    if parts.is_empty() {
-        return;
+    let raw_parts = projection::split_path_segments(path);
+    fn insert_segs(map: &mut serde_json::Map<String, Value>, segs: &[String], val: Value) {
+        if segs.is_empty() {
+            return;
+        }
+        let clean_key = match segs[0].find('[') {
+            Some(idx) => &segs[0][..idx],
+            None => segs[0].as_str(),
+        };
+        if segs.len() == 1 {
+            map.insert(clean_key.to_string(), val);
+            return;
+        }
+        let entry = map
+            .entry(clean_key.to_string())
+            .or_insert_with(|| Value::Object(serde_json::Map::new()));
+        if let Value::Object(sub) = entry {
+            insert_segs(sub, &segs[1..], val);
+        }
     }
-    let clean_key = match parts[0].find('[') {
-        Some(idx) => &parts[0][..idx],
-        None => parts[0],
-    };
-    if parts.len() == 1 {
-        map.insert(clean_key.to_string(), val);
-        return;
-    }
-    let entry = map
-        .entry(clean_key.to_string())
-        .or_insert_with(|| Value::Object(serde_json::Map::new()));
-    if let Value::Object(sub) = entry {
-        insert_projected_path(sub, &parts[1..].join("."), val);
-    }
+    insert_segs(map, &raw_parts, val);
 }
 
 fn camel_to_snake_key(k: &str) -> String {
@@ -863,7 +992,8 @@ fn render_flattened_projected(
             } else {
                 max_k.saturating_sub(k_w)
             };
-            out.push_str(&format!("{k}{sep}{}{v}\n", " ".repeat(pad)));
+            let v_escaped = escape_flattened_value(&v);
+            out.push_str(&format!("{k}{sep}{}{v_escaped}\n", " ".repeat(pad)));
         }
     }
     out
@@ -1609,7 +1739,8 @@ fn format_yaml_single(item: &Value) -> String {
                 // For `- a: |-`, sibling keys start at `indent + dash_prefix_len`, NOT `indent`!
                 Some((indent + dash_prefix_len) as isize)
             } else {
-                Some(indent as isize)
+                // For `- - |-`, sibling sequence items start at `indent + dash_prefix_len - 2`!
+                Some((indent + dash_prefix_len.saturating_sub(2)) as isize)
             };
             out.push_str(line);
             continue;

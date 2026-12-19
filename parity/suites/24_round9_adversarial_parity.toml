@@ -1,0 +1,86 @@
+suite = "round9_adversarial_parity"
+
+[[cases]]
+name = "multi_invalid_subformat_exit_1"
+args = ["config", "list", "--format=multi(core:format='bogus')"]
+check_stderr = false
+
+[[cases]]
+name = "multi_missing_key_empty"
+args = ["config", "list", "--format=multi(nonexistent:format='table(x)')"]
+check_stderr = true
+
+[[cases]]
+name = "filter_spaced_rhs_bang"
+args = ["config", "configurations", "list", "--filter=name = hello!world"]
+check_stderr = true
+
+[[cases]]
+name = "filter_spaced_rhs_double_colon"
+args = ["config", "configurations", "list", "--filter=name = ::1"]
+check_stderr = true
+
+[[cases]]
+name = "filter_unquoted_and_rhs_exit_1"
+args = ["config", "configurations", "list", "--filter=name=AND"]
+check_stderr = false
+
+[[cases]]
+name = "filter_operatorless_key_transform_exit_1"
+args = ["config", "configurations", "list", "--filter=name.basename()"]
+check_stderr = false
+
+[[cases]]
+name = "filter_bool_numeric_ordering"
+args = ["config", "configurations", "list", "--filter=is_active > 0", "--format=value(name)"]
+check_stderr = true
+
+[[cases]]
+name = "format_json_missing_projection_null"
+args = ["config", "list", "--format=json(nonexistent)"]
+check_stderr = true
+
+[[cases]]
+name = "help_unknown_flag_exit_2"
+args = ["help", "--bogus"]
+check_stderr = false
+
+[[cases]]
+name = "help_unknown_short_flag_exit_2"
+args = ["help", "-x"]
+check_stderr = false
+
+[[cases]]
+name = "group_compute_unknown_flag_exit_2"
+args = ["compute", "--bogus"]
+check_stderr = false
+
+[[cases]]
+name = "group_topic_unknown_flag_exit_2"
+args = ["topic", "--bogus"]
+check_stderr = false
+
+[[cases]]
+name = "version_short_circuit_unknown_short_flag_exit_0"
+args = ["--version", "-x"]
+check_stderr = true
+
+[[cases]]
+name = "version_short_circuit_invalid_verbosity_exit_0"
+args = ["--version", "--verbosity=invalid"]
+check_stderr = true
+
+[[cases]]
+name = "beta_emulators_pubsub_env_unset_exit_2"
+args = ["beta", "emulators", "pubsub", "env-unset"]
+check_stderr = false
+
+[[cases]]
+name = "ai_datasets_list_exit_2"
+args = ["ai", "datasets", "list"]
+check_stderr = false
+
+[[cases]]
+name = "emulators_spanner_env_unset_exit_2"
+args = ["emulators", "spanner", "env-unset"]
+check_stderr = false

@@ -105,7 +105,10 @@ fn api_list_aggregated_with_headers(
             Ok(v) => v,
             Err(e) => {
                 // Python Compute ListCommand yields lazily after opening JsonPrinter, flushing `[]\n` on error.
-                if ctx.flags.format.as_deref() == Some("json") && all.is_empty() {
+                if ctx.user_output_enabled()
+                    && ctx.flags.format.as_deref() == Some("json")
+                    && all.is_empty()
+                {
                     use std::io::Write;
                     let _ = std::io::stdout().write_all(b"[]\n");
                 }

@@ -376,7 +376,16 @@ fn parse_transform(s: &str) -> Option<Transform> {
     }
 }
 
+const MAX_PROJECTION_DEPTH: usize = 64;
+
 pub fn eval_column_value(res: &Value, col: &ColumnSpec) -> Value {
+    eval_column_value_depth(res, col, 0)
+}
+
+fn eval_column_value_depth(res: &Value, col: &ColumnSpec, depth: usize) -> Value {
+    if depth >= MAX_PROJECTION_DEPTH {
+        return Value::Null;
+    }
     if col.key.is_empty()
         && let Some(Transform::FirstOf(keys)) = col.transforms.first()
     {
@@ -389,7 +398,7 @@ pub fn eval_column_value(res: &Value, col: &ColumnSpec) -> Value {
                 break;
             }
             let sub_col = parse_single_column(k);
-            let v = eval_column_value(res, &sub_col);
+            let v = eval_column_value_depth(res, &sub_col, depth + 1);
             let s = scalar_to_string(&v);
             if !s.is_empty() {
                 chosen = v;
@@ -854,7 +863,7 @@ fn find_matching_paren(after_open: &str) -> Option<usize> {
     None
 }
 
-fn split_path_segments(path: &str) -> Vec<String> {
+pub fn split_path_segments(path: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut in_quote: Option<char> = None;
