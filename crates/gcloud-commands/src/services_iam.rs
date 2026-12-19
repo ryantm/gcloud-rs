@@ -593,17 +593,40 @@ fn roles_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandO
             flag: "ROLE_ID".into(),
             message: "Must be specified.".into(),
         })?;
-    let path = if role.starts_with("projects/")
-        || role.starts_with("organizations/")
-        || role.starts_with("roles/")
-    {
-        format!("v1/{role}")
+    let path = if role.starts_with("projects/") || role.starts_with("organizations/") {
+        let parts: Vec<&str> = role.split('/').collect();
+        if parts.len() != 4 || parts[2] != "roles" {
+            return Err(GcloudError::InvalidArgument {
+                command: ctx.command_dot_path.clone(),
+                flag: "ROLE_ID".into(),
+                message: format!("Invalid IAM role resource [{role}]."),
+            });
+        }
+        gcloud_http::validate_path_segment(parts[1], parts[0])?;
+        gcloud_http::validate_path_segment(parts[3], "ROLE_ID")?;
+        format!("v1/{}/{}/roles/{}", parts[0], parts[1], parts[3])
+    } else if role.starts_with("roles/") {
+        let parts: Vec<&str> = role.split('/').collect();
+        if parts.len() != 2 {
+            return Err(GcloudError::InvalidArgument {
+                command: ctx.command_dot_path.clone(),
+                flag: "ROLE_ID".into(),
+                message: format!("Invalid IAM role resource [{role}]."),
+            });
+        }
+        gcloud_http::validate_path_segment(parts[1], "ROLE_ID")?;
+        format!("v1/roles/{}", parts[1])
     } else if let Some(org) = args.flag("organization") {
         let org_id = org.trim_start_matches("organizations/");
+        gcloud_http::validate_path_segment(org_id, "--organization")?;
+        gcloud_http::validate_path_segment(role, "ROLE_ID")?;
         format!("v1/organizations/{org_id}/roles/{role}")
     } else if let Some(proj) = args.flag("project").or(ctx.flags.project.as_deref()) {
+        gcloud_http::validate_path_segment(proj, "--project")?;
+        gcloud_http::validate_path_segment(role, "ROLE_ID")?;
         format!("v1/projects/{proj}/roles/{role}")
     } else {
+        gcloud_http::validate_path_segment(role, "ROLE_ID")?;
         format!("v1/roles/{role}")
     };
     let val = api_get(ctx, "iam", IAM_V1, &path, &[("alt", "json")])?;
@@ -718,11 +741,13 @@ fn billing_accounts_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Resu
             flag: "ACCOUNT_ID".into(),
             message: "Must be specified.".into(),
         })?;
-    let path = if id.starts_with("billingAccounts/") {
-        format!("v1/{id}")
+    let raw_id = if let Some(rest) = id.strip_prefix("billingAccounts/") {
+        rest
     } else {
-        format!("v1/billingAccounts/{id}")
+        id.as_str()
     };
+    gcloud_http::validate_path_segment(raw_id, "ACCOUNT_ID")?;
+    let path = format!("v1/billingAccounts/{raw_id}");
     let val = api_get(ctx, "cloudbilling", BILLING_V1, &path, &[("alt", "json")])?;
     let opts = make_display_options(ctx, "yaml");
     Ok(CommandOutput::ok(format_single(&val, &opts)))

@@ -95,6 +95,8 @@ struct ParseMeta {
     unknown_short_flags: Vec<String>,
     raw_limit: Option<String>,
     raw_page_size: Option<String>,
+    uri_flag_seen: Option<&'static str>,
+    raw_sort_by: Option<String>,
 }
 
 fn execute_args(raw: &[String]) -> gcloud_core::Result<CommandOutput> {
@@ -122,7 +124,10 @@ fn validate_global_flags(
     cmd_leaf: Option<&str>,
     global: &GlobalFlags,
     meta: &ParseMeta,
+    spec: Option<&gcloud_registry::DeclarativeCommandSpec>,
 ) -> gcloud_core::Result<()> {
+    let spec_has_flag =
+        |flag_name: &str| spec.is_some_and(|s| s.params.iter().any(|p| p.arg_name == flag_name));
     if !meta.unknown_short_flags.is_empty() {
         return Err(GcloudError::UnrecognizedArguments {
             command: dot_path.to_string(),
@@ -151,11 +156,15 @@ fn validate_global_flags(
         leaf.starts_with("list")
             || matches!(
                 leaf,
-                "ls" | "read" | "pull" | "search-all-resources" | "search-all-iam-policies"
+                "ls" | "read"
+                    | "pull"
+                    | "search"
+                    | "search-all-resources"
+                    | "search-all-iam-policies"
             )
     });
     if let Some(ref raw_lim) = meta.raw_limit {
-        if !is_list_like {
+        if !is_list_like && !spec_has_flag("limit") {
             return Err(GcloudError::UnrecognizedArguments {
                 command: dot_path.to_string(),
                 args: format!("--limit={raw_lim}"),
@@ -186,14 +195,11 @@ fn validate_global_flags(
         .map(|rest| format!("gcloud.{rest}"))
         .unwrap_or_else(|| dot_path.to_string());
     if let Some(ref raw_ps) = meta.raw_page_size {
-        if !is_list_like
-            || matches!(
-                ga_dot_path.as_str(),
-                "gcloud.config.list"
-                    | "gcloud.config.configurations.list"
-                    | "gcloud.components.list"
-            )
-        {
+        let disallowed_list = matches!(
+            ga_dot_path.as_str(),
+            "gcloud.config.list" | "gcloud.config.configurations.list" | "gcloud.components.list"
+        );
+        if (!is_list_like || disallowed_list) && !spec_has_flag("page-size") {
             return Err(GcloudError::UnrecognizedArguments {
                 command: dot_path.to_string(),
                 args: format!("--page-size={raw_ps}"),
@@ -217,7 +223,8 @@ fn validate_global_flags(
             Ok(_) => {}
         }
     }
-    if global.uri
+    if let Some(uri_flag) = meta.uri_flag_seen
+        && !spec_has_flag("uri")
         && (!is_list_like
             || matches!(
                 ga_dot_path.as_str(),
@@ -229,7 +236,25 @@ fn validate_global_flags(
     {
         return Err(GcloudError::UnrecognizedArguments {
             command: dot_path.to_string(),
-            args: "--uri".to_string(),
+            args: uri_flag.to_string(),
+        });
+    }
+    if let Some(ref raw_sb) = meta.raw_sort_by
+        && !is_list_like
+        && !spec_has_flag("sort-by")
+    {
+        return Err(GcloudError::UnrecognizedArguments {
+            command: dot_path.to_string(),
+            args: format!("--sort-by={raw_sb}"),
+        });
+    }
+    if let Some(ref flt) = global.filter
+        && !is_list_like
+        && !spec_has_flag("filter")
+    {
+        return Err(GcloudError::UnrecognizedArguments {
+            command: dot_path.to_string(),
+            args: format!("--filter={flt}"),
         });
     }
     if let Some(ref fmt) = global.format
@@ -271,7 +296,7 @@ fn execute_parsed(
                 args: "--version (did you mean '--verbosity'?)".into(),
             });
         }
-        validate_global_flags("gcloud.version", None, &global_flags, &meta)?;
+        validate_global_flags("gcloud.version", None, &global_flags, &meta, None)?;
         let ctx = RuntimeContext::new(global_flags, "gcloud.version".into());
         return gcloud_commands::meta::cmd_version(&ctx);
     }
@@ -348,7 +373,7 @@ fn execute_parsed(
             }
         }
         let topic_dot = format!("{track_dot}.{}", cmd_tokens[1]);
-        validate_global_flags(&topic_dot, Some(&cmd_tokens[1]), &global_flags, &meta)?;
+        validate_global_flags(&topic_dot, Some(&cmd_tokens[1]), &global_flags, &meta, None)?;
         if !meta.unknown_short_flags.is_empty()
             || !cmd_args.flags.is_empty()
             || !cmd_args.positionals.is_empty()
@@ -434,6 +459,7 @@ fn execute_parsed(
             token_refs.get(native_len - 1).copied(),
             &global_flags,
             &meta,
+            None,
         )?;
         validate_native_flags(&effective_dot, &token_refs[..native_len], &full_args)?;
         validate_native_arity(&effective_dot, &token_refs[..native_len], &full_args)?;
@@ -506,6 +532,7 @@ fn execute_parsed(
                     token_refs.get(split - 1).copied(),
                     &global_flags,
                     &meta,
+                    Some(spec),
                 )?;
                 validate_declarative_flags(&effective_dot, entry.kind, spec, reg, &full_args)?;
                 let stdout =
@@ -859,6 +886,56 @@ fn match_native_prefix(tokens: &[&str], track: ReleaseTrack) -> Option<(usize, S
                 && matches!(pat[0], "version" | "info" | "components" | "topic")
             {
                 return None;
+            }
+            // Preview track only exposes compute/config/help/init/survey
+            if track == ReleaseTrack::Preview && !matches!(pat[0], "compute" | "config") {
+                return None;
+            }
+            // Enforce exact upstream release-track membership for native commands via registry
+            // (e.g. `emulators pubsub` is BETA/ALPHA only, `beta storage ls` is GA/ALPHA only,
+            // `resource-manager liens list` is ALPHA only, `org-policies list` is GA only).
+            let pat_key = pat.join(" ");
+            if !matches!(
+                pat_key.as_str(),
+                "version"
+                    | "info"
+                    | "components list"
+                    | "components install"
+                    | "components install-links"
+                    | "components remove"
+                    | "components update"
+                    | "components repositories list"
+                    | "config list"
+                    | "config get"
+                    | "config get-value"
+                    | "config set"
+                    | "config unset"
+                    | "config configurations list"
+                    | "config configurations create"
+                    | "config configurations activate"
+                    | "config configurations describe"
+                    | "config configurations delete"
+                    | "config configurations rename"
+                    | "auth list"
+                    | "auth print-access-token"
+                    | "auth print-identity-token"
+            ) {
+                let reg = get_registry();
+                if let Some(entry) = reg.get_command(&pat_key) {
+                    if !entry.release_tracks.contains(&track) {
+                        return None;
+                    }
+                } else {
+                    for len in (1..pat.len()).rev() {
+                        let grp_key = pat[..len].join(" ");
+                        if let Some(grp) = reg.get_group(&grp_key) {
+                            if !grp.release_tracks.contains(&track) {
+                                return None;
+                            }
+                            break;
+                        }
+                    }
+                }
             }
             let dot = match track {
                 ReleaseTrack::Ga => format!("gcloud.{}", pat.join(".")),
@@ -1315,6 +1392,13 @@ fn expand_flags_files_depth(raw: &[String], depth: usize) -> gcloud_core::Result
                         out.push(s.to_string());
                     }
                 }
+            } else if !doc.is_null() {
+                return Err(GcloudError::CommandError {
+                    command: "gcloud".into(),
+                    message: format!(
+                        "Flags file [{p}] must contain a YAML mapping or sequence of flags."
+                    ),
+                });
             }
             // Recursively expand any nested `--flags-file` entries inside YAML
             if out
@@ -1332,6 +1416,79 @@ fn expand_flags_files_depth(raw: &[String], depth: usize) -> gcloud_core::Result
     Ok(out)
 }
 
+fn split_gcloud_list(raw: &str) -> Vec<String> {
+    if let Some(rest) = raw.strip_prefix('^')
+        && let Some(end) = rest.find('^')
+        && end > 0
+    {
+        let delim = &rest[..end];
+        let body = &rest[end + 1..];
+        return body
+            .split(delim)
+            .filter(|p| !p.is_empty())
+            .map(|p| p.to_string())
+            .collect();
+    }
+    raw.split(',')
+        .filter(|p| !p.is_empty())
+        .map(|p| p.to_string())
+        .collect()
+}
+
+/// Pre-scan non-flag tokens so declarative boolean flags appearing before command tokens
+/// (including via `--flags-file`) can still look up their schema arity without swallowing the group token.
+fn prescan_cmd_tokens(args: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    let mut saw_track = false;
+    while i < args.len() {
+        let tok = &args[i];
+        if tok == "--" {
+            break;
+        }
+        if let Some(rest) = tok.strip_prefix("--") {
+            if !rest.contains('=') {
+                let takes_val = matches!(
+                    rest,
+                    "project"
+                        | "account"
+                        | "access-token-file"
+                        | "billing-project"
+                        | "configuration"
+                        | "impersonate-service-account"
+                        | "format"
+                        | "filter"
+                        | "flatten"
+                        | "sort-by"
+                        | "limit"
+                        | "page-size"
+                        | "verbosity"
+                        | "trace-token"
+                        | "flags-file"
+                ) || is_known_value_flag(rest);
+                if takes_val {
+                    i += 2;
+                    continue;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if tok.starts_with('-') && tok.len() >= 2 {
+            i += 1;
+            continue;
+        }
+        if !saw_track && out.is_empty() && matches!(tok.as_str(), "alpha" | "beta" | "preview") {
+            saw_track = true;
+            i += 1;
+            continue;
+        }
+        out.push(tok.clone());
+        i += 1;
+    }
+    out
+}
+
 fn parse_argv(
     args: &[String],
 ) -> gcloud_core::Result<(
@@ -1341,6 +1498,7 @@ fn parse_argv(
     ParsedCmdArgs,
     ParseMeta,
 )> {
+    let prescanned = prescan_cmd_tokens(args);
     let mut global = GlobalFlags::default();
     let mut meta = ParseMeta::default();
     let mut cmd_tokens: Vec<String> = Vec::new();
@@ -1384,11 +1542,13 @@ fn parse_argv(
         }
         if tok == "--uri" {
             global.uri = true;
+            meta.uri_flag_seen = Some("--uri");
             i += 1;
             continue;
         }
         if tok == "--no-uri" {
             global.uri = false;
+            meta.uri_flag_seen = Some("--no-uri");
             i += 1;
             continue;
         }
@@ -1471,22 +1631,16 @@ fn parse_argv(
                 }
                 "flatten" => {
                     let v = take_flag_val(name, inline_val, args, &mut i)?;
-                    for part in v.split(',') {
-                        if !part.is_empty() {
-                            global.flatten.push(part.to_string());
-                        }
+                    for part in split_gcloud_list(&v) {
+                        global.flatten.push(part);
                     }
                     i += 1;
                     continue;
                 }
                 "sort-by" => {
                     let v = take_flag_val(name, inline_val, args, &mut i)?;
-                    global.sort_by.clear();
-                    for part in v.split(',') {
-                        if !part.is_empty() {
-                            global.sort_by.push(part.to_string());
-                        }
-                    }
+                    meta.raw_sort_by = Some(v.clone());
+                    global.sort_by = split_gcloud_list(&v);
                     i += 1;
                     continue;
                 }
@@ -1534,7 +1688,12 @@ fn parse_argv(
                             });
                         }
                     } else {
-                        match lookup_declarative_flag_is_bool(&cmd_tokens, name) {
+                        let lookup_tokens = if cmd_tokens.is_empty() {
+                            &prescanned
+                        } else {
+                            &cmd_tokens
+                        };
+                        match lookup_declarative_flag_is_bool(lookup_tokens, name) {
                             Some(true) => "true".to_string(),
                             Some(false) => {
                                 if i + 1 < args.len() && is_flag_value_token(&args[i + 1]) {
@@ -2470,6 +2629,9 @@ fn render_short_help(cmd_tokens: &[String], track: ReleaseTrack) -> CommandOutpu
     let cmd_tokens = resolved.as_slice();
     let reg = get_registry();
     let key = cmd_tokens.join(" ");
+    if key == "__bare__" {
+        return format_invalid_help_choice_output(cmd_tokens, track);
+    }
     if let Some(err_out) = validate_help_track(reg, cmd_tokens, &key, track) {
         return err_out;
     }
@@ -2523,7 +2685,11 @@ fn render_short_help(cmd_tokens: &[String], track: ReleaseTrack) -> CommandOutpu
     let mut opt_flags: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     opt_flags.insert("--help".to_string());
     let mut req_tokens: Vec<String> = Vec::new();
-    let help_page_opt = get_help_archive().get_page(&key);
+    let help_page_opt = if key == "__bare__" {
+        None
+    } else {
+        get_help_archive().get_page(&key)
+    };
     let token_refs_short: Vec<&str> = cmd_tokens.iter().map(|s| s.as_str()).collect();
     if !key.is_empty()
         && help_page_opt.is_none()
@@ -2587,6 +2753,9 @@ fn render_help(cmd_tokens: &[String], track: ReleaseTrack) -> CommandOutput {
     let cmd_tokens = resolved.as_slice();
     let key = cmd_tokens.join(" ");
     let reg = get_registry();
+    if key == "__bare__" {
+        return format_invalid_help_choice_output(cmd_tokens, track);
+    }
     if let Some(err_out) = validate_help_track(reg, cmd_tokens, &key, track) {
         return err_out;
     }

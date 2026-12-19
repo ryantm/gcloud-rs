@@ -106,7 +106,11 @@ pub fn cmd_info(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
     let inst_props_path = sdk_root
         .as_ref()
         .map(|p| p.join("properties").display().to_string());
-    let active_cfg_path = ctx.config.active_config_file().display().to_string();
+    let active_cfg_path: Option<String> = if ctx.config.active_config_name == "NONE" {
+        None
+    } else {
+        Some(ctx.config.active_config_file().display().to_string())
+    };
     let logs_dir = ctx.config.config_dir.join("logs").display().to_string();
     let universe_domain = ctx
         .config
@@ -253,7 +257,7 @@ pub fn cmd_info(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
         "User Config Directory: [{}]\nActive Configuration Name: [{}]\nActive Configuration Path: [{}]\n\nAccount: [{}]\nProject: [{}]\nUniverse Domain: [{}]\n",
         ctx.config.config_dir.display(),
         ctx.config.active_config_name,
-        active_cfg_path,
+        active_cfg_path.as_deref().unwrap_or("None"),
         ctx.account().as_deref().unwrap_or("None"),
         ctx.project().as_deref().unwrap_or("None"),
         universe_domain,

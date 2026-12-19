@@ -109,6 +109,7 @@ impl ConfigStore {
                 message: "Configuration [NONE] cannot be modified.".into(),
             });
         }
+        self.validate_active_config()?;
         let cfg_dir = self.configurations_dir();
         if !cfg_dir.exists() {
             fs::create_dir_all(&cfg_dir)?;
@@ -265,7 +266,7 @@ impl ConfigStore {
         }
 
         // 3. Active configuration INI file
-        if self.active_config_name != "NONE" {
+        if self.active_config_name != "NONE" && self.validate_active_config().is_ok() {
             let ini = Self::read_ini(&self.active_config_file());
             if let Some(sec_map) = ini.get(section)
                 && let Some(val) = sec_map.get(name)
@@ -342,7 +343,7 @@ impl ConfigStore {
             return Some(val);
         }
 
-        if self.active_config_name != "NONE" {
+        if self.active_config_name != "NONE" && self.validate_active_config().is_ok() {
             let ini = Self::read_ini(&self.active_config_file());
             if let Some(val) = ini.get(section).and_then(|m| m.get(name)).cloned() {
                 return Some(val);
@@ -460,6 +461,15 @@ impl ConfigStore {
         }
         self.validate_active_config()?;
         let path = self.active_config_file();
+        if self.active_config_name != "default" && !path.exists() {
+            return Err(GcloudError::CommandError {
+                command: "gcloud.config.unset".into(),
+                message: format!(
+                    "Cannot unset property in configuration [{}], it does not exist.",
+                    self.active_config_name
+                ),
+            });
+        }
         let mut ini = Self::read_ini(&path);
         let removed = ini.get_mut(section).and_then(|m| m.remove(name)).is_some();
         if removed {
@@ -602,7 +612,7 @@ impl ConfigStore {
         }
 
         // 2. Active configuration INI file
-        if self.active_config_name != "NONE" {
+        if self.active_config_name != "NONE" && self.validate_active_config().is_ok() {
             for (sec, map) in Self::read_ini(&self.active_config_file()) {
                 let sec_map = props.entry(sec).or_default();
                 for (k, v) in map {
@@ -753,7 +763,10 @@ impl ConfigStore {
                 }
             }
         }
-        if out.is_empty() && self.active_config_name != "NONE" {
+        if out.is_empty()
+            && self.active_config_name != "NONE"
+            && self.validate_active_config().is_ok()
+        {
             out.push(ConfigurationInfo {
                 name: self.active_config_name.clone(),
                 is_active: true,
@@ -953,7 +966,14 @@ impl RuntimeContext {
         self.config
             .get_property("core", "universe_domain", &self.flags)
             .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
+            .filter(|s| {
+                !s.is_empty()
+                    && !s.starts_with('.')
+                    && !s.ends_with('.')
+                    && !s.contains("..")
+                    && s.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+            })
             .unwrap_or_else(|| "googleapis.com".to_string())
     }
 

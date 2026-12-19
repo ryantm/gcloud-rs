@@ -172,7 +172,13 @@ fn storage_ls(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
                     if let Some(name) = obj.get("name").and_then(|v| v.as_str()) {
                         if let Some(pat) = prefix_opt {
                             if is_wildcard {
-                                if !gcs_glob_match(pat, name) {
+                                let matched = gcs_glob_match(pat, name)
+                                    || (recursive
+                                        && gcs_glob_match(
+                                            &format!("{}/**", pat.trim_end_matches('/')),
+                                            name,
+                                        ));
+                                if !matched {
                                     continue;
                                 }
                             } else if !pat.ends_with('/') {
@@ -586,7 +592,7 @@ fn objects_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
             None => (None, false, None, None),
             Some(p) => {
                 if p.contains("**") {
-                    let pre = p.split("**").next().unwrap_or("");
+                    let pre = &p[..p.find(['*', '?']).unwrap_or(p.len())];
                     (
                         if pre.is_empty() { None } else { Some(pre) },
                         true,

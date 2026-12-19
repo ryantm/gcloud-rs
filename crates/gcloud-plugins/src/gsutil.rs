@@ -255,7 +255,9 @@ fn execute_gsutil(
                     None => ctx.require_project()?,
                 };
                 let mut page_token: Option<String> = None;
-                loop {
+                let mut seen_tokens: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
+                for _page in 0..10_000usize {
                     let mut q = vec![
                         ("alt", "json"),
                         ("project", proj.as_str()),
@@ -279,7 +281,9 @@ fn execute_gsutil(
                         }
                     }
                     match val.get("nextPageToken").and_then(|v| v.as_str()) {
-                        Some(pt) if !pt.is_empty() => page_token = Some(pt.to_string()),
+                        Some(pt) if !pt.is_empty() && seen_tokens.insert(pt.to_string()) => {
+                            page_token = Some(pt.to_string());
+                        }
                         _ => break,
                     }
                 }
@@ -515,7 +519,9 @@ fn execute_gsutil(
                 let (b, pref) = strip_gs_preserve_slash(t);
                 let enc_b = encode_gs_bucket(b)?;
                 let mut page_token: Option<String> = None;
-                loop {
+                let mut seen_tokens: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
+                for _page in 0..10_000usize {
                     let mut q = vec![("alt", "json"), ("projection", "noAcl")];
                     if let Some(p) = pref {
                         q.push(("prefix", p));
@@ -542,7 +548,9 @@ fn execute_gsutil(
                         }
                     }
                     match val.get("nextPageToken").and_then(|v| v.as_str()) {
-                        Some(pt) if !pt.is_empty() => page_token = Some(pt.to_string()),
+                        Some(pt) if !pt.is_empty() && seen_tokens.insert(pt.to_string()) => {
+                            page_token = Some(pt.to_string());
+                        }
                         _ => break,
                     }
                 }
@@ -796,11 +804,14 @@ fn execute_gsutil(
                         );
                         let bresp =
                             http.api_request(ctx, "DELETE", &burl, Some(&tok), None, None)?;
-                        if !bresp.is_success() && !force {
-                            return Err(format_api_error("gsutil.rm", &bresp));
+                        if !bresp.is_success() {
+                            if !force {
+                                return Err(format_api_error("gsutil.rm", &bresp));
+                            }
+                        } else {
+                            deleted += 1;
+                            out.push_str(&format!("Removing gs://{b}/...\n"));
                         }
-                        deleted += 1;
-                        out.push_str(&format!("Removing gs://{b}/...\n"));
                     }
                     if deleted == 0 && !force {
                         return Err(gcloud_core::GcloudError::Message(format!(
@@ -827,10 +838,13 @@ fn execute_gsutil(
                         join_gcs_url(&base, &format!("storage/v1/b/{enc_b}/o/{enc}"))
                     );
                     let resp = http.api_request(ctx, "DELETE", &url, Some(&tok), None, None)?;
-                    if !resp.is_success() && !force {
-                        return Err(format_api_error("gsutil.rm", &resp));
+                    if !resp.is_success() {
+                        if !force {
+                            return Err(format_api_error("gsutil.rm", &resp));
+                        }
+                    } else {
+                        out.push_str(&format!("Removing {t}...\n"));
                     }
-                    out.push_str(&format!("Removing {t}...\n"));
                 }
             }
             Ok(out.into_bytes())

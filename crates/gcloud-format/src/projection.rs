@@ -39,6 +39,7 @@ pub enum Transform {
         end: Option<isize>,
         step: Option<isize>,
         single_index: Option<isize>,
+        invalid: bool,
     },
     Encode(String),
     Decode(String),
@@ -90,8 +91,13 @@ fn parse_single_column(raw: &str) -> ColumnSpec {
             label = Some(unquote(l).to_string());
         } else if attr == "align=right" {
             align_right = true;
+            align_center = false;
         } else if attr == "align=center" {
             align_center = true;
+            align_right = false;
+        } else if attr == "align=left" {
+            align_right = false;
+            align_center = false;
         } else if let Some(s) = attr.strip_prefix("sort=") {
             sort_order = s.parse().ok();
         } else if attr == "reverse" {
@@ -269,12 +275,15 @@ fn parse_transform(s: &str) -> Option<Transform> {
                 .unwrap_or_default();
             let slice_arg = unquote(slice_arg.trim());
             if !slice_arg.contains(':') {
-                let idx = slice_arg.trim().parse::<isize>().ok();
+                let trimmed_arg = slice_arg.trim();
+                let idx = trimmed_arg.parse::<isize>().ok();
+                let invalid = !trimmed_arg.is_empty() && idx.is_none();
                 Some(Transform::Slice {
                     start: None,
                     end: None,
                     step: None,
                     single_index: idx,
+                    invalid,
                 })
             } else {
                 let mut parts = slice_arg.split(':');
@@ -286,6 +295,7 @@ fn parse_transform(s: &str) -> Option<Transform> {
                     end,
                     step,
                     single_index: None,
+                    invalid: false,
                 })
             }
         }
@@ -305,15 +315,21 @@ fn parse_transform(s: &str) -> Option<Transform> {
             Some(Transform::Sub(pat, rep))
         }
         "split" => {
-            let sep = unquote(args_str.trim()).to_string();
-            Some(Transform::Split(if sep.is_empty() {
-                " ".to_string()
+            let raw_arg = args_str.trim();
+            let sep = if raw_arg.is_empty() {
+                "/".to_string()
             } else {
-                sep
-            }))
+                unquote(raw_arg).to_string()
+            };
+            Some(Transform::Split(sep))
         }
         "join" => {
-            let sep = unquote(args_str.trim()).to_string();
+            let raw_arg = args_str.trim();
+            let sep = if raw_arg.is_empty() {
+                "/".to_string()
+            } else {
+                unquote(raw_arg).to_string()
+            };
             Some(Transform::Join(sep))
         }
         "sort" => Some(Transform::Sort),
@@ -343,7 +359,15 @@ fn parse_transform(s: &str) -> Option<Transform> {
         }
         "duration" => Some(Transform::Duration),
         "float" => {
-            let prec = args_str.trim().parse::<usize>().ok().map(|p| p.min(20));
+            let mut prec = None;
+            for kv in split_top_level(args_str, ',') {
+                let kv = kv.trim();
+                if let Some(v) = kv.strip_prefix("precision=") {
+                    prec = unquote(v).parse::<usize>().ok().map(|p| p.min(20));
+                } else if !kv.contains('=') && prec.is_none() {
+                    prec = unquote(kv).parse::<usize>().ok().map(|p| p.min(20));
+                }
+            }
             Some(Transform::Float(prec))
         }
         "notnull" => Some(Transform::NotNull(unquote(args_str.trim()).to_string())),
@@ -532,7 +556,11 @@ fn apply_transform(val: Value, t: &Transform) -> Value {
             end,
             step,
             single_index,
+            invalid,
         } => {
+            if *invalid {
+                return Value::String(String::new());
+            }
             if let Some(idx) = single_index {
                 return match val {
                     Value::Array(arr) => {
@@ -670,14 +698,11 @@ fn apply_transform(val: Value, t: &Transform) -> Value {
             fn unit_mult(u: &str) -> f64 {
                 match u {
                     "B" | "" => 1.0,
-                    "K" | "kB" | "KB" => 1_000.0,
-                    "Ki" | "KiB" => 1024.0,
-                    "M" | "MB" => 1_000_000.0,
-                    "Mi" | "MiB" => 1024.0 * 1024.0,
-                    "G" | "GB" => 1_000_000_000.0,
-                    "Gi" | "GiB" => 1024.0 * 1024.0 * 1024.0,
-                    "T" | "TB" => 1_000_000_000_000.0,
-                    "Ti" | "TiB" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
+                    "K" | "Ki" | "KiB" | "KB" | "kB" => 1024.0,
+                    "M" | "Mi" | "MiB" | "MB" => 1024.0 * 1024.0,
+                    "G" | "Gi" | "GiB" | "GB" => 1024.0 * 1024.0 * 1024.0,
+                    "T" | "Ti" | "TiB" | "TB" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
+                    "P" | "Pi" | "PiB" | "PB" => 1024.0 * 1024.0 * 1024.0 * 1024.0 * 1024.0,
                     _ => 1.0,
                 }
             }
@@ -689,10 +714,13 @@ fn apply_transform(val: Value, t: &Transform) -> Value {
             };
             match parsed {
                 Some(n) if n.is_finite() => {
-                    if n == 0.0
-                        && let Some(z) = zero
-                    {
-                        return Value::String(z.clone());
+                    if n == 0.0 {
+                        if let Some(z) = zero {
+                            return Value::String(z.clone());
+                        }
+                        if units_out.is_none() {
+                            return Value::String("0".to_string());
+                        }
                     }
                     let in_mult = units_in.as_deref().map(unit_mult).unwrap_or(1.0);
                     let bytes = n * in_mult;
@@ -708,8 +736,14 @@ fn apply_transform(val: Value, t: &Transform) -> Value {
                         v /= 1024.0;
                         u += 1;
                     }
-                    let p = precision.unwrap_or(1).min(20);
-                    Value::String(format!("{v:.p$} {}", units[u]))
+                    let num_s = if let Some(p) = precision {
+                        let p = (*p).min(20);
+                        format!("{v:.p$}")
+                    } else {
+                        let s = format!("{v:.1}");
+                        s.strip_suffix(".0").unwrap_or(&s).to_string()
+                    };
+                    Value::String(format!("{num_s} {}", units[u]))
                 }
                 _ => Value::String(raw_s),
             }
@@ -722,19 +756,26 @@ fn apply_transform(val: Value, t: &Transform) -> Value {
             if let Ok(f) = scalar_to_string(&val).parse::<f64>()
                 && f.is_finite()
             {
-                let p = prec.unwrap_or(2).min(20);
-                Value::String(format!("{f:.p$}"))
+                if let Some(p) = prec {
+                    let p = (*p).min(20);
+                    Value::String(format!("{f:.p$}"))
+                } else {
+                    // Python gcloud default float() formats to 6 significant figures (`%.6g`)
+                    Value::String(format_sig_figs(f, 6))
+                }
             } else {
                 Value::String(scalar_to_string(&val))
             }
         }
-        Transform::NotNull(fallback) => {
-            if val.is_null() || scalar_to_string(&val).is_empty() {
-                Value::String(fallback.clone())
-            } else {
-                val
+        Transform::NotNull(fallback) => match val {
+            Value::Array(arr) if fallback.is_empty() => {
+                Value::Array(arr.into_iter().filter(|e| !e.is_null()).collect())
             }
-        }
+            _ if val.is_null() || scalar_to_string(&val).is_empty() => {
+                Value::String(fallback.clone())
+            }
+            other => other,
+        },
         Transform::Uri => {
             if let Value::Object(map) = &val
                 && let Some(u) = map
@@ -1160,5 +1201,44 @@ fn unquote(s: &str) -> &str {
         &s[1..s.len() - 1]
     } else {
         s
+    }
+}
+
+/// Format a finite float using Python's `%.<p>g` general significant-figures notation.
+fn format_sig_figs(f: f64, sig: usize) -> String {
+    if f == 0.0 {
+        return "0".to_string();
+    }
+    let abs = f.abs();
+    let exp = abs.log10().floor() as i32;
+    let p = sig.max(1) as i32;
+    if exp >= -4 && exp < p {
+        let frac = (p - 1 - exp).max(0) as usize;
+        let s = format!("{f:.frac$}");
+        if s.contains('.') {
+            let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+            if trimmed == "-0" {
+                "0".to_string()
+            } else {
+                trimmed.to_string()
+            }
+        } else {
+            s
+        }
+    } else {
+        let frac = (p - 1).max(0) as usize;
+        let raw = format!("{f:.frac$e}");
+        if let Some((mant, epart)) = raw.split_once('e') {
+            let mant_clean = if mant.contains('.') {
+                mant.trim_end_matches('0').trim_end_matches('.')
+            } else {
+                mant
+            };
+            let e_num: i32 = epart.parse().unwrap_or(0);
+            let sign = if e_num < 0 { '-' } else { '+' };
+            format!("{mant_clean}e{sign}{:02}", e_num.abs())
+        } else {
+            raw
+        }
     }
 }

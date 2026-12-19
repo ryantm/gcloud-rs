@@ -156,6 +156,15 @@ fn cmd_get(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> 
             ),
         }
     })?;
+    if raw.ends_with('/') {
+        let sec_only = raw.trim_end_matches('/');
+        return Err(GcloudError::CommandError {
+            command: ctx.command_dot_path.clone(),
+            message: format!(
+                "Invalid value for [property]: You cannot call get on a SECTION/. Did you mean `gcloud config list {sec_only}`?"
+            ),
+        });
+    }
     let (sec, prop) = PropertyRegistry::parse_property_name(raw);
     let reg = PropertyRegistry::new();
     if !reg.is_valid_property(sec, prop) {
@@ -164,7 +173,16 @@ fn cmd_get(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> 
             message: format!("Section [{sec}] has no property [{prop}]."),
         });
     }
-    let val = ctx.config.get_explicit_property(sec, prop, &ctx.flags);
+    let val = ctx
+        .config
+        .get_explicit_property(sec, prop, &ctx.flags)
+        .or_else(|| {
+            if sec == "core" && prop == "universe_domain" {
+                Some("googleapis.com".to_string())
+            } else {
+                None
+            }
+        });
 
     if ctx
         .flags
@@ -391,14 +409,22 @@ fn cmd_configs_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Co
             flag: "CONFIGURATION_NAME".into(),
             message: "Must be specified.".into(),
         })?;
-    let configs = ctx.config.list_configurations();
-    let found = configs
-        .into_iter()
-        .find(|c| &c.name == name)
-        .ok_or_else(|| GcloudError::CommandError {
-            command: ctx.command_dot_path.clone(),
-            message: format!("The configuration [{name}] does not exist."),
-        })?;
+    let found = if name == "NONE" {
+        gcloud_core::ConfigurationInfo {
+            name: "NONE".to_string(),
+            is_active: ctx.config.active_config_name == "NONE",
+            properties: std::collections::BTreeMap::new(),
+        }
+    } else {
+        let configs = ctx.config.list_configurations();
+        configs
+            .into_iter()
+            .find(|c| &c.name == name)
+            .ok_or_else(|| GcloudError::CommandError {
+                command: ctx.command_dot_path.clone(),
+                message: format!("The configuration [{name}] does not exist."),
+            })?
+    };
     let val = serde_json::to_value(&found).unwrap();
     let opts = make_display_options(ctx, "yaml");
     Ok(CommandOutput::ok(format_single(&val, &opts)))
@@ -411,6 +437,25 @@ fn cmd_configs_delete(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comm
             arg: "CONFIGURATION_NAMES [CONFIGURATION_NAMES ...]".into(),
             usage: "Usage: gcloud config configurations delete CONFIGURATION_NAMES [CONFIGURATION_NAMES ...] [optional flags]\n  optional flags may be  --help\n\nFor detailed information on this command and its flags, run:\n  gcloud config configurations delete --help".into(),
         });
+    }
+    // Pre-validate all target configurations before deleting any file on disk
+    // so an invalid or active configuration later in the list never causes partial deletion.
+    for name in &args.positionals {
+        if name == &ctx.config.active_config_name {
+            return Err(GcloudError::CommandError {
+                command: ctx.command_dot_path.clone(),
+                message: format!(
+                    "Deleting named configuration failed because configuration [{name}] is set as active. Use `gcloud config configurations activate` to change the active configuration."
+                ),
+            });
+        }
+        let path = ctx.config.config_file_path(name);
+        if !path.exists() {
+            return Err(GcloudError::CommandError {
+                command: ctx.command_dot_path.clone(),
+                message: format!("Cannot delete configuration [{name}], it does not exist."),
+            });
+        }
     }
     let mut stderr = String::new();
     for name in &args.positionals {

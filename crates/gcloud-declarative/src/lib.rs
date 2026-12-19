@@ -325,6 +325,28 @@ pub fn execute_declarative(
         }
     }
 
+    // If the user passed a full resource name (`projects/p/locations/l/...`) as the positional
+    // resource argument, extract its path segments into `path_vars` BEFORE regional endpoint
+    // selection (so `ai models describe projects/p/locations/us-central1/models/m1` routes to
+    // `https://us-central1-aiplatform.googleapis.com/`).
+    let first_pos_is_full_resource = args.positionals.first().is_some_and(|p| {
+        p.starts_with("projects/") || p.starts_with("organizations/") || p.starts_with("folders/")
+    });
+    if first_pos_is_full_resource && let Some(full_name) = args.positionals.first() {
+        let segs: Vec<&str> = full_name.split('/').collect();
+        let mut j = 0;
+        while j + 1 < segs.len() {
+            let coll_seg = segs[j];
+            let id_seg = segs[j + 1];
+            path_vars.insert(format!("{coll_seg}Id"), id_seg.to_string());
+            if let Some(singular) = coll_seg.strip_suffix('s') {
+                path_vars.insert(singular.to_string(), id_seg.to_string());
+                path_vars.insert(format!("{singular}Id"), id_seg.to_string());
+            }
+            j += 2;
+        }
+    }
+
     // Validate regional labels BEFORE auth / network I/O
     let default_base = if api_name == "aiplatform" {
         if let Some(loc) = path_vars
@@ -365,26 +387,6 @@ pub fn execute_declarative(
         api.base_url.clone()
     };
 
-    // If the user passed a full resource name (`projects/p/locations/l/...`) as the positional
-    // resource argument, extract its path segments into `path_vars` and validate path template BEFORE auth.
-    let first_pos_is_full_resource = args.positionals.first().is_some_and(|p| {
-        p.starts_with("projects/") || p.starts_with("organizations/") || p.starts_with("folders/")
-    });
-    if first_pos_is_full_resource && let Some(full_name) = args.positionals.first() {
-        let segs: Vec<&str> = full_name.split('/').collect();
-        let mut j = 0;
-        while j + 1 < segs.len() {
-            let coll_seg = segs[j];
-            let id_seg = segs[j + 1];
-            path_vars.insert(format!("{coll_seg}Id"), id_seg.to_string());
-            if let Some(singular) = coll_seg.strip_suffix('s') {
-                path_vars.insert(singular.to_string(), id_seg.to_string());
-                path_vars.insert(format!("{singular}Id"), id_seg.to_string());
-            }
-            j += 2;
-        }
-    }
-
     let resolve_path = |pvars: &BTreeMap<String, String>| -> Result<String> {
         if first_pos_is_full_resource
             && let Some(full_name) = args.positionals.first()
@@ -404,6 +406,46 @@ pub fn execute_declarative(
                 } else {
                     full_name.clone()
                 };
+            // Validate target_val against method.flat_path literal collection segments to prevent
+            // cross-resource DELETE/PATCH/GET redirection (e.g. `workflows delete projects/p/locations/l/operations/op`).
+            if let Some(fp) = method.flat_path.as_deref().filter(|s| !s.is_empty()) {
+                let fp_no_action = fp.split(':').next().unwrap_or(fp);
+                let rel_no_action = method
+                    .relative_path
+                    .split(':')
+                    .next()
+                    .unwrap_or(&method.relative_path);
+                let rel_prefix = rel_no_action.split(ph).next().unwrap_or("");
+                let rel_suffix = rel_no_action.split(ph).nth(1).unwrap_or("");
+                if let Some(mid) = fp_no_action
+                    .strip_prefix(rel_prefix)
+                    .and_then(|s| s.strip_suffix(rel_suffix))
+                {
+                    let expected_segs: Vec<&str> =
+                        mid.split('/').filter(|s| !s.is_empty()).collect();
+                    let actual_segs: Vec<&str> = target_val.split('/').collect();
+                    let shape_ok = actual_segs.len() == expected_segs.len()
+                        && expected_segs
+                            .iter()
+                            .zip(actual_segs.iter())
+                            .all(|(exp, act)| {
+                                if exp.starts_with('{') && exp.ends_with('}') {
+                                    !act.is_empty()
+                                } else {
+                                    exp == act
+                                }
+                            });
+                    if !expected_segs.is_empty() && !shape_ok {
+                        return Err(GcloudError::InvalidArgument {
+                            command: ctx.command_dot_path.clone(),
+                            flag: "RESOURCE".into(),
+                            message: format!(
+                                "Resource path [{full_name}] does not match expected collection template [{mid}]."
+                            ),
+                        });
+                    }
+                }
+            }
             let encoded = encode_reserved_path(&target_val)?;
             let partially_resolved = method.relative_path.replace(ph, &encoded);
             if partially_resolved.contains('{') {
@@ -973,29 +1015,54 @@ pub fn execute_declarative(
             return Err(format_api_error(&ctx.command_dot_path, &resp));
         }
         let mut json = resp.json()?;
-        // Poll Long-Running Operation (`async_collection`) until `done: true` unless `--async` was set.
-        // Proto3 JSON omits `"done": false`, so poll whenever `done != Some(true)` and an op `name` exists.
+        // Poll Long-Running Operation (`async_collection`) until `done: true` or `status: "DONE"`
+        // (Compute/SQL operations) unless `--async` was set.
         if spec.async_collection.is_some() && !args.bool_flag("async") {
-            if json.get("done").and_then(|v| v.as_bool()) == Some(true) {
-                if let Some(err_obj) = json.get("error").filter(|v| !v.is_null()) {
+            let is_lro_done = |v: &Value| -> bool {
+                v.get("done").and_then(|d| d.as_bool()) == Some(true)
+                    || v.get("status")
+                        .and_then(|s| s.as_str())
+                        .is_some_and(|s| s.eq_ignore_ascii_case("DONE"))
+            };
+            let extract_lro_err = |v: &Value| -> Option<String> {
+                if let Some(err_obj) = v.get("error").filter(|e| !e.is_null()) {
                     let msg = err_obj
                         .get("message")
-                        .and_then(|v| v.as_str())
+                        .and_then(|m| m.as_str())
+                        .or_else(|| {
+                            err_obj
+                                .get("errors")
+                                .and_then(|e| e.as_array())
+                                .and_then(|a| a.first())
+                                .and_then(|f| f.get("message"))
+                                .and_then(|m| m.as_str())
+                        })
                         .unwrap_or("Operation failed");
+                    return Some(msg.to_string());
+                }
+                None
+            };
+            let raw_op_target = json
+                .get("selfLink")
+                .and_then(|v| v.as_str())
+                .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+                .or_else(|| {
+                    json.get("name")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                })
+                .map(|s| s.to_string());
+            if is_lro_done(&json) {
+                if let Some(msg) = extract_lro_err(&json) {
                     return Err(GcloudError::CommandError {
                         command: ctx.command_dot_path.clone(),
-                        message: msg.to_string(),
+                        message: msg,
                     });
                 }
                 if let Some(res_obj) = json.get("response").cloned() {
                     json = res_obj;
                 }
-            } else if let Some(op_name) = json
-                .get("name")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_string())
-            {
+            } else if let Some(op_name) = raw_op_target {
                 let poll_url = if op_name.starts_with("http://") || op_name.starts_with("https://")
                 {
                     let mut parsed =
@@ -1033,15 +1100,11 @@ pub fn execute_declarative(
                         return Err(format_api_error(&ctx.command_dot_path, &presp));
                     }
                     let pjson = presp.json()?;
-                    if pjson.get("done").and_then(|v| v.as_bool()) == Some(true) {
-                        if let Some(err_obj) = pjson.get("error").filter(|v| !v.is_null()) {
-                            let msg = err_obj
-                                .get("message")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("Operation failed");
+                    if is_lro_done(&pjson) {
+                        if let Some(msg) = extract_lro_err(&pjson) {
                             return Err(GcloudError::CommandError {
                                 command: ctx.command_dot_path.clone(),
-                                message: msg.to_string(),
+                                message: msg,
                             });
                         }
                         json = pjson.get("response").cloned().unwrap_or(pjson);

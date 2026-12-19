@@ -120,6 +120,7 @@ fn handle_emulator_req(
     let clean_path = path.split('?').next().unwrap_or(path);
 
     let mut content_len_opt: Option<usize> = None;
+    let mut has_transfer_encoding = false;
     let mut header_count = 0usize;
     while let Some((line, too_long)) = read_line_bounded_emu(&mut reader, 16_384)? {
         if too_long {
@@ -134,32 +135,47 @@ fn handle_emulator_req(
             let _ = stream.write_all(b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             return Ok(());
         }
-        if let Some((k, v)) = line.split_once(':')
-            && k.trim().eq_ignore_ascii_case("content-length")
-        {
-            let vt = v.trim();
-            if vt.is_empty() || !vt.bytes().all(|b| b.is_ascii_digit()) {
-                let _ = stream.write_all(
-                    b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                );
-                return Ok(());
+        if let Some((k, v)) = line.split_once(':') {
+            let kt = k.trim();
+            if kt.eq_ignore_ascii_case("transfer-encoding") {
+                has_transfer_encoding = true;
+            } else if kt.eq_ignore_ascii_case("content-length") {
+                let vt = v.trim();
+                if vt.is_empty() || !vt.bytes().all(|b| b.is_ascii_digit()) {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    return Ok(());
+                }
+                let Ok(parsed_cl) = vt.parse::<usize>() else {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    return Ok(());
+                };
+                if let Some(prev) = content_len_opt
+                    && prev != parsed_cl
+                {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    return Ok(());
+                }
+                content_len_opt = Some(parsed_cl);
             }
-            let Ok(parsed_cl) = vt.parse::<usize>() else {
-                let _ = stream.write_all(
-                    b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                );
-                return Ok(());
-            };
-            if let Some(prev) = content_len_opt
-                && prev != parsed_cl
-            {
-                let _ = stream.write_all(
-                    b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                );
-                return Ok(());
-            }
-            content_len_opt = Some(parsed_cl);
         }
+    }
+    if has_transfer_encoding {
+        if content_len_opt.is_some() {
+            let _ = stream.write_all(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+        } else {
+            let _ = stream.write_all(
+                b"HTTP/1.1 501 Not Implemented\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+        }
+        return Ok(());
     }
     const MAX_EMULATOR_BODY: usize = 64 * 1024 * 1024;
     let content_len = content_len_opt.unwrap_or(0);

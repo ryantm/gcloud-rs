@@ -396,7 +396,13 @@ fn test_config_ini_injection_bool_y_and_plugins_round5() {
 
     // 5. emulators env-init must shell-quote IPv6 brackets `[::1]:8085`
     let out6 = Command::new(gcloud_bin())
-        .args(["emulators", "pubsub", "env-init", "--host-port=[::1]:8085"])
+        .args([
+            "beta",
+            "emulators",
+            "pubsub",
+            "env-init",
+            "--host-port=[::1]:8085",
+        ])
         .env("CLOUDSDK_CONFIG", tmp.path())
         .output()
         .unwrap();

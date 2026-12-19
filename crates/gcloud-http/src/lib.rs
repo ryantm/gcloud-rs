@@ -249,8 +249,14 @@ impl HttpClient {
             eprintln!("==== request end ====");
         }
 
+        let req_closes = req.headers.iter().any(|(k, v)| {
+            k.eq_ignore_ascii_case("connection")
+                && v.split(',').any(|t| t.trim().eq_ignore_ascii_case("close"))
+        });
         let resp = match scheme {
-            "https" => self.send_https(host, host_raw, port, &req.method, &wire_bytes)?,
+            "https" => {
+                self.send_https(host, host_raw, port, &req.method, &wire_bytes, req_closes)?
+            }
             "http" => self.send_http(
                 host,
                 &host_header,
@@ -304,6 +310,50 @@ impl HttpClient {
         json_body: Option<&Value>,
         extra_headers: Option<&IndexMap<String, String>>,
     ) -> Result<HttpResponse> {
+        self.api_request_inner(
+            ctx,
+            method,
+            url,
+            access_token,
+            json_body,
+            extra_headers,
+            true,
+        )
+    }
+
+    /// Execute a standard Google Cloud JSON API call without following HTTP redirects
+    /// (used for credential-minting / token-exchange endpoints).
+    pub fn api_request_no_redirects(
+        &self,
+        ctx: &RuntimeContext,
+        method: &str,
+        url: &str,
+        access_token: Option<&str>,
+        json_body: Option<&Value>,
+        extra_headers: Option<&IndexMap<String, String>>,
+    ) -> Result<HttpResponse> {
+        self.api_request_inner(
+            ctx,
+            method,
+            url,
+            access_token,
+            json_body,
+            extra_headers,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn api_request_inner(
+        &self,
+        ctx: &RuntimeContext,
+        method: &str,
+        url: &str,
+        access_token: Option<&str>,
+        json_body: Option<&Value>,
+        extra_headers: Option<&IndexMap<String, String>>,
+        follow_redirects: bool,
+    ) -> Result<HttpResponse> {
         let body = if let Some(val) = json_body {
             python_json_dumps(val).into_bytes()
         } else {
@@ -339,6 +389,13 @@ impl HttpClient {
         }
         if let Some(extra) = extra_headers {
             for (k, v) in extra {
+                if k.eq_ignore_ascii_case("transfer-encoding")
+                    || k.eq_ignore_ascii_case("content-length")
+                {
+                    return Err(GcloudError::Message(format!(
+                        "Disallowed HTTP framing header '{k}' in extra_headers"
+                    )));
+                }
                 upsert_header_ci(&mut headers, k.clone(), v.clone());
             }
         }
@@ -391,7 +448,11 @@ impl HttpClient {
         let is_idempotent = matches!(method, "GET" | "HEAD" | "PUT" | "DELETE" | "OPTIONS");
         let mut attempt: u32 = 0;
         loop {
-            let resp = self.execute(&req)?;
+            let resp = if follow_redirects {
+                self.execute(&req)?
+            } else {
+                self.execute_no_redirects(&req)?
+            };
             if quota_fallback && resp.status == 403 && resp.text().contains("USER_PROJECT_DENIED") {
                 quota_fallback = false;
                 req.headers
@@ -487,6 +548,7 @@ impl HttpClient {
         port: u16,
         method: &str,
         wire_bytes: &[u8],
+        req_closes: bool,
     ) -> Result<HttpResponse> {
         let key = (host.to_string(), port);
         let is_idempotent = matches!(method, "GET" | "HEAD" | "PUT" | "DELETE" | "OPTIONS");
@@ -504,7 +566,7 @@ impl HttpClient {
         {
             match read_http1_response(&mut pooled, method) {
                 Ok((resp, should_close)) => {
-                    if !should_close {
+                    if !should_close && !req_closes {
                         self.tls_pool
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
@@ -588,7 +650,7 @@ impl HttpClient {
         tls.write_all(wire_bytes)?;
         tls.flush()?;
         let (resp, should_close) = read_http1_response(&mut tls, method)?;
-        if !should_close {
+        if !should_close && !req_closes {
             self.tls_pool
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -640,22 +702,57 @@ fn build_http1_request_bytes(
     }
     validate_no_crlf("Host header", host_header)?;
 
+    let mut host_count = 0usize;
+    let mut cl_count = 0usize;
+    for (k, v) in headers {
+        validate_http_token("header name", k)?;
+        validate_no_crlf("header value", v)?;
+        if k.eq_ignore_ascii_case("transfer-encoding") {
+            return Err(GcloudError::Message(
+                "Transfer-Encoding request header is not supported by raw-body HTTP/1.1 serializer"
+                    .into(),
+            ));
+        }
+        if k.eq_ignore_ascii_case("host") {
+            host_count += 1;
+            if host_count > 1 {
+                return Err(GcloudError::Message(
+                    "Duplicate Host header in HTTP/1.1 request".into(),
+                ));
+            }
+        }
+        if k.eq_ignore_ascii_case("content-length") {
+            cl_count += 1;
+            if cl_count > 1 {
+                return Err(GcloudError::Message(
+                    "Duplicate Content-Length header in HTTP/1.1 request".into(),
+                ));
+            }
+            let parsed = v.trim().parse::<usize>().map_err(|_| {
+                GcloudError::Message(format!("Invalid Content-Length request header: '{v}'"))
+            })?;
+            if parsed != body.len() {
+                return Err(GcloudError::Message(format!(
+                    "Content-Length header ({parsed}) does not match body length ({})",
+                    body.len()
+                )));
+            }
+        }
+    }
+
     let mut out = Vec::with_capacity(512 + body.len());
     out.extend_from_slice(method.as_bytes());
     out.push(b' ');
     out.extend_from_slice(target.as_bytes());
     out.extend_from_slice(b" HTTP/1.1\r\n");
 
-    let has_host = headers.keys().any(|k| k.eq_ignore_ascii_case("host"));
-    if !has_host {
+    if host_count == 0 {
         out.extend_from_slice(b"Host: ");
         out.extend_from_slice(host_header.as_bytes());
         out.extend_from_slice(b"\r\n");
     }
 
     for (k, v) in headers {
-        validate_http_token("header name", k)?;
-        validate_no_crlf("header value", v)?;
         out.extend_from_slice(k.as_bytes());
         out.extend_from_slice(b": ");
         out.extend_from_slice(v.as_bytes());
@@ -765,21 +862,12 @@ fn redact_parsed_url_in_place(u: &mut Url) {
             .query_pairs()
             .map(|(k, v)| {
                 let kl = k.to_ascii_lowercase();
-                if matches!(
-                    kl.as_str(),
-                    "key"
-                        | "access_token"
-                        | "token"
-                        | "client_secret"
-                        | "id_token"
-                        | "refresh_token"
-                        | "code"
-                        | "assertion"
-                        | "subject_token"
-                        | "x-goog-signature"
-                        | "x-goog-credential"
-                        | "signature"
-                ) {
+                if is_sensitive_body_key(&kl)
+                    || matches!(
+                        kl.as_str(),
+                        "key" | "signature" | "x-goog-signature" | "x-goog-credential"
+                    )
+                {
                     (k.into_owned(), "---".to_string())
                 } else {
                     (k.into_owned(), v.into_owned())
@@ -872,6 +960,7 @@ pub fn redact_body_secrets(raw_body: &str) -> String {
 
 fn redact_inline_json_keys(line: &str) -> String {
     // Case-insensitively redact any `"<sensitive_key>" : "<value>"` JSON pair on the line
+    // using an escape-aware string scanner so `\"` inside preceding string values never desyncs.
     let mut out = line.to_string();
     let mut idx = 0usize;
     while idx < out.len() {
@@ -879,10 +968,27 @@ fn redact_inline_json_keys(line: &str) -> String {
             break;
         };
         let key_open = idx + rel_open;
-        let Some(rel_close) = out[key_open + 1..].find('"') else {
-            break;
+        let key_close = {
+            let bytes = out.as_bytes();
+            let mut i = key_open + 1;
+            let mut escaped = false;
+            let mut found = None;
+            while i < bytes.len() {
+                if escaped {
+                    escaped = false;
+                } else if bytes[i] == b'\\' {
+                    escaped = true;
+                } else if bytes[i] == b'"' {
+                    found = Some(i);
+                    break;
+                }
+                i += 1;
+            }
+            match found {
+                Some(pos) => pos,
+                None => break,
+            }
         };
-        let key_close = key_open + 1 + rel_close;
         let key = &out[key_open + 1..key_close];
         if !key.is_empty() && !key.contains('\\') && is_sensitive_body_key(key) {
             let after_key = &out[key_close + 1..];
@@ -922,7 +1028,13 @@ fn redact_form_secrets(body: &str) -> String {
     let mut out = Vec::new();
     for pair in body.split('&') {
         if let Some((k, _)) = pair.split_once('=') {
-            let trimmed_k = k.trim();
+            // If a URL/fragment prefix precedes `?` or `#` (e.g. `#/callback?access_token=...`
+            // or unparseable URL `http://[bad/cb?access_token=...`), inspect the key after the last `?`/`#`.
+            let (prefix, effective_k) = match k.rfind(['?', '#']) {
+                Some(pos) => (&k[..=pos], &k[pos + 1..]),
+                None => ("", k),
+            };
+            let trimmed_k = effective_k.trim();
             let decoded_k = percent_encoding::percent_decode_str(trimmed_k)
                 .decode_utf8_lossy()
                 .into_owned();
@@ -933,7 +1045,7 @@ fn redact_form_secrets(body: &str) -> String {
                     "key" | "signature" | "x-goog-signature" | "x-goog-credential"
                 )
             {
-                out.push(format!("{k}=---"));
+                out.push(format!("{prefix}{effective_k}=---"));
                 continue;
             }
         }
@@ -1104,7 +1216,11 @@ fn read_http1_response<R: Read>(stream: &mut R, method: &str) -> Result<(HttpRes
         || (!http_ver.eq_ignore_ascii_case("HTTP/1.1")
             && !conn_tokens.iter().any(|t| t == "keep-alive"));
 
-    let no_body = method.eq_ignore_ascii_case("HEAD") || status == 204 || status == 304;
+    let no_body =
+        method.eq_ignore_ascii_case("HEAD") || status == 101 || status == 204 || status == 304;
+    if status == 101 {
+        should_close = true;
+    }
     let raw_body = if no_body {
         Vec::new()
     } else if is_chunked {
@@ -1624,6 +1740,11 @@ pub fn validate_path_segment(seg: &str, label: &str) -> Result<()> {
 /// Encode a multi-segment GCP resource name (preserving `/` separators while rejecting `.`, `..`,
 /// `%2e`, `\`, `?`, `#`, and control characters, and RFC 3986-encoding each segment).
 pub fn encode_resource_path(s: &str) -> Result<String> {
+    if s.is_empty() {
+        return Err(GcloudError::Message(
+            "Invalid resource path: value must not be empty".into(),
+        ));
+    }
     if s.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return Err(GcloudError::Message(
             "Invalid resource path: contains control characters".into(),
@@ -1636,8 +1757,16 @@ pub fn encode_resource_path(s: &str) -> Result<String> {
     }
     let mut encoded = Vec::new();
     for seg in s.split('/') {
+        if seg.is_empty() {
+            return Err(GcloudError::Message(format!(
+                "Invalid resource path '{s}': empty path segment is not allowed"
+            )));
+        }
         let decoded = percent_encoding::percent_decode_str(seg).decode_utf8_lossy();
-        if is_dot_segment(seg) || is_dot_segment(&decoded) || decoded.contains(['/', '\\']) {
+        if is_dot_segment(seg)
+            || is_dot_segment(&decoded)
+            || decoded.contains(['/', '\\', '?', '#'])
+        {
             return Err(GcloudError::Message(format!(
                 "Invalid resource path '{s}': path traversal segment '{seg}' is not allowed"
             )));

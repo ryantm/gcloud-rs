@@ -1,9 +1,11 @@
 use regex::Regex;
 use serde_json::Value;
 
+const MAX_FILTER_DEPTH: usize = 256;
+
 /// Validate a gcloud `--filter` expression for syntax errors:
-/// unbalanced parens/quotes, unparenthesized AND+OR mixing, malformed `==` operators,
-/// list operands on `!=`, and invalid regex patterns on `~`/`!~`.
+/// unbalanced parens/quotes, excessive nesting depth, unparenthesized AND+OR mixing,
+/// malformed operators, >1 `*` in `:` patterns, list operands on `!=`, and invalid regex patterns.
 pub fn validate_filter(expr: &str) -> Result<(), String> {
     let trimmed = expr.trim();
     if trimmed.is_empty() {
@@ -23,7 +25,14 @@ pub fn validate_filter(expr: &str) -> Result<(), String> {
         }
         match c {
             '"' | '\'' => in_quote = Some(c),
-            '(' => depth += 1,
+            '(' => {
+                depth += 1;
+                if depth > MAX_FILTER_DEPTH as i32 {
+                    return Err(format!(
+                        "Filter expression nesting depth exceeded maximum ({MAX_FILTER_DEPTH})."
+                    ));
+                }
+            }
             ')' => {
                 depth -= 1;
                 if depth < 0 {
@@ -41,9 +50,31 @@ pub fn validate_filter(expr: &str) -> Result<(), String> {
     }
 
     let raw_tokens = tokenize(trimmed);
+    let mut in_list_depth: usize = 0;
     for i in 0..raw_tokens.len() {
+        if raw_tokens[i] == Token::LParen {
+            let starts_list = i > 0
+                && matches!(
+                    &raw_tokens[i - 1],
+                    Token::Word(w)
+                        if matches!(w.as_str(), "=" | ":")
+                            || (ends_with_dangling_operator(w)
+                                && (w.ends_with('=') || w.ends_with(':'))
+                                && !w.ends_with("!=")
+                                && !w.ends_with("<=")
+                                && !w.ends_with(">="))
+                );
+            if starts_list || in_list_depth > 0 {
+                in_list_depth += 1;
+            }
+            continue;
+        }
+        if raw_tokens[i] == Token::RParen {
+            in_list_depth = in_list_depth.saturating_sub(1);
+            continue;
+        }
         if let Token::Word(w) = &raw_tokens[i] {
-            if w == "==" || contains_unquoted(w, "==") {
+            if in_list_depth == 0 && has_malformed_operator(w) {
                 return Err(format!("Malformed operator in filter [{trimmed}]."));
             }
             // Only `=` and `:` allow list operands `(...)`; `!=`, `<`, `<=`, `>`, `>=`, `~`, `!~` before `(` are invalid
@@ -171,6 +202,12 @@ pub fn validate_filter(expr: &str) -> Result<(), String> {
                     if op == "=" && rhs_raw.starts_with('=') {
                         return Err(format!("Invalid operator [==] in filter [{trimmed}]."));
                     }
+                    if op == ":" {
+                        let pat = unquote_unescape(rhs_raw);
+                        if pat.matches('*').count() > 1 {
+                            return Err(format!("At most one * expected in : patterns [{pat}]."));
+                        }
+                    }
                     if matches!(op, "~" | "!~") {
                         let pat = unquote_unescape(rhs_raw);
                         if let Err(e) = Regex::new(&pat) {
@@ -188,30 +225,65 @@ pub fn validate_filter(expr: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn contains_unquoted(s: &str, needle: &str) -> bool {
-    let mut in_quote: Option<char> = None;
+/// Returns true iff `w` contains a malformed operator at the operator position
+/// (e.g. `==`, `:=`, `=!`, `=<`, `=>`, `<>`, `::`, `~~`, `<<`, `>>`, or bare `!` not followed by `=`/`~`),
+/// without falsely rejecting `==` inside an unquoted RHS value like `name=YWJj==`.
+fn has_malformed_operator(w: &str) -> bool {
+    let bytes = w.as_bytes();
+    let mut in_quote: Option<u8> = None;
     let mut escaped = false;
-    for (i, ch) in s.char_indices() {
+    let mut paren_depth: usize = 0;
+    let is_op_byte = |b: u8| matches!(b, b':' | b'=' | b'!' | b'<' | b'>' | b'~');
+    for i in 0..bytes.len() {
+        let b = bytes[i];
         if let Some(q) = in_quote {
             if escaped {
                 escaped = false;
-                continue;
-            }
-            if ch == '\\' {
+            } else if b == b'\\' {
                 escaped = true;
-                continue;
-            }
-            if ch == q {
+            } else if b == q {
                 in_quote = None;
             }
             continue;
         }
-        if ch == '"' || ch == '\'' {
-            in_quote = Some(ch);
+        if b == b'"' || b == b'\'' {
+            in_quote = Some(b);
             continue;
         }
-        if s[i..].starts_with(needle) {
-            return true;
+        if b == b'(' {
+            paren_depth += 1;
+            continue;
+        }
+        if b == b')' {
+            paren_depth = paren_depth.saturating_sub(1);
+            continue;
+        }
+        if paren_depth > 0 {
+            continue;
+        }
+        if is_op_byte(b) {
+            if b == b'!' {
+                let next = bytes.get(i + 1).copied();
+                if !matches!(next, Some(b'=') | Some(b'~')) {
+                    return true;
+                }
+                if bytes.get(i + 2).copied().is_some_and(is_op_byte) {
+                    return true;
+                }
+                return false;
+            }
+            if let Some(next) = bytes.get(i + 1).copied()
+                && is_op_byte(next)
+            {
+                let valid_2char = matches!((b, next), (b'<', b'=') | (b'>', b'='));
+                if !valid_2char {
+                    return true;
+                }
+                if bytes.get(i + 2).copied().is_some_and(is_op_byte) {
+                    return true;
+                }
+            }
+            return false;
         }
     }
     false
@@ -221,6 +293,7 @@ fn find_operator_outside_quotes(term: &str) -> Option<(usize, &'static str)> {
     const OPS: &[&str] = &["!=", "!~", "<=", ">=", "=", "~", ":", "<", ">"];
     let mut in_quote: Option<char> = None;
     let mut escaped = false;
+    let mut paren_depth: usize = 0;
     for (i, ch) in term.char_indices() {
         if let Some(q) = in_quote {
             if escaped {
@@ -238,6 +311,17 @@ fn find_operator_outside_quotes(term: &str) -> Option<(usize, &'static str)> {
         }
         if ch == '"' || ch == '\'' {
             in_quote = Some(ch);
+            continue;
+        }
+        if ch == '(' {
+            paren_depth += 1;
+            continue;
+        }
+        if ch == ')' {
+            paren_depth = paren_depth.saturating_sub(1);
+            continue;
+        }
+        if paren_depth > 0 {
             continue;
         }
         let rest = &term[i..];
@@ -275,7 +359,7 @@ pub fn matches_filter(resource: &Value, expr: &str) -> bool {
     }
     let tokens = merge_spaced_operators(tokenize(trimmed));
     let mut pos = 0;
-    eval_or(resource, &tokens, &mut pos)
+    eval_or(resource, &tokens, &mut pos, 0)
 }
 
 /// Merge spaced binary comparison tokens such as `name = default` or `count >= 5`,
@@ -331,6 +415,9 @@ fn merge_spaced_operators(tokens: Vec<Token>) -> Vec<Token> {
                         }
                     }
                     j += 1;
+                } else if matches!(tokens[j], Token::And | Token::Or | Token::Not) {
+                    // Upstream resource_filter.py ignores logical keywords inside `(...)` list operands
+                    j += 1;
                 } else {
                     break;
                 }
@@ -345,7 +432,12 @@ fn merge_spaced_operators(tokens: Vec<Token>) -> Vec<Token> {
                         if vi > 0 {
                             out.push(Token::Or);
                         }
-                        out.push(Token::Word(format!("{prefix}{v}")));
+                        let safe_v = if v.starts_with('=') {
+                            format!("\"{}\"", v.replace('"', "\\\""))
+                        } else {
+                            v
+                        };
+                        out.push(Token::Word(format!("{prefix}{safe_v}")));
                     }
                     out.push(Token::RParen);
                 }
@@ -457,7 +549,52 @@ fn tokenize(input: &str) -> Vec<Token> {
             continue;
         }
         let mut word = String::new();
-        while i < chars.len() && !chars[i].is_whitespace() && chars[i] != '(' && chars[i] != ')' {
+        while i < chars.len() && !chars[i].is_whitespace() && chars[i] != ')' {
+            if chars[i] == '(' {
+                // Keep balanced `(...)` attached to a dotted key transform like `name.lower()=default`
+                // or `createTime.date('%Y-%m-%d')>=2026-01-01`, while leaving IN-list `key=(...)` separate.
+                if word.contains('.')
+                    && !has_completed_operator(&word)
+                    && !ends_with_dangling_operator(&word)
+                {
+                    let mut pdepth = 0usize;
+                    while i < chars.len() {
+                        let ch = chars[i];
+                        if ch == '"' || ch == '\'' {
+                            let q = ch;
+                            word.push(q);
+                            i += 1;
+                            while i < chars.len() && chars[i] != q {
+                                if chars[i] == '\\' && i + 1 < chars.len() {
+                                    word.push('\\');
+                                    word.push(chars[i + 1]);
+                                    i += 2;
+                                } else {
+                                    word.push(chars[i]);
+                                    i += 1;
+                                }
+                            }
+                            if i < chars.len() {
+                                word.push(chars[i]);
+                                i += 1;
+                            }
+                            continue;
+                        }
+                        word.push(ch);
+                        i += 1;
+                        if ch == '(' {
+                            pdepth += 1;
+                        } else if ch == ')' {
+                            pdepth = pdepth.saturating_sub(1);
+                            if pdepth == 0 {
+                                break;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                break;
+            }
             if chars[i] == '"' || chars[i] == '\'' {
                 let q = chars[i];
                 word.push(q);
@@ -493,26 +630,29 @@ fn tokenize(input: &str) -> Vec<Token> {
     out
 }
 
-fn eval_or(res: &Value, tokens: &[Token], pos: &mut usize) -> bool {
-    let mut left = eval_and(res, tokens, pos);
+fn eval_or(res: &Value, tokens: &[Token], pos: &mut usize, depth: usize) -> bool {
+    if depth > MAX_FILTER_DEPTH {
+        return false;
+    }
+    let mut left = eval_and(res, tokens, pos, depth);
     while *pos < tokens.len() && tokens[*pos] == Token::Or {
         *pos += 1;
-        let right = eval_and(res, tokens, pos);
+        let right = eval_and(res, tokens, pos, depth);
         left = left || right;
     }
     left
 }
 
-fn eval_and(res: &Value, tokens: &[Token], pos: &mut usize) -> bool {
-    let mut left = eval_not(res, tokens, pos);
+fn eval_and(res: &Value, tokens: &[Token], pos: &mut usize, depth: usize) -> bool {
+    let mut left = eval_not(res, tokens, pos, depth);
     while *pos < tokens.len() {
         if tokens[*pos] == Token::And {
             *pos += 1;
-            let right = eval_not(res, tokens, pos);
+            let right = eval_not(res, tokens, pos, depth);
             left = left && right;
         } else if matches!(tokens[*pos], Token::Word(_) | Token::LParen | Token::Not) {
             // Implicit AND between adjacent terms in gcloud filter syntax
-            let right = eval_not(res, tokens, pos);
+            let right = eval_not(res, tokens, pos, depth);
             left = left && right;
         } else {
             break;
@@ -521,15 +661,18 @@ fn eval_and(res: &Value, tokens: &[Token], pos: &mut usize) -> bool {
     left
 }
 
-fn eval_not(res: &Value, tokens: &[Token], pos: &mut usize) -> bool {
-    if *pos < tokens.len() && tokens[*pos] == Token::Not {
+fn eval_not(res: &Value, tokens: &[Token], pos: &mut usize, depth: usize) -> bool {
+    // Iterative negation avoids stack growth on chained `NOT NOT ...` / `---...`
+    let mut negated = false;
+    while *pos < tokens.len() && tokens[*pos] == Token::Not {
         *pos += 1;
-        return !eval_not(res, tokens, pos);
+        negated = !negated;
     }
-    eval_atom(res, tokens, pos)
+    let val = eval_atom(res, tokens, pos, depth);
+    if negated { !val } else { val }
 }
 
-fn eval_atom(res: &Value, tokens: &[Token], pos: &mut usize) -> bool {
+fn eval_atom(res: &Value, tokens: &[Token], pos: &mut usize, depth: usize) -> bool {
     if *pos >= tokens.len() {
         return true;
     }
@@ -540,7 +683,10 @@ fn eval_atom(res: &Value, tokens: &[Token], pos: &mut usize) -> bool {
                 *pos += 1;
                 return true;
             }
-            let v = eval_or(res, tokens, pos);
+            if depth >= MAX_FILTER_DEPTH {
+                return false;
+            }
+            let v = eval_or(res, tokens, pos, depth + 1);
             if *pos < tokens.len() && tokens[*pos] == Token::RParen {
                 *pos += 1;
             }
@@ -558,6 +704,24 @@ fn eval_atom(res: &Value, tokens: &[Token], pos: &mut usize) -> bool {
     }
 }
 
+fn value_contains_scalar_substring(val: &Value, needle_lc: &str) -> bool {
+    match val {
+        Value::Null => false,
+        Value::Bool(b) => {
+            let s = if *b { "true" } else { "false" };
+            s.contains(needle_lc)
+        }
+        Value::Number(n) => n.to_string().to_ascii_lowercase().contains(needle_lc),
+        Value::String(s) => s.to_ascii_lowercase().contains(needle_lc),
+        Value::Array(arr) => arr
+            .iter()
+            .any(|item| value_contains_scalar_substring(item, needle_lc)),
+        Value::Object(map) => map
+            .values()
+            .any(|v| value_contains_scalar_substring(v, needle_lc)),
+    }
+}
+
 fn eval_term(res: &Value, term: &str) -> bool {
     if term == "__GCLOUD_RS_NEVER_MATCH__=1" {
         return false;
@@ -568,9 +732,9 @@ fn eval_term(res: &Value, term: &str) -> bool {
         let rhs_unescaped = unquote_unescape(rhs);
         return eval_comparison(res, lhs, op, &rhs_unescaped);
     }
-    // Global substring search on whole serialized resource
+    // Global substring search matches leaf scalar values only (never JSON keys or punctuation)
     let needle = unquote_unescape(term).to_ascii_lowercase();
-    res.to_string().to_ascii_lowercase().contains(&needle)
+    value_contains_scalar_substring(res, &needle)
 }
 
 fn unquote_unescape(s: &str) -> String {
@@ -608,32 +772,35 @@ fn unquote_unescape(s: &str) -> String {
 }
 
 fn eval_comparison(res: &Value, path: &str, op: &str, rhs: &str) -> bool {
-    let values = crate::projection::lookup_values(res, path);
+    let values: Vec<Value> = if path.contains('(') {
+        let cols = crate::projection::parse_columns(path);
+        if let Some(col) = cols.first() {
+            let s = crate::projection::eval_column(res, col);
+            if s.is_empty() {
+                Vec::new()
+            } else {
+                vec![Value::String(s)]
+            }
+        } else {
+            Vec::new()
+        }
+    } else {
+        crate::projection::lookup_values(res, path)
+    };
     if values.is_empty() {
-        return matches!(op, "!=" | "!~");
+        return match op {
+            "=" => rhs.is_empty() || rhs.eq_ignore_ascii_case("null"),
+            "!=" => !(rhs.is_empty() || rhs.eq_ignore_ascii_case("null")),
+            "!~" => true,
+            "<" | "<=" | ">" | ">=" => compare_ord(&Value::Null, rhs, op),
+            _ => false,
+        };
     }
 
     match op {
         "=" => values.iter().any(|v| value_matches_eq(v, rhs)),
         "!=" => !values.iter().any(|v| value_matches_eq(v, rhs)),
-        ":" => {
-            if rhs == "*" {
-                values
-                    .iter()
-                    .any(|v| !v.is_null() && !value_to_string(v).is_empty())
-            } else if rhs.contains('*') {
-                // Support gcloud HAS wildcards like `name:def*`, `name:*fault`, `name:d*t`
-                let pat = format!("(?i)^{}$", regex::escape(rhs).replace(r"\*", ".*"));
-                Regex::new(&pat)
-                    .map(|re| values.iter().any(|v| re.is_match(&value_to_string(v))))
-                    .unwrap_or(false)
-            } else {
-                let needle = rhs.to_ascii_lowercase();
-                values
-                    .iter()
-                    .any(|v| value_to_string(v).to_ascii_lowercase().contains(&needle))
-            }
-        }
+        ":" => values.iter().any(|v| value_matches_has(v, rhs)),
         "~" => Regex::new(rhs)
             .map(|re| values.iter().any(|v| re.is_match(&value_to_string(v))))
             .unwrap_or(false),
@@ -645,14 +812,88 @@ fn eval_comparison(res: &Value, path: &str, op: &str, rhs: &str) -> bool {
     }
 }
 
+fn value_matches_has(val: &Value, rhs: &str) -> bool {
+    match val {
+        Value::Null => false,
+        Value::Object(map) => {
+            if rhs == "*" {
+                !map.is_empty()
+            } else {
+                map.iter()
+                    .any(|(k, v)| str_matches_has(k, rhs) || value_matches_has(v, rhs))
+            }
+        }
+        Value::Array(arr) => {
+            if rhs == "*" {
+                !arr.is_empty()
+            } else {
+                arr.iter().any(|item| value_matches_has(item, rhs))
+            }
+        }
+        _ => {
+            let s = value_to_string(val);
+            if rhs == "*" {
+                !s.is_empty()
+            } else {
+                str_matches_has(&s, rhs)
+            }
+        }
+    }
+}
+
+fn str_matches_has(s: &str, rhs: &str) -> bool {
+    if rhs.contains('*') {
+        let pat = format!("(?i)^{}$", regex::escape(rhs).replace(r"\*", ".*"));
+        Regex::new(&pat).map(|re| re.is_match(s)).unwrap_or(false)
+    } else {
+        s.to_ascii_lowercase().contains(&rhs.to_ascii_lowercase())
+    }
+}
+
 fn value_matches_eq(val: &Value, rhs: &str) -> bool {
-    let s = value_to_string(val);
-    s.eq_ignore_ascii_case(rhs)
+    match val {
+        Value::Null => rhs.is_empty() || rhs.eq_ignore_ascii_case("null"),
+        Value::Bool(b) => {
+            if *b {
+                rhs.eq_ignore_ascii_case("true") || rhs == "1"
+            } else {
+                rhs.eq_ignore_ascii_case("false") || rhs == "0"
+            }
+        }
+        Value::Number(n) => {
+            let s = n.to_string();
+            if s.eq_ignore_ascii_case(rhs) {
+                return true;
+            }
+            if let (Ok(a), Ok(b)) = (s.parse::<i128>(), rhs.parse::<i128>()) {
+                return a == b;
+            }
+            if let (Ok(a), Ok(b)) = (s.parse::<u128>(), rhs.parse::<u128>()) {
+                return a == b;
+            }
+            if let (Ok(a), Ok(b)) = (s.parse::<f64>(), rhs.parse::<f64>())
+                && a.is_finite()
+                && b.is_finite()
+            {
+                return a == b;
+            }
+            false
+        }
+        Value::Object(map) => map
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case(rhs) || value_matches_eq(v, rhs)),
+        Value::Array(arr) => arr.iter().any(|item| value_matches_eq(item, rhs)),
+        Value::String(s) => s.eq_ignore_ascii_case(rhs),
+    }
 }
 
 fn compare_ord(val: &Value, rhs: &str, op: &str) -> bool {
     let s = value_to_string(val);
-    let ord = if let (Ok(a), Ok(b)) = (s.parse::<f64>(), rhs.parse::<f64>())
+    let ord = if let (Ok(a), Ok(b)) = (s.parse::<i128>(), rhs.parse::<i128>()) {
+        a.cmp(&b)
+    } else if let (Ok(a), Ok(b)) = (s.parse::<u128>(), rhs.parse::<u128>()) {
+        a.cmp(&b)
+    } else if let (Ok(a), Ok(b)) = (s.parse::<f64>(), rhs.parse::<f64>())
         && a.is_finite()
         && b.is_finite()
     {

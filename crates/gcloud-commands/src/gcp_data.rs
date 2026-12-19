@@ -162,20 +162,32 @@ pub fn dispatch_spanner(
             let project = ctx.require_project()?;
             let db = req_pos(ctx, args, "DATABASE")?;
             let inst = resolve_spanner_instance(ctx, args)?;
+            gcloud_http::validate_path_segment(&project, "project")?;
+            gcloud_http::validate_path_segment(&inst, "--instance")?;
+            gcloud_http::validate_path_segment(db, "DATABASE")?;
+            if db.contains(['`', '"', '\'', ';']) {
+                return Err(GcloudError::InvalidArgument {
+                    command: ctx.command_dot_path.clone(),
+                    flag: "DATABASE".into(),
+                    message: format!("Invalid Spanner database name [{db}]."),
+                });
+            }
             let mut body = serde_json::Map::new();
-            let is_pg = args
+            let is_postgres = args
                 .flag("database-dialect")
                 .is_some_and(|d| d.eq_ignore_ascii_case("POSTGRESQL"));
-            let create_stmt = if is_pg {
+            let create_stmt = if is_postgres {
                 format!("CREATE DATABASE \"{db}\"")
             } else {
                 format!("CREATE DATABASE `{db}`")
             };
             body.insert("createStatement".into(), json!(create_stmt));
-            let mut ddls = args.flag_values("ddl");
-            let is_postgres = args
-                .flag("database-dialect")
-                .is_some_and(|d| d.eq_ignore_ascii_case("POSTGRESQL"));
+            let mut ddls = Vec::new();
+            for raw_ddl in args.flag_values("ddl") {
+                for stmt in split_sql_ddl_statements(&raw_ddl, is_postgres) {
+                    ddls.push(stmt);
+                }
+            }
             if let Some(ddl_file) = args.flag("ddl-file") {
                 let raw =
                     std::fs::read_to_string(ddl_file).map_err(|e| GcloudError::CommandError {
@@ -371,8 +383,22 @@ pub fn dispatch_firestore(
                 .or_else(|| args.positionals.first().map(|s| s.as_str()))
                 .unwrap_or("(default)");
             let path = if db_raw.starts_with("projects/") {
-                format!("v1/{db_raw}")
+                let parts: Vec<&str> = db_raw.split('/').collect();
+                if parts.len() != 4 || parts[0] != "projects" || parts[2] != "databases" {
+                    return Err(GcloudError::InvalidArgument {
+                        command: ctx.command_dot_path.clone(),
+                        flag: "DATABASE".into(),
+                        message: format!(
+                            "Invalid Firestore database resource [{db_raw}]: expected projects/<project>/databases/<database>."
+                        ),
+                    });
+                }
+                gcloud_http::validate_path_segment(parts[1], "project")?;
+                gcloud_http::validate_path_segment(parts[3], "database")?;
+                format!("v1/projects/{}/databases/{}", parts[1], parts[3])
             } else {
+                gcloud_http::validate_path_segment(&project, "project")?;
+                gcloud_http::validate_path_segment(db_raw, "database")?;
                 format!("v1/projects/{project}/databases/{db_raw}")
             };
             let val = api_get(ctx, "firestore", FIRESTORE_V1, &path, &[("alt", "json")])?;

@@ -1,0 +1,122 @@
+suite = "round8_adversarial_parity"
+
+[[cases]]
+name = "config_get_universe_domain_default"
+args = ["config", "get", "core/universe_domain"]
+check_stderr = true
+
+[[cases]]
+name = "config_get_section_slash_error"
+args = ["config", "get", "core/"]
+check_stderr = false
+
+[[cases]]
+name = "config_configurations_describe_none"
+args = ["config", "configurations", "describe", "NONE"]
+check_stderr = true
+
+[[cases]]
+name = "info_configuration_none_json"
+args = ["info", "--configuration=NONE", "--format=json(config.paths.active_config_path,config.active_config_name)"]
+check_stderr = true
+
+[[cases]]
+name = "components_repositories_list_json"
+args = ["components", "repositories", "list", "--format=json"]
+check_stderr = true
+
+[[cases]]
+name = "filter_base64_double_eq_rhs_valid"
+args = ["config", "configurations", "list", "--filter=name=YWJj=="]
+check_stderr = true
+
+[[cases]]
+name = "filter_malformed_2char_op_gt_gt_exit_1"
+args = ["config", "configurations", "list", "--filter=name>>5"]
+check_stderr = false
+
+[[cases]]
+name = "filter_has_two_stars_exit_1"
+args = ["config", "configurations", "list", "--filter=name:d*a*t"]
+check_stderr = false
+
+[[cases]]
+name = "filter_in_list_eq_prefix_valid"
+args = ["config", "configurations", "list", "--filter=name=(=foo)"]
+check_stderr = true
+
+[[cases]]
+name = "filter_in_list_or_keyword_valid"
+args = ["config", "configurations", "list", "--filter=name=(default OR other)"]
+check_stderr = true
+
+[[cases]]
+name = "filter_key_transform_lower_valid"
+args = ["config", "configurations", "list", "--filter=name.lower()=default"]
+check_stderr = true
+
+[[cases]]
+name = "filter_global_search_ignores_json_keys"
+args = ["config", "configurations", "list", "--filter=is_active", "--format=value(name)"]
+check_stderr = true
+
+[[cases]]
+name = "format_json_dot_identity"
+args = ["config", "list", "--format=json(.)"]
+seed_project = "demo-proj"
+check_stderr = true
+
+[[cases]]
+name = "format_table_proj_then_attrs"
+args = ["config", "configurations", "list", "--format=table(name)[box]"]
+check_stderr = true
+
+[[cases]]
+name = "version_no_uri_rejected_exit_2"
+args = ["version", "--no-uri"]
+check_stderr = false
+
+[[cases]]
+name = "version_sort_by_rejected_exit_2"
+args = ["version", "--sort-by=name"]
+check_stderr = false
+
+[[cases]]
+name = "version_filter_rejected_exit_2"
+args = ["version", "--filter=a=b"]
+check_stderr = false
+
+[[cases]]
+name = "config_list_no_uri_rejected_exit_2"
+args = ["config", "list", "--no-uri"]
+check_stderr = false
+
+[[cases]]
+name = "beta_storage_ls_rejected_exit_2"
+args = ["beta", "storage", "ls"]
+check_stderr = false
+
+[[cases]]
+name = "emulators_pubsub_ga_rejected_exit_2"
+args = ["emulators", "pubsub", "env-init"]
+check_stderr = false
+
+[[cases]]
+name = "resource_manager_liens_ga_rejected_exit_2"
+args = ["resource-manager", "liens", "list"]
+check_stderr = false
+
+[[cases]]
+name = "alpha_error_reporting_help_rejected_exit_2"
+args = ["alpha", "error-reporting", "--help"]
+check_stderr = false
+
+[[cases]]
+name = "alpha_runtime_config_help_rejected_exit_2"
+args = ["alpha", "runtime-config", "--help"]
+check_stderr = false
+
+[[cases]]
+name = "bare_internal_key_help_rejected_exit_2"
+args = ["__bare__", "--help"]
+check_stderr = false

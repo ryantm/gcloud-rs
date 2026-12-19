@@ -249,6 +249,7 @@ impl AuthManager {
                 "{}v1/projects/-/serviceAccounts/{}:generateAccessToken?alt=json",
                 base, encoded_sa
             );
+            validate_token_endpoint_url(&url)?;
             let mut body_obj = serde_json::Map::new();
             let scope_list: Vec<String> = match scopes {
                 Some(s) if !s.is_empty() => s.to_vec(),
@@ -266,7 +267,14 @@ impl AuthManager {
                 body_obj.insert("delegates".into(), serde_json::json!(delegates));
             }
             let body = serde_json::Value::Object(body_obj);
-            let resp = http.api_request(ctx, "POST", &url, Some(&base_token), Some(&body), None)?;
+            let resp = http.api_request_no_redirects(
+                ctx,
+                "POST",
+                &url,
+                Some(&base_token),
+                Some(&body),
+                None,
+            )?;
             if !resp.is_success() {
                 return Err(gcloud_http::format_api_error(&ctx.command_dot_path, &resp));
             }
@@ -320,6 +328,7 @@ impl AuthManager {
                 "{}v1/projects/-/serviceAccounts/{}:generateIdToken?alt=json",
                 base, encoded_sa
             );
+            validate_token_endpoint_url(&url)?;
             let mut body_obj = serde_json::Map::new();
             body_obj.insert("audience".into(), serde_json::json!(audience));
             body_obj.insert("includeEmail".into(), serde_json::json!(true));
@@ -331,7 +340,14 @@ impl AuthManager {
                 body_obj.insert("delegates".into(), serde_json::json!(delegates));
             }
             let body = Value::Object(body_obj);
-            let resp = http.api_request(ctx, "POST", &url, Some(&base_token), Some(&body), None)?;
+            let resp = http.api_request_no_redirects(
+                ctx,
+                "POST",
+                &url,
+                Some(&base_token),
+                Some(&body),
+                None,
+            )?;
             if !resp.is_success() {
                 return Err(gcloud_http::format_api_error(&ctx.command_dot_path, &resp));
             }
@@ -646,20 +662,40 @@ impl AuthManager {
             (raw_host.to_string(), format!("{raw_host}:80"))
         };
 
-        let addr: SocketAddr = addr_str
-            .to_socket_addrs()
-            .ok()
-            .and_then(|mut it| it.next())
-            .or_else(|| {
-                if env_host.is_none() {
-                    "169.254.169.254:80".parse().ok()
+        let addrs: Vec<SocketAddr> = match addr_str.to_socket_addrs() {
+            Ok(it) => {
+                let v: Vec<SocketAddr> = it.collect();
+                if v.is_empty() && env_host.is_none() {
+                    "169.254.169.254:80".parse().into_iter().collect()
                 } else {
-                    None
+                    v
                 }
-            })
-            .ok_or_else(|| GcloudError::AuthError("Metadata server unreachable".into()))?;
-        let mut s = TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(500))
-            .map_err(|e| GcloudError::AuthError(format!("Metadata connect failed: {e}")))?;
+            }
+            Err(_) if env_host.is_none() => "169.254.169.254:80".parse().into_iter().collect(),
+            Err(_) => Vec::new(),
+        };
+        if addrs.is_empty() {
+            return Err(GcloudError::AuthError("Metadata server unreachable".into()));
+        }
+        let mut last_err = None;
+        let mut connected = None;
+        for addr in addrs {
+            match TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(500)) {
+                Ok(s) => {
+                    connected = Some(s);
+                    break;
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        let mut s = connected.ok_or_else(|| {
+            GcloudError::AuthError(format!(
+                "Metadata connect failed: {}",
+                last_err
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "no reachable address".into())
+            ))
+        })?;
         let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(2)));
         let _ = s.set_write_timeout(Some(std::time::Duration::from_secs(2)));
         let req = format!(
@@ -1002,6 +1038,32 @@ impl AuthManager {
             });
         }
         let account = account_override.unwrap_or(&key.client_email);
+        if account.is_empty()
+            || account.bytes().any(|b| b <= 0x20 || b == 0x7f)
+            || account.contains(['\r', '\n'])
+        {
+            return Err(GcloudError::CommandError {
+                command: "gcloud.auth.activate-service-account".into(),
+                message: format!("Invalid service account email [{account}]."),
+            });
+        }
+        // Validate active configuration writability BEFORE mutating credentials.db / access_tokens.db
+        if ctx.config.active_config_name == "NONE" {
+            return Err(GcloudError::CommandError {
+                command: "gcloud.auth.activate-service-account".into(),
+                message: "Properties in configuration [NONE] cannot be set.".into(),
+            });
+        }
+        ctx.config.validate_active_config()?;
+        if ctx.config.active_config_name != "default" && !ctx.config.active_config_file().exists() {
+            return Err(GcloudError::CommandError {
+                command: "gcloud.auth.activate-service-account".into(),
+                message: format!(
+                    "Cannot set property in configuration [{}], it does not exist.",
+                    ctx.config.active_config_name
+                ),
+            });
+        }
         let db_path = Self::credentials_db_path(ctx);
         let conn = Self::init_credentials_db(&db_path)?;
         conn.execute(
@@ -1104,21 +1166,23 @@ impl AuthManager {
             && let Ok(http) = HttpClient::from_context(ctx)
         {
             let revoke_url = format!("https://oauth2.{}/revoke", ctx.universe_domain());
-            for rt in tokens_to_revoke {
-                let form = gcloud_http::build_query_string(&[("token", &rt)]);
-                let mut hdrs = IndexMap::new();
-                hdrs.insert("user-agent".into(), ctx.build_user_agent());
-                hdrs.insert(
-                    "content-type".into(),
-                    "application/x-www-form-urlencoded".into(),
-                );
-                hdrs.insert("content-length".into(), form.len().to_string());
-                let _ = http.execute_no_redirects(&HttpRequest {
-                    method: "POST".into(),
-                    url: revoke_url.clone(),
-                    headers: hdrs,
-                    body: form.into_bytes(),
-                });
+            if validate_token_endpoint_url(&revoke_url).is_ok() {
+                for rt in tokens_to_revoke {
+                    let form = gcloud_http::build_query_string(&[("token", &rt)]);
+                    let mut hdrs = IndexMap::new();
+                    hdrs.insert("user-agent".into(), ctx.build_user_agent());
+                    hdrs.insert(
+                        "content-type".into(),
+                        "application/x-www-form-urlencoded".into(),
+                    );
+                    hdrs.insert("content-length".into(), form.len().to_string());
+                    let _ = http.execute_no_redirects(&HttpRequest {
+                        method: "POST".into(),
+                        url: revoke_url.clone(),
+                        headers: hdrs,
+                        body: form.into_bytes(),
+                    });
+                }
             }
         }
         let tok_db = Self::access_tokens_db_path(ctx);
@@ -1177,8 +1241,14 @@ impl AuthManager {
                     body_obj.insert("delegates".into(), dels.clone());
                 }
                 let body = Value::Object(body_obj);
-                let resp =
-                    http.api_request(ctx, "POST", imp_url, Some(&src_tok), Some(&body), None)?;
+                let resp = http.api_request_no_redirects(
+                    ctx,
+                    "POST",
+                    imp_url,
+                    Some(&src_tok),
+                    Some(&body),
+                    None,
+                )?;
                 if !resp.is_success() {
                     return Err(gcloud_http::format_api_error(&ctx.command_dot_path, &resp));
                 }

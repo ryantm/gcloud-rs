@@ -180,10 +180,14 @@ fn cmd_activate_sa(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Command
             flag: "--key-file".into(),
             message: "Must be specified.".into(),
         })?;
-    let account_override = args.positionals.first().map(|s| s.as_str());
+    let account_override = args
+        .positionals
+        .first()
+        .map(|s| s.as_str())
+        .or(ctx.flags.account.as_deref());
     let sa = AuthManager::store_service_account_key(ctx, Path::new(key_file), account_override)?;
     if let Some(proj) = ctx.flags.project.as_deref() {
-        let _ = ctx.config.set_property("core", "project", proj);
+        ctx.config.set_property("core", "project", proj)?;
     }
     let stderr = if ctx.user_output_enabled() {
         format!(

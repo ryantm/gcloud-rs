@@ -249,7 +249,8 @@ pub fn format_list(mut items: Vec<Value>, opts: &DisplayOptions) -> String {
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
         {
-            return render_items(&uris, fmt, true, explicit_sort);
+            let eff = resolve_effective_format(fmt, "value(.)");
+            return render_items(&uris, &eff, true, explicit_sort);
         }
         let mut out = String::new();
         for u in uris {
@@ -395,41 +396,108 @@ fn render_items(items: &[Value], fmt: &str, is_list: bool, explicit_sort: bool) 
         "multi" => render_multi(items, &inner),
         "text" | "flattened" => render_flattened_projected(items, &attrs, &inner, is_list),
         "json" => {
-            if inner.is_empty() {
-                render_items(items, "json", is_list, explicit_sort)
+            let base_items: Vec<Value> = if inner.is_empty() {
+                items.to_vec()
             } else {
-                let projected: Vec<Value> =
-                    items.iter().map(|it| project_object(it, &inner)).collect();
-                render_items(&projected, "json", is_list, explicit_sort)
-            }
+                items.iter().map(|it| project_object(it, &inner)).collect()
+            };
+            let transformed = apply_json_yaml_attrs(base_items, &attrs);
+            render_items(&transformed, "json", is_list, explicit_sort)
         }
         "yaml" | "default" | "" => {
-            if inner.is_empty() {
-                render_items(items, "yaml", is_list, explicit_sort)
+            let base_items: Vec<Value> = if inner.is_empty() {
+                items.to_vec()
             } else {
-                let projected: Vec<Value> =
-                    items.iter().map(|it| project_object(it, &inner)).collect();
-                render_items(&projected, "yaml", is_list, explicit_sort)
-            }
+                items.iter().map(|it| project_object(it, &inner)).collect()
+            };
+            let transformed = apply_json_yaml_attrs(base_items, &attrs);
+            render_items(&transformed, "yaml", is_list, explicit_sort)
         }
         _ => render_items(items, "yaml", is_list, explicit_sort),
     }
+}
+
+fn apply_json_yaml_attrs(items: Vec<Value>, attrs: &[String]) -> Vec<Value> {
+    let no_undefined = attrs
+        .iter()
+        .rev()
+        .find_map(|a| match a.as_str() {
+            "no-undefined" => Some(true),
+            "undefined" => Some(false),
+            _ => None,
+        })
+        .unwrap_or(false);
+    let null_str = attrs
+        .iter()
+        .rev()
+        .find_map(|a| a.strip_prefix("null="))
+        .map(unescape_format_attr);
+    if !no_undefined && null_str.is_none() {
+        return items;
+    }
+    fn transform_val(v: Value, no_undefined: bool, null_str: Option<&str>) -> Value {
+        match v {
+            Value::Null => {
+                if let Some(ns) = null_str {
+                    Value::String(ns.to_string())
+                } else {
+                    Value::Null
+                }
+            }
+            Value::Array(arr) => Value::Array(
+                arr.into_iter()
+                    .filter(|e| !(no_undefined && e.is_null()))
+                    .map(|e| transform_val(e, no_undefined, null_str))
+                    .collect(),
+            ),
+            Value::Object(map) => {
+                let mut out = serde_json::Map::new();
+                for (k, val) in map {
+                    if no_undefined && val.is_null() {
+                        continue;
+                    }
+                    out.insert(k, transform_val(val, no_undefined, null_str));
+                }
+                Value::Object(out)
+            }
+            other => other,
+        }
+    }
+    items
+        .into_iter()
+        .map(|v| transform_val(v, no_undefined, null_str.as_deref()))
+        .collect()
 }
 
 /// Project a resource JSON object down to only the keys requested in `json(...)` / `yaml(...)`,
 /// applying any projection transforms (e.g. `.lower()`, `.yesno(...)`).
 fn project_object(item: &Value, inner: &str) -> Value {
     let cols = projection::parse_columns(inner);
+    if cols.len() == 1 && (cols[0].key.is_empty() || cols[0].key == ".") {
+        return if cols[0].transforms.is_empty() {
+            item.clone()
+        } else {
+            projection::eval_column_value(item, &cols[0])
+        };
+    }
     let mut root = serde_json::Map::new();
     for c in &cols {
         if c.transforms.is_empty() {
             if let Some(val) = projection::lookup_single(item, &c.key) {
+                if c.key.is_empty() || c.key == "." {
+                    return val;
+                }
                 insert_projected_path(&mut root, &c.key, val);
             }
         } else {
             let val = projection::eval_column_value(item, c);
             if !val.is_null() {
-                insert_projected_path(&mut root, &c.key, val);
+                let target_key = if c.key.is_empty() {
+                    c.label.to_ascii_lowercase()
+                } else {
+                    c.key.clone()
+                };
+                insert_projected_path(&mut root, &target_key, val);
             }
         }
     }
@@ -482,64 +550,50 @@ fn render_config(items: &[Value], attrs: &[String]) -> String {
             _ => None,
         })
         .unwrap_or(false);
-    let mut out = String::new();
-    for item in items {
-        if let Value::Object(map) = item {
-            // Sort top-level keys alphabetically to match Python ConfigPrinter
-            let mut keys: Vec<&String> = map.keys().collect();
-            keys.sort();
-            for k in keys {
+    fn emit_config_map(
+        map: &serde_json::Map<String, Value>,
+        section_prefix: &str,
+        is_export: bool,
+        is_unset: bool,
+        out: &mut String,
+    ) {
+        let mut keys: Vec<&String> = map.keys().collect();
+        keys.sort();
+        let mut scalar_keys = Vec::new();
+        let mut sub_keys = Vec::new();
+        for k in keys {
+            if matches!(map[k], Value::Object(_)) {
+                sub_keys.push(k);
+            } else {
+                scalar_keys.push(k);
+            }
+        }
+        if !scalar_keys.is_empty() {
+            if !is_export && !is_unset && !section_prefix.is_empty() {
+                out.push_str(&format!("[{section_prefix}]\n"));
+            }
+            for k in scalar_keys {
                 let v = &map[k];
+                let env_name = if section_prefix.is_empty() {
+                    sanitize_shell_var_name(k)
+                } else {
+                    sanitize_shell_var_name(&format!("{section_prefix}_{k}"))
+                };
                 match v {
-                    Value::Object(sub) => {
-                        let mut skeys: Vec<&String> = sub.keys().collect();
-                        skeys.sort();
-                        let mut wrote_sec = false;
-                        for sk in skeys {
-                            let sv = &sub[sk];
-                            if is_export {
-                                if !sv.is_null() {
-                                    let var_name = sanitize_shell_var_name(&format!("{k}_{sk}"));
-                                    let val =
-                                        shell_quote_config_value(&projection::scalar_to_string(sv));
-                                    out.push_str(&format!("export {var_name}={val}\n"));
-                                }
-                            } else if is_unset {
-                                let var_name = sanitize_shell_var_name(&format!("{k}_{sk}"));
-                                out.push_str(&format!("unset {var_name}\n"));
-                            } else {
-                                if !wrote_sec {
-                                    out.push_str(&format!("[{k}]\n"));
-                                    wrote_sec = true;
-                                }
-                                if sv.is_null() {
-                                    out.push_str(&format!("{sk} (unset)\n"));
-                                } else {
-                                    out.push_str(&format!(
-                                        "{sk} = {}\n",
-                                        projection::scalar_to_string(sv)
-                                    ));
-                                }
-                            }
-                        }
-                    }
                     Value::Null => {
-                        if is_unset {
-                            let var_name = sanitize_shell_var_name(k);
-                            out.push_str(&format!("unset {var_name}\n"));
+                        if is_unset && !is_export {
+                            out.push_str(&format!("unset {env_name}\n"));
                         } else if !is_export {
                             out.push_str(&format!("{k} (unset)\n"));
                         }
                     }
                     other => {
                         if is_export {
-                            let var_name = sanitize_shell_var_name(k);
                             let val =
                                 shell_quote_config_value(&projection::scalar_to_string(other));
-                            out.push_str(&format!("export {var_name}={val}\n"));
+                            out.push_str(&format!("export {env_name}={val}\n"));
                         } else if is_unset {
-                            let var_name = sanitize_shell_var_name(k);
-                            out.push_str(&format!("unset {var_name}\n"));
+                            out.push_str(&format!("unset {env_name}\n"));
                         } else {
                             out.push_str(&format!(
                                 "{k} = {}\n",
@@ -549,6 +603,22 @@ fn render_config(items: &[Value], attrs: &[String]) -> String {
                     }
                 }
             }
+        }
+        for k in sub_keys {
+            if let Value::Object(sub) = &map[k] {
+                let next_prefix = if section_prefix.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{section_prefix}.{k}")
+                };
+                emit_config_map(sub, &next_prefix, is_export, is_unset, out);
+            }
+        }
+    }
+    let mut out = String::new();
+    for item in items {
+        if let Value::Object(map) = item {
+            emit_config_map(map, "", is_export, is_unset, &mut out);
         }
     }
     out
@@ -637,7 +707,10 @@ fn insert_projected_path(map: &mut serde_json::Map<String, Value>, path: &str, v
     if parts.is_empty() {
         return;
     }
-    let clean_key = parts[0].trim_end_matches("[]");
+    let clean_key = match parts[0].find('[') {
+        Some(idx) => &parts[0][..idx],
+        None => parts[0],
+    };
     if parts.len() == 1 {
         map.insert(clean_key.to_string(), val);
         return;
@@ -744,7 +817,8 @@ fn render_flattened_projected(
                 } else {
                     max_k.saturating_sub(k_w)
                 };
-                out.push_str(&format!("{k}{sep}{}{v}\n", " ".repeat(pad)));
+                let v_escaped = escape_flattened_value(&v);
+                out.push_str(&format!("{k}{sep}{}{v_escaped}\n", " ".repeat(pad)));
             }
         }
         return out;
@@ -842,23 +916,27 @@ fn parse_format_expr_full(fmt: &str) -> (String, Vec<String>, String, String) {
     name.push_str(rest[..split_idx].trim());
     rest = rest[split_idx..].trim_start();
 
-    if rest.starts_with('[')
-        && let Some(close) = find_matching_bracket(rest)
-    {
-        let attr_str = &rest[1..close];
-        attrs = projection::split_top_level(attr_str, ',')
-            .into_iter()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
-        rest = rest[close + 1..].trim();
-    }
-
-    if rest.starts_with('(')
-        && let Some(close) = find_matching_paren_delim(rest)
-    {
-        inner = rest[1..close].to_string();
-        rest = rest[close + 1..].trim();
+    for _ in 0..2 {
+        if rest.starts_with('[')
+            && attrs.is_empty()
+            && let Some(close) = find_matching_bracket(rest)
+        {
+            let attr_str = &rest[1..close];
+            attrs = projection::split_top_level(attr_str, ',')
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            rest = rest[close + 1..].trim();
+        } else if rest.starts_with('(')
+            && inner.is_empty()
+            && let Some(close) = find_matching_paren_delim(rest)
+        {
+            inner = rest[1..close].to_string();
+            rest = rest[close + 1..].trim();
+        } else {
+            break;
+        }
     }
 
     (name, attrs, inner, rest.to_string())
@@ -1248,6 +1326,15 @@ fn eval_cell_with_delimiter(item: &Value, col: &projection::ColumnSpec, delimite
 
 fn render_value(items: &[Value], attrs: &[String], inner: &str) -> String {
     let cols = projection::parse_columns(inner);
+    let quote = attrs
+        .iter()
+        .rev()
+        .find_map(|a| match a.as_str() {
+            "quote" => Some(true),
+            "no-quote" => Some(false),
+            _ => None,
+        })
+        .unwrap_or(false);
     let sep = attrs
         .iter()
         .rev()
@@ -1270,7 +1357,14 @@ fn render_value(items: &[Value], attrs: &[String], inner: &str) -> String {
     for item in items {
         let vals: Vec<String> = cols
             .iter()
-            .map(|c| eval_cell_with_delimiter(item, c, &delim))
+            .map(|c| {
+                let s = eval_cell_with_delimiter(item, c, &delim);
+                if quote {
+                    csv_escape(&s, &sep, &delim, &term)
+                } else {
+                    s
+                }
+            })
             .collect();
         out.push_str(&vals.join(&sep));
         out.push_str(&term);
@@ -1325,7 +1419,11 @@ fn render_csv(items: &[Value], attrs: &[String], inner: &str) -> String {
             .iter()
             .map(|c| {
                 let s = c.label.to_ascii_lowercase();
-                if no_quote { s } else { csv_escape(&s, &sep) }
+                if no_quote {
+                    s
+                } else {
+                    csv_escape(&s, &sep, &delim, &term)
+                }
             })
             .collect();
         out.push_str(&hdr.join(&sep));
@@ -1336,7 +1434,11 @@ fn render_csv(items: &[Value], attrs: &[String], inner: &str) -> String {
             .iter()
             .map(|c| {
                 let s = eval_cell_with_delimiter(item, c, &delim);
-                if no_quote { s } else { csv_escape(&s, &sep) }
+                if no_quote {
+                    s
+                } else {
+                    csv_escape(&s, &sep, &delim, &term)
+                }
             })
             .collect();
         out.push_str(&row.join(&sep));
@@ -1345,8 +1447,16 @@ fn render_csv(items: &[Value], attrs: &[String], inner: &str) -> String {
     out
 }
 
-fn csv_escape(s: &str, sep: &str) -> String {
-    if s.contains(sep) || s.contains('"') || s.contains('\n') {
+fn csv_escape(s: &str, sep: &str, delim: &str, term: &str) -> String {
+    let needs_quote = (!sep.is_empty() && s.contains(sep))
+        || (!delim.is_empty() && s.contains(delim))
+        || (!term.is_empty() && s.contains(term))
+        || s.contains('"')
+        || s.contains('\n')
+        || s.contains('\r')
+        || s.chars().next().is_some_and(|c| c.is_whitespace())
+        || s.chars().last().is_some_and(|c| c.is_whitespace());
+    if needs_quote {
         format!("\"{}\"", s.replace('"', "\"\""))
     } else {
         s.to_string()
@@ -1434,10 +1544,10 @@ fn find_unquoted_colon_space(s: &str) -> Option<usize> {
 fn format_yaml_single(item: &Value) -> String {
     let raw = serde_yaml_ng::to_string(item).unwrap_or_default();
     let ts_re = regex::Regex::new(
-        r"^(\s*[a-zA-Z0-9_.-]+: )(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?)$",
+        r"^(\s*(?:- )*[a-zA-Z0-9_.-]+: )(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?)$",
     )
     .unwrap();
-    let num_under_re = regex::Regex::new(r"^(\s*[a-zA-Z0-9_.-]+: )(\d+(?:_\d+)+)$").unwrap();
+    let num_under_re = regex::Regex::new(r"^(\s*(?:- )*[a-zA-Z0-9_.-]+: )(\d+(?:_\d+)+)$").unwrap();
 
     // Process line-by-line while tracking literal/folded YAML block scalars (`|` / `>`)
     // so multi-line string payloads are NEVER modified by timestamp quoting or wrapping!
@@ -1489,13 +1599,15 @@ fn format_yaml_single(item: &Value) -> String {
             after_dashes = rest;
         }
         let starts_root_block = dash_prefix_len == 0 && is_block_header(trimmed);
-        let starts_block = starts_root_block
-            || (dash_prefix_len > 0 && is_block_header(after_dashes.trim()))
-            || find_unquoted_colon_space(after_dashes)
-                .is_some_and(|cp| is_block_header(after_dashes[cp + 2..].trim()));
-        if starts_block {
+        let starts_seq_scalar_block = dash_prefix_len > 0 && is_block_header(after_dashes.trim());
+        let starts_mapping_block = find_unquoted_colon_space(after_dashes)
+            .is_some_and(|cp| is_block_header(after_dashes[cp + 2..].trim()));
+        if starts_root_block || starts_seq_scalar_block || starts_mapping_block {
             block_parent_indent = if starts_root_block {
                 Some(-1)
+            } else if starts_mapping_block {
+                // For `- a: |-`, sibling keys start at `indent + dash_prefix_len`, NOT `indent`!
+                Some((indent + dash_prefix_len) as isize)
             } else {
                 Some(indent as isize)
             };
@@ -1593,6 +1705,30 @@ pub fn sort_json_keys(val: &Value) -> Value {
     }
 }
 
+fn escape_flattened_value(s: &str) -> String {
+    let needs_quote = s.contains(['\n', '\r', '\t', '\x0c'])
+        || s.chars().next().is_some_and(|c| c.is_whitespace())
+        || s.chars().last().is_some_and(|c| c.is_whitespace());
+    if !needs_quote {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\x0c' => out.push_str("\\f"),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
+}
+
 fn render_flattened_unprojected(items: &[Value], is_list: bool) -> String {
     let mut out = String::new();
     for item in items {
@@ -1612,7 +1748,8 @@ fn render_flattened_unprojected(items: &[Value], is_list: bool) -> String {
             .unwrap_or(0);
         for (k, v) in pairs {
             let pad = max_k + 1 - k.chars().count();
-            out.push_str(&format!("{k}:{}{v}\n", " ".repeat(pad)));
+            let v_escaped = escape_flattened_value(&v);
+            out.push_str(&format!("{k}:{}{v_escaped}\n", " ".repeat(pad)));
         }
     }
     out
@@ -1649,15 +1786,63 @@ fn set_nested(target: &mut Value, path: &str, new_val: Value) {
         return;
     }
     let mut cur = target;
-    for &p in &parts[..parts.len() - 1] {
-        if let Some(next) = cur.get_mut(p) {
-            cur = next;
-        } else {
-            return;
+    for &raw_part in &parts[..parts.len() - 1] {
+        let (key, bracket_rest) = match raw_part.find('[') {
+            Some(i) => (&raw_part[..i], &raw_part[i..]),
+            None => (raw_part, ""),
+        };
+        if !key.is_empty() {
+            if let Some(next) = cur.get_mut(key) {
+                cur = next;
+            } else {
+                return;
+            }
+        }
+        let mut rem = bracket_rest;
+        while let Some(after_open) = rem.strip_prefix('[') {
+            let Some(close) = after_open.find(']') else {
+                return;
+            };
+            let idx_str = after_open[..close].trim();
+            rem = &after_open[close + 1..];
+            if let Ok(idx) = idx_str.parse::<usize>() {
+                if let Some(next) = cur.get_mut(idx) {
+                    cur = next;
+                } else {
+                    return;
+                }
+            } else if !idx_str.is_empty() {
+                if let Some(next) = cur.get_mut(idx_str) {
+                    cur = next;
+                } else {
+                    return;
+                }
+            }
         }
     }
-    if let Value::Object(map) = cur {
-        map.insert(parts[parts.len() - 1].to_string(), new_val);
+    let last = parts[parts.len() - 1];
+    let (last_key, last_brackets) = match last.find('[') {
+        Some(i) => (&last[..i], &last[i..]),
+        None => (last, ""),
+    };
+    if last_brackets.is_empty() || last_brackets == "[]" {
+        if let Value::Object(map) = cur {
+            map.insert(last_key.to_string(), new_val);
+        }
+    } else {
+        if !last_key.is_empty() {
+            if let Some(next) = cur.get_mut(last_key) {
+                cur = next;
+            } else {
+                return;
+            }
+        }
+        let trimmed_b = last_brackets.trim_start_matches('[').trim_end_matches(']');
+        if let Ok(idx) = trimmed_b.parse::<usize>()
+            && let Some(slot) = cur.get_mut(idx)
+        {
+            *slot = new_val;
+        }
     }
 }
 

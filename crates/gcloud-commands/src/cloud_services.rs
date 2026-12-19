@@ -952,7 +952,13 @@ pub fn dispatch_logging(
             };
 
             let limit = ctx.flags.limit;
-            let req_page_size = ctx.flags.page_size.or(limit).unwrap_or(50).clamp(1, 1000);
+            let can_early_stop = ctx.flags.filter.is_none() && ctx.flags.flatten.is_empty();
+            let req_page_size = ctx
+                .flags
+                .page_size
+                .or(if can_early_stop { limit } else { None })
+                .unwrap_or(50)
+                .clamp(1, 1000);
             const MAX_LIST_PAGES: usize = 10_000;
             let mut items: Vec<serde_json::Value> = Vec::new();
             let mut page_token: Option<String> = None;
@@ -981,7 +987,8 @@ pub fn dispatch_logging(
                 if let Some(entries) = val.get("entries").and_then(|v| v.as_array()) {
                     items.extend(entries.iter().cloned());
                 }
-                if let Some(lim) = limit
+                if can_early_stop
+                    && let Some(lim) = limit
                     && items.len() >= lim
                 {
                     break;
@@ -1447,21 +1454,40 @@ pub fn dispatch_functions(
     match sub {
         ["list"] => {
             let project = ctx.require_project()?;
-            let loc = args
-                .flag("region")
-                .or_else(|| args.flag("regions"))
-                .map(|s| s.to_string())
-                .or_else(|| ctx.config.get_property("functions", "region", &ctx.flags))
-                .unwrap_or_else(|| "-".to_string());
-            let items = api_list_paginated(
-                ctx,
-                "cloudfunctions",
-                FUNC_V2,
-                &format!("v2/projects/{project}/locations/{loc}/functions"),
-                &[("alt", "json")],
-                "functions",
-                "pageToken",
-            )?;
+            gcloud_http::validate_path_segment(&project, "project")?;
+            let raw_locs: Vec<String> = if let Some(regions) = args.flag("regions") {
+                regions
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            } else if let Some(region) = args.flag("region") {
+                vec![region.to_string()]
+            } else if let Some(prop) = ctx.config.get_property("functions", "region", &ctx.flags) {
+                vec![prop]
+            } else {
+                vec!["-".to_string()]
+            };
+            let locs = if raw_locs.is_empty() {
+                vec!["-".to_string()]
+            } else {
+                raw_locs
+            };
+            let mut items = Vec::new();
+            for loc in &locs {
+                if loc != "-" {
+                    gcloud_http::validate_path_segment(loc, "--regions")?;
+                }
+                items.extend(api_list_paginated(
+                    ctx,
+                    "cloudfunctions",
+                    FUNC_V2,
+                    &format!("v2/projects/{project}/locations/{loc}/functions"),
+                    &[("alt", "json")],
+                    "functions",
+                    "pageToken",
+                )?);
+            }
             let opts = make_display_options(
                 ctx,
                 "table(name.basename():label=NAME, state:label=STATE, environment:label=ENVIRONMENT)",

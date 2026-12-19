@@ -338,25 +338,53 @@ fn parse_apis_map(path: &Path, defaults: &mut BTreeMap<String, String>) {
     let Ok(text) = fs::read_to_string(path) else {
         return;
     };
-    // Match patterns in MAP = { 'api': { 'v1': APIDef(..., default_version=True, ...) } }
-    let api_re = Regex::new(r"(?m)^\s*'([a-zA-Z0-9_]+)':\s*\{").unwrap();
-    let ver_re = Regex::new(r"(?m)^\s*'([a-zA-Z0-9_]+)':\s*APIDef\(").unwrap();
+    // Match both SDK 594.0.0 tuple-packed `_ApiDefMap({ 'api': { 'ver': (apitools, gapic, default_version, ...) } })`
+    // and legacy `'ver': APIDef(..., default_version=True, ...)`.
+    let api_re = Regex::new(r"^\s{4}'([a-zA-Z0-9_]+)':\s*\{").unwrap();
+    let ver_tuple_re = Regex::new(r"^\s{8}'([a-zA-Z0-9_]+)':\s*\($").unwrap();
+    let ver_legacy_re = Regex::new(r"^\s*'([a-zA-Z0-9_]+)':\s*APIDef\(").unwrap();
 
     let mut current_api: Option<String> = None;
     let mut current_ver: Option<String> = None;
+    let mut tuple_field_idx: usize = 0;
+    let mut in_tuple = false;
+
     for line in text.lines() {
         if let Some(cap) = api_re.captures(line) {
-            // Top-level api keys have 4 spaces indent in apis_map.py
-            let indent = line.len() - line.trim_start().len();
-            if indent <= 4 {
-                current_api = Some(cap[1].to_string());
-                current_ver = None;
-            }
+            current_api = Some(cap[1].to_string());
+            current_ver = None;
+            in_tuple = false;
+            tuple_field_idx = 0;
+            continue;
         }
-        if let Some(cap) = ver_re.captures(line) {
+        if let Some(cap) = ver_tuple_re.captures(line) {
             current_ver = Some(cap[1].to_string());
+            in_tuple = true;
+            tuple_field_idx = 0;
+            continue;
         }
-        if line.contains("default_version=True")
+        if let Some(cap) = ver_legacy_re.captures(line) {
+            current_ver = Some(cap[1].to_string());
+            in_tuple = false;
+        }
+        if in_tuple {
+            let trimmed = line.trim();
+            if trimmed == ")," || trimmed == ")" {
+                in_tuple = false;
+                continue;
+            }
+            let indent = line.len() - line.trim_start().len();
+            if indent == 12 {
+                tuple_field_idx += 1;
+                // Tuple element 3 is `default_version: bool`
+                if tuple_field_idx == 3
+                    && (trimmed == "True," || trimmed == "True")
+                    && let (Some(api), Some(ver)) = (&current_api, &current_ver)
+                {
+                    defaults.insert(api.clone(), ver.clone());
+                }
+            }
+        } else if line.contains("default_version=True")
             && let (Some(api), Some(ver)) = (&current_api, &current_ver)
         {
             defaults.insert(api.clone(), ver.clone());
@@ -1072,6 +1100,21 @@ fn extract_declarative(
         .get("method")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string())
+        .or_else(|| {
+            map.get("command_type")
+                .and_then(|v| v.as_str())
+                .and_then(|ct| match ct.to_ascii_uppercase().as_str() {
+                    "CREATE" => Some("create".to_string()),
+                    "UPDATE" => Some("patch".to_string()),
+                    "LIST" => Some("list".to_string()),
+                    "DESCRIBE" => Some("get".to_string()),
+                    "DELETE" => Some("delete".to_string()),
+                    "GET_IAM_POLICY" => Some("getIamPolicy".to_string()),
+                    "SET_IAM_POLICY" => Some("setIamPolicy".to_string()),
+                    "WAIT" => Some("get".to_string()),
+                    _ => None,
+                })
+        })
         .unwrap_or_else(|| infer_default_method(cmd_leaf));
 
     let mut static_fields = BTreeMap::new();
@@ -1223,6 +1266,40 @@ fn extract_declarative(
     })
 }
 
+fn resolve_yaml_ref<'a>(
+    yaml_refs: &'a BTreeMap<String, serde_yaml_ng::Value>,
+    ref_key: &str,
+) -> Option<&'a serde_yaml_ng::Value> {
+    if let Some(exact) = yaml_refs.get(ref_key) {
+        return Some(exact);
+    }
+    let (mod_part, attr_path) = ref_key.split_once(':')?;
+    let mut parts = attr_path.split('.');
+    let root_attr = parts.next()?;
+    let mut cur = yaml_refs.get(&format!("{mod_part}:{root_attr}"))?;
+    for seg in parts {
+        cur = cur.as_mapping()?.get(seg)?;
+    }
+    Some(cur)
+}
+
+fn push_or_merge_param(out: &mut Vec<DeclarativeParam>, param: DeclarativeParam) {
+    if let Some(existing) = out.iter_mut().find(|p| p.arg_name == param.arg_name) {
+        for (k, v) in param.choices {
+            existing.choices.entry(k).or_insert(v);
+        }
+        existing.required = existing.required && param.required;
+        if existing.api_field.is_empty() && !param.api_field.is_empty() {
+            existing.api_field = param.api_field;
+        }
+        if existing.help_text.is_empty() && !param.help_text.is_empty() {
+            existing.help_text = param.help_text;
+        }
+        return;
+    }
+    out.push(param);
+}
+
 fn collect_params(
     seq: &[serde_yaml_ng::Value],
     yaml_refs: &BTreeMap<String, serde_yaml_ng::Value>,
@@ -1236,7 +1313,7 @@ fn collect_params(
     for item in seq {
         if let Some(ref_str) = item.as_str()
             && let Some(ref_key) = ref_str.strip_prefix("__REF__:")
-            && let Some(target) = yaml_refs.get(ref_key)
+            && let Some(target) = resolve_yaml_ref(yaml_refs, ref_key)
         {
             if let Some(tseq) = target.as_sequence() {
                 collect_params(tseq, yaml_refs, in_group, depth + 1, out);
@@ -1251,9 +1328,34 @@ fn collect_params(
             }
             continue;
         }
-        let Some(pmap) = item.as_mapping() else {
+        let Some(raw_pmap) = item.as_mapping() else {
             continue;
         };
+        let owned_merged: Option<serde_yaml_ng::Mapping> =
+            if let Some(ref_key) = raw_pmap.get("_REF_").and_then(|v| v.as_str()) {
+                if let Some(target) = resolve_yaml_ref(yaml_refs, ref_key) {
+                    if let Some(tseq) = target.as_sequence() {
+                        collect_params(tseq, yaml_refs, in_group, depth + 1, out);
+                        continue;
+                    }
+                    if let Some(tmap) = target.as_mapping() {
+                        let mut merged = tmap.clone();
+                        for (k, v) in raw_pmap {
+                            if k.as_str() != Some("_REF_") {
+                                merged.insert(k.clone(), v.clone());
+                            }
+                        }
+                        Some(merged)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+        let pmap = owned_merged.as_ref().unwrap_or(raw_pmap);
         if let Some(group) = pmap.get("group").and_then(|v| v.as_mapping()) {
             if let Some(nested) = group.get("params").and_then(|v| v.as_sequence()) {
                 collect_params(nested, yaml_refs, true, depth + 1, out);
@@ -1338,16 +1440,113 @@ fn collect_params(
                 }
             }
         }
-        out.push(DeclarativeParam {
-            arg_name: arg_name.replace('_', "-"),
-            api_field,
-            required,
-            repeated,
-            param_type,
-            default_value,
-            help_text,
-            choices,
-        });
+        let norm_arg_name = arg_name.replace('_', "-");
+        let is_clearable = pmap
+            .get("clearable")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if is_clearable && (type_is_dict || norm_arg_name == "labels") {
+            // Autogenerated `clearable: true` map/labels params expose `--update-<name>`,
+            // `--remove-<name>`, `--clear-<name>` (in addition to `--<name>`).
+            let base_field = api_field
+                .strip_suffix(".additionalProperties")
+                .unwrap_or(&api_field)
+                .to_string();
+            push_or_merge_param(
+                out,
+                DeclarativeParam {
+                    arg_name: format!("update-{norm_arg_name}"),
+                    api_field: base_field.clone(),
+                    required: false,
+                    repeated: false,
+                    param_type: "dict".to_string(),
+                    default_value: None,
+                    help_text: help_text.clone(),
+                    choices: BTreeMap::new(),
+                },
+            );
+            push_or_merge_param(
+                out,
+                DeclarativeParam {
+                    arg_name: format!("remove-{norm_arg_name}"),
+                    api_field: format!("__remove_labels__:{base_field}"),
+                    required: false,
+                    repeated: true,
+                    param_type: "str".to_string(),
+                    default_value: None,
+                    help_text: String::new(),
+                    choices: BTreeMap::new(),
+                },
+            );
+            push_or_merge_param(
+                out,
+                DeclarativeParam {
+                    arg_name: format!("clear-{norm_arg_name}"),
+                    api_field: format!("__clear_labels__:{base_field}"),
+                    required: false,
+                    repeated: false,
+                    param_type: "bool".to_string(),
+                    default_value: None,
+                    help_text: String::new(),
+                    choices: BTreeMap::new(),
+                },
+            );
+        } else if is_clearable {
+            push_or_merge_param(
+                out,
+                DeclarativeParam {
+                    arg_name: format!("clear-{norm_arg_name}"),
+                    api_field: format!("__clear_labels__:{api_field}"),
+                    required: false,
+                    repeated: false,
+                    param_type: "bool".to_string(),
+                    default_value: None,
+                    help_text: String::new(),
+                    choices: BTreeMap::new(),
+                },
+            );
+            if repeated {
+                push_or_merge_param(
+                    out,
+                    DeclarativeParam {
+                        arg_name: format!("add-{norm_arg_name}"),
+                        api_field: api_field.clone(),
+                        required: false,
+                        repeated: true,
+                        param_type: param_type.clone(),
+                        default_value: None,
+                        help_text: help_text.clone(),
+                        choices: choices.clone(),
+                    },
+                );
+                push_or_merge_param(
+                    out,
+                    DeclarativeParam {
+                        arg_name: format!("remove-{norm_arg_name}"),
+                        api_field: format!("__remove_labels__:{api_field}"),
+                        required: false,
+                        repeated: true,
+                        param_type: param_type.clone(),
+                        default_value: None,
+                        help_text: String::new(),
+                        choices: choices.clone(),
+                    },
+                );
+            }
+        }
+        push_or_merge_param(
+            out,
+            DeclarativeParam {
+                arg_name: norm_arg_name,
+                api_field,
+                required,
+                repeated,
+                param_type,
+                default_value,
+                help_text,
+                choices,
+            },
+        );
     }
 }
 
@@ -1478,16 +1677,22 @@ fn parse_static_completion_cli_tree(sdk_root: &Path, reg: &mut SdkRegistry) {
 
     walk_node("", &root_val, reg);
 
-    // Synchronize GA release-track membership against STATIC_COMPLETION_CLI_TREE:
-    // if a command or its top-level group is absent from the public GA tree (e.g. `meridian`),
-    // remove `ReleaseTrack::Ga` so running it on GA produces exact exit-2 track errors.
-    let mut ga_commands: BTreeSet<String> = BTreeSet::new();
-    fn collect_ga_leaves(prefix: &str, node: &serde_json::Value, out: &mut BTreeSet<String>) {
+    // Synchronize ALL 4 release tracks (GA, Beta, Alpha, Preview) against STATIC_COMPLETION_CLI_TREE
+    // so every command and group has 100% exact upstream track membership!
+    fn collect_tree_leaves(
+        prefix: &str,
+        node: &serde_json::Value,
+        skip_root_tracks: bool,
+        out: &mut BTreeSet<String>,
+    ) {
         let Some(cmds) = node.get("commands").and_then(|v| v.as_object()) else {
             return;
         };
         for (name, child) in cmds {
-            if prefix.is_empty() && matches!(name.as_str(), "alpha" | "beta" | "preview") {
+            if skip_root_tracks
+                && prefix.is_empty()
+                && matches!(name.as_str(), "alpha" | "beta" | "preview")
+            {
                 continue;
             }
             let path = if prefix.is_empty() {
@@ -1501,25 +1706,54 @@ fn parse_static_completion_cli_tree(sdk_root: &Path, reg: &mut SdkRegistry) {
                 .map(|m| !m.is_empty())
                 .unwrap_or(false);
             if has_children {
-                collect_ga_leaves(&path, child, out);
+                collect_tree_leaves(&path, child, skip_root_tracks, out);
             } else {
                 out.insert(path);
             }
         }
     }
-    collect_ga_leaves("", &root_val, &mut ga_commands);
 
-    if !ga_commands.is_empty() {
-        let mut ga_group_prefixes: BTreeSet<String> = BTreeSet::new();
-        ga_group_prefixes.insert(String::new());
-        for cmd_path in &ga_commands {
-            let parts: Vec<&str> = cmd_path.split(' ').collect();
-            for len in 1..parts.len() {
-                ga_group_prefixes.insert(parts[..len].join(" "));
+    let mut track_trees: Vec<(ReleaseTrack, BTreeSet<String>, BTreeSet<String>)> = Vec::new();
+    let track_specs: &[(ReleaseTrack, Option<&str>)] = &[
+        (ReleaseTrack::Ga, None),
+        (ReleaseTrack::Beta, Some("beta")),
+        (ReleaseTrack::Alpha, Some("alpha")),
+        (ReleaseTrack::Preview, Some("preview")),
+    ];
+    for &(track, root_key) in track_specs {
+        let sub_node = match root_key {
+            None => Some(&root_val),
+            Some(k) => root_val.get("commands").and_then(|c| c.get(k)),
+        };
+        if let Some(node) = sub_node {
+            let mut leaves = BTreeSet::new();
+            collect_tree_leaves("", node, root_key.is_none(), &mut leaves);
+            if !leaves.is_empty() {
+                let mut groups = BTreeSet::new();
+                groups.insert(String::new());
+                for cmd_path in &leaves {
+                    let parts: Vec<&str> = cmd_path.split(' ').collect();
+                    for len in 1..parts.len() {
+                        groups.insert(parts[..len].join(" "));
+                    }
+                }
+                track_trees.push((track, leaves, groups));
             }
         }
+    }
+
+    if !track_trees.is_empty() {
         for (cmd_path, entry) in &mut reg.commands {
-            if !ga_commands.contains(cmd_path) && entry.release_tracks.contains(&ReleaseTrack::Ga) {
+            let mut synced_tracks = Vec::new();
+            for (track, leaves, _) in &track_trees {
+                if leaves.contains(cmd_path) {
+                    synced_tracks.push(*track);
+                }
+            }
+            if !synced_tracks.is_empty() {
+                entry.release_tracks = synced_tracks;
+            } else {
+                // Command is hidden or absent from all public completion trees: strip GA so public GA rejects it
                 entry.release_tracks.retain(|t| *t != ReleaseTrack::Ga);
                 if entry.release_tracks.is_empty() {
                     entry.release_tracks.push(ReleaseTrack::Alpha);
@@ -1527,10 +1761,18 @@ fn parse_static_completion_cli_tree(sdk_root: &Path, reg: &mut SdkRegistry) {
             }
         }
         for (grp_path, group) in &mut reg.groups {
-            if !grp_path.is_empty()
-                && !ga_group_prefixes.contains(grp_path)
-                && group.release_tracks.contains(&ReleaseTrack::Ga)
-            {
+            if grp_path.is_empty() {
+                continue;
+            }
+            let mut synced_tracks = Vec::new();
+            for (track, _, groups) in &track_trees {
+                if groups.contains(grp_path) {
+                    synced_tracks.push(*track);
+                }
+            }
+            if !synced_tracks.is_empty() {
+                group.release_tracks = synced_tracks;
+            } else {
                 group.release_tracks.retain(|t| *t != ReleaseTrack::Ga);
                 if group.release_tracks.is_empty() {
                     group.release_tracks.push(ReleaseTrack::Alpha);

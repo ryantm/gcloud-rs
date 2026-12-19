@@ -211,6 +211,7 @@ fn test_storage_rm_recursive_never_deletes_sibling_prefix_and_blocks_bare_bucket
 fn test_emulators_env_init_shell_quotes_host_port() {
     let out = Command::new(gcloud_bin())
         .args([
+            "beta",
             "emulators",
             "pubsub",
             "env-init",

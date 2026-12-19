@@ -20,9 +20,25 @@ pub fn dispatch_components(
         ["install-links"] => Ok(Some(components_install_links(args)?)),
         ["remove"] => Ok(Some(components_remove(ctx, args)?)),
         ["update"] => Ok(Some(components_update(ctx)?)),
-        ["repositories", "list"] => Ok(Some(CommandOutput::ok(
-            "No additional component repositories configured.\n".to_string(),
-        ))),
+        ["repositories", "list"] => {
+            if ctx
+                .flags
+                .format
+                .as_deref()
+                .map(|s| s.trim())
+                .is_some_and(|s| !s.is_empty())
+            {
+                let opts = make_display_options(ctx, "table(url)");
+                Ok(Some(CommandOutput::ok(format_list(Vec::new(), &opts))))
+            } else {
+                let stderr = if ctx.user_output_enabled() {
+                    "You have no registered component repositories.  To add one, run:\n  $ gcloud components repositories add URL\n\n".to_string()
+                } else {
+                    String::new()
+                };
+                Ok(Some(CommandOutput::with_stderr(String::new(), stderr)))
+            }
+        }
         _ => Ok(None),
     }
 }
