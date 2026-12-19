@@ -64,14 +64,13 @@ pub fn run_bq(args: &[String]) -> i32 {
 }
 
 fn resolve_bq_base(ctx: &RuntimeContext, api_override: Option<&str>) -> String {
-    if let Some(u) = api_override {
-        return if u.ends_with('/') {
+    let raw = if let Some(u) = api_override {
+        if u.ends_with('/') {
             u.to_string()
         } else {
             format!("{u}/")
-        };
-    }
-    if let Ok(emu) = std::env::var("BIGQUERY_EMULATOR_HOST")
+        }
+    } else if let Ok(emu) = std::env::var("BIGQUERY_EMULATOR_HOST")
         && !emu.is_empty()
     {
         let u = if emu.starts_with("http://") || emu.starts_with("https://") {
@@ -79,9 +78,19 @@ fn resolve_bq_base(ctx: &RuntimeContext, api_override: Option<&str>) -> String {
         } else {
             format!("http://{emu}")
         };
-        return if u.ends_with('/') { u } else { format!("{u}/") };
+        if u.ends_with('/') { u } else { format!("{u}/") }
+    } else {
+        ctx.resolve_api_base_url("bigquery", BQ_BASE)
+    };
+    if let Some(stripped) = raw.strip_suffix("bigquery/v2/") {
+        if stripped.ends_with('/') {
+            stripped.to_string()
+        } else {
+            format!("{stripped}/")
+        }
+    } else {
+        raw
     }
-    ctx.resolve_api_base_url("bigquery", BQ_BASE)
 }
 
 fn bq_positionals<'a>(args: &'a [String], value_flags: &[&str]) -> Vec<&'a str> {
@@ -392,20 +401,41 @@ fn execute_bq(
         }
         "show" => {
             let proj = ctx.require_project()?;
-            let pos = bq_positionals(args, &["--format", "--project_id"]);
+            let mut is_job = false;
+            for a in args.iter().skip(1).take_while(|a| a.as_str() != "--") {
+                match a.as_str() {
+                    "-j" | "--job" | "--job=true" => is_job = true,
+                    "--job=false" | "--nojob" => is_job = false,
+                    _ => {}
+                }
+            }
+            let pos = bq_positionals(args, &["--format", "--project_id", "--location"]);
             let target = pos.first().copied().filter(|s| !s.is_empty()).ok_or_else(|| {
                 gcloud_core::GcloudError::InvalidArgument {
                     command: "bq.show".into(),
                     flag: "RESOURCE".into(),
-                    message: "Must specify a dataset or table to show.".into(),
+                    message: "Must specify a dataset, table, or job to show.".into(),
                 }
             })?;
+            let loc = bq_flag_val(args, &["--location"]);
             let http = HttpClient::from_context(ctx)?;
             let tok = AuthManager::get_access_token(ctx, &http)?;
             let base = resolve_bq_base(ctx, api_override);
             let (target_proj, clean) = split_bq_project_resource(target, &proj);
             let enc_proj = encode_bq_seg(target_proj, "bq.show", "PROJECT_ID")?;
-            let url = if let Some((ds, tbl)) = clean.split_once('.') {
+            let url = if is_job {
+                let (job_loc, job_id) = match clean.split_once('.') {
+                    Some((l, id)) => (Some(l), id),
+                    None => (loc, clean),
+                };
+                let enc_job = encode_bq_seg(job_id, "bq.show", "JOB_ID")?;
+                let mut q = vec![("alt", "json")];
+                if let Some(l) = job_loc {
+                    q.push(("location", l));
+                }
+                let qs = build_query_string(&q);
+                format!("{base}bigquery/v2/projects/{enc_proj}/jobs/{enc_job}?{qs}")
+            } else if let Some((ds, tbl)) = clean.split_once('.') {
                 let enc_ds = encode_bq_seg(ds, "bq.show", "DATASET")?;
                 let enc_tbl = encode_bq_seg(tbl, "bq.show", "TABLE")?;
                 format!("{base}bigquery/v2/projects/{enc_proj}/datasets/{enc_ds}/tables/{enc_tbl}?alt=json")
@@ -432,7 +462,9 @@ fn execute_bq(
             for a in args.iter().skip(1).take_while(|a| a.as_str() != "--") {
                 match a.as_str() {
                     "-t" | "--table" | "--table=true" => want_table = true,
+                    "--table=false" | "--notable" => want_table = false,
                     "-d" | "--dataset" | "--dataset=true" => want_dataset = true,
+                    "--dataset=false" | "--nodataset" => want_dataset = false,
                     "-m" | "--model" | "--routine" | "--connection" | "--reservation"
                     | "--transfer_config" | "--capacity_commitment" => {
                         return Err(gcloud_core::GcloudError::InvalidArgument {
@@ -440,6 +472,20 @@ fn execute_bq(
                             flag: a.clone(),
                             message: format!(
                                 "Unsupported BigQuery resource type flag '{a}' in bq mk."
+                            ),
+                        });
+                    }
+                    s if s == "--materialized_view"
+                        || s.starts_with("--materialized_view=")
+                        || s == "--external_table_definition"
+                        || s.starts_with("--external_table_definition=") =>
+                    {
+                        return Err(gcloud_core::GcloudError::InvalidArgument {
+                            command: "bq.mk".into(),
+                            flag: s.split('=').next().unwrap_or(s).to_string(),
+                            message: format!(
+                                "Unsupported flag '{}' in bq mk (refusing to silently ignore).",
+                                s.split('=').next().unwrap_or(s)
                             ),
                         });
                     }
@@ -473,8 +519,6 @@ fn execute_bq(
                     "--expiration",
                     "--schema",
                     "--view",
-                    "--materialized_view",
-                    "--external_table_definition",
                     "--time_partitioning_type",
                     "--time_partitioning_field",
                     "--time_partitioning_expiration",
@@ -494,6 +538,27 @@ fn execute_bq(
             let loc = bq_flag_val(args, &["--location"]);
             let desc = bq_flag_val(args, &["--description"]);
             let exp = bq_flag_val(args, &["--default_table_expiration"]);
+            let part_exp = bq_flag_val(args, &["--default_partition_expiration"]);
+            let tbl_exp = bq_flag_val(args, &["--expiration"]);
+            let view_sql = bq_flag_val(args, &["--view"]);
+            let use_legacy_sql = bq_bool_flag(args, "--use_legacy_sql").unwrap_or(false);
+            let tp_type = bq_flag_val(args, &["--time_partitioning_type"]);
+            let tp_field = bq_flag_val(args, &["--time_partitioning_field"]);
+            let tp_exp = bq_flag_val(args, &["--time_partitioning_expiration"]);
+            let cluster_fields = bq_flag_val(args, &["--clustering_fields"]);
+            let kms_key = bq_flag_val(args, &["--destination_kms_key"]);
+            let label_vals = bq_flag_all_vals(args, "--label");
+            let mut labels_map = serde_json::Map::new();
+            for lv in label_vals {
+                let (k, v) = lv.split_once(':').or_else(|| lv.split_once('=')).ok_or_else(|| {
+                    gcloud_core::GcloudError::InvalidArgument {
+                        command: "bq.mk".into(),
+                        flag: "--label".into(),
+                        message: format!("Invalid label '{lv}': expected key:value."),
+                    }
+                })?;
+                labels_map.insert(k.trim().to_string(), json!(v.trim()));
+            }
             let schema_arg = bq_flag_val(args, &["--schema"]).or_else(|| pos.get(1).copied());
             let (target_proj, res) = split_bq_project_resource(raw, &proj);
             if want_table && !res.contains('.') {
@@ -531,6 +596,75 @@ fn execute_bq(
                     if !fields.is_empty() {
                         body.insert("schema".into(), json!({"fields": fields}));
                     }
+                }
+                if let Some(vsql) = view_sql {
+                    body.insert(
+                        "view".into(),
+                        json!({"query": vsql, "useLegacySql": use_legacy_sql}),
+                    );
+                }
+                if let Some(e) = tbl_exp {
+                    let secs = e.trim().parse::<u64>().map_err(|_| {
+                        gcloud_core::GcloudError::InvalidArgument {
+                            command: "bq.mk".into(),
+                            flag: "--expiration".into(),
+                            message: format!("Invalid expiration seconds: '{e}'."),
+                        }
+                    })?;
+                    let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+                    let exp_ms = secs
+                        .checked_mul(1000)
+                        .and_then(|ms| now_ms.checked_add(ms))
+                        .ok_or_else(|| gcloud_core::GcloudError::InvalidArgument {
+                            command: "bq.mk".into(),
+                            flag: "--expiration".into(),
+                            message: format!("Expiration seconds overflow: '{e}'."),
+                        })?;
+                    body.insert("expirationTime".into(), json!(exp_ms.to_string()));
+                }
+                if tp_type.is_some() || tp_field.is_some() || tp_exp.is_some() {
+                    let mut tp = serde_json::Map::new();
+                    tp.insert("type".into(), json!(tp_type.unwrap_or("DAY")));
+                    if let Some(f) = tp_field {
+                        tp.insert("field".into(), json!(f));
+                    }
+                    if let Some(te) = tp_exp {
+                        let secs = te.trim().parse::<u64>().map_err(|_| {
+                            gcloud_core::GcloudError::InvalidArgument {
+                                command: "bq.mk".into(),
+                                flag: "--time_partitioning_expiration".into(),
+                                message: format!("Invalid expiration seconds: '{te}'."),
+                            }
+                        })?;
+                        let ms = secs.checked_mul(1000).ok_or_else(|| {
+                            gcloud_core::GcloudError::InvalidArgument {
+                                command: "bq.mk".into(),
+                                flag: "--time_partitioning_expiration".into(),
+                                message: format!("Expiration seconds overflow: '{te}'."),
+                            }
+                        })?;
+                        tp.insert("expirationMs".into(), json!(ms.to_string()));
+                    }
+                    body.insert("timePartitioning".into(), Value::Object(tp));
+                }
+                if let Some(cf) = cluster_fields {
+                    let fields: Vec<String> = cf
+                        .split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    if !fields.is_empty() {
+                        body.insert("clustering".into(), json!({"fields": fields}));
+                    }
+                }
+                if let Some(kms) = kms_key {
+                    body.insert(
+                        "encryptionConfiguration".into(),
+                        json!({"kmsKeyName": kms}),
+                    );
+                }
+                if !labels_map.is_empty() {
+                    body.insert("labels".into(), Value::Object(labels_map));
                 }
                 let resp = http.api_request(
                     ctx,
@@ -575,6 +709,32 @@ fn execute_bq(
                     })?;
                     body.insert("defaultTableExpirationMs".into(), json!(ms.to_string()));
                 }
+                if let Some(pe) = part_exp {
+                    let secs = pe.trim().parse::<u64>().map_err(|_| {
+                        gcloud_core::GcloudError::InvalidArgument {
+                            command: "bq.mk".into(),
+                            flag: "--default_partition_expiration".into(),
+                            message: format!("Invalid expiration seconds: '{pe}'."),
+                        }
+                    })?;
+                    let ms = secs.checked_mul(1000).ok_or_else(|| {
+                        gcloud_core::GcloudError::InvalidArgument {
+                            command: "bq.mk".into(),
+                            flag: "--default_partition_expiration".into(),
+                            message: format!("Expiration seconds overflow: '{pe}'."),
+                        }
+                    })?;
+                    body.insert("defaultPartitionExpirationMs".into(), json!(ms.to_string()));
+                }
+                if let Some(kms) = kms_key {
+                    body.insert(
+                        "defaultEncryptionConfiguration".into(),
+                        json!({"kmsKeyName": kms}),
+                    );
+                }
+                if !labels_map.is_empty() {
+                    body.insert("labels".into(), Value::Object(labels_map));
+                }
                 let resp = http.api_request(
                     ctx,
                     "POST",
@@ -597,10 +757,12 @@ fn execute_bq(
             for a in args.iter().skip(1).take_while(|a| a.as_str() != "--") {
                 match a.as_str() {
                     "-r" | "--recursive" | "--recursive=true" => recursive = true,
+                    "--recursive=false" | "--norecursive" => recursive = false,
                     "-t" | "--table" | "--table=true" => want_table = true,
+                    "--table=false" | "--notable" => want_table = false,
                     "-d" | "--dataset" | "--dataset=true" => want_dataset = true,
-                    "-f" | "--force" | "--force=true" | "--force=false" | "--recursive=false"
-                    | "--table=false" | "--dataset=false" => {}
+                    "--dataset=false" | "--nodataset" => want_dataset = false,
+                    "-f" | "--force" | "--force=true" | "--force=false" | "--noforce" => {}
                     s if s.starts_with('-')
                         && !s.starts_with("--")
                         && !s.contains('=')
@@ -741,8 +903,19 @@ fn execute_bq(
                     message: "Must specify a SQL query.".into(),
                 });
             }
-            let max_rows = bq_flag_val(args, &["-n", "--max_rows"])
-                .and_then(|s| s.parse::<usize>().ok());
+            let max_rows = match bq_flag_val(args, &["-n", "--max_rows"]) {
+                Some(raw) => {
+                    let parsed = raw.trim().parse::<usize>().map_err(|_| {
+                        gcloud_core::GcloudError::InvalidArgument {
+                            command: "bq.query".into(),
+                            flag: "--max_rows".into(),
+                            message: format!("Invalid integer value for --max_rows: '{raw}'."),
+                        }
+                    })?;
+                    Some(parsed)
+                }
+                None => None,
+            };
             let loc = bq_flag_val(args, &["--location"]);
             let dest_tbl = bq_flag_val(args, &["--destination_table"]);
             let use_legacy_sql = bq_bool_flag(args, "--use_legacy_sql").unwrap_or(false);
@@ -752,17 +925,45 @@ fn execute_bq(
             let tok = AuthManager::get_access_token(ctx, &http)?;
             let base = resolve_bq_base(ctx, api_override);
             let mut qparams_val = None;
+            let mut param_mode = "NAMED";
             if !params_raw.is_empty() {
                 let mut qparams = Vec::new();
+                let mut saw_named = false;
+                let mut saw_positional = false;
                 for p in params_raw {
                     let parts: Vec<&str> = p.splitn(3, ':').collect();
-                    if parts.len() == 3 {
+                    if parts.len() != 3 {
+                        return Err(gcloud_core::GcloudError::InvalidArgument {
+                            command: "bq.query".into(),
+                            flag: "--parameter".into(),
+                            message: format!("Invalid --parameter '{p}': expected [name]:[type]:value."),
+                        });
+                    }
+                    let ptype = if parts[1].is_empty() { "STRING" } else { parts[1] };
+                    if parts[0].is_empty() {
+                        saw_positional = true;
+                        qparams.push(json!({
+                            "parameterType": {"type": ptype},
+                            "parameterValue": {"value": parts[2]}
+                        }));
+                    } else {
+                        saw_named = true;
                         qparams.push(json!({
                             "name": parts[0],
-                            "parameterType": {"type": if parts[1].is_empty() { "STRING" } else { parts[1] }},
+                            "parameterType": {"type": ptype},
                             "parameterValue": {"value": parts[2]}
                         }));
                     }
+                }
+                if saw_named && saw_positional {
+                    return Err(gcloud_core::GcloudError::InvalidArgument {
+                        command: "bq.query".into(),
+                        flag: "--parameter".into(),
+                        message: "Cannot mix named and positional --parameter values.".into(),
+                    });
+                }
+                if saw_positional {
+                    param_mode = "POSITIONAL";
                 }
                 if !qparams.is_empty() {
                     qparams_val = Some(qparams);
@@ -792,7 +993,7 @@ fn execute_bq(
                     json!({"projectId": dp, "datasetId": dds, "tableId": dtbl}),
                 );
                 if let Some(ref qp) = qparams_val {
-                    qcfg.insert("parameterMode".into(), json!("NAMED"));
+                    qcfg.insert("parameterMode".into(), json!(param_mode));
                     qcfg.insert("queryParameters".into(), json!(qp));
                 }
                 let mut job_body = serde_json::Map::new();
@@ -816,7 +1017,7 @@ fn execute_bq(
                     body_map.insert("location".into(), json!(l));
                 }
                 if let Some(ref qp) = qparams_val {
-                    body_map.insert("parameterMode".into(), json!("NAMED"));
+                    body_map.insert("parameterMode".into(), json!(param_mode));
                     body_map.insert("queryParameters".into(), json!(qp));
                 }
                 (

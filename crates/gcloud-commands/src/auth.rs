@@ -28,15 +28,6 @@ fn cmd_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput>
     if let Some(filter_acc) = args.flag("filter-account") {
         accounts.retain(|a| a.account == filter_acc);
     }
-    if accounts.is_empty() && ctx.flags.format.is_none() {
-        let stderr = if ctx.user_output_enabled() {
-            "\nNo credentialed accounts.\n\nTo login, run:\n  $ gcloud auth login `ACCOUNT`\n\n"
-                .to_string()
-        } else {
-            String::new()
-        };
-        return Ok(CommandOutput::with_stderr(String::new(), stderr));
-    }
     let items: Vec<serde_json::Value> = accounts
         .into_iter()
         .map(|a| {
@@ -52,8 +43,13 @@ fn cmd_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput>
     );
     let stdout = format_list(items, &opts);
     let stderr = if ctx.flags.format.is_none() && ctx.user_output_enabled() {
-        "\nTo set the active account, run:\n    $ gcloud config set account `ACCOUNT`\n\n"
-            .to_string()
+        if stdout.is_empty() {
+            "\nNo credentialed accounts.\n\nTo login, run:\n  $ gcloud auth login `ACCOUNT`\n\n"
+                .to_string()
+        } else {
+            "\nTo set the active account, run:\n    $ gcloud config set account `ACCOUNT`\n\n"
+                .to_string()
+        }
     } else {
         String::new()
     };
@@ -83,16 +79,7 @@ fn cmd_print_access_token(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<
                     .into(),
             });
         }
-        let t = lt.trim();
-        let parsed_secs = if let Some(h) = t.strip_suffix('h') {
-            h.parse::<u64>().ok().and_then(|v| v.checked_mul(3600))
-        } else if let Some(m) = t.strip_suffix('m') {
-            m.parse::<u64>().ok().and_then(|v| v.checked_mul(60))
-        } else if let Some(s) = t.strip_suffix('s') {
-            s.parse::<u64>().ok()
-        } else {
-            t.parse::<u64>().ok()
-        };
+        let parsed_secs = parse_duration_secs(lt.trim());
         match parsed_secs {
             Some(secs) if (1..=43_200).contains(&secs) => Some(secs),
             _ => {
@@ -230,14 +217,58 @@ fn cmd_revoke(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
             message: "Invalid value for [accounts]: No credentials available to revoke.".into(),
         });
     }
-    let mut stderr = String::new();
-    if ctx.user_output_enabled() {
-        stderr.push_str("Revoked credentials:\n");
-        for acc in &removed {
-            stderr.push_str(&format!(" - {acc}\n"));
-        }
+    let items: Vec<serde_json::Value> =
+        removed.into_iter().map(serde_json::Value::String).collect();
+    let opts = make_display_options(ctx, "list[title='Revoked credentials:']");
+    let stdout = format_list(items, &opts);
+    Ok(CommandOutput::ok(stdout))
+}
+
+fn parse_duration_secs(raw: &str) -> Option<u64> {
+    if raw.is_empty() {
+        return None;
     }
-    Ok(CommandOutput::with_stderr(String::new(), stderr))
+    if let Ok(v) = raw.parse::<u64>() {
+        return Some(v);
+    }
+    let up = raw.to_ascii_uppercase();
+    let mut rem = up.as_str();
+    let is_iso = if let Some(after_p) = rem.strip_prefix('P') {
+        rem = after_p;
+        true
+    } else {
+        false
+    };
+    let mut in_time = !is_iso;
+    let mut total: u64 = 0;
+    let mut saw_part = false;
+    while !rem.is_empty() {
+        if is_iso
+            && !in_time
+            && let Some(after_t) = rem.strip_prefix('T')
+        {
+            in_time = true;
+            rem = after_t;
+            continue;
+        }
+        let num_end = rem.find(|c: char| !c.is_ascii_digit()).unwrap_or(rem.len());
+        if num_end == 0 || num_end == rem.len() {
+            return None;
+        }
+        let val: u64 = rem[..num_end].parse().ok()?;
+        let unit = rem[num_end..].chars().next()?;
+        let mult: u64 = match unit {
+            'D' => 86_400,
+            'H' => 3_600,
+            'M' if in_time => 60,
+            'S' => 1,
+            _ => return None,
+        };
+        total = total.checked_add(val.checked_mul(mult)?)?;
+        rem = &rem[num_end + 1..];
+        saw_part = true;
+    }
+    if saw_part { Some(total) } else { None }
 }
 
 fn cmd_configure_docker(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {

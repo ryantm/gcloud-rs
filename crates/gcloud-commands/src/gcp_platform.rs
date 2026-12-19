@@ -29,6 +29,8 @@ pub fn dispatch_tasks(
         ["queues", "list"] => {
             let project = ctx.require_project()?;
             let loc = req_flag(ctx, args, "location")?;
+            gcloud_http::validate_path_segment(&project, "project")?;
+            crate::validate_resource_id(loc, "location")?;
             let items = api_list_paginated(
                 ctx,
                 "cloudtasks",
@@ -45,6 +47,9 @@ pub fn dispatch_tasks(
             let project = ctx.require_project()?;
             let q = req_pos(ctx, args, "QUEUE")?;
             let loc = req_flag(ctx, args, "location")?;
+            gcloud_http::validate_path_segment(&project, "project")?;
+            crate::validate_resource_id(loc, "location")?;
+            crate::validate_resource_id(q, "QUEUE")?;
             let val = api_get(
                 ctx,
                 "cloudtasks",
@@ -67,6 +72,7 @@ pub fn dispatch_monitoring(
     match sub {
         ["policies", "list"] => {
             let project = ctx.require_project()?;
+            gcloud_http::validate_path_segment(&project, "project")?;
             let items = api_list_paginated(
                 ctx,
                 "monitoring",
@@ -90,6 +96,7 @@ pub fn dispatch_monitoring(
                 });
             }
             let project = ctx.require_project()?;
+            gcloud_http::validate_path_segment(&project, "project")?;
             let items = api_list_paginated(
                 ctx,
                 "monitoring",
@@ -104,6 +111,7 @@ pub fn dispatch_monitoring(
         }
         ["dashboards", "list"] => {
             let project = ctx.require_project()?;
+            gcloud_http::validate_path_segment(&project, "project")?;
             let items = api_list_paginated(
                 ctx,
                 "monitoring",
@@ -118,6 +126,7 @@ pub fn dispatch_monitoring(
         }
         ["uptime", "list-configs"] => {
             let project = ctx.require_project()?;
+            gcloud_http::validate_path_segment(&project, "project")?;
             let _ = args;
             let items = api_list_paginated(
                 ctx,
@@ -148,6 +157,10 @@ pub fn dispatch_deploy(
                 .map(|s| s.to_string())
                 .or_else(|| ctx.config.get_property("deploy", "region", &ctx.flags))
                 .unwrap_or_else(|| "-".to_string());
+            gcloud_http::validate_path_segment(&project, "project")?;
+            if region != "-" {
+                crate::validate_resource_id(&region, "region")?;
+            }
             let items = api_list_paginated(
                 ctx,
                 "clouddeploy",
@@ -167,6 +180,10 @@ pub fn dispatch_deploy(
                 .map(|s| s.to_string())
                 .or_else(|| ctx.config.get_property("deploy", "region", &ctx.flags))
                 .unwrap_or_else(|| "-".to_string());
+            gcloud_http::validate_path_segment(&project, "project")?;
+            if region != "-" {
+                crate::validate_resource_id(&region, "region")?;
+            }
             let items = api_list_paginated(
                 ctx,
                 "clouddeploy",
@@ -196,6 +213,10 @@ pub fn dispatch_eventarc(
                 .map(|s| s.to_string())
                 .or_else(|| ctx.config.get_property("eventarc", "location", &ctx.flags))
                 .unwrap_or_else(|| "-".to_string());
+            gcloud_http::validate_path_segment(&project, "project")?;
+            if loc != "-" {
+                crate::validate_resource_id(&loc, "location")?;
+            }
             let items = api_list_paginated(
                 ctx,
                 "eventarc",
@@ -218,6 +239,10 @@ pub fn dispatch_eventarc(
                 .map(|s| s.to_string())
                 .or_else(|| ctx.config.get_property("eventarc", "location", &ctx.flags))
                 .unwrap_or_else(|| "-".to_string());
+            gcloud_http::validate_path_segment(&project, "project")?;
+            if loc != "-" {
+                crate::validate_resource_id(&loc, "location")?;
+            }
             let items = api_list_paginated(
                 ctx,
                 "eventarc",
@@ -247,6 +272,10 @@ pub fn dispatch_redis(
                 .map(|s| s.to_string())
                 .or_else(|| ctx.config.get_property("redis", "region", &ctx.flags))
                 .unwrap_or_else(|| "-".to_string());
+            gcloud_http::validate_path_segment(&project, "project")?;
+            if region != "-" {
+                crate::validate_resource_id(&region, "region")?;
+            }
             let items = api_list_paginated(
                 ctx,
                 "redis",
@@ -274,6 +303,9 @@ pub fn dispatch_redis(
                     flag: "--region".into(),
                     message: "Must be specified.".into(),
                 })?;
+            gcloud_http::validate_path_segment(&project, "project")?;
+            crate::validate_resource_id(&region, "region")?;
+            crate::validate_resource_id(name, "INSTANCE")?;
             let val = api_get(
                 ctx,
                 "redis",
@@ -297,6 +329,10 @@ pub fn dispatch_memcache(
         ["instances", "list"] => {
             let project = ctx.require_project()?;
             let region = args.flag("region").unwrap_or("-");
+            gcloud_http::validate_path_segment(&project, "project")?;
+            if region != "-" {
+                crate::validate_resource_id(region, "region")?;
+            }
             let items = api_list_paginated(
                 ctx,
                 "memcache",
@@ -330,6 +366,10 @@ pub fn dispatch_filestore(
                 .or_else(|| ctx.config.get_property("filestore", "location", &ctx.flags))
                 .or_else(|| ctx.config.get_property("filestore", "region", &ctx.flags))
                 .unwrap_or_else(|| "-".to_string());
+            gcloud_http::validate_path_segment(&project, "project")?;
+            if loc != "-" {
+                crate::validate_resource_id(&loc, "location")?;
+            }
             let items = api_list_paginated(
                 ctx,
                 "file",
@@ -361,6 +401,9 @@ pub fn dispatch_filestore(
                     flag: "--location / --zone / --region".into(),
                     message: "Must be specified.".into(),
                 })?;
+            gcloud_http::validate_path_segment(&project, "project")?;
+            crate::validate_resource_id(&loc, "location")?;
+            crate::validate_resource_id(name, "INSTANCE")?;
             let val = api_get(
                 ctx,
                 "file",
@@ -383,6 +426,7 @@ pub fn dispatch_app(
     match sub {
         ["describe"] => {
             let project = ctx.require_project()?;
+            gcloud_http::validate_path_segment(&project, "project")?;
             let val = api_get(
                 ctx,
                 "appengine",
@@ -395,6 +439,7 @@ pub fn dispatch_app(
         }
         ["services", "list"] => {
             let project = ctx.require_project()?;
+            gcloud_http::validate_path_segment(&project, "project")?;
             let items = api_list_paginated(
                 ctx,
                 "appengine",
@@ -410,6 +455,10 @@ pub fn dispatch_app(
         ["versions", "list"] => {
             let project = ctx.require_project()?;
             let svc = args.flag("service").unwrap_or("-");
+            gcloud_http::validate_path_segment(&project, "project")?;
+            if svc != "-" {
+                crate::validate_resource_id(svc, "service")?;
+            }
             let items = api_list_paginated(
                 ctx,
                 "appengine",
@@ -441,6 +490,7 @@ pub fn dispatch_ai(
         return Ok(None);
     }
     let project = ctx.require_project()?;
+    gcloud_http::validate_path_segment(&project, "project")?;
     let region = args
         .flag("region")
         .map(|s| s.to_string())
@@ -540,9 +590,27 @@ pub fn dispatch_security_and_apis(
     match (group, sub) {
         ("asset", ["search-all-resources"]) => {
             let scope = if let Some(s) = args.flag("scope") {
+                let parts: Vec<&str> = s.split('/').collect();
+                if parts.len() != 2 || !matches!(parts[0], "projects" | "folders" | "organizations")
+                {
+                    return Err(GcloudError::InvalidArgument {
+                        command: ctx.command_dot_path.clone(),
+                        flag: "--scope".into(),
+                        message: format!(
+                            "Invalid scope [{s}]: expected projects/<id>, folders/<id>, or organizations/<id>."
+                        ),
+                    });
+                }
+                if parts[0] == "projects" {
+                    gcloud_http::validate_path_segment(parts[1], "scope")?;
+                } else {
+                    crate::validate_resource_id(parts[1], "scope")?;
+                }
                 s.to_string()
             } else {
-                format!("projects/{}", ctx.require_project()?)
+                let p = ctx.require_project()?;
+                gcloud_http::validate_path_segment(&p, "project")?;
+                format!("projects/{p}")
             };
             let mut q = vec![("alt", "json")];
             if let Some(query) = args.flag("query") {
@@ -591,11 +659,17 @@ For detailed information on this command and its flags, run:
                         .to_string(),
                 ));
             } else if let Some(p) = p_flag {
-                format!("projects/{}", p.trim_start_matches("projects/"))
+                let id = p.strip_prefix("projects/").unwrap_or(p);
+                gcloud_http::validate_path_segment(id, "project")?;
+                format!("projects/{id}")
             } else if let Some(o) = o_flag {
-                format!("organizations/{}", o.trim_start_matches("organizations/"))
+                let id = o.strip_prefix("organizations/").unwrap_or(o);
+                crate::validate_resource_id(id, "organization")?;
+                format!("organizations/{id}")
             } else if let Some(f) = f_flag {
-                format!("folders/{}", f.trim_start_matches("folders/"))
+                let id = f.strip_prefix("folders/").unwrap_or(f);
+                crate::validate_resource_id(id, "folder")?;
+                format!("folders/{id}")
             } else {
                 unreachable!()
             };
@@ -656,6 +730,10 @@ For detailed information on this command and its flags, run:
         ("privateca", ["pools", "list"]) => {
             let project = ctx.require_project()?;
             let loc = args.flag("location").unwrap_or("-");
+            gcloud_http::validate_path_segment(&project, "project")?;
+            if loc != "-" {
+                crate::validate_resource_id(loc, "location")?;
+            }
             let items = api_list_paginated(
                 ctx,
                 "privateca",
@@ -684,6 +762,7 @@ For detailed information on this command and its flags, run:
         }
         ("api-gateway", ["apis", "list"]) => {
             let project = ctx.require_project()?;
+            gcloud_http::validate_path_segment(&project, "project")?;
             let items = api_list_paginated(
                 ctx,
                 "apigateway",

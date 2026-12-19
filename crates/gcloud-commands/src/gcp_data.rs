@@ -24,6 +24,7 @@ pub fn dispatch_spanner(
     match sub {
         ["instances", "list"] => {
             let project = ctx.require_project()?;
+            gcloud_http::validate_path_segment(&project, "project")?;
             let deadline = (chrono::Utc::now() + chrono::Duration::seconds(30))
                 .format("%Y-%m-%dT%H:%M:%S%.6fZ")
                 .to_string();
@@ -273,6 +274,7 @@ pub fn dispatch_spanner(
         }
         ["instance-configs", "list"] => {
             let project = ctx.require_project()?;
+            gcloud_http::validate_path_segment(&project, "project")?;
             let items = api_list_paginated(
                 ctx,
                 "spanner",
@@ -300,6 +302,7 @@ pub fn dispatch_bigtable(
     match sub {
         ["instances", "list"] => {
             let project = ctx.require_project()?;
+            gcloud_http::validate_path_segment(&project, "project")?;
             let items = api_list_paginated(
                 ctx,
                 "bigtableadmin",
@@ -316,6 +319,8 @@ pub fn dispatch_bigtable(
         ["instances", "describe"] => {
             let project = ctx.require_project()?;
             let inst = req_pos(ctx, args, "INSTANCE")?;
+            gcloud_http::validate_path_segment(&project, "project")?;
+            crate::validate_resource_id(inst, "INSTANCE")?;
             let val = api_get(
                 ctx,
                 "bigtableadmin",
@@ -328,6 +333,7 @@ pub fn dispatch_bigtable(
         }
         ["clusters", "list"] => {
             let project = ctx.require_project()?;
+            gcloud_http::validate_path_segment(&project, "project")?;
             let inst_raw = args
                 .flag("instances")
                 .or_else(|| args.flag("instance"))
@@ -338,6 +344,9 @@ pub fn dispatch_bigtable(
                 .map(|s| s.trim())
                 .filter(|s| !s.is_empty())
             {
+                if inst != "-" {
+                    crate::validate_resource_id(inst, "instance")?;
+                }
                 items.extend(api_list_paginated(
                     ctx,
                     "bigtableadmin",
@@ -366,6 +375,7 @@ pub fn dispatch_firestore(
     match sub {
         ["databases", "list"] => {
             let project = ctx.require_project()?;
+            gcloud_http::validate_path_segment(&project, "project")?;
             let val = api_get(
                 ctx,
                 "firestore",
@@ -413,6 +423,8 @@ pub fn dispatch_firestore(
         ["operations", "list"] => {
             let project = ctx.require_project()?;
             let db = args.flag("database").unwrap_or("(default)");
+            gcloud_http::validate_path_segment(&project, "project")?;
+            crate::validate_resource_id(db, "database")?;
             let items = api_list_paginated(
                 ctx,
                 "firestore",
@@ -437,6 +449,7 @@ pub fn dispatch_datastore(
     match sub {
         ["indexes", "list"] => {
             let project = ctx.require_project()?;
+            gcloud_http::validate_path_segment(&project, "project")?;
             let items = api_list_paginated(
                 ctx,
                 "datastore",
@@ -451,6 +464,7 @@ pub fn dispatch_datastore(
         }
         ["operations", "list"] => {
             let project = ctx.require_project()?;
+            gcloud_http::validate_path_segment(&project, "project")?;
             let items = api_list_paginated(
                 ctx,
                 "datastore",
@@ -476,6 +490,10 @@ pub fn dispatch_alloydb(
         ["clusters", "list"] => {
             let project = ctx.require_project()?;
             let region = args.flag("region").unwrap_or("-");
+            gcloud_http::validate_path_segment(&project, "project")?;
+            if region != "-" {
+                crate::validate_resource_id(region, "region")?;
+            }
             let items = api_list_paginated(
                 ctx,
                 "alloydb",
@@ -493,6 +511,9 @@ pub fn dispatch_alloydb(
             let project = ctx.require_project()?;
             let cluster = req_pos(ctx, args, "CLUSTER")?;
             let region = req_flag(ctx, args, "region")?;
+            gcloud_http::validate_path_segment(&project, "project")?;
+            crate::validate_resource_id(region, "region")?;
+            crate::validate_resource_id(cluster, "CLUSTER")?;
             let val = api_get(
                 ctx,
                 "alloydb",
@@ -507,6 +528,13 @@ pub fn dispatch_alloydb(
             let project = ctx.require_project()?;
             let region = args.flag("region").unwrap_or("-");
             let cluster = args.flag("cluster").unwrap_or("-");
+            gcloud_http::validate_path_segment(&project, "project")?;
+            if region != "-" {
+                crate::validate_resource_id(region, "region")?;
+            }
+            if cluster != "-" {
+                crate::validate_resource_id(cluster, "cluster")?;
+            }
             let items = api_list_paginated(
                 ctx,
                 "alloydb",
@@ -536,6 +564,8 @@ pub fn dispatch_dataproc(
                 .map(|s| s.to_string())
                 .or_else(|| ctx.config.get_property("dataproc", "region", &ctx.flags))
                 .unwrap_or_else(|| "global".to_string());
+            gcloud_http::validate_path_segment(&project, "project")?;
+            crate::validate_resource_id(&region, "region")?;
             let items = api_list_paginated(
                 ctx,
                 "dataproc",
@@ -559,6 +589,9 @@ pub fn dispatch_dataproc(
                 .map(|s| s.to_string())
                 .or_else(|| ctx.config.get_property("dataproc", "region", &ctx.flags))
                 .unwrap_or_else(|| "global".to_string());
+            gcloud_http::validate_path_segment(&project, "project")?;
+            crate::validate_resource_id(&region, "region")?;
+            crate::validate_resource_id(cluster, "CLUSTER")?;
             let val = api_get(
                 ctx,
                 "dataproc",
@@ -576,6 +609,8 @@ pub fn dispatch_dataproc(
                 .map(|s| s.to_string())
                 .or_else(|| ctx.config.get_property("dataproc", "region", &ctx.flags))
                 .unwrap_or_else(|| "global".to_string());
+            gcloud_http::validate_path_segment(&project, "project")?;
+            crate::validate_resource_id(&region, "region")?;
             let items = api_list_paginated(
                 ctx,
                 "dataproc",
@@ -603,8 +638,10 @@ pub fn dispatch_dataflow(
     match sub {
         ["jobs", "list"] => {
             let project = ctx.require_project()?;
+            gcloud_http::validate_path_segment(&project, "project")?;
             let mut warn_stderr = String::new();
             let path = if let Some(region) = args.flag("region") {
+                crate::validate_resource_id(region, "region")?;
                 format!("v1b3/projects/{project}/locations/{region}/jobs")
             } else {
                 if ctx.user_output_enabled() {
@@ -659,6 +696,9 @@ pub fn dispatch_dataflow(
             let project = ctx.require_project()?;
             let job = req_pos(ctx, args, "JOB_ID")?;
             let region = args.flag("region").unwrap_or("us-central1");
+            gcloud_http::validate_path_segment(&project, "project")?;
+            crate::validate_resource_id(region, "region")?;
+            crate::validate_resource_id(job, "JOB_ID")?;
             let mut q = vec![("alt", "json")];
             if args.bool_flag("full") {
                 q.push(("view", "JOB_VIEW_ALL"));
@@ -685,6 +725,7 @@ pub fn dispatch_composer(
     match sub {
         ["environments", "list"] => {
             let project = ctx.require_project()?;
+            gcloud_http::validate_path_segment(&project, "project")?;
             let locs_raw = args
                 .flag("locations")
                 .map(|s| s.to_string())
@@ -700,6 +741,7 @@ pub fn dispatch_composer(
                 .map(|s| s.trim())
                 .filter(|s| !s.is_empty())
             {
+                crate::validate_resource_id(loc, "location")?;
                 items.extend(api_list_paginated(
                     ctx,
                     "composer",
@@ -728,6 +770,9 @@ pub fn dispatch_composer(
                     flag: "--location".into(),
                     message: "Must be specified.".into(),
                 })?;
+            gcloud_http::validate_path_segment(&project, "project")?;
+            crate::validate_resource_id(&loc, "location")?;
+            crate::validate_resource_id(env, "ENVIRONMENT")?;
             let val = api_get(
                 ctx,
                 "composer",
@@ -752,6 +797,8 @@ pub fn dispatch_scheduler(
         ["jobs", "list"] => {
             let project = ctx.require_project()?;
             let loc = req_flag(ctx, args, "location")?;
+            gcloud_http::validate_path_segment(&project, "project")?;
+            crate::validate_resource_id(loc, "location")?;
             let items = api_list_paginated(
                 ctx,
                 "cloudscheduler",
@@ -771,6 +818,9 @@ pub fn dispatch_scheduler(
             let project = ctx.require_project()?;
             let job = req_pos(ctx, args, "JOB")?;
             let loc = req_flag(ctx, args, "location")?;
+            gcloud_http::validate_path_segment(&project, "project")?;
+            crate::validate_resource_id(loc, "location")?;
+            crate::validate_resource_id(job, "JOB")?;
             let val = api_get(
                 ctx,
                 "cloudscheduler",
@@ -786,8 +836,8 @@ pub fn dispatch_scheduler(
             let job = req_pos(ctx, args, "JOB")?;
             let loc = req_flag(ctx, args, "location")?;
             gcloud_http::validate_path_segment(&project, "project")?;
-            gcloud_http::validate_path_segment(loc, "--location")?;
-            gcloud_http::validate_path_segment(job, "JOB")?;
+            crate::validate_resource_id(loc, "--location")?;
+            crate::validate_resource_id(job, "JOB")?;
             let action = sub[1];
             let val = api_mutate(
                 ctx,

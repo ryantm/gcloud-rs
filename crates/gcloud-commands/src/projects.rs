@@ -174,6 +174,8 @@ fn projects_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
         }
         true
     });
+    // Match upstream Python `projects list`: always sends `pageSize=limit.min(500)` (default 500),
+    // ignoring `--page-size` on the wire unless `--limit` is smaller without client-side filtering.
     let page_size = if ctx.flags.filter.is_some() && !push_filter_to_server {
         "500".to_string()
     } else {
@@ -399,12 +401,40 @@ pub(crate) fn parse_iam_condition(
             command: ctx.command_dot_path.clone(),
             message: format!("Unable to read condition file [{cond_file}]: {e}"),
         })?;
+        if raw.trim().is_empty() {
+            return Err(GcloudError::CommandError {
+                command: ctx.command_dot_path.clone(),
+                message: format!("Condition file [{cond_file}] is empty."),
+            });
+        }
         let val: Value = serde_json::from_str(&raw)
             .or_else(|_| serde_yaml_ng::from_str(&raw))
             .map_err(|e| GcloudError::CommandError {
                 command: ctx.command_dot_path.clone(),
                 message: format!("Failed to parse condition file [{cond_file}]: {e}"),
             })?;
+        let Some(obj) = val.as_object() else {
+            return Err(GcloudError::CommandError {
+                command: ctx.command_dot_path.clone(),
+                message: format!(
+                    "Condition file [{cond_file}] must contain a JSON or YAML object with 'expression' and 'title'."
+                ),
+            });
+        };
+        if !obj
+            .get("expression")
+            .is_some_and(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()))
+            || !obj
+                .get("title")
+                .is_some_and(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()))
+        {
+            return Err(GcloudError::CommandError {
+                command: ctx.command_dot_path.clone(),
+                message: format!(
+                    "Condition file [{cond_file}] must specify non-empty 'expression' and 'title' fields."
+                ),
+            });
+        }
         return Ok(Some(val));
     }
     let Some(raw) = args.flag("condition") else {
@@ -815,12 +845,24 @@ pub(crate) fn iam_set_policy_from_file(
             message: format!("Unable to read policy file [{policy_file}]: {e}"),
         })?
     };
+    if raw.trim().is_empty() {
+        return Err(GcloudError::CommandError {
+            command: ctx.command_dot_path.clone(),
+            message: format!("Policy file [{policy_file}] is empty."),
+        });
+    }
     let mut policy: Value = serde_json::from_str(&raw)
         .or_else(|_| serde_yaml_ng::from_str(&raw))
         .map_err(|e| GcloudError::CommandError {
             command: ctx.command_dot_path.clone(),
             message: format!("Failed to parse policy file [{policy_file}]: {e}"),
         })?;
+    if !policy.is_object() {
+        return Err(GcloudError::CommandError {
+            command: ctx.command_dot_path.clone(),
+            message: format!("Policy file [{policy_file}] must contain a valid IAM policy object."),
+        });
+    }
     if let Some(etag) = policy.get("etag").and_then(|v| v.as_str()) {
         let std_b64 = etag.replace('-', "+").replace('_', "/");
         policy["etag"] = json!(std_b64);

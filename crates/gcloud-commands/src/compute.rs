@@ -188,11 +188,12 @@ fn instances_action(
         });
     }
     gcloud_http::validate_path_segment(&project, "project")?;
-    gcloud_http::validate_path_segment(&zone, "zone")?;
+    crate::validate_resource_id(&zone, "zone")?;
+    let is_async = args.bool_flag("async");
     let mut vals = Vec::new();
     for name in &args.positionals {
-        gcloud_http::validate_path_segment(name, "INSTANCE_NAME")?;
-        let val = api_mutate(
+        crate::validate_resource_id(name, "INSTANCE_NAME")?;
+        let op = api_mutate(
             ctx,
             "POST",
             "compute",
@@ -201,6 +202,17 @@ fn instances_action(
             &[("alt", "json")],
             Some(&json!({})),
         )?;
+        let val = if is_async {
+            op
+        } else {
+            crate::poll_lro(ctx, "compute", COMPUTE_V1, op, |v| {
+                let op_name = v.get("name")?.as_str()?;
+                crate::validate_resource_id(op_name, "operation").ok()?;
+                Some(format!(
+                    "compute/{ver}/projects/{project}/zones/{zone}/operations/{op_name}"
+                ))
+            })?
+        };
         vals.push(val);
     }
     let opts = make_display_options(ctx, "yaml");
@@ -223,11 +235,12 @@ fn instances_delete(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comman
         });
     }
     gcloud_http::validate_path_segment(&project, "project")?;
-    gcloud_http::validate_path_segment(&zone, "zone")?;
+    crate::validate_resource_id(&zone, "zone")?;
+    let is_async = args.bool_flag("async");
     let mut vals = Vec::new();
     for name in &args.positionals {
-        gcloud_http::validate_path_segment(name, "INSTANCE_NAME")?;
-        let val = api_mutate(
+        crate::validate_resource_id(name, "INSTANCE_NAME")?;
+        let op = api_mutate(
             ctx,
             "DELETE",
             "compute",
@@ -236,6 +249,17 @@ fn instances_delete(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comman
             &[("alt", "json")],
             None,
         )?;
+        let val = if is_async {
+            op
+        } else {
+            crate::poll_lro(ctx, "compute", COMPUTE_V1, op, |v| {
+                let op_name = v.get("name")?.as_str()?;
+                crate::validate_resource_id(op_name, "operation").ok()?;
+                Some(format!(
+                    "compute/{ver}/projects/{project}/zones/{zone}/operations/{op_name}"
+                ))
+            })?
+        };
         vals.push(val);
     }
     let opts = make_display_options(ctx, "yaml");
@@ -248,6 +272,7 @@ fn instances_delete(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comman
 
 fn zones_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
     let project = ctx.require_project()?;
+    gcloud_http::validate_path_segment(&project, "project")?;
     let (ver, hdrs) = compute_version_and_headers(ctx);
     let items = api_list_paginated_with_headers(
         ctx,
@@ -268,6 +293,7 @@ fn zones_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
 
 fn regions_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
     let project = ctx.require_project()?;
+    gcloud_http::validate_path_segment(&project, "project")?;
     let (ver, hdrs) = compute_version_and_headers(ctx);
     let mut items = api_list_paginated_with_headers(
         ctx,
@@ -307,6 +333,7 @@ fn normalize_compute_quotas_to_float(val: &mut Value) {
 
 fn routers_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
     let project = ctx.require_project()?;
+    gcloud_http::validate_path_segment(&project, "project")?;
     let (ver, hdrs) = compute_version_and_headers(ctx);
     let items = if let Some(region) = args.flag("region").or_else(|| args.flag("regions")) {
         let mut out = Vec::new();
@@ -315,6 +342,7 @@ fn routers_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
         {
+            crate::validate_resource_id(r, "region")?;
             out.extend(api_list_paginated_with_headers(
                 ctx,
                 "compute",
@@ -370,10 +398,12 @@ fn disks_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandO
 
 fn disks_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
     let project = ctx.require_project()?;
+    gcloud_http::validate_path_segment(&project, "project")?;
     let (ver, hdrs) = compute_version_and_headers(ctx);
     let items = if let Some(zones) = args.flag("zones").or_else(|| args.flag("zone")) {
         let mut out = Vec::new();
         for z in zones.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            crate::validate_resource_id(z, "zone")?;
             out.extend(api_list_paginated_with_headers(
                 ctx,
                 "compute",
@@ -393,6 +423,7 @@ fn disks_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
         {
+            crate::validate_resource_id(r, "region")?;
             out.extend(api_list_paginated_with_headers(
                 ctx,
                 "compute",
@@ -422,6 +453,7 @@ fn disks_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
 
 fn networks_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
     let project = ctx.require_project()?;
+    gcloud_http::validate_path_segment(&project, "project")?;
     let (ver, hdrs) = compute_version_and_headers(ctx);
     let mut items = api_list_paginated_with_headers(
         ctx,
@@ -509,6 +541,7 @@ fn networks_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comma
 
 fn subnets_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
     let project = ctx.require_project()?;
+    gcloud_http::validate_path_segment(&project, "project")?;
     let (ver, hdrs) = compute_version_and_headers(ctx);
     let mut items = if let Some(regions) = args.flag("regions").or_else(|| args.flag("region")) {
         let mut out = Vec::new();
@@ -517,6 +550,7 @@ fn subnets_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
         {
+            crate::validate_resource_id(r, "region")?;
             out.extend(api_list_paginated_with_headers(
                 ctx,
                 "compute",
@@ -538,11 +572,18 @@ fn subnets_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
         )?
     };
     if let Some(net) = args.flag("network") {
-        let net_base = net.rsplit('/').next().unwrap_or(net);
+        let is_qualified = net.contains('/');
+        let suffix = format!("/{net}");
         items.retain(|item| {
             item.get("network")
                 .and_then(|v| v.as_str())
-                .is_some_and(|n| n == net || n.rsplit('/').next() == Some(net_base))
+                .is_some_and(|n| {
+                    if is_qualified {
+                        n == net || n.ends_with(&suffix)
+                    } else {
+                        n == net || n.rsplit('/').next() == Some(net)
+                    }
+                })
         });
     }
     let opts = make_display_options(
@@ -554,6 +595,7 @@ fn subnets_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
 
 fn firewalls_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
     let project = ctx.require_project()?;
+    gcloud_http::validate_path_segment(&project, "project")?;
     let (ver, hdrs) = compute_version_and_headers(ctx);
     let items = api_list_paginated_with_headers(
         ctx,
@@ -574,6 +616,7 @@ fn firewalls_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
 
 fn addresses_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
     let project = ctx.require_project()?;
+    gcloud_http::validate_path_segment(&project, "project")?;
     let (ver, hdrs) = compute_version_and_headers(ctx);
     let items = if args.bool_flag("global") {
         api_list_paginated_with_headers(
@@ -593,6 +636,7 @@ fn addresses_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandO
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
         {
+            crate::validate_resource_id(r, "region")?;
             out.extend(api_list_paginated_with_headers(
                 ctx,
                 "compute",
@@ -619,10 +663,12 @@ fn addresses_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandO
 
 fn machine_types_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
     let project = ctx.require_project()?;
+    gcloud_http::validate_path_segment(&project, "project")?;
     let (ver, hdrs) = compute_version_and_headers(ctx);
     let items = if let Some(zones) = args.flag("zones").or_else(|| args.flag("zone")) {
         let mut out = Vec::new();
         for z in zones.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            crate::validate_resource_id(z, "zone")?;
             out.extend(api_list_paginated_with_headers(
                 ctx,
                 "compute",
@@ -652,6 +698,7 @@ fn machine_types_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comm
 
 fn project_info_describe(ctx: &RuntimeContext) -> Result<CommandOutput> {
     let project = ctx.require_project()?;
+    gcloud_http::validate_path_segment(&project, "project")?;
     let (ver, hdrs) = compute_version_and_headers(ctx);
     let mut val = api_get_with_headers(
         ctx,
@@ -680,6 +727,7 @@ fn split_csv_flags(args: &ParsedCmdArgs, plural: &str, singular: &str) -> Vec<St
 
 fn operations_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
     let project = ctx.require_project()?;
+    gcloud_http::validate_path_segment(&project, "project")?;
     let (ver, hdrs) = compute_version_and_headers(ctx);
     let zones = split_csv_flags(args, "zones", "zone");
     let regions = split_csv_flags(args, "regions", "region");
@@ -697,6 +745,7 @@ fn operations_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Command
     } else if !zones.is_empty() {
         let mut out = Vec::new();
         for z in zones {
+            crate::validate_resource_id(&z, "zone")?;
             out.extend(api_list_paginated_with_headers(
                 ctx,
                 "compute",
@@ -712,6 +761,7 @@ fn operations_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Command
     } else if !regions.is_empty() {
         let mut out = Vec::new();
         for r in regions {
+            crate::validate_resource_id(&r, "region")?;
             out.extend(api_list_paginated_with_headers(
                 ctx,
                 "compute",

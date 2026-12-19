@@ -252,16 +252,16 @@ fn components_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Command
         cols.push("state.name:label=Status");
     }
     cols.push("name:label=Name");
-    cols.push("id:label=ID");
     if show_versions {
         cols.push("current_version_string:label=Installed");
         cols.push("latest_version_string:label=Latest");
     }
-    if show_platform {
-        cols.push("platform.architecture.name:label=ARCHITECTURE");
-        cols.push("platform.operating_system.name:label=OPERATING_SYSTEM");
-    }
+    cols.push("id:label=ID");
     cols.push("size:label=Size");
+    if show_platform {
+        cols.push("platform.architecture.id:label=ARCHITECTURE");
+        cols.push("platform.operating_system.id:label=OPERATING_SYSTEM");
+    }
     let table_fmt = format!("table[box,title='Components']({})", cols.join(", "));
     let opts = make_display_options(ctx, &table_fmt);
     let stdout = format_list(items, &opts);
@@ -310,6 +310,9 @@ fn components_install(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comm
         }
     }
     save_installed_extras(ctx, &extras)?;
+    if !ctx.user_output_enabled() {
+        stderr.clear();
+    }
     Ok(CommandOutput::with_stderr(String::new(), stderr))
 }
 
@@ -324,7 +327,13 @@ fn components_remove(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comma
     let mut extras = load_installed_extras(ctx);
     let mut stderr = String::new();
     let mut changed = false;
+    let mut unique_ids: Vec<&str> = Vec::new();
     for id in &args.positionals {
+        if !unique_ids.contains(&id.as_str()) {
+            unique_ids.push(id.as_str());
+        }
+    }
+    for id in &unique_ids {
         if find_component(id).is_none() {
             return Err(GcloudError::CommandError {
                 command: ctx.command_dot_path.clone(),
@@ -333,6 +342,14 @@ fn components_remove(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comma
                 ),
             });
         }
+        if !extras.contains(*id) && !is_native_builtin(id) {
+            return Err(GcloudError::CommandError {
+                command: ctx.command_dot_path.clone(),
+                message: format!("Component [{id}] is not currently installed."),
+            });
+        }
+    }
+    for id in unique_ids {
         if extras.remove(id) {
             changed = true;
             stderr.push_str(&format!("Removed component [{id}].\n"));
@@ -340,28 +357,28 @@ fn components_remove(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comma
             stderr.push_str(&format!(
                 "Component [{id}] is natively built into gcloud-rs and cannot be removed.\n"
             ));
-        } else {
-            return Err(GcloudError::CommandError {
-                command: ctx.command_dot_path.clone(),
-                message: format!("Component [{id}] is not currently installed."),
-            });
         }
     }
     if changed {
         save_installed_extras(ctx, &extras)?;
     }
+    if !ctx.user_output_enabled() {
+        stderr.clear();
+    }
     Ok(CommandOutput::with_stderr(String::new(), stderr))
 }
 
 fn components_update(ctx: &RuntimeContext) -> Result<CommandOutput> {
-    Ok(CommandOutput::with_stderr(
-        String::new(),
+    let stderr = if ctx.user_output_enabled() {
         format!(
             "All gcloud-rs components are up to date (SDK {}, gcloud-rs {}).\n",
             ctx.sdk_version,
             env!("CARGO_PKG_VERSION")
-        ),
-    ))
+        )
+    } else {
+        String::new()
+    };
+    Ok(CommandOutput::with_stderr(String::new(), stderr))
 }
 
 fn components_install_links(args: &ParsedCmdArgs) -> Result<CommandOutput> {

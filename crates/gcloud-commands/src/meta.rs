@@ -145,6 +145,13 @@ pub fn cmd_info(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
         .unwrap_or(&os_ver_full)
         .to_string();
 
+    if args.bool_flag("run-diagnostics") && args.bool_flag("show-log") {
+        return Err(gcloud_core::GcloudError::InvalidArgument {
+            command: ctx.command_dot_path.clone(),
+            flag: "--run-diagnostics".into(),
+            message: "At most one of --run-diagnostics | --show-log can be specified.".into(),
+        });
+    }
     if args.bool_flag("run-diagnostics") {
         let mut stderr = String::from(
             "Network diagnostic detects and fixes local network connection issues.\nChecking network connection...",
@@ -173,6 +180,31 @@ pub fn cmd_info(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
         }
     }
     if args.bool_flag("show-log") {
+        let logs_dir = ctx.config.config_dir.join("logs");
+        let mut log_files: Vec<std::path::PathBuf> = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(&logs_dir) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.is_file() {
+                    log_files.push(p);
+                } else if p.is_dir()
+                    && let Ok(sub) = std::fs::read_dir(&p)
+                {
+                    for se in sub.flatten() {
+                        let sp = se.path();
+                        if sp.is_file() {
+                            log_files.push(sp);
+                        }
+                    }
+                }
+            }
+        }
+        log_files.sort();
+        if let Some(latest) = log_files.last()
+            && let Ok(content) = std::fs::read_to_string(latest)
+        {
+            return Ok(CommandOutput::ok(content));
+        }
         return Ok(CommandOutput::ok("No log files found.\n".to_string()));
     }
     if ctx

@@ -61,7 +61,7 @@ pub fn run_cbt(args: &[String]) -> i32 {
 }
 
 fn resolve_bt_base(ctx: &RuntimeContext) -> String {
-    if let Ok(emu) = std::env::var("BIGTABLE_EMULATOR_HOST")
+    let raw = if let Ok(emu) = std::env::var("BIGTABLE_EMULATOR_HOST")
         && !emu.trim().is_empty()
     {
         let u = if emu.starts_with("http://") || emu.starts_with("https://") {
@@ -69,9 +69,19 @@ fn resolve_bt_base(ctx: &RuntimeContext) -> String {
         } else {
             format!("http://{emu}")
         };
-        return if u.ends_with('/') { u } else { format!("{u}/") };
+        if u.ends_with('/') { u } else { format!("{u}/") }
+    } else {
+        ctx.resolve_api_base_url("bigtableadmin", BT_BASE)
+    };
+    if let Some(stripped) = raw.strip_suffix("v2/") {
+        if stripped.ends_with('/') {
+            stripped.to_string()
+        } else {
+            format!("{stripped}/")
+        }
+    } else {
+        raw
     }
-    ctx.resolve_api_base_url("bigtableadmin", BT_BASE)
 }
 
 fn execute_cbt(

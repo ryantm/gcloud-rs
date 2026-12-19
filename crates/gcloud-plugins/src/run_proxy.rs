@@ -326,7 +326,9 @@ fn handle_proxy_client(
             let mut hdr = format!("HTTP/1.1 {} {}\r\n", resp.status, resp.reason);
             let mut upstream_cl: Option<&str> = None;
             let did_decompress = !is_head
-                && !resp.body.is_empty()
+                && resp.status != 204
+                && resp.status != 304
+                && !(100..200).contains(&resp.status)
                 && resp
                     .headers
                     .iter()

@@ -1139,6 +1139,16 @@ impl AuthManager {
         }
         let conn = Self::init_credentials_db(&db_path)?;
         let active = ctx.account();
+        let persisted_account = if ctx.config.active_config_name != "NONE"
+            && ctx.config.validate_active_config().is_ok()
+        {
+            gcloud_core::ConfigStore::read_ini(&ctx.config.active_config_file())
+                .get("core")
+                .and_then(|sec| sec.get("account"))
+                .cloned()
+        } else {
+            None
+        };
         let to_remove: Vec<String> = if revoke_all {
             Self::list_accounts(ctx)?
                 .into_iter()
@@ -1168,16 +1178,17 @@ impl AuthManager {
                 .unwrap_or(0);
             if n > 0 {
                 removed.push(acc.clone());
-                if active.as_deref() == Some(acc.as_str()) {
+                if persisted_account.as_deref() == Some(acc.as_str()) {
                     let _ = ctx.config.unset_property("core", "account");
                 }
             }
         }
         // Best-effort server-side OAuth2 revocation for revoked user refresh tokens
         if !tokens_to_revoke.is_empty()
+            && let Ok(universe) = ctx.validated_universe_domain()
             && let Ok(http) = HttpClient::from_context(ctx)
         {
-            let revoke_url = format!("https://oauth2.{}/revoke", ctx.universe_domain());
+            let revoke_url = format!("https://oauth2.{universe}/revoke");
             if validate_token_endpoint_url(&revoke_url).is_ok() {
                 for rt in tokens_to_revoke {
                     let form = gcloud_http::build_query_string(&[("token", &rt)]);
@@ -1298,7 +1309,8 @@ impl AuthManager {
         sa: &ServiceAccountKey,
         audience: &str,
     ) -> Result<String> {
-        let default_token_uri = format!("https://oauth2.{}/token", ctx.universe_domain());
+        let default_token_uri =
+            format!("https://oauth2.{}/token", ctx.validated_universe_domain()?);
         let token_uri = sa
             .token_uri
             .as_deref()
@@ -1382,7 +1394,8 @@ impl AuthManager {
         sa: &ServiceAccountKey,
         scope: &str,
     ) -> Result<(String, DateTime<Utc>)> {
-        let default_token_uri = format!("https://oauth2.{}/token", ctx.universe_domain());
+        let default_token_uri =
+            format!("https://oauth2.{}/token", ctx.validated_universe_domain()?);
         let token_uri = sa
             .token_uri
             .as_deref()
@@ -1433,7 +1446,8 @@ impl AuthManager {
         http: &HttpClient,
         au: &AuthorizedUserCreds,
     ) -> Result<(String, DateTime<Utc>, Option<String>)> {
-        let default_token_uri = format!("https://oauth2.{}/token", ctx.universe_domain());
+        let default_token_uri =
+            format!("https://oauth2.{}/token", ctx.validated_universe_domain()?);
         let token_uri = au
             .token_uri
             .as_deref()

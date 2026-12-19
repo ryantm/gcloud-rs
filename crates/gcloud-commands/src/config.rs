@@ -425,7 +425,31 @@ fn cmd_configs_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Co
                 message: format!("The configuration [{name}] does not exist."),
             })?
     };
-    let val = serde_json::to_value(&found).unwrap();
+    let val = if args.bool_flag("all") {
+        let mut full_props: std::collections::BTreeMap<
+            String,
+            std::collections::BTreeMap<String, serde_json::Value>,
+        > = std::collections::BTreeMap::new();
+        for &(sec, prop) in gcloud_core::UPSTREAM_ALL_PROPERTIES {
+            full_props
+                .entry(sec.to_string())
+                .or_default()
+                .insert(prop.to_string(), serde_json::Value::Null);
+        }
+        for (sec, sec_map) in &found.properties {
+            let entry = full_props.entry(sec.clone()).or_default();
+            for (k, v) in sec_map {
+                entry.insert(k.clone(), json!(v));
+            }
+        }
+        json!({
+            "is_active": found.is_active,
+            "name": found.name,
+            "properties": full_props,
+        })
+    } else {
+        serde_json::to_value(&found).unwrap()
+    };
     let opts = make_display_options(ctx, "yaml");
     Ok(CommandOutput::ok(format_single(&val, &opts)))
 }

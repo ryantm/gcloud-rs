@@ -1002,7 +1002,8 @@ fn validate_native_flags(
         ["info"] => &["run-diagnostics", "show-log"],
         ["config", "list"] => &["all"],
         ["config", "set"] | ["config", "unset"] => &["installation"],
-        ["config", "configurations", "create"] => &["activate", "no-activate"],
+        ["config", "configurations", "create"] => &["activate"],
+        ["config", "configurations", "describe"] => &["all"],
         ["config", "configurations", "rename"] => &["new-name"],
         ["auth", "list"] => &["filter-account"],
         ["auth", "activate-service-account"] => &["key-file"],
@@ -1020,11 +1021,12 @@ fn validate_native_flags(
         }
         ["resource-manager", "folders", "list"] => &["organization", "folder"],
         ["compute", "instances", "list"] => &["zones", "zone", "regexp"],
+        ["compute", "instances", "describe"] => &["zone"],
         [
             "compute",
             "instances",
-            "describe" | "start" | "stop" | "reset" | "delete",
-        ] => &["zone"],
+            "start" | "stop" | "reset" | "delete",
+        ] => &["zone", "async"],
         ["compute", "disks", "list"] => &["zones", "zone", "regions", "region", "regexp"],
         ["compute", "disks", "describe"] => &["zone", "region"],
         ["compute", "networks", "subnets", "list"] => &["regions", "region", "network", "regexp"],
@@ -1091,12 +1093,7 @@ fn validate_native_flags(
             "push-endpoint",
             "labels",
         ],
-        ["pubsub", "subscriptions", "pull"] => &[
-            "auto-ack",
-            "no-auto-ack",
-            "max-messages",
-            "return-immediately",
-        ],
+        ["pubsub", "subscriptions", "pull"] => &["auto-ack", "max-messages", "return-immediately"],
         ["secrets", "versions", "access"] => &["secret", "out-file"],
         ["logging", "read"] => &[
             "order",
@@ -1164,7 +1161,9 @@ fn validate_native_flags(
     for flag in args.flags.keys() {
         let base_flag = flag.strip_prefix("no-");
         let is_ok = allowed.contains(&flag.as_str())
-            || base_flag.is_some_and(|bf| allowed.contains(&bf) && is_known_bool_flag(bf));
+            || base_flag.is_some_and(|bf| {
+                !bf.starts_with("no-") && allowed.contains(&bf) && is_known_bool_flag(bf)
+            });
         if !is_ok {
             unknown.push(format!("--{flag}"));
         }
@@ -1582,10 +1581,18 @@ fn parse_argv(
             continue;
         }
         if tok == "--uri" {
-            global.uri = true;
-            meta.uri_flag_seen = Some("--uri");
-            i += 1;
-            continue;
+            let uri_is_value_param = if !cmd_tokens.is_empty() {
+                lookup_declarative_flag_is_bool(&cmd_tokens, "uri")
+                    .or_else(|| lookup_declarative_flag_is_bool(&prescanned, "uri"))
+            } else {
+                lookup_declarative_flag_is_bool(&prescanned, "uri")
+            } == Some(false);
+            if !uri_is_value_param {
+                global.uri = true;
+                meta.uri_flag_seen = Some("--uri");
+                i += 1;
+                continue;
+            }
         }
         if tok == "--no-uri" {
             global.uri = false;
@@ -1750,7 +1757,28 @@ fn parse_argv(
                                 }
                             }
                             None => {
-                                if i + 1 < args.len() && is_flag_value_token(&args[i + 1]) {
+                                let next_is_structural = i + 1 < args.len() && {
+                                    let nxt = &args[i + 1];
+                                    if cmd_tokens.is_empty()
+                                        || matches!(
+                                            nxt.as_str(),
+                                            "alpha" | "beta" | "preview" | "help" | "topic"
+                                        )
+                                    {
+                                        true
+                                    } else {
+                                        let reg = get_registry();
+                                        let prefix = cmd_tokens.join(" ");
+                                        reg.get_group(&prefix).is_some_and(|g| {
+                                            g.subgroups.iter().any(|s| s == nxt)
+                                                || g.subcommands.iter().any(|s| s == nxt)
+                                        })
+                                    }
+                                };
+                                if !next_is_structural
+                                    && i + 1 < args.len()
+                                    && is_flag_value_token(&args[i + 1])
+                                {
                                     i += 1;
                                     args[i].clone()
                                 } else {

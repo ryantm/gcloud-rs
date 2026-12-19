@@ -132,6 +132,7 @@ fn storage_ls(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
     let recursive = args.bool_flag("recursive");
     let all_versions = args.bool_flag("all-versions");
     let mut stdout = String::new();
+    let mut unmatched = false;
     for target in &args.positionals {
         let (bucket, prefix_opt) = strip_gs_bucket(target);
         let enc_bucket = validate_and_encode_bucket(ctx, bucket)?;
@@ -143,101 +144,139 @@ fn storage_ls(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
             let before_star = p.split('*').next().unwrap_or(p);
             before_star.split('?').next().unwrap_or(before_star)
         });
-        const MAX_LIST_PAGES: usize = 10_000;
-        let mut page_token: Option<String> = None;
-        let mut seen_tokens: std::collections::HashSet<String> = std::collections::HashSet::new();
-        for _page in 0..MAX_LIST_PAGES {
-            let mut q = vec![("alt", "json"), ("projection", "noAcl")];
-            if !recursive && !has_multi_seg_wild {
-                q.push(("delimiter", "/"));
-            }
-            if all_versions {
-                q.push(("versions", "true"));
-            }
-            if let Some(p) = api_prefix.filter(|s| !s.is_empty()) {
-                q.push(("prefix", p));
-            }
-            if let Some(ref pt) = page_token {
-                q.push(("pageToken", pt.as_str()));
-            }
-            let val = api_get(
-                ctx,
-                "storage",
-                STORAGE_V1,
-                &format!("storage/v1/b/{enc_bucket}/o"),
-                &q,
-            )?;
-            if let Some(items) = val.get("items").and_then(|v| v.as_array()) {
-                for obj in items {
-                    if let Some(name) = obj.get("name").and_then(|v| v.as_str()) {
-                        if let Some(pat) = prefix_opt {
-                            if is_wildcard {
-                                let matched = gcs_glob_match(pat, name)
-                                    || (recursive
-                                        && gcs_glob_match(
-                                            &format!("{}/**", pat.trim_end_matches('/')),
-                                            name,
-                                        ));
-                                if !matched {
-                                    continue;
-                                }
-                            } else if !pat.ends_with('/') {
-                                let dir_prefix = format!("{pat}/");
-                                if name != pat && !name.starts_with(&dir_prefix) {
-                                    continue;
+        let list_prefix = |eff_prefix: Option<&str>,
+                           filter_pat: Option<&str>|
+         -> Result<(Vec<String>, Vec<String>)> {
+            const MAX_LIST_PAGES: usize = 10_000;
+            let mut page_token: Option<String> = None;
+            let mut seen_tokens: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            let mut out_items = Vec::new();
+            let mut out_prefixes = Vec::new();
+            for _page in 0..MAX_LIST_PAGES {
+                let mut q = vec![("alt", "json"), ("projection", "noAcl")];
+                if !recursive && !has_multi_seg_wild {
+                    q.push(("delimiter", "/"));
+                }
+                if all_versions {
+                    q.push(("versions", "true"));
+                }
+                if let Some(p) = eff_prefix.filter(|s| !s.is_empty()) {
+                    q.push(("prefix", p));
+                }
+                if let Some(ref pt) = page_token {
+                    q.push(("pageToken", pt.as_str()));
+                }
+                let val = api_get(
+                    ctx,
+                    "storage",
+                    STORAGE_V1,
+                    &format!("storage/v1/b/{enc_bucket}/o"),
+                    &q,
+                )?;
+                if let Some(items) = val.get("items").and_then(|v| v.as_array()) {
+                    for obj in items {
+                        if let Some(name) = obj.get("name").and_then(|v| v.as_str()) {
+                            if let Some(pat) = filter_pat {
+                                if is_wildcard {
+                                    let matched = gcs_glob_match(pat, name)
+                                        || (recursive
+                                            && gcs_glob_match(
+                                                &format!("{}/**", pat.trim_end_matches('/')),
+                                                name,
+                                            ));
+                                    if !matched {
+                                        continue;
+                                    }
+                                } else if !pat.ends_with('/') {
+                                    let dir_prefix = format!("{pat}/");
+                                    if name != pat && !name.starts_with(&dir_prefix) {
+                                        continue;
+                                    }
                                 }
                             }
-                        }
-                        if all_versions
-                            && let Some(gen_s) = obj.get("generation").and_then(|v| {
-                                v.as_str()
-                                    .map(|s| s.to_string())
-                                    .or_else(|| v.as_i64().map(|n| n.to_string()))
-                            })
-                        {
-                            stdout.push_str(&format!("gs://{bucket}/{name}#{gen_s}\n"));
-                        } else {
-                            stdout.push_str(&format!("gs://{bucket}/{name}\n"));
+                            if all_versions
+                                && let Some(gen_s) = obj.get("generation").and_then(|v| {
+                                    v.as_str()
+                                        .map(|s| s.to_string())
+                                        .or_else(|| v.as_i64().map(|n| n.to_string()))
+                                })
+                            {
+                                out_items.push(format!("gs://{bucket}/{name}#{gen_s}\n"));
+                            } else {
+                                out_items.push(format!("gs://{bucket}/{name}\n"));
+                            }
                         }
                     }
                 }
-            }
-            if !recursive && let Some(prefixes) = val.get("prefixes").and_then(|v| v.as_array()) {
-                for p in prefixes {
-                    if let Some(ps) = p.as_str() {
-                        if let Some(pat) = prefix_opt {
-                            if is_wildcard {
-                                let trimmed_p = ps.trim_end_matches('/');
-                                if !gcs_glob_match(pat, ps) && !gcs_glob_match(pat, trimmed_p) {
-                                    continue;
-                                }
-                            } else if !pat.ends_with('/') {
-                                let dir_prefix = format!("{pat}/");
-                                if ps != dir_prefix && !ps.starts_with(&dir_prefix) {
-                                    continue;
+                if !recursive && let Some(prefixes) = val.get("prefixes").and_then(|v| v.as_array())
+                {
+                    for p in prefixes {
+                        if let Some(ps) = p.as_str() {
+                            if let Some(pat) = filter_pat {
+                                if is_wildcard {
+                                    let trimmed_p = ps.trim_end_matches('/');
+                                    if !gcs_glob_match(pat, ps) && !gcs_glob_match(pat, trimmed_p) {
+                                        continue;
+                                    }
+                                } else if !pat.ends_with('/') {
+                                    let dir_prefix = format!("{pat}/");
+                                    if ps != dir_prefix && !ps.starts_with(&dir_prefix) {
+                                        continue;
+                                    }
                                 }
                             }
+                            out_prefixes.push(format!("gs://{bucket}/{ps}\n"));
                         }
-                        stdout.push_str(&format!("gs://{bucket}/{ps}\n"));
                     }
                 }
+                if let Some(next) = val
+                    .get("nextPageToken")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    && seen_tokens.insert(next.to_string())
+                {
+                    page_token = Some(next.to_string());
+                } else {
+                    break;
+                }
             }
-            if let Some(next) = val
-                .get("nextPageToken")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                && seen_tokens.insert(next.to_string())
-            {
-                page_token = Some(next.to_string());
-            } else {
-                break;
-            }
+            Ok((out_items, out_prefixes))
+        };
+        let (mut items_out, mut prefixes_out) = list_prefix(api_prefix, prefix_opt)?;
+        // When user specifies a directory without trailing slash (`gs://b/dir`) and GCS returns
+        // only the directory prefix `dir/` (no exact object `dir`), list inside `dir/` like Python gcloud.
+        if !recursive
+            && !is_wildcard
+            && let Some(pat) = prefix_opt.filter(|p| !p.is_empty() && !p.ends_with('/'))
+            && items_out.is_empty()
+            && prefixes_out.len() == 1
+            && prefixes_out[0] == format!("gs://{bucket}/{pat}/\n")
+        {
+            let dir_pref = format!("{pat}/");
+            let (sub_items, sub_prefixes) = list_prefix(Some(&dir_pref), Some(&dir_pref))?;
+            items_out = sub_items;
+            prefixes_out = sub_prefixes;
+        }
+        if items_out.is_empty() && prefixes_out.is_empty() {
+            unmatched = true;
+        }
+        for line in items_out {
+            stdout.push_str(&line);
+        }
+        for line in prefixes_out {
+            stdout.push_str(&line);
         }
     }
-    if stdout.is_empty() {
-        return Err(GcloudError::CommandError {
-            command: ctx.command_dot_path.clone(),
-            message: "One or more URLs matched no objects.".into(),
+    if unmatched || stdout.is_empty() {
+        return Ok(CommandOutput {
+            stdout,
+            stdout_bytes: None,
+            stderr: format!(
+                "ERROR: ({}) One or more URLs matched no objects.\n",
+                ctx.command_dot_path
+            ),
+            exit_code: 1,
         });
     }
     Ok(CommandOutput::ok(stdout))
@@ -786,6 +825,7 @@ fn storage_rm(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
     let all_versions = args.bool_flag("all-versions");
     let continue_on_error = args.bool_flag("continue-on-error");
     let mut stderr = String::new();
+    let mut had_error = false;
     for raw in &args.positionals {
         let (bucket, obj) = strip_gs_bucket(raw);
         let enc_bucket = validate_and_encode_bucket(ctx, bucket)?;
@@ -911,6 +951,7 @@ fn storage_rm(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
                         }
                     }
                     Err(e) if continue_on_error => {
+                        had_error = true;
                         stderr.push_str(&format!("{e}\n"));
                     }
                     Err(e) => return Err(e),
@@ -933,16 +974,23 @@ fn storage_rm(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
                         }
                     }
                     Err(e) if continue_on_error => {
+                        had_error = true;
                         stderr.push_str(&format!("{e}\n"));
                     }
                     Err(e) => return Err(e),
                 }
             }
-            if deleted_count == 0 && !continue_on_error {
-                return Err(GcloudError::CommandError {
+            if deleted_count == 0 {
+                let err = GcloudError::CommandError {
                     command: ctx.command_dot_path.clone(),
                     message: format!("The following URLs matched no objects or files:\n-{raw}"),
-                });
+                };
+                if continue_on_error {
+                    had_error = true;
+                    stderr.push_str(&format!("{err}\n"));
+                } else {
+                    return Err(err);
+                }
             }
         } else if let Some(o) = obj {
             let (obj_name, generation) = split_object_generation(o);
@@ -966,6 +1014,7 @@ fn storage_rm(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
                     }
                 }
                 Err(e) if continue_on_error => {
+                    had_error = true;
                     stderr.push_str(&format!("{e}\n"));
                 }
                 Err(e) => return Err(e),
@@ -978,6 +1027,14 @@ fn storage_rm(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
                 ),
             });
         }
+    }
+    if had_error {
+        return Ok(CommandOutput {
+            stdout: String::new(),
+            stdout_bytes: None,
+            stderr,
+            exit_code: 1,
+        });
     }
     Ok(CommandOutput::with_stderr(String::new(), stderr))
 }

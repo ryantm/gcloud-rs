@@ -389,6 +389,7 @@ impl HttpClient {
             }
         }
 
+        let _ = ctx.validated_universe_domain()?;
         let mut headers = IndexMap::new();
         headers.insert("user-agent".to_string(), ctx.build_user_agent());
         headers.insert("accept-encoding".to_string(), "gzip, deflate".to_string());
@@ -520,7 +521,8 @@ impl HttpClient {
             s.set_write_timeout(Some(self.timeout))?;
             // RFC 9110: plaintext HTTP proxy requests use normalized absolute-form target (no userinfo/fragment)
             let mut hdrs = req.headers.clone();
-            if let Some(u) = &proxy.username {
+            if proxy.username.is_some() || proxy.password.is_some() {
+                let u = proxy.username.as_deref().unwrap_or("");
                 let p = proxy.password.as_deref().unwrap_or("");
                 let b64 = base64_encode(format!("{u}:{p}").as_bytes());
                 upsert_header_ci(
@@ -612,8 +614,9 @@ impl HttpClient {
             // Exact Python urllib3 CONNECT framing
             let mut connect_req =
                 format!("CONNECT {host_raw}:{port} HTTP/1.1\r\nHost: {host_raw}:{port}\r\n");
-            if let Some(u) = &proxy.username {
+            if proxy.username.is_some() || proxy.password.is_some() {
                 use std::fmt::Write as _;
+                let u = proxy.username.as_deref().unwrap_or("");
                 let p = proxy.password.as_deref().unwrap_or("");
                 let creds = format!("{u}:{p}");
                 let b64 = base64_encode(creds.as_bytes());
@@ -927,7 +930,19 @@ pub fn redact_url_secrets(raw_url: &str) -> String {
         }
         return full;
     }
-    redact_form_secrets(raw_url)
+    // Fallback for unparseable URLs: redact any authority userinfo (`://user:pass@`) before query/fragment redaction.
+    let mut sanitized = raw_url.to_string();
+    if let Some(scheme_pos) = sanitized.find("://") {
+        let auth_start = scheme_pos + 3;
+        let auth_end = sanitized[auth_start..]
+            .find(['/', '?', '#'])
+            .map(|i| auth_start + i)
+            .unwrap_or(sanitized.len());
+        if let Some(at_rel) = sanitized[auth_start..auth_end].rfind('@') {
+            sanitized.replace_range(auth_start..auth_start + at_rel, "---:---");
+        }
+    }
+    redact_form_secrets(&sanitized)
 }
 
 fn redact_json_value(val: &mut Value) {
@@ -1056,33 +1071,42 @@ fn redact_inline_json_keys(line: &str) -> String {
 }
 
 fn redact_form_secrets(body: &str) -> String {
-    let mut out = Vec::new();
-    for pair in body.split('&') {
-        if let Some((k, _)) = pair.split_once('=') {
-            // If a URL/fragment prefix precedes `?` or `#` (e.g. `#/callback?access_token=...`
-            // or unparseable URL `http://[bad/cb?access_token=...`), inspect the key after the last `?`/`#`.
-            let (prefix, effective_k) = match k.rfind(['?', '#']) {
-                Some(pos) => (&k[..=pos], &k[pos + 1..]),
-                None => ("", k),
-            };
-            let trimmed_k = effective_k.trim();
-            let decoded_k = percent_encoding::percent_decode_str(trimmed_k)
-                .decode_utf8_lossy()
-                .into_owned();
-            if is_sensitive_body_key(trimmed_k)
-                || is_sensitive_body_key(&decoded_k)
-                || matches!(
-                    decoded_k.to_ascii_lowercase().as_str(),
-                    "key" | "signature" | "x-goog-signature" | "x-goog-credential"
-                )
-            {
-                out.push(format!("{prefix}{effective_k}=---"));
-                continue;
+    let mut out = String::with_capacity(body.len());
+    let mut seg_start = 0usize;
+    let bytes = body.as_bytes();
+    let mut i = 0usize;
+    while i <= bytes.len() {
+        let is_delim = i == bytes.len() || matches!(bytes[i], b'&' | b'?' | b'#');
+        if is_delim {
+            let pair = &body[seg_start..i];
+            if let Some((k, _)) = pair.split_once('=') {
+                let trimmed_k = k.trim();
+                let decoded_k = percent_encoding::percent_decode_str(trimmed_k)
+                    .decode_utf8_lossy()
+                    .into_owned();
+                if is_sensitive_body_key(trimmed_k)
+                    || is_sensitive_body_key(&decoded_k)
+                    || matches!(
+                        decoded_k.to_ascii_lowercase().as_str(),
+                        "key" | "signature" | "x-goog-signature" | "x-goog-credential"
+                    )
+                {
+                    out.push_str(k);
+                    out.push_str("=---");
+                } else {
+                    out.push_str(pair);
+                }
+            } else {
+                out.push_str(pair);
             }
+            if i < bytes.len() {
+                out.push(bytes[i] as char);
+            }
+            seg_start = i + 1;
         }
-        out.push(pair.to_string());
+        i += 1;
     }
-    out.join("&")
+    out
 }
 
 fn read_line_bounded<R: BufRead>(reader: &mut R, max_len: usize) -> Result<Option<String>> {

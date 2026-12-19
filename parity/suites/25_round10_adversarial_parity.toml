@@ -1,0 +1,61 @@
+suite = "round10_adversarial_parity"
+
+[[cases]]
+name = "filter_neq_double_colon_rhs"
+args = ["config", "configurations", "list", "--filter=name!=::1"]
+check_stderr = true
+
+[[cases]]
+name = "filter_neq_bang_rhs"
+args = ["config", "configurations", "list", "--filter=name!=!ok"]
+check_stderr = true
+
+[[cases]]
+name = "filter_in_list_comma_or_keyword"
+args = ["config", "configurations", "list", "--filter=name=(default,OR,other)"]
+check_stderr = true
+
+[[cases]]
+name = "filter_spaced_unary_minus_negation"
+args = ["config", "configurations", "list", "--filter=- name=other", "--format=value(name)"]
+check_stderr = true
+
+[[cases]]
+name = "multi_missing_format_attr_exit_1"
+args = ["config", "list", "--format=multi(core)"]
+check_stderr = false
+
+[[cases]]
+name = "config_configurations_describe_all"
+args = ["config", "configurations", "describe", "default", "--all"]
+check_stderr = true
+
+[[cases]]
+name = "info_run_diagnostics_and_show_log_mutex_exit_2"
+args = ["info", "--run-diagnostics", "--show-log"]
+check_stderr = false
+
+[[cases]]
+name = "unknown_flag_before_command_no_swallow_exit_2"
+args = ["--bogus", "projects", "list"]
+check_stderr = false
+
+[[cases]]
+name = "double_negated_no_no_activate_exit_2"
+args = ["config", "configurations", "create", "c1", "--no-no-activate"]
+check_stderr = false
+
+[[cases]]
+name = "ghost_configuration_describe_exit_1"
+args = ["--configuration=ghost", "config", "configurations", "describe", "ghost"]
+check_stderr = false
+
+[[cases]]
+name = "list_title_format_attr"
+args = ["config", "configurations", "list", "--format=list[title='Configs:'](name)"]
+check_stderr = true
+
+[[cases]]
+name = "format_duration_iso_8601"
+args = ["config", "configurations", "list", "--format=value(name.duration())"]
+check_stderr = true

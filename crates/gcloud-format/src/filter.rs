@@ -310,9 +310,7 @@ fn has_malformed_operator(w: &str) -> bool {
                 if !matches!(next, Some(b'=') | Some(b'~')) {
                     return true;
                 }
-                if bytes.get(i + 2).copied().is_some_and(is_op_byte) {
-                    return true;
-                }
+                // Valid 2-char operators `!=` and `!~` accept any RHS chars (e.g. `ip!=::1`, `msg!=!ok`).
                 return false;
             }
             if let Some(next) = bytes.get(i + 1).copied()
@@ -322,9 +320,7 @@ fn has_malformed_operator(w: &str) -> bool {
                 if !valid_2char {
                     return true;
                 }
-                if bytes.get(i + 2).copied().is_some_and(is_op_byte) {
-                    return true;
-                }
+                // Valid 2-char operators `<=` and `>=` accept any RHS chars.
             }
             return false;
         }
@@ -453,7 +449,7 @@ fn merge_spaced_operators(tokens: Vec<Token>) -> Vec<Token> {
                 if let Token::Word(w) = &tokens[j] {
                     for part in crate::projection::split_top_level(w, ',') {
                         let p = part.trim();
-                        if !p.is_empty() {
+                        if !p.is_empty() && !matches!(p, "AND" | "OR" | "NOT") {
                             vals.push(p.to_string());
                         }
                     }
@@ -584,7 +580,7 @@ fn tokenize(input: &str) -> Vec<Token> {
             );
         if chars[i] == '-'
             && !prev_is_value_context
-            && (i + 1 < chars.len() && !chars[i + 1].is_whitespace())
+            && i + 1 < chars.len()
             && !chars[i + 1].is_ascii_digit()
         {
             out.push(Token::Not);
@@ -978,6 +974,11 @@ fn compare_ord(val: &Value, rhs: &str, op: &str) -> bool {
                 && b.is_finite()
             {
                 a.partial_cmp(&b).unwrap_or(std::cmp::Ordering::Equal)
+            } else if let (Ok(dt_a), Ok(dt_b)) = (
+                chrono::DateTime::parse_from_rfc3339(&s),
+                chrono::DateTime::parse_from_rfc3339(rhs),
+            ) {
+                dt_a.cmp(&dt_b)
             } else {
                 s.as_str().cmp(rhs)
             }

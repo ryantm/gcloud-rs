@@ -67,6 +67,7 @@ pub fn dispatch_billing(
 
 fn sa_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
     let project = ctx.require_project()?;
+    gcloud_http::validate_path_segment(&project, "project")?;
     let page_size = ctx.flags.page_size.unwrap_or(100).to_string();
     let mut items = api_list_paginated(
         ctx,
@@ -589,8 +590,10 @@ fn sa_remove_iam_policy_binding(
 fn roles_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
     let path = if let Some(org) = args.flag("organization") {
         let org_id = org.trim_start_matches("organizations/");
+        crate::validate_resource_id(org_id, "organization")?;
         format!("v1/organizations/{org_id}/roles")
     } else if let Some(proj) = args.flag("project").or(ctx.flags.project.as_deref()) {
+        gcloud_http::validate_path_segment(proj, "project")?;
         format!("v1/projects/{proj}/roles")
     } else {
         "v1/roles".to_string()
@@ -669,6 +672,7 @@ fn roles_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandO
 
 fn services_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
     let project = ctx.require_project()?;
+    gcloud_http::validate_path_segment(&project, "project")?;
     let page_size = ctx
         .flags
         .page_size
@@ -710,11 +714,25 @@ fn services_toggle(
         });
     }
     gcloud_http::validate_path_segment(&project, "project")?;
+    let is_async = args.bool_flag("async");
+    let poll_su_op = |op: serde_json::Value| -> Result<serde_json::Value> {
+        if is_async {
+            return Ok(op);
+        }
+        crate::poll_lro(ctx, "serviceusage", SU_V1, op, |v| {
+            let name = v.get("name")?.as_str()?.trim_start_matches('/');
+            if name.starts_with("operations/") {
+                Some(format!("v1/{name}"))
+            } else {
+                None
+            }
+        })
+    };
     if action == "enable" && args.positionals.len() > 1 {
         for svc in &args.positionals {
-            gcloud_http::validate_path_segment(svc, "SERVICE")?;
+            crate::validate_resource_id(svc, "SERVICE")?;
         }
-        let val = api_mutate(
+        let op = api_mutate(
             ctx,
             "POST",
             "serviceusage",
@@ -723,18 +741,19 @@ fn services_toggle(
             &[("alt", "json")],
             Some(&json!({"serviceIds": args.positionals})),
         )?;
+        let val = poll_su_op(op)?;
         let opts = make_display_options(ctx, "yaml");
         return Ok(CommandOutput::ok(format_single(&val, &opts)));
     }
     let mut vals = Vec::new();
     for svc in &args.positionals {
-        gcloud_http::validate_path_segment(svc, "SERVICE")?;
+        crate::validate_resource_id(svc, "SERVICE")?;
         let req_body = if action == "disable" && args.bool_flag("force") {
             json!({"disableDependentServices": true})
         } else {
             json!({})
         };
-        let val = api_mutate(
+        let op = api_mutate(
             ctx,
             "POST",
             "serviceusage",
@@ -743,7 +762,7 @@ fn services_toggle(
             &[("alt", "json")],
             Some(&req_body),
         )?;
-        vals.push(val);
+        vals.push(poll_su_op(op)?);
     }
     let opts = make_display_options(ctx, "yaml");
     if vals.len() == 1 {
@@ -798,6 +817,7 @@ fn billing_projects_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Resu
         .cloned()
         .map(Ok)
         .unwrap_or_else(|| ctx.require_project())?;
+    gcloud_http::validate_path_segment(&proj, "PROJECT_ID")?;
     let val = api_get(
         ctx,
         "cloudbilling",
@@ -817,11 +837,9 @@ fn billing_projects_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<C
             flag: "--billing-account".into(),
             message: "Must be specified.".into(),
         })?;
-    let account_path = if account.starts_with("billingAccounts/") {
-        format!("v1/{account}/projects")
-    } else {
-        format!("v1/billingAccounts/{account}/projects")
-    };
+    let clean_acct = account.strip_prefix("billingAccounts/").unwrap_or(account);
+    crate::validate_resource_id(clean_acct, "billing-account")?;
+    let account_path = format!("v1/billingAccounts/{clean_acct}/projects");
     let items = api_list_paginated(
         ctx,
         "cloudbilling",

@@ -241,6 +241,71 @@ pub fn join_api_url(base: &str, path: &str) -> String {
     format!("{base_slash}{rel}")
 }
 
+/// Validate a single non-project GCP resource ID (blocks `/`, `..`, `?`, `#`, control chars,
+/// AND `:` so AIP-136 custom-method suffixes like `my-secret:getIamPolicy` cannot be smuggled).
+pub fn validate_resource_id(seg: &str, label: &str) -> Result<()> {
+    gcloud_http::validate_path_segment(seg, label)?;
+    if seg.contains(':') {
+        return Err(gcloud_core::GcloudError::Message(format!(
+            "Invalid {label} '{seg}': ':' is not allowed in a resource identifier"
+        )));
+    }
+    Ok(())
+}
+
+/// Poll a Google AIP-151 Operation (`done: true`) or Compute Operation (`status: "DONE"`)
+/// until completion, returning an error if the operation fails server-side.
+pub fn poll_lro(
+    ctx: &RuntimeContext,
+    api_name: &str,
+    default_base: &str,
+    initial_op: Value,
+    poll_path_fn: impl Fn(&Value) -> Option<String>,
+) -> Result<Value> {
+    let is_done = |v: &Value| -> bool {
+        v.get("done").and_then(|d| d.as_bool()) == Some(true)
+            || v.get("status").and_then(|s| s.as_str()) == Some("DONE")
+    };
+    let check_op_error = |v: &Value| -> Result<()> {
+        if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
+            let msg = err
+                .get("message")
+                .and_then(|m| m.as_str())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| err.to_string());
+            return Err(gcloud_core::GcloudError::CommandError {
+                command: ctx.command_dot_path.clone(),
+                message: format!("Operation failed: {msg}"),
+            });
+        }
+        Ok(())
+    };
+    let mut cur = initial_op;
+    if is_done(&cur) {
+        check_op_error(&cur)?;
+        return Ok(cur);
+    }
+    let Some(poll_path) = poll_path_fn(&cur) else {
+        check_op_error(&cur)?;
+        return Ok(cur);
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
+    let mut delay = std::time::Duration::from_millis(100);
+    while std::time::Instant::now() < deadline {
+        std::thread::sleep(delay);
+        delay = (delay * 2).min(std::time::Duration::from_secs(2));
+        cur = api_get(ctx, api_name, default_base, &poll_path, &[("alt", "json")])?;
+        if is_done(&cur) {
+            check_op_error(&cur)?;
+            return Ok(cur);
+        }
+    }
+    Err(gcloud_core::GcloudError::CommandError {
+        command: ctx.command_dot_path.clone(),
+        message: format!("Timed out waiting for operation [{poll_path}] to complete."),
+    })
+}
+
 /// Shared authenticated GET helper with query parameters and optional extra headers.
 pub fn api_get_with_headers(
     ctx: &RuntimeContext,

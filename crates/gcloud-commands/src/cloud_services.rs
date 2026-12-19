@@ -29,6 +29,7 @@ pub fn dispatch_run(
     match sub {
         ["services", "list"] => {
             let project = ctx.require_project()?;
+            gcloud_http::validate_path_segment(&project, "project")?;
             let region = args
                 .flag("region")
                 .map(|s| s.to_string())
@@ -58,6 +59,8 @@ pub fn dispatch_run(
         ["services", "describe"] => {
             let project = ctx.require_project()?;
             let name = req_pos(ctx, args, "SERVICE")?;
+            gcloud_http::validate_path_segment(&project, "project")?;
+            crate::validate_resource_id(name, "SERVICE")?;
             let region = args
                 .flag("region")
                 .map(|s| s.to_string())
@@ -82,11 +85,15 @@ pub fn dispatch_run(
         }
         ["jobs", "list"] => {
             let project = ctx.require_project()?;
+            gcloud_http::validate_path_segment(&project, "project")?;
             let region = args
                 .flag("region")
                 .map(|s| s.to_string())
                 .or_else(|| ctx.config.get_property("run", "region", &ctx.flags))
                 .unwrap_or_else(|| "-".to_string());
+            if region != "-" {
+                crate::validate_resource_id(&region, "region")?;
+            }
             let items = api_list_paginated(
                 ctx,
                 "run",
@@ -114,11 +121,15 @@ pub fn dispatch_container(
     match sub {
         ["clusters", "list"] => {
             let project = ctx.require_project()?;
+            gcloud_http::validate_path_segment(&project, "project")?;
             let loc = args
                 .flag("zone")
                 .or_else(|| args.flag("region"))
                 .or_else(|| args.flag("location"))
                 .unwrap_or("-");
+            if loc != "-" {
+                crate::validate_resource_id(loc, "location")?;
+            }
             let val = api_get(
                 ctx,
                 "container",
@@ -152,6 +163,9 @@ pub fn dispatch_container(
                     flag: "--zone / --region / --location".into(),
                     message: "One of (--zone | --region | --location) must be specified (or set compute/zone or compute/region).".into(),
                 })?;
+            gcloud_http::validate_path_segment(&project, "project")?;
+            crate::validate_resource_id(&loc, "location")?;
+            crate::validate_resource_id(name, "NAME")?;
             let val = api_get(
                 ctx,
                 "container",
@@ -177,6 +191,9 @@ pub fn dispatch_container(
                     flag: "--zone / --region / --location".into(),
                     message: "One of (--zone | --region | --location) must be specified (or set compute/zone or compute/region).".into(),
                 })?;
+            gcloud_http::validate_path_segment(&project, "project")?;
+            crate::validate_resource_id(&loc, "location")?;
+            crate::validate_resource_id(name, "NAME")?;
             let val = api_get(
                 ctx,
                 "container",
@@ -651,18 +668,30 @@ pub fn dispatch_pubsub(
             let project = ctx.require_project()?;
             let sub_name = req_pos(ctx, args, "SUBSCRIPTION")?;
             let full = full_resource(ctx, &format!("projects/{project}/subscriptions"), sub_name)?;
-            let max_messages = if let Some(lim) = ctx.flags.limit {
-                lim
-            } else if let Some(raw_mm) = args.flag("max-messages") {
-                raw_mm
+            let parsed_mm = if let Some(raw_mm) = args.flag("max-messages") {
+                let n = raw_mm
                     .parse::<usize>()
                     .map_err(|_| GcloudError::InvalidArgument {
                         command: ctx.command_dot_path.clone(),
                         flag: "--max-messages".into(),
                         message: format!("Invalid positive integer value: '{raw_mm}'."),
-                    })?
+                    })?;
+                if n == 0 {
+                    return Err(GcloudError::InvalidArgument {
+                        command: ctx.command_dot_path.clone(),
+                        flag: "--max-messages".into(),
+                        message: "Value must be greater than or equal to 1; received: 0".into(),
+                    });
+                }
+                Some(n)
             } else {
-                1
+                None
+            };
+            let max_messages = match (ctx.flags.limit, parsed_mm) {
+                (Some(lim), Some(mm)) => lim.min(mm),
+                (Some(lim), None) => lim,
+                (None, Some(mm)) => mm,
+                (None, None) => 1,
             };
             let auto_ack = args.bool_flag("auto-ack");
             let val = api_mutate(
@@ -721,6 +750,7 @@ pub fn dispatch_secrets(
     match sub {
         ["list"] => {
             let project = ctx.require_project()?;
+            gcloud_http::validate_path_segment(&project, "project")?;
             let items = api_list_paginated(
                 ctx,
                 "secretmanager",
@@ -739,11 +769,12 @@ pub fn dispatch_secrets(
         ["describe"] => {
             let project = ctx.require_project()?;
             let name = req_pos(ctx, args, "SECRET")?;
+            let secret_path = parse_secret_resource_path(ctx, &project, name)?;
             let val = api_get(
                 ctx,
                 "secretmanager",
                 SECRETS_V1,
-                &format!("v1/projects/{project}/secrets/{name}"),
+                &format!("v1/{secret_path}"),
                 &[("alt", "json")],
             )?;
             let opts = make_display_options(ctx, "yaml");
@@ -752,11 +783,12 @@ pub fn dispatch_secrets(
         ["versions", "list"] => {
             let project = ctx.require_project()?;
             let secret = req_pos(ctx, args, "SECRET")?;
+            let secret_path = parse_secret_resource_path(ctx, &project, secret)?;
             let items = api_list_paginated(
                 ctx,
                 "secretmanager",
                 SECRETS_V1,
-                &format!("v1/projects/{project}/secrets/{secret}/versions"),
+                &format!("v1/{secret_path}/versions"),
                 &[("alt", "json"), ("pageSize", "0")],
                 "versions",
                 "pageToken",
@@ -1043,6 +1075,7 @@ pub fn dispatch_logging(
         }
         ["sinks", "list"] => {
             let project = ctx.require_project()?;
+            gcloud_http::validate_path_segment(&project, "project")?;
             let items = api_list_paginated(
                 ctx,
                 "logging",
@@ -1067,6 +1100,7 @@ pub fn dispatch_dns(
     match sub {
         ["managed-zones", "list"] => {
             let project = ctx.require_project()?;
+            gcloud_http::validate_path_segment(&project, "project")?;
             let items = api_list_paginated(
                 ctx,
                 "dns",
@@ -1082,6 +1116,8 @@ pub fn dispatch_dns(
         ["managed-zones", "describe"] => {
             let project = ctx.require_project()?;
             let zone = req_pos(ctx, args, "ZONE_NAME")?;
+            gcloud_http::validate_path_segment(&project, "project")?;
+            crate::validate_resource_id(zone, "ZONE_NAME")?;
             let val = api_get(
                 ctx,
                 "dns",
@@ -1101,6 +1137,8 @@ pub fn dispatch_dns(
                     flag: "--zone".into(),
                     message: "Must be specified.".into(),
                 })?;
+            gcloud_http::validate_path_segment(&project, "project")?;
+            crate::validate_resource_id(zone, "zone")?;
             let mut q = vec![("alt", "json")];
             if let Some(name) = args.flag("name") {
                 q.push(("name", name));
@@ -1140,6 +1178,8 @@ pub fn dispatch_kms(
                     flag: "--location".into(),
                     message: "Must be specified.".into(),
                 })?;
+            gcloud_http::validate_path_segment(&project, "project")?;
+            crate::validate_resource_id(loc, "location")?;
             let items = api_list_paginated(
                 ctx,
                 "cloudkms",
@@ -1168,6 +1208,9 @@ pub fn dispatch_kms(
                     flag: "--keyring".into(),
                     message: "Must be specified.".into(),
                 })?;
+            gcloud_http::validate_path_segment(&project, "project")?;
+            crate::validate_resource_id(loc, "location")?;
+            crate::validate_resource_id(kr, "keyring")?;
             let items = api_list_paginated(
                 ctx,
                 "cloudkms",
@@ -1195,6 +1238,7 @@ pub fn dispatch_sql(
     match sub {
         ["instances", "list"] => {
             let project = ctx.require_project()?;
+            gcloud_http::validate_path_segment(&project, "project")?;
             // Python gcloud attaches X-Goog-User-Project for user OAuth credentials (`cred-type/u`)
             // so GCP enforces whether sqladmin.googleapis.com is enabled on the target project.
             let is_token_file = ctx
@@ -1229,6 +1273,8 @@ pub fn dispatch_sql(
         ["instances", "describe"] => {
             let project = ctx.require_project()?;
             let inst = req_pos(ctx, args, "INSTANCE")?;
+            gcloud_http::validate_path_segment(&project, "project")?;
+            crate::validate_resource_id(inst, "INSTANCE")?;
             let val = api_get(
                 ctx,
                 "sql",
@@ -1248,6 +1294,8 @@ pub fn dispatch_sql(
                     flag: "--instance".into(),
                     message: "Must be specified.".into(),
                 })?;
+            gcloud_http::validate_path_segment(&project, "project")?;
+            crate::validate_resource_id(inst, "instance")?;
             let items = api_list_paginated(
                 ctx,
                 "sql",
@@ -1272,6 +1320,7 @@ pub fn dispatch_artifacts(
     match sub {
         ["locations", "list"] => {
             let project = ctx.require_project()?;
+            gcloud_http::validate_path_segment(&project, "project")?;
             let raw = api_list_paginated_eager(
                 ctx,
                 "artifactregistry",
@@ -1299,6 +1348,7 @@ pub fn dispatch_artifacts(
         }
         ["repositories", "list"] => {
             let project = ctx.require_project()?;
+            gcloud_http::validate_path_segment(&project, "project")?;
             let explicit_loc = args
                 .flag("location")
                 .map(|s| s.to_string())
@@ -1306,6 +1356,7 @@ pub fn dispatch_artifacts(
 
             let (items, stderr) = match explicit_loc.as_deref() {
                 Some(loc) if !loc.is_empty() && loc != "all" => {
+                    crate::validate_resource_id(loc, "location")?;
                     let list = api_list_paginated_eager(
                         ctx,
                         "artifactregistry",
@@ -1425,6 +1476,9 @@ pub fn dispatch_artifacts(
                     flag: "--location".into(),
                     message: "Must be specified.".into(),
                 })?;
+            gcloud_http::validate_path_segment(&project, "project")?;
+            crate::validate_resource_id(&loc, "location")?;
+            crate::validate_resource_id(repo, "REPOSITORY")?;
             let val = api_get(
                 ctx,
                 "artifactregistry",
@@ -1452,6 +1506,8 @@ pub fn dispatch_builds(
                 .map(|s| s.to_string())
                 .or_else(|| ctx.config.get_property("builds", "region", &ctx.flags))
                 .unwrap_or_else(|| "global".to_string());
+            gcloud_http::validate_path_segment(&project, "project")?;
+            crate::validate_resource_id(&region, "region")?;
             let items = api_list_paginated(
                 ctx,
                 "cloudbuild",
@@ -1475,6 +1531,9 @@ pub fn dispatch_builds(
                 .or_else(|| ctx.config.get_property("builds", "region", &ctx.flags))
                 .unwrap_or_else(|| "global".to_string());
             let id = req_pos(ctx, args, "BUILD")?;
+            gcloud_http::validate_path_segment(&project, "project")?;
+            crate::validate_resource_id(&region, "region")?;
+            crate::validate_resource_id(id, "BUILD")?;
             let val = api_get(
                 ctx,
                 "cloudbuild",
@@ -1519,7 +1578,7 @@ pub fn dispatch_functions(
             let mut items = Vec::new();
             for loc in &locs {
                 if loc != "-" {
-                    gcloud_http::validate_path_segment(loc, "--regions")?;
+                    crate::validate_resource_id(loc, "--regions")?;
                 }
                 items.extend(api_list_paginated(
                     ctx,
@@ -1545,6 +1604,9 @@ pub fn dispatch_functions(
                 .map(|s| s.to_string())
                 .or_else(|| ctx.config.get_property("functions", "region", &ctx.flags))
                 .unwrap_or_else(|| "us-central1".to_string());
+            gcloud_http::validate_path_segment(&project, "project")?;
+            crate::validate_resource_id(&loc, "region")?;
+            crate::validate_resource_id(name, "NAME")?;
             let val = api_get(
                 ctx,
                 "cloudfunctions",
@@ -1556,6 +1618,28 @@ pub fn dispatch_functions(
             Ok(Some(CommandOutput::ok(format_single(&val, &opts))))
         }
         _ => Ok(None),
+    }
+}
+
+fn parse_secret_resource_path(ctx: &RuntimeContext, project: &str, name: &str) -> Result<String> {
+    if name.starts_with("projects/") {
+        let parts: Vec<&str> = name.split('/').collect();
+        if parts.len() != 4 || parts[0] != "projects" || parts[2] != "secrets" {
+            return Err(GcloudError::InvalidArgument {
+                command: ctx.command_dot_path.clone(),
+                flag: "SECRET".into(),
+                message: format!(
+                    "Invalid secret resource name [{name}]: expected projects/<project>/secrets/<secret> or a secret ID."
+                ),
+            });
+        }
+        gcloud_http::validate_path_segment(parts[1], "project")?;
+        crate::validate_resource_id(parts[3], "SECRET")?;
+        Ok(format!("projects/{}/secrets/{}", parts[1], parts[3]))
+    } else {
+        gcloud_http::validate_path_segment(project, "project")?;
+        crate::validate_resource_id(name, "SECRET")?;
+        Ok(format!("projects/{project}/secrets/{name}"))
     }
 }
 

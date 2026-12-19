@@ -406,14 +406,14 @@ fn eval_column_value_depth(res: &Value, col: &ColumnSpec, depth: usize) -> Value
             }
         }
         for t in col.transforms.iter().skip(1) {
-            chosen = apply_transform(chosen, t);
+            chosen = apply_transform(chosen, t, depth);
         }
         return chosen;
     }
 
     let mut cur = lookup_single(res, &col.key).unwrap_or(Value::Null);
     for t in &col.transforms {
-        cur = apply_transform(cur, t);
+        cur = apply_transform(cur, t, depth);
     }
     cur
 }
@@ -422,7 +422,7 @@ pub fn eval_column(res: &Value, col: &ColumnSpec) -> String {
     scalar_to_string(&eval_column_value(res, col))
 }
 
-fn apply_transform(val: Value, t: &Transform) -> Value {
+fn apply_transform(val: Value, t: &Transform, depth: usize) -> Value {
     match t {
         Transform::Basename => {
             let s = scalar_to_string(&val);
@@ -544,6 +544,9 @@ fn apply_transform(val: Value, t: &Transform) -> Value {
         Transform::Lower => Value::String(scalar_to_string(&val).to_ascii_lowercase()),
         Transform::Upper => Value::String(scalar_to_string(&val).to_ascii_uppercase()),
         Transform::FirstOf(keys) => {
+            if depth >= MAX_PROJECTION_DEPTH {
+                return Value::Null;
+            }
             // Chained method form `x.firstof(a, b)`: evaluate keys against `val`!
             for k in keys {
                 if (k.starts_with('\'') && k.ends_with('\''))
@@ -552,7 +555,7 @@ fn apply_transform(val: Value, t: &Transform) -> Value {
                     return Value::String(unquote(k).to_string());
                 }
                 let sub_col = parse_single_column(k);
-                let v = eval_column_value(&val, &sub_col);
+                let v = eval_column_value_depth(&val, &sub_col, depth + 1);
                 let s = scalar_to_string(&v);
                 if !s.is_empty() {
                     return v;
@@ -759,7 +762,7 @@ fn apply_transform(val: Value, t: &Transform) -> Value {
         }
         Transform::Duration => {
             let s = scalar_to_string(&val);
-            Value::String(s)
+            Value::String(format_iso_duration(&s).unwrap_or_default())
         }
         Transform::Float(prec) => {
             if let Ok(f) = scalar_to_string(&val).parse::<f64>()
@@ -1250,4 +1253,121 @@ fn format_sig_figs(f: f64, sig: usize) -> String {
             raw
         }
     }
+}
+
+/// Parse a gcloud duration (numeric seconds, suffixed `1h30m5s`, or ISO-8601 `PT1H30M`)
+/// and format as canonical ISO-8601 duration (e.g. `PT1H1M1S`, `P1D`, `PT0S`).
+fn format_iso_duration(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let (neg, body) = if let Some(rest) = t.strip_prefix('-') {
+        (true, rest)
+    } else if let Some(rest) = t.strip_prefix('+') {
+        (false, rest)
+    } else {
+        (false, t)
+    };
+    let total_secs: f64 = if let Ok(v) = body.parse::<f64>()
+        && v.is_finite()
+        && v >= 0.0
+    {
+        v
+    } else {
+        let s_up = body.to_ascii_uppercase();
+        let mut rem = s_up.as_str();
+        let is_iso = if let Some(after_p) = rem.strip_prefix('P') {
+            rem = after_p;
+            true
+        } else {
+            false
+        };
+        let mut in_time = !is_iso;
+        let mut secs = 0.0f64;
+        let mut saw_part = false;
+        while !rem.is_empty() {
+            if is_iso
+                && !in_time
+                && let Some(after_t) = rem.strip_prefix('T')
+            {
+                in_time = true;
+                rem = after_t;
+                continue;
+            }
+            let num_end = rem
+                .find(|c: char| !c.is_ascii_digit() && c != '.')
+                .unwrap_or(rem.len());
+            if num_end == 0 || num_end == rem.len() {
+                return None;
+            }
+            let num: f64 = rem[..num_end].parse().ok()?;
+            if !num.is_finite() || num < 0.0 {
+                return None;
+            }
+            rem = &rem[num_end..];
+            let (unit_secs, advance) = if rem.starts_with("MS") {
+                (0.001, 2)
+            } else {
+                let ch = rem.chars().next()?;
+                let mult = match ch {
+                    'Y' => 365.0 * 86_400.0,
+                    'W' => 7.0 * 86_400.0,
+                    'D' => 86_400.0,
+                    'H' => 3600.0,
+                    'M' if in_time => 60.0,
+                    'M' => 30.0 * 86_400.0,
+                    'S' => 1.0,
+                    _ => return None,
+                };
+                (mult, 1)
+            };
+            secs += num * unit_secs;
+            rem = &rem[advance..];
+            saw_part = true;
+        }
+        if !saw_part {
+            return None;
+        }
+        secs
+    };
+
+    if total_secs == 0.0 {
+        return Some("PT0S".to_string());
+    }
+    let whole = total_secs.floor() as u64;
+    let frac = total_secs - (whole as f64);
+    let days = whole / 86_400;
+    let rem_d = whole % 86_400;
+    let hours = rem_d / 3600;
+    let rem_h = rem_d % 3600;
+    let mins = rem_h / 60;
+    let secs = rem_h % 60;
+    let mut out = String::new();
+    if neg {
+        out.push('-');
+    }
+    out.push('P');
+    if days > 0 {
+        out.push_str(&format!("{days}D"));
+    }
+    let has_time = hours > 0 || mins > 0 || secs > 0 || frac > 1e-9;
+    if has_time {
+        out.push('T');
+        if hours > 0 {
+            out.push_str(&format!("{hours}H"));
+        }
+        if mins > 0 {
+            out.push_str(&format!("{mins}M"));
+        }
+        if frac > 1e-9 {
+            let s_val = (secs as f64) + frac;
+            let formatted = format!("{s_val:.3}");
+            let trimmed = formatted.trim_end_matches('0').trim_end_matches('.');
+            out.push_str(&format!("{trimmed}S"));
+        } else if secs > 0 {
+            out.push_str(&format!("{secs}S"));
+        }
+    }
+    Some(out)
 }

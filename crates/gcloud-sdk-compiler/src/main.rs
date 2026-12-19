@@ -652,52 +652,87 @@ fn parse_all_resource_specs(
 
 fn extract_resource_spec(val: &serde_yaml_ng::Value) -> Option<ResourceSpec> {
     let map = val.as_mapping()?;
-    let collection = map.get("collection")?.as_str()?.to_string();
+    let parse_attrs = |m: &serde_yaml_ng::Mapping, out: &mut Vec<ResourceAttribute>| {
+        if let Some(seq) = m.get("attributes").and_then(|v| v.as_sequence()) {
+            for item in seq {
+                if let Some(amap) = item.as_mapping() {
+                    let parameter_name = amap
+                        .get("parameter_name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    let attribute_name = amap
+                        .get("attribute_name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(&parameter_name)
+                        .to_string();
+                    let property = amap
+                        .get("property")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string());
+                    let help = amap
+                        .get("help")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim().to_string());
+                    if !parameter_name.is_empty()
+                        && !out.iter().any(|a| a.attribute_name == attribute_name)
+                    {
+                        out.push(ResourceAttribute {
+                            parameter_name,
+                            attribute_name,
+                            property,
+                            help,
+                        });
+                    }
+                }
+            }
+        }
+    };
     let name = map
         .get("name")
         .and_then(|v| v.as_str())
         .unwrap_or("resource")
         .to_string();
-    let request_id_field = map
+    let mut attributes = Vec::new();
+    if let Some(collection) = map.get("collection").and_then(|v| v.as_str()) {
+        let request_id_field = map
+            .get("request_id_field")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        parse_attrs(map, &mut attributes);
+        return Some(ResourceSpec {
+            name,
+            collection: collection.to_string(),
+            request_id_field,
+            attributes,
+        });
+    }
+    // Multitype resource specs (`resources: [ { collection: ..., attributes: [...] }, ... ]`):
+    // take primary collection/request_id_field from first sub-resource and union all attributes.
+    let multi = map.get("resources").and_then(|v| v.as_sequence())?;
+    let mut primary_collection: Option<String> = None;
+    let mut request_id_field: Option<String> = map
         .get("request_id_field")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
-    let mut attributes = Vec::new();
-    if let Some(seq) = map.get("attributes").and_then(|v| v.as_sequence()) {
-        for item in seq {
-            if let Some(amap) = item.as_mapping() {
-                let parameter_name = amap
-                    .get("parameter_name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default()
-                    .to_string();
-                let attribute_name = amap
-                    .get("attribute_name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(&parameter_name)
-                    .to_string();
-                let property = amap
-                    .get("property")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string());
-                let help = amap
-                    .get("help")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.trim().to_string());
-                if !parameter_name.is_empty() {
-                    attributes.push(ResourceAttribute {
-                        parameter_name,
-                        attribute_name,
-                        property,
-                        help,
-                    });
-                }
+    for entry in multi {
+        if let Some(emap) = entry.as_mapping() {
+            if primary_collection.is_none()
+                && let Some(c) = emap.get("collection").and_then(|v| v.as_str())
+            {
+                primary_collection = Some(c.to_string());
             }
+            if request_id_field.is_none()
+                && let Some(r) = emap.get("request_id_field").and_then(|v| v.as_str())
+            {
+                request_id_field = Some(r.to_string());
+            }
+            parse_attrs(emap, &mut attributes);
         }
     }
     Some(ResourceSpec {
         name,
-        collection,
+        collection: primary_collection?,
         request_id_field,
         attributes,
     })
@@ -783,7 +818,14 @@ fn parse_surface(
                                         .file_name()
                                         .map(|s| s.to_string_lossy().into_owned())
                                         .unwrap_or_default();
-                                    pn.starts_with(&prefix) && pn.ends_with(".yaml")
+                                    // Require exact track suffix (`_<fname>_{ga|beta|alpha|preview}.yaml`)
+                                    // so sibling commands like `_create_token_auth_user_ga.yaml` never
+                                    // overwrite `_create_ga.yaml`.
+                                    pn.strip_prefix(&prefix)
+                                        .and_then(|s| s.strip_suffix(".yaml"))
+                                        .is_some_and(|track_suf| {
+                                            matches!(track_suf, "ga" | "beta" | "alpha" | "preview")
+                                        })
                                 })
                                 .collect();
                             partial_paths.sort();
@@ -1151,6 +1193,7 @@ fn extract_declarative(
     let mut resource_ref = None;
     let mut resource_inline = None;
     let mut resource_is_positional = true;
+    let mut spec_request_id_field: Option<String> = None;
     let mut removed_flags: Vec<String> = Vec::new();
     let mut params = Vec::new();
 
@@ -1158,6 +1201,9 @@ fn extract_declarative(
         if let Some(res) = args.get("resource").and_then(|v| v.as_mapping()) {
             if let Some(pos) = res.get("is_positional").and_then(|v| v.as_bool()) {
                 resource_is_positional = pos;
+            }
+            if let Some(rf) = res.get("request_id_field").and_then(|v| v.as_str()) {
+                spec_request_id_field = Some(rf.to_string());
             }
             if let Some(rseq) = res.get("removed_flags").and_then(|v| v.as_sequence()) {
                 for rf in rseq {
@@ -1190,6 +1236,11 @@ fn extract_declarative(
                     {
                         if let Some(pos) = pmap.get("is_positional").and_then(|v| v.as_bool()) {
                             resource_is_positional = pos;
+                        }
+                        if spec_request_id_field.is_none()
+                            && let Some(rf) = pmap.get("request_id_field").and_then(|v| v.as_str())
+                        {
+                            spec_request_id_field = Some(rf.to_string());
                         }
                         if let Some(rseq) = pmap.get("removed_flags").and_then(|v| v.as_sequence())
                         {
@@ -1234,6 +1285,7 @@ fn extract_declarative(
                         default_value: None,
                         help_text: String::new(),
                         choices: BTreeMap::new(),
+                        is_positional: false,
                     });
                 }
             };
@@ -1267,9 +1319,15 @@ fn extract_declarative(
     let async_collection = map
         .get("async")
         .and_then(|v| v.as_mapping())
-        .and_then(|m| m.get("collection"))
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
+        .and_then(|m| lookup_req_track_or_top(m, tracks, "collection"))
+        .and_then(|v| {
+            v.as_str().map(|s| s.to_string()).or_else(|| {
+                v.as_sequence()
+                    .and_then(|seq| seq.first())
+                    .and_then(|first| first.as_str())
+                    .map(|s| s.to_string())
+            })
+        });
 
     Some(DeclarativeCommandSpec {
         api_version,
@@ -1285,6 +1343,7 @@ fn extract_declarative(
         async_collection,
         removed_flags,
         is_list,
+        request_id_field: spec_request_id_field,
     })
 }
 
@@ -1387,6 +1446,19 @@ fn collect_params(
         let Some(arg_name) = pmap.get("arg_name").and_then(|v| v.as_str()) else {
             continue;
         };
+        let is_primary_res = pmap
+            .get("is_primary_resource")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+            && pmap.get("resource_spec").is_some();
+        let is_positional = pmap
+            .get("is_positional")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if is_primary_res && is_positional {
+            // Primary positional resource is bound via `res_spec` + `request_id_field`.
+            continue;
+        }
         let api_field = pmap
             .get("api_field")
             .and_then(|v| v.as_str())
@@ -1466,12 +1538,18 @@ fn collect_params(
         } else {
             "str".to_string()
         };
-        let default_value = default_yaml.and_then(|v| {
-            v.as_str()
+        let default_value = match default_yaml {
+            Some(v) if v.is_null() => Some("__explicit_null__".to_string()),
+            Some(v) => v
+                .as_str()
                 .map(|s| s.to_string())
                 .or_else(|| v.as_bool().map(|b| b.to_string()))
-                .or_else(|| v.as_i64().map(|n| n.to_string()))
-        });
+                .or_else(|| v.as_i64().map(|n| n.to_string())),
+            None if action == "store_true_false" || in_group => {
+                Some("__explicit_null__".to_string())
+            }
+            None => None,
+        };
         let help_text = pmap
             .get("help_text")
             .and_then(|v| v.as_str())
@@ -1514,6 +1592,7 @@ fn collect_params(
                     default_value: None,
                     help_text: help_text.clone(),
                     choices: BTreeMap::new(),
+                    is_positional: false,
                 },
             );
             push_or_merge_param(
@@ -1527,6 +1606,7 @@ fn collect_params(
                     default_value: None,
                     help_text: String::new(),
                     choices: BTreeMap::new(),
+                    is_positional: false,
                 },
             );
             push_or_merge_param(
@@ -1540,6 +1620,7 @@ fn collect_params(
                     default_value: None,
                     help_text: String::new(),
                     choices: BTreeMap::new(),
+                    is_positional: false,
                 },
             );
         } else if is_clearable && repeated {
@@ -1554,6 +1635,7 @@ fn collect_params(
                     default_value: None,
                     help_text: String::new(),
                     choices: BTreeMap::new(),
+                    is_positional: false,
                 },
             );
             push_or_merge_param(
@@ -1567,6 +1649,7 @@ fn collect_params(
                     default_value: None,
                     help_text: help_text.clone(),
                     choices: choices.clone(),
+                    is_positional: false,
                 },
             );
             push_or_merge_param(
@@ -1580,6 +1663,7 @@ fn collect_params(
                     default_value: None,
                     help_text: String::new(),
                     choices: choices.clone(),
+                    is_positional: false,
                 },
             );
         } else if is_clearable {
@@ -1594,6 +1678,7 @@ fn collect_params(
                     default_value: None,
                     help_text: String::new(),
                     choices: BTreeMap::new(),
+                    is_positional: false,
                 },
             );
         }
@@ -1608,6 +1693,7 @@ fn collect_params(
                 default_value,
                 help_text,
                 choices,
+                is_positional,
             },
         );
     }
@@ -2099,6 +2185,7 @@ fn synthesize_python_command(
                 default_value: None,
                 help_text: String::new(),
                 choices: BTreeMap::new(),
+                is_positional: false,
             });
         }
     }
@@ -2240,6 +2327,7 @@ fn synthesize_python_command(
             async_collection: None,
             removed_flags: Vec::new(),
             is_list,
+            request_id_field: None,
         }
     });
 
@@ -2576,6 +2664,29 @@ fn infer_implicit_param_types(reg: &mut SdkRegistry, msg_types: &ApiMessageTypes
             }
             if let Some(ty) = resolved {
                 param.param_type = ty.to_string();
+            }
+        }
+        for param in &mut spec.params {
+            if param.default_value.as_deref() == Some("__explicit_null__") {
+                param.default_value = None;
+            } else if param.param_type == "bool"
+                && param.default_value.is_none()
+                && !param.api_field.starts_with("__")
+                && method.query_params.iter().any(|q| q == &param.api_field)
+            {
+                // Upstream `arg_utils.GenerateFlagType` gives `store_true` boolean query params
+                // without explicit `default: null` an argparse default of `False`.
+                param.default_value = Some("False".to_string());
+            }
+        }
+    }
+    // Strip any leftover sentinel on commands whose API method was not resolved
+    for entry in reg.commands.values_mut() {
+        if let Some(ref mut spec) = entry.declarative {
+            for param in &mut spec.params {
+                if param.default_value.as_deref() == Some("__explicit_null__") {
+                    param.default_value = None;
+                }
             }
         }
     }

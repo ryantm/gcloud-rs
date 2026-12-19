@@ -271,12 +271,14 @@ pub fn execute_declarative(
         )
     {
         let template_check = method.flat_path.as_deref().unwrap_or(&method.relative_path);
-        let template_accepts_pos = res_spec.is_none()
-            && !template_check.is_empty()
-            && (template_check.contains("{name}")
-                || template_check.contains("{+name}")
-                || template_check.contains("{resource}")
-                || template_check.contains("{+resource}"));
+        let has_positional_param = spec.params.iter().any(|p| p.is_positional);
+        let template_accepts_pos = has_positional_param
+            || (res_spec.is_none()
+                && !template_check.is_empty()
+                && (template_check.contains("{name}")
+                    || template_check.contains("{+name}")
+                    || template_check.contains("{resource}")
+                    || template_check.contains("{+resource}")));
         if !template_accepts_pos {
             return Err(GcloudError::UnrecognizedArguments {
                 command: ctx.command_dot_path.clone(),
@@ -285,14 +287,80 @@ pub fn execute_declarative(
         }
     }
 
+    // Bind positional `arguments.params` (e.g. `filestore backups describe <BACKUP>`, `dataplex entries search <QUERY>`)
+    // sequentially from `args.positionals` (offset by 1 if a separate positional `res_spec` consumes index 0).
+    let mut pos_param_values: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    {
+        let mut next_pos = if res_spec.is_some() && spec.resource_is_positional {
+            1usize
+        } else {
+            0usize
+        };
+        let positional_params: Vec<&gcloud_registry::DeclarativeParam> =
+            spec.params.iter().filter(|p| p.is_positional).collect();
+        for (idx, p) in positional_params.iter().enumerate() {
+            if next_pos >= args.positionals.len() {
+                break;
+            }
+            if p.repeated && idx + 1 == positional_params.len() {
+                pos_param_values.insert(p.arg_name.clone(), args.positionals[next_pos..].to_vec());
+                next_pos = args.positionals.len();
+            } else {
+                let val = args.positionals[next_pos].clone();
+                path_vars
+                    .entry(p.arg_name.clone())
+                    .or_insert_with(|| val.clone());
+                path_vars
+                    .entry(format!("{}sId", p.arg_name))
+                    .or_insert_with(|| val.clone());
+                if !p.api_field.is_empty() {
+                    path_vars
+                        .entry(p.api_field.clone())
+                        .or_insert_with(|| val.clone());
+                }
+                pos_param_values.insert(p.arg_name.clone(), vec![val]);
+                next_pos += 1;
+            }
+        }
+    }
+
+    let resolve_param_vals = |param: &gcloud_registry::DeclarativeParam| -> Vec<String> {
+        let flag_vals = args.flag_values(&param.arg_name);
+        if !flag_vals.is_empty() {
+            return flag_vals.into_iter().map(|s| s.to_string()).collect();
+        }
+        if let Some(pvals) = pos_param_values.get(&param.arg_name) {
+            return pvals.clone();
+        }
+        // Mirror GlobalFlags intercepted by `parse_argv` into declarative params with matching names
+        match param.arg_name.as_str() {
+            "project" => ctx.project().into_iter().collect(),
+            "filter" => ctx.flags.filter.iter().cloned().collect(),
+            "limit" => ctx.flags.limit.map(|n| n.to_string()).into_iter().collect(),
+            "page-size" => ctx
+                .flags
+                .page_size
+                .map(|n| n.to_string())
+                .into_iter()
+                .collect(),
+            _ => Vec::new(),
+        }
+    };
+
     for param in &spec.params {
         let neg_arg = format!("no-{}", param.arg_name);
-        let pos_vals = args.flag_values(&param.arg_name);
+        let pos_vals = resolve_param_vals(param);
         let has_neg = args.has_flag(&neg_arg);
         if param.required && pos_vals.is_empty() && !has_neg && param.default_value.is_none() {
+            let label = if param.is_positional {
+                param.arg_name.to_ascii_uppercase().replace('-', "_")
+            } else {
+                format!("--{}", param.arg_name)
+            };
             return Err(GcloudError::InvalidArgument {
                 command: ctx.command_dot_path.clone(),
-                flag: format!("--{}", param.arg_name),
+                flag: label,
                 message: "Must be specified.".into(),
             });
         }
@@ -304,7 +372,7 @@ pub fn execute_declarative(
                     .filter(|s| !s.is_empty())
                     .collect()
             } else {
-                pos_vals.iter().map(|s| (*s).to_string()).collect()
+                pos_vals
             };
             for raw in vals_to_check {
                 let valid = param.choices.contains_key(&raw)
@@ -509,9 +577,13 @@ pub fn execute_declarative(
     let mut body_root = Value::Object(Map::new());
 
     // Bind positional resource ID to `request_id_field` ONLY on AIP-133 create/insert mutations
+    let effective_req_id_field = spec.request_id_field.as_deref().or_else(|| {
+        res_spec
+            .as_ref()
+            .and_then(|rs| rs.request_id_field.as_deref())
+    });
     if matches!(spec.method.as_str(), "create" | "insert")
-        && let Some(rs) = &res_spec
-        && let Some(req_id_field) = &rs.request_id_field
+        && let Some(req_id_field) = effective_req_id_field
         && !req_id_field.is_empty()
         && let Some(pos_id) = args.positionals.first()
     {
@@ -566,7 +638,7 @@ pub fn execute_declarative(
 
     for param in &spec.params {
         let neg_arg = format!("no-{}", param.arg_name);
-        let pos_vals = args.flag_values(&param.arg_name);
+        let pos_vals = resolve_param_vals(param);
         let has_neg = args.has_flag(&neg_arg);
         if pos_vals.is_empty() && !has_neg {
             if let Some(def) = &param.default_value {
@@ -939,10 +1011,17 @@ pub fn execute_declarative(
         }
     }
 
-    if let Some(ps) = ctx.flags.page_size
-        && method.query_params.iter().any(|q| q == "pageSize")
-    {
-        query_pairs.push(("pageSize".into(), ps.to_string()));
+    if let Some(ps) = ctx.flags.page_size {
+        if method.query_params.iter().any(|q| q == "pageSize")
+            && !query_pairs.iter().any(|(k, _)| k == "pageSize")
+        {
+            query_pairs.push(("pageSize".into(), ps.to_string()));
+        } else if api_name != "compute"
+            && method.query_params.iter().any(|q| q == "maxResults")
+            && !query_pairs.iter().any(|(k, _)| k == "maxResults")
+        {
+            query_pairs.push(("maxResults".into(), ps.to_string()));
+        }
     }
 
     let base = ctx.resolve_api_base_url(api_name, &default_base);
@@ -1014,10 +1093,22 @@ pub fn execute_declarative(
         let mut all_items = Vec::new();
         let mut page_token: Option<String> = None;
         let mut seen_tokens: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let post_body_page_token =
+            method.http_method == "POST" && !method.query_params.iter().any(|q| q == "pageToken");
         for _page in 0..MAX_LIST_PAGES {
             let mut page_q = query_pairs.clone();
+            let mut page_body = body_to_send.clone();
             if let Some(ref pt) = page_token {
-                page_q.push(("pageToken".into(), pt.clone()));
+                if post_body_page_token {
+                    let obj = page_body
+                        .get_or_insert_with(|| Value::Object(Map::new()))
+                        .as_object_mut();
+                    if let Some(map) = obj {
+                        map.insert("pageToken".into(), Value::String(pt.clone()));
+                    }
+                } else {
+                    page_q.push(("pageToken".into(), pt.clone()));
+                }
             }
             let qrefs: Vec<(&str, &str)> = page_q
                 .iter()
@@ -1030,7 +1121,7 @@ pub fn execute_declarative(
                 &method.http_method,
                 &page_url,
                 Some(&token),
-                body_to_send.as_ref(),
+                page_body.as_ref(),
                 extra_headers.as_ref(),
             )?;
             if !resp.is_success() {
@@ -1471,7 +1562,16 @@ fn apply_param(
         return;
     }
     if method.query_params.iter().any(|q| q == api_field) {
-        query_pairs.push((api_field.to_string(), value.to_string()));
+        let qval = if param_type == "bool" {
+            if matches!(value.to_ascii_lowercase().as_str(), "true" | "1" | "yes") {
+                "True".to_string()
+            } else {
+                "False".to_string()
+            }
+        } else {
+            value.to_string()
+        };
+        query_pairs.push((api_field.to_string(), qval));
     } else {
         insert_dotted_json(body_root, api_field, parse_typed_value(value, param_type));
     }
@@ -1542,7 +1642,10 @@ fn extract_list_items(json: &Value) -> Vec<Value> {
                 k.as_str(),
                 "nextPageToken"
                     | "unreachable"
+                    | "unreachables"
                     | "unreachableLocations"
+                    | "unreachableInstancePartitions"
+                    | "missingZones"
                     | "failedLocations"
                     | "warnings"
                     | "errors"

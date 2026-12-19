@@ -60,6 +60,8 @@ impl ConfigStore {
             PathBuf::from(".config/gcloud")
         };
 
+        // Match Python `gcloud`: empty/whitespace `--configuration` falls back to env/active_config,
+        // while non-empty invalid names (e.g. `--configuration=BAD_UPPER`) fail closed on validation.
         let active_config_name = config_override
             .filter(|s| !s.trim().is_empty())
             .map(|s| s.to_string())
@@ -115,16 +117,88 @@ impl ConfigStore {
             fs::create_dir_all(&cfg_dir)?;
         }
         let default_file = self.config_file_path("default");
-        if !default_file.exists() {
-            fs::write(&default_file, "")?;
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&default_file)
+        {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if fs::symlink_metadata(&default_file)
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false)
+                {
+                    return Err(GcloudError::CommandError {
+                        command: "gcloud.config".into(),
+                        message: format!(
+                            "Refusing to follow symlink at configuration file [{}].",
+                            default_file.display()
+                        ),
+                    });
+                }
+            }
+            Err(e) => return Err(e.into()),
         }
         let active_path = self.config_dir.join("active_config");
-        if !active_path.exists() {
-            // Only initialize `active_config` with `"default"`, never persisting an ephemeral
-            // `--configuration` / `CLOUDSDK_ACTIVE_CONFIG_NAME` override!
-            fs::write(&active_path, "default")?;
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&active_path)
+        {
+            Ok(mut f) => {
+                use std::io::Write;
+                // Only initialize `active_config` with `"default"`, never persisting an ephemeral
+                // `--configuration` / `CLOUDSDK_ACTIVE_CONFIG_NAME` override!
+                f.write_all(b"default")?;
+                f.sync_all()?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if fs::symlink_metadata(&active_path)
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false)
+                {
+                    return Err(GcloudError::CommandError {
+                        command: "gcloud.config".into(),
+                        message: format!(
+                            "Refusing to follow symlink at [{}].",
+                            active_path.display()
+                        ),
+                    });
+                }
+            }
+            Err(e) => return Err(e.into()),
         }
         Ok(())
+    }
+
+    fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("config");
+        let tmp_path = path.with_file_name(format!(
+            ".{file_name}.tmp.{}.{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let write_res = (|| -> Result<()> {
+            use std::io::Write;
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)?;
+            f.write_all(bytes)?;
+            f.sync_all()?;
+            fs::rename(&tmp_path, path)?;
+            Ok(())
+        })();
+        if write_res.is_err() {
+            let _ = fs::remove_file(&tmp_path);
+        }
+        write_res
     }
 
     pub fn read_ini(path: &Path) -> BTreeMap<String, BTreeMap<String, String>> {
@@ -394,6 +468,15 @@ impl ConfigStore {
             return Err(GcloudError::CommandError {
                 command: "gcloud.config.set".into(),
                 message: format!("Invalid property name [{section}/{name}]."),
+            });
+        }
+        if section == "core" && name == "universe_domain" && !is_valid_universe_domain(value.trim())
+        {
+            return Err(GcloudError::CommandError {
+                command: "gcloud.config.set".into(),
+                message: format!(
+                    "Invalid value [{value}] for property [core/universe_domain]: must be a valid DNS hostname."
+                ),
             });
         }
         Ok(())
@@ -767,12 +850,9 @@ impl ConfigStore {
                 }
             }
         }
-        if out.is_empty()
-            && self.active_config_name != "NONE"
-            && self.validate_active_config().is_ok()
-        {
+        if out.is_empty() && self.active_config_name == "default" {
             out.push(ConfigurationInfo {
-                name: self.active_config_name.clone(),
+                name: "default".to_string(),
                 is_active: true,
                 properties: BTreeMap::new(),
             });
@@ -810,8 +890,7 @@ impl ConfigStore {
 
     pub fn activate_configuration(&self, name: &str) -> Result<()> {
         if name == "NONE" {
-            fs::create_dir_all(&self.config_dir)?;
-            fs::write(self.config_dir.join("active_config"), "NONE")?;
+            Self::atomic_write_file(&self.config_dir.join("active_config"), b"NONE")?;
             return Ok(());
         }
         validate_config_name(name)?;
@@ -822,8 +901,7 @@ impl ConfigStore {
                 message: format!("Cannot activate configuration [{name}], it does not exist."),
             });
         }
-        fs::create_dir_all(&self.config_dir)?;
-        fs::write(self.config_dir.join("active_config"), name)?;
+        Self::atomic_write_file(&self.config_dir.join("active_config"), name.as_bytes())?;
         Ok(())
     }
 
@@ -833,7 +911,10 @@ impl ConfigStore {
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
-        if name == self.active_config_name || persisted_active.as_deref() == Some(name) {
+        if name == self.active_config_name
+            || persisted_active.as_deref() == Some(name)
+            || (persisted_active.is_none() && name == "default")
+        {
             return Err(GcloudError::CommandError {
                 command: "gcloud.config.configurations.delete".into(),
                 message: format!(
@@ -882,10 +963,19 @@ impl ConfigStore {
         if persisted_active.as_deref() == Some(old_name)
             || (persisted_active.is_none() && old_name == "default")
         {
-            fs::write(self.config_dir.join("active_config"), new_name)?;
+            Self::atomic_write_file(&self.config_dir.join("active_config"), new_name.as_bytes())?;
         }
         Ok(())
     }
+}
+
+fn is_valid_universe_domain(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with('.')
+        && !s.ends_with('.')
+        && !s.contains("..")
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
 }
 
 fn validate_config_name(name: &str) -> Result<()> {
@@ -979,19 +1069,33 @@ impl RuntimeContext {
         self.config.get_property("core", "account", &self.flags)
     }
 
-    pub fn universe_domain(&self) -> String {
-        self.config
+    pub fn validated_universe_domain(&self) -> Result<String> {
+        match self
+            .config
             .get_property("core", "universe_domain", &self.flags)
-            .map(|s| s.trim().to_string())
-            .filter(|s| {
-                !s.is_empty()
-                    && !s.starts_with('.')
-                    && !s.ends_with('.')
-                    && !s.contains("..")
-                    && s.bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
-            })
-            .unwrap_or_else(|| "googleapis.com".to_string())
+        {
+            None => Ok("googleapis.com".to_string()),
+            Some(raw) => {
+                let s = raw.trim().to_string();
+                if s.is_empty() {
+                    Ok("googleapis.com".to_string())
+                } else if is_valid_universe_domain(&s) {
+                    Ok(s)
+                } else {
+                    Err(GcloudError::CommandError {
+                        command: self.command_dot_path.clone(),
+                        message: format!(
+                            "Invalid value [{raw}] for property [core/universe_domain]: must be a valid DNS hostname."
+                        ),
+                    })
+                }
+            }
+        }
+    }
+
+    pub fn universe_domain(&self) -> String {
+        self.validated_universe_domain()
+            .unwrap_or_else(|_| "googleapis.com".to_string())
     }
 
     pub fn api_endpoint_override(&self, api_name: &str) -> Option<String> {

@@ -174,6 +174,8 @@ pub struct DeclarativeCommandSpec {
     pub removed_flags: Vec<String>,
     #[serde(default)]
     pub is_list: bool,
+    #[serde(default)]
+    pub request_id_field: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -186,6 +188,8 @@ pub struct DeclarativeParam {
     pub default_value: Option<String>,
     pub help_text: String,
     pub choices: BTreeMap<String, String>,
+    #[serde(default)]
+    pub is_positional: bool,
 }
 
 const MAX_REGISTRY_DECOMPRESSED_BYTES: u64 = 256 * 1024 * 1024;
