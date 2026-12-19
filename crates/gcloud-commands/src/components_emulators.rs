@@ -3,7 +3,7 @@ use gcloud_core::{GcloudError, Result, RuntimeContext};
 use gcloud_declarative::ParsedCmdArgs;
 use gcloud_format::format_list;
 use gcloud_plugins::catalog::{OFFICIAL_COMPONENTS, find_component, is_native_builtin};
-use gcloud_plugins::emulators::{default_emulator_port, emulator_env_init, start_local_emulator};
+use gcloud_plugins::emulators::{default_emulator_port, start_local_emulator};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::fs;
@@ -100,29 +100,11 @@ pub fn dispatch_emulators(
                     .map(|(k, v)| (k.to_string(), json!(v)))
                     .collect(),
             };
-            if ctx
-                .flags
-                .format
-                .as_deref()
-                .map(|s| s.trim())
-                .is_some_and(|s| !s.is_empty())
-            {
-                let val = Value::Object(env_map);
-                let opts = make_display_options(ctx, "config[export]");
-                return Ok(Some(CommandOutput::ok(gcloud_format::format_single(
-                    &val, &opts,
-                ))));
-            }
-            if *svc == "datastore" {
-                let mut out = String::new();
-                for (k, v) in &env_map {
-                    if let Some(s) = v.as_str() {
-                        out.push_str(&format!("export {k}={s}\n"));
-                    }
-                }
-                return Ok(Some(CommandOutput::ok(out)));
-            }
-            Ok(Some(CommandOutput::ok(emulator_env_init(svc, &hp))))
+            let val = Value::Object(env_map);
+            let opts = make_display_options(ctx, "config[export]");
+            Ok(Some(CommandOutput::ok(gcloud_format::format_single(
+                &val, &opts,
+            ))))
         }
         [svc, "env-unset"] => {
             if !matches!(

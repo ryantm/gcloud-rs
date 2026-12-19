@@ -48,6 +48,16 @@ pub fn dispatch_spanner(
             Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         ["instances", "create"] => {
+            crate::reject_mutex_flags(
+                ctx,
+                &[
+                    (
+                        "--processing-units",
+                        args.flag("processing-units").is_some(),
+                    ),
+                    ("--nodes", args.flag("nodes").is_some()),
+                ],
+            )?;
             let project = ctx.require_project()?;
             let inst = req_pos(ctx, args, "INSTANCE")?;
             let config_raw = req_flag(ctx, args, "config")?;

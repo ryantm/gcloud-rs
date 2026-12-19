@@ -458,6 +458,14 @@ impl AuthManager {
         ctx: &RuntimeContext,
         http: &HttpClient,
     ) -> Result<(String, Option<DateTime<Utc>>)> {
+        // Upstream store.py precedence: CLOUDSDK_AUTH_ACCESS_TOKEN > auth/access_token_file
+        if let Ok(tok) = std::env::var("CLOUDSDK_AUTH_ACCESS_TOKEN") {
+            let tok = tok.trim().to_string();
+            if !tok.is_empty() {
+                return Ok((tok, None));
+            }
+        }
+
         if let Some(tok_file) = ctx
             .config
             .get_property("auth", "access_token_file", &ctx.flags)
@@ -475,13 +483,6 @@ impl AuthManager {
                 )));
             }
             return Ok((tok, None));
-        }
-
-        if let Ok(tok) = std::env::var("CLOUDSDK_AUTH_ACCESS_TOKEN") {
-            let tok = tok.trim().to_string();
-            if !tok.is_empty() {
-                return Ok((tok, None));
-            }
         }
 
         if let Some(cred_file) =
@@ -539,6 +540,17 @@ impl AuthManager {
         lifetime_secs: Option<u64>,
         scopes: Option<&[String]>,
     ) -> Result<(String, Option<DateTime<Utc>>)> {
+        let has_impersonation = ctx
+            .config
+            .get_explicit_property("auth", "impersonate_service_account", &ctx.flags)
+            .is_some_and(|s| !s.is_empty());
+        // When not using CLI --impersonate-service-account, pass scopes/lifetime into the
+        // credential exchange itself (and fail closed if unsupported) so --scopes is never ignored.
+        let (exch_scopes, exch_lifetime) = if has_impersonation {
+            (None, None)
+        } else {
+            (scopes, lifetime_secs)
+        };
         if let Ok(gac) = std::env::var("GOOGLE_APPLICATION_CREDENTIALS")
             && !gac.is_empty()
         {
@@ -550,15 +562,33 @@ impl AuthManager {
                     ),
                 }
             })?;
-            let (token, expiry) = Self::exchange_credential_json(ctx, http, &raw)?;
+            let (token, expiry, _) = Self::exchange_credential_json_with_options(
+                ctx,
+                http,
+                &raw,
+                exch_scopes,
+                exch_lifetime,
+            )?;
             return Self::maybe_impersonate(ctx, http, token, Some(expiry), lifetime_secs, scopes);
         }
         let adc = Self::adc_path(ctx);
         let (base_tok, base_exp) = if adc.exists() {
             let raw = fs::read_to_string(&adc)?;
-            let (token, expiry) = Self::exchange_credential_json(ctx, http, &raw)?;
+            let (token, expiry, _) = Self::exchange_credential_json_with_options(
+                ctx,
+                http,
+                &raw,
+                exch_scopes,
+                exch_lifetime,
+            )?;
             (token, Some(expiry))
         } else if let Ok((tok, exp)) = Self::fetch_metadata_access_token() {
+            if !has_impersonation && (scopes.is_some() || lifetime_secs.is_some()) {
+                return Err(GcloudError::CommandError {
+                    command: ctx.command_dot_path.clone(),
+                    message: "Custom --scopes and --lifetime are not supported for GCE metadata credentials without --impersonate-service-account.".into(),
+                });
+            }
             (tok, Some(exp))
         } else {
             return Err(GcloudError::CommandError {
@@ -1184,15 +1214,38 @@ impl AuthManager {
         http: &HttpClient,
         raw_json: &str,
     ) -> Result<(String, DateTime<Utc>, Option<String>)> {
+        Self::exchange_credential_json_with_options(ctx, http, raw_json, None, None)
+    }
+
+    fn exchange_credential_json_with_options(
+        ctx: &RuntimeContext,
+        http: &HttpClient,
+        raw_json: &str,
+        scopes: Option<&[String]>,
+        lifetime_secs: Option<u64>,
+    ) -> Result<(String, DateTime<Utc>, Option<String>)> {
         let val: Value = serde_json::from_str(raw_json)
             .map_err(|e| GcloudError::AuthError(format!("Malformed credentials JSON: {e}")))?;
         let cred_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
         match cred_type {
             "service_account" => {
+                if lifetime_secs.is_some() {
+                    return Err(GcloudError::CommandError {
+                        command: ctx.command_dot_path.clone(),
+                        message:
+                            "The --lifetime flag is only supported for impersonated credentials."
+                                .into(),
+                    });
+                }
                 let sa: ServiceAccountKey = serde_json::from_value(val).map_err(|e| {
                     GcloudError::AuthError(format!("Invalid service account JSON: {e}"))
                 })?;
-                let (tok, exp) = Self::exchange_service_account(ctx, http, &sa)?;
+                let scope_str = scopes
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.join(" "))
+                    .unwrap_or_else(|| "https://www.googleapis.com/auth/cloud-platform".into());
+                let (tok, exp) =
+                    Self::exchange_service_account_with_scope(ctx, http, &sa, &scope_str)?;
                 Ok((tok, exp, None))
             }
             "impersonated_service_account" => {
@@ -1214,10 +1267,16 @@ impl AuthManager {
                 let src_raw = serde_json::to_string(src).unwrap_or_default();
                 let (src_tok, _) = Self::exchange_credential_json(ctx, http, &src_raw)?;
                 let mut body_obj = serde_json::Map::new();
-                body_obj.insert(
-                    "scope".into(),
-                    serde_json::json!(["https://www.googleapis.com/auth/cloud-platform"]),
-                );
+                let effective_scopes: Vec<String> = scopes
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_vec())
+                    .unwrap_or_else(|| {
+                        vec!["https://www.googleapis.com/auth/cloud-platform".into()]
+                    });
+                body_obj.insert("scope".into(), serde_json::json!(effective_scopes));
+                if let Some(secs) = lifetime_secs {
+                    body_obj.insert("lifetime".into(), serde_json::json!(format!("{secs}s")));
+                }
                 if let Some(dels) = val.get("delegates") {
                     body_obj.insert("delegates".into(), dels.clone());
                 }
@@ -1250,6 +1309,12 @@ impl AuthManager {
                 Ok((tok, exp, None))
             }
             "authorized_user" | "" => {
+                if scopes.is_some() || lifetime_secs.is_some() {
+                    return Err(GcloudError::CommandError {
+                        command: ctx.command_dot_path.clone(),
+                        message: "Custom --scopes and --lifetime are not supported for authorized_user credentials without --impersonate-service-account.".into(),
+                    });
+                }
                 let au: AuthorizedUserCreds = serde_json::from_value(val).map_err(|e| {
                     GcloudError::AuthError(format!("Invalid authorized_user JSON: {e}"))
                 })?;
@@ -1261,20 +1326,38 @@ impl AuthManager {
         }
     }
 
+    /// Upstream `creds.py:GetEffectiveTokenUriFromCreds` 3-step precedence:
+    /// 1. `auth/token_host` property/env override
+    /// 2. Custom non-default `token_uri` from the credential JSON
+    /// 3. `https://oauth2.<universe_domain>/token`
+    fn resolve_token_uri(ctx: &RuntimeContext, cred_token_uri: Option<&str>) -> Result<String> {
+        let uri = if let Some(host) = ctx
+            .config
+            .get_explicit_property("auth", "token_host", &ctx.flags)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            host
+        } else if let Some(raw) = cred_token_uri.map(str::trim).filter(|s| {
+            !s.is_empty()
+                && *s != "https://oauth2.googleapis.com/token"
+                && *s != "https://oauth2.mtls.googleapis.com/token"
+        }) {
+            raw.to_string()
+        } else {
+            format!("https://oauth2.{}/token", ctx.validated_universe_domain()?)
+        };
+        validate_token_endpoint_url(&uri)?;
+        Ok(uri)
+    }
+
     fn exchange_service_account_id_token(
         ctx: &RuntimeContext,
         http: &HttpClient,
         sa: &ServiceAccountKey,
         audience: &str,
     ) -> Result<String> {
-        let default_token_uri =
-            format!("https://oauth2.{}/token", ctx.validated_universe_domain()?);
-        let token_uri = sa
-            .token_uri
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&default_token_uri);
-        validate_token_endpoint_url(token_uri)?;
+        let token_uri = Self::resolve_token_uri(ctx, sa.token_uri.as_deref())?;
         let now = Utc::now().timestamp();
         let exp = now + 3600;
         let mut header_map = serde_json::Map::new();
@@ -1315,7 +1398,7 @@ impl AuthManager {
         headers.insert("content-length".into(), form_body.len().to_string());
         let resp = http.execute_no_redirects(&HttpRequest {
             method: "POST".into(),
-            url: token_uri.into(),
+            url: token_uri,
             headers,
             body: form_body.as_bytes().to_vec(),
         })?;
@@ -1333,33 +1416,13 @@ impl AuthManager {
             .ok_or_else(|| GcloudError::AuthError("Token response missing id_token".into()))
     }
 
-    fn exchange_service_account(
-        ctx: &RuntimeContext,
-        http: &HttpClient,
-        sa: &ServiceAccountKey,
-    ) -> Result<(String, DateTime<Utc>)> {
-        Self::exchange_service_account_with_scope(
-            ctx,
-            http,
-            sa,
-            "https://www.googleapis.com/auth/cloud-platform",
-        )
-    }
-
     fn exchange_service_account_with_scope(
         ctx: &RuntimeContext,
         http: &HttpClient,
         sa: &ServiceAccountKey,
         scope: &str,
     ) -> Result<(String, DateTime<Utc>)> {
-        let default_token_uri =
-            format!("https://oauth2.{}/token", ctx.validated_universe_domain()?);
-        let token_uri = sa
-            .token_uri
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&default_token_uri);
-        validate_token_endpoint_url(token_uri)?;
+        let token_uri = Self::resolve_token_uri(ctx, sa.token_uri.as_deref())?;
         let now = Utc::now().timestamp();
         let exp = now + 3600;
 
@@ -1396,7 +1459,7 @@ impl AuthManager {
         let form_body = format!(
             "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion={assertion}"
         );
-        Self::post_token_form(ctx, http, token_uri, &form_body)
+        Self::post_token_form(ctx, http, &token_uri, &form_body)
     }
 
     fn exchange_refresh_token_full(
@@ -1404,21 +1467,14 @@ impl AuthManager {
         http: &HttpClient,
         au: &AuthorizedUserCreds,
     ) -> Result<(String, DateTime<Utc>, Option<String>)> {
-        let default_token_uri =
-            format!("https://oauth2.{}/token", ctx.validated_universe_domain()?);
-        let token_uri = au
-            .token_uri
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&default_token_uri);
-        validate_token_endpoint_url(token_uri)?;
+        let token_uri = Self::resolve_token_uri(ctx, au.token_uri.as_deref())?;
         let form_body = gcloud_http::build_query_string(&[
             ("client_id", &au.client_id),
             ("client_secret", &au.client_secret),
             ("grant_type", "refresh_token"),
             ("refresh_token", &au.refresh_token),
         ]);
-        Self::post_token_form_full(ctx, http, token_uri, &form_body)
+        Self::post_token_form_full(ctx, http, &token_uri, &form_body)
     }
 
     fn post_token_form(
@@ -1451,7 +1507,7 @@ impl AuthManager {
 
         let resp = http.execute_no_redirects(&HttpRequest {
             method: "POST".into(),
-            url: token_uri.into(),
+            url: token_uri.to_string(),
             headers,
             body: form_body.as_bytes().to_vec(),
         })?;

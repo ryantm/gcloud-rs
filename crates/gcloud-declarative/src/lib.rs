@@ -68,13 +68,28 @@ pub fn execute_declarative(
                 message: format!("Malformed collection '{}'", spec.collection),
             })?;
 
+    let active_track = if ctx.command_dot_path.starts_with("gcloud.alpha.") {
+        gcloud_registry::ReleaseTrack::Alpha
+    } else if ctx.command_dot_path.starts_with("gcloud.beta.") {
+        gcloud_registry::ReleaseTrack::Beta
+    } else if ctx.command_dot_path.starts_with("gcloud.preview.") {
+        gcloud_registry::ReleaseTrack::Preview
+    } else {
+        gcloud_registry::ReleaseTrack::Ga
+    };
+    let effective_api_version = spec
+        .track_api_versions
+        .get(&active_track)
+        .map(|s| s.as_str())
+        .or(spec.api_version.as_deref());
+
     let api = registry
-        .get_api(api_name, spec.api_version.as_deref())
+        .get_api(api_name, effective_api_version)
         .ok_or_else(|| GcloudError::CommandError {
             command: ctx.command_dot_path.clone(),
             message: format!(
                 "API '{}' (version {:?}) not found in compiled registry",
-                api_name, spec.api_version
+                api_name, effective_api_version
             ),
         })?;
 
@@ -262,45 +277,47 @@ pub fn execute_declarative(
         }
     }
 
-    // Validate unexpected positional arguments, required params, and choices BEFORE auth / network I/O
-    if !args.positionals.is_empty()
-        && !spec.resource_is_positional
-        && !matches!(
-            spec.method.as_str(),
-            "create" | "insert" | "get" | "delete" | "patch" | "update"
-        )
-    {
-        let template_check = method.flat_path.as_deref().unwrap_or(&method.relative_path);
-        let has_positional_param = spec.params.iter().any(|p| p.is_positional);
-        let template_accepts_pos = has_positional_param
-            || (res_spec.is_none()
-                && !template_check.is_empty()
-                && (template_check.contains("{name}")
-                    || template_check.contains("{+name}")
-                    || template_check.contains("{resource}")
-                    || template_check.contains("{+resource}")));
-        if !template_accepts_pos {
-            return Err(GcloudError::UnrecognizedArguments {
-                command: ctx.command_dot_path.clone(),
-                args: args.positionals.join(" "),
-            });
-        }
-    }
-
-    let active_track = if ctx.command_dot_path.starts_with("gcloud.alpha.") {
-        gcloud_registry::ReleaseTrack::Alpha
-    } else if ctx.command_dot_path.starts_with("gcloud.beta.") {
-        gcloud_registry::ReleaseTrack::Beta
-    } else if ctx.command_dot_path.starts_with("gcloud.preview.") {
-        gcloud_registry::ReleaseTrack::Preview
-    } else {
-        gcloud_registry::ReleaseTrack::Ga
-    };
     let active_params: Vec<&gcloud_registry::DeclarativeParam> = spec
         .params
         .iter()
         .filter(|p| p.release_tracks.is_empty() || p.release_tracks.contains(&active_track))
         .collect();
+    let positional_params: Vec<&gcloud_registry::DeclarativeParam> = active_params
+        .iter()
+        .copied()
+        .filter(|p| p.is_positional)
+        .collect();
+
+    // Validate exact positional argument arity BEFORE auth / network I/O
+    if !args.positionals.is_empty() {
+        let template_check = method.flat_path.as_deref().unwrap_or(&method.relative_path);
+        let res_pos_slot = if res_spec.is_some() {
+            spec.resource_is_positional
+        } else if !positional_params.is_empty() {
+            false
+        } else {
+            spec.resource_is_positional
+                || matches!(
+                    spec.method.as_str(),
+                    "create" | "insert" | "get" | "delete" | "patch" | "update"
+                )
+                || (!template_check.is_empty()
+                    && (template_check.contains("{name}")
+                        || template_check.contains("{+name}")
+                        || template_check.contains("{resource}")
+                        || template_check.contains("{+resource}")))
+        };
+        let unbounded_pos = positional_params.last().is_some_and(|p| p.repeated);
+        if !unbounded_pos {
+            let max_pos = usize::from(res_pos_slot) + positional_params.len();
+            if args.positionals.len() > max_pos {
+                return Err(GcloudError::UnrecognizedArguments {
+                    command: ctx.command_dot_path.clone(),
+                    args: args.positionals[max_pos..].join(" "),
+                });
+            }
+        }
+    }
 
     // Bind positional `arguments.params` (e.g. `filestore backups describe <BACKUP>`, `dataplex entries search <QUERY>`)
     // sequentially from `args.positionals` (offset by 1 if a separate positional `res_spec` consumes index 0).
@@ -312,11 +329,6 @@ pub fn execute_declarative(
         } else {
             0usize
         };
-        let positional_params: Vec<&gcloud_registry::DeclarativeParam> = active_params
-            .iter()
-            .copied()
-            .filter(|p| p.is_positional)
-            .collect();
         for (idx, p) in positional_params.iter().enumerate() {
             if next_pos >= args.positionals.len() {
                 break;
@@ -392,21 +404,93 @@ pub fn execute_declarative(
                     .filter(|s| !s.is_empty())
                     .collect()
             } else {
-                pos_vals
+                pos_vals.clone()
             };
             for raw in vals_to_check {
+                let norm_raw = raw.to_ascii_lowercase().replace('_', "-");
                 let valid = param.choices.contains_key(&raw)
-                    || param.choices.keys().any(|k| k.eq_ignore_ascii_case(&raw))
-                    || param.choices.values().any(|v| v.eq_ignore_ascii_case(&raw));
+                    || param.choices.keys().any(|k| {
+                        k.eq_ignore_ascii_case(&raw)
+                            || k.to_ascii_lowercase().replace('_', "-") == norm_raw
+                    });
                 if !valid {
                     let allowed: Vec<&str> = param.choices.keys().map(|s| s.as_str()).collect();
                     return Err(GcloudError::InvalidArgument {
                         command: ctx.command_dot_path.clone(),
                         flag: format!("--{}", param.arg_name),
                         message: format!(
-                            "Invalid choice: '{raw}'. Valid choices are [{}].",
+                            "Invalid choice: '{norm_raw}'. Valid choices are [{}].",
                             allowed.join(", ")
                         ),
+                    });
+                }
+            }
+        }
+        // Validate dict / `__update_map__` `KEY=VALUE` syntax BEFORE auth / network I/O
+        if (param.param_type == "dict" || param.api_field.starts_with("__update_map__"))
+            && !pos_vals.is_empty()
+        {
+            for raw in &pos_vals {
+                if raw.is_empty() {
+                    continue;
+                }
+                for pair in split_gcloud_list_value(raw) {
+                    if pair.is_empty() {
+                        continue;
+                    }
+                    match pair.split_once('=') {
+                        None => {
+                            return Err(GcloudError::InvalidArgument {
+                                command: ctx.command_dot_path.clone(),
+                                flag: format!("--{}", param.arg_name),
+                                message: format!("Bad syntax for dict arg: [{pair}]."),
+                            });
+                        }
+                        Some((k, _)) if k.trim().is_empty() => {
+                            return Err(GcloudError::InvalidArgument {
+                                command: ctx.command_dot_path.clone(),
+                                flag: format!("--{}", param.arg_name),
+                                message: format!("Invalid flag value [{pair}]"),
+                            });
+                        }
+                        Some(_) => {}
+                    }
+                }
+            }
+        }
+        // Validate numeric (`int`/`long`/`uint`/`float`/`double`) params BEFORE auth / network I/O
+        if !pos_vals.is_empty()
+            && matches!(
+                param.param_type.as_str(),
+                "int" | "long" | "int32" | "int64" | "uint32" | "uint64" | "float" | "double"
+            )
+        {
+            let flag_label = if param.is_positional {
+                param.arg_name.to_ascii_uppercase().replace('-', "_")
+            } else {
+                format!("--{}", param.arg_name)
+            };
+            let vals_to_check: Vec<String> = if param.repeated {
+                pos_vals
+                    .iter()
+                    .flat_map(|v| split_gcloud_list_value(v))
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            } else {
+                pos_vals
+            };
+            for raw in vals_to_check {
+                let ok = match param.param_type.as_str() {
+                    "int" | "long" | "int32" | "int64" => raw.parse::<i64>().is_ok(),
+                    "uint32" | "uint64" => raw.parse::<u64>().is_ok(),
+                    "float" | "double" => raw.parse::<f64>().is_ok_and(|f| f.is_finite()),
+                    _ => true,
+                };
+                if !ok {
+                    return Err(GcloudError::InvalidArgument {
+                        command: ctx.command_dot_path.clone(),
+                        flag: flag_label,
+                        message: format!("invalid {} value: '{raw}'", param.param_type),
                     });
                 }
             }
@@ -488,7 +572,7 @@ pub fn execute_declarative(
                 .into_iter()
                 .find(|ph| method.relative_path.contains(ph))
         {
-            let target_val =
+            let mut target_val =
                 if ph == "{+parent}" && matches!(spec.method.as_str(), "create" | "insert") {
                     // Strip child collection + resource id (`projects/p/schemas/s` -> `projects/p`)
                     let segs: Vec<&str> = full_name.split('/').collect();
@@ -500,6 +584,15 @@ pub fn execute_declarative(
                 } else {
                     full_name.clone()
                 };
+            // If `pvars["projectsId"]` was updated after initial parsing (e.g. `pubsublite`
+            // translating project ID -> project number), rewrite the `projects/<id>` segment.
+            if let Some(resolved_proj) = pvars.get("projectsId").filter(|s| !s.is_empty()) {
+                let mut segs: Vec<&str> = target_val.split('/').collect();
+                if segs.len() >= 2 && segs[0] == "projects" && segs[1] != resolved_proj.as_str() {
+                    segs[1] = resolved_proj.as_str();
+                    target_val = segs.join("/");
+                }
+            }
             // Validate target_val against method.flat_path literal collection segments to prevent
             // cross-resource DELETE/PATCH/GET redirection (e.g. `workflows delete projects/p/locations/l/operations/op`).
             if let Some(fp) = method.flat_path.as_deref().filter(|s| !s.is_empty()) {
@@ -643,12 +736,11 @@ pub fn execute_declarative(
         if let Some(mapped) = param.choices.get(raw) {
             return mapped.clone();
         }
-        // Case-insensitive choice lookup (matches Python ChoiceEnumMapper)
-        if let Some((_, mapped)) = param
-            .choices
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(raw))
-        {
+        // Case- and separator-normalized choice lookup (matches Python ChoiceEnumMapper)
+        let norm_raw = raw.to_ascii_lowercase().replace('_', "-");
+        if let Some((_, mapped)) = param.choices.iter().find(|(k, _)| {
+            k.eq_ignore_ascii_case(raw) || k.to_ascii_lowercase().replace('_', "-") == norm_raw
+        }) {
             return mapped.clone();
         }
         // Upstream enum query params like `view=basic` / `accessLevelFormat=as-defined` map to UPPER_SNAKE_CASE
@@ -807,7 +899,7 @@ pub fn execute_declarative(
             }
         })
     };
-    for param in &spec.params {
+    for param in &active_params {
         if let Some(target) = strip_pseudo(&param.api_field, "__clear_map__", "labels")
             .or_else(|| strip_pseudo(&param.api_field, "__clear_labels__", "labels"))
         {
@@ -884,7 +976,7 @@ pub fn execute_declarative(
     }
     // If a direct map param (e.g. `--labels=a=1`) was provided alongside `--clear-labels`,
     // preserve its entries as updates on top of the clear instead of clobbering them to `{}`.
-    for param in &spec.params {
+    for param in &active_params {
         let is_direct_dict = param.param_type == "dict"
             && !param.api_field.starts_with("__")
             && !param.api_field.is_empty();
@@ -1020,7 +1112,7 @@ pub fn execute_declarative(
         for field in &scalar_clears {
             push_mask(field);
         }
-        for param in &spec.params {
+        for param in &active_params {
             let neg_arg = format!("no-{}", param.arg_name);
             let provided = !args.flag_values(&param.arg_name).is_empty() || args.has_flag(&neg_arg);
             if provided
@@ -1200,7 +1292,6 @@ pub fn execute_declarative(
         }
         if ctx.flags.uri {
             let id_field = spec.response_id_field.as_deref().unwrap_or("name");
-            let base_clean = base.trim_end_matches('/');
             let list_url_clean = join_declarative_url(&base, &resolved_path);
             let list_url_clean = list_url_clean.trim_end_matches('/');
             for item in &mut all_items {
@@ -1218,9 +1309,9 @@ pub fn execute_declarative(
                     } else if id_val.contains('/') {
                         let rel = id_val.trim_start_matches('/');
                         if rel.starts_with(&format!("{}/", api.version)) {
-                            format!("{base_clean}/{rel}")
+                            join_declarative_url(&base, rel)
                         } else {
-                            format!("{base_clean}/{}/{rel}", api.version)
+                            join_declarative_url(&base, &format!("{}/{rel}", api.version))
                         }
                     } else {
                         format!("{list_url_clean}/{id_val}")

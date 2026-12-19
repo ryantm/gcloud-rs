@@ -124,11 +124,16 @@ fn validate_format_depth(fmt: &str, depth: usize) -> Result<(), String> {
     if matches!(
         parsed_name.as_str(),
         "table" | "csv" | "value" | "get" | "multi"
-    ) && parsed_inner.trim().is_empty()
-    {
-        return Err(format!(
-            "Format [{parsed_name}] requires a non-empty projection [{trimmed}]."
-        ));
+    ) {
+        if parsed_inner.trim().is_empty() {
+            return Err(format!(
+                "Format [{parsed_name}] requires a non-empty projection [{trimmed}]."
+            ));
+        }
+        let raw_cols = split_top_level_preserving_empty(&parsed_inner, ',');
+        if raw_cols.is_empty() || raw_cols.iter().any(|c| c.trim().is_empty()) {
+            return Err(format!("Non-empty key name expected [{trimmed}]."));
+        }
     }
     if parsed_name == "multi" {
         for raw_spec in projection::split_top_level(&parsed_inner, ',') {
@@ -637,7 +642,7 @@ fn project_object(item: &Value, inner: &str) -> Value {
                 if c.key.is_empty() || c.key == "." {
                     return val;
                 }
-                insert_projected_path(&mut root, &c.key, val);
+                insert_projected_path(&mut root, &c.key, val, Some(item));
             }
         } else {
             let val = projection::eval_column_value(item, c);
@@ -647,7 +652,7 @@ fn project_object(item: &Value, inner: &str) -> Value {
                 } else {
                     c.key.clone()
                 };
-                insert_projected_path(&mut root, &target_key, val);
+                insert_projected_path(&mut root, &target_key, val, Some(item));
             }
         }
     }
@@ -973,7 +978,12 @@ fn render_multi(
     out
 }
 
-fn insert_projected_path(map: &mut serde_json::Map<String, Value>, path: &str, val: Value) {
+fn insert_projected_path(
+    map: &mut serde_json::Map<String, Value>,
+    path: &str,
+    val: Value,
+    source_root: Option<&Value>,
+) {
     let raw_parts = projection::split_path_segments(path);
     if raw_parts.len() > MAX_FORMAT_DEPTH {
         return;
@@ -982,7 +992,7 @@ fn insert_projected_path(map: &mut serde_json::Map<String, Value>, path: &str, v
     enum ArrKind {
         None,
         Whole,
-        Index,
+        Index(isize),
     }
     fn segment_arr_kind(seg: &str) -> ArrKind {
         if let Some(open) = seg.find('[')
@@ -992,13 +1002,31 @@ fn insert_projected_path(map: &mut serde_json::Map<String, Value>, path: &str, v
             if inside.is_empty() {
                 return ArrKind::Whole;
             }
-            if inside.parse::<usize>().is_ok() {
-                return ArrKind::Index;
+            if let Ok(idx) = inside.parse::<isize>() {
+                return ArrKind::Index(idx);
             }
         }
         ArrKind::None
     }
-    fn insert_segs(map: &mut serde_json::Map<String, Value>, segs: &[String], val: Value) {
+    fn resolve_arr_index(raw_idx: isize, src_arr_len: Option<usize>) -> Option<usize> {
+        if raw_idx >= 0 {
+            Some(raw_idx as usize)
+        } else {
+            let len = src_arr_len?;
+            let resolved = (len as isize).checked_add(raw_idx)?;
+            if resolved >= 0 {
+                Some(resolved as usize)
+            } else {
+                None
+            }
+        }
+    }
+    fn insert_segs(
+        map: &mut serde_json::Map<String, Value>,
+        segs: &[String],
+        val: Value,
+        src: Option<&Value>,
+    ) {
         if segs.is_empty() {
             return;
         }
@@ -1007,16 +1035,26 @@ fn insert_projected_path(map: &mut serde_json::Map<String, Value>, path: &str, v
             Some(idx) => &segs[0][..idx],
             None => segs[0].as_str(),
         };
+        let src_field = src
+            .and_then(|v| v.as_object())
+            .and_then(|o| o.get(clean_key));
+        let src_arr = src_field.and_then(|v| v.as_array());
         if segs.len() == 1 {
             match arr_kind {
-                ArrKind::Index => {
-                    let entry = map
-                        .entry(clean_key.to_string())
-                        .or_insert_with(|| Value::Array(Vec::new()));
-                    if let Value::Array(arr) = entry {
-                        arr.push(val);
-                    } else {
-                        *entry = Value::Array(vec![val]);
+                ArrKind::Index(raw_idx) => {
+                    if let Some(idx) = resolve_arr_index(raw_idx, src_arr.map(|a| a.len())) {
+                        let entry = map
+                            .entry(clean_key.to_string())
+                            .or_insert_with(|| Value::Array(Vec::new()));
+                        if !entry.is_array() {
+                            *entry = Value::Array(Vec::new());
+                        }
+                        if let Value::Array(arr) = entry {
+                            if idx >= arr.len() {
+                                arr.resize(idx + 1, Value::Null);
+                            }
+                            arr[idx] = val;
+                        }
                     }
                 }
                 ArrKind::Whole | ArrKind::None => {
@@ -1045,33 +1083,32 @@ fn insert_projected_path(map: &mut serde_json::Map<String, Value>, path: &str, v
                         if !arr[i].is_object() {
                             arr[i] = Value::Object(serde_json::Map::new());
                         }
+                        let src_elem = src_arr.and_then(|a| a.get(i));
                         if let Value::Object(sub) = &mut arr[i] {
-                            insert_segs(sub, &segs[1..], item_val);
+                            insert_segs(sub, &segs[1..], item_val, src_elem);
                         }
                     }
                 }
             }
-            ArrKind::Index => {
-                let entry = map
-                    .entry(clean_key.to_string())
-                    .or_insert_with(|| Value::Array(Vec::new()));
-                if !entry.is_array() {
-                    *entry = Value::Array(Vec::new());
-                }
-                if let Value::Array(arr) = entry {
-                    let next_clean = match segs[1].find('[') {
-                        Some(idx) => &segs[1][..idx],
-                        None => segs[1].as_str(),
-                    };
-                    let reuse_last = arr
-                        .last()
-                        .and_then(|v| v.as_object())
-                        .is_some_and(|m| !m.contains_key(next_clean));
-                    if !reuse_last {
-                        arr.push(Value::Object(serde_json::Map::new()));
+            ArrKind::Index(raw_idx) => {
+                if let Some(idx) = resolve_arr_index(raw_idx, src_arr.map(|a| a.len())) {
+                    let entry = map
+                        .entry(clean_key.to_string())
+                        .or_insert_with(|| Value::Array(Vec::new()));
+                    if !entry.is_array() {
+                        *entry = Value::Array(Vec::new());
                     }
-                    if let Some(Value::Object(sub)) = arr.last_mut() {
-                        insert_segs(sub, &segs[1..], val);
+                    if let Value::Array(arr) = entry {
+                        if idx >= arr.len() {
+                            arr.resize(idx + 1, Value::Null);
+                        }
+                        if !arr[idx].is_object() {
+                            arr[idx] = Value::Object(serde_json::Map::new());
+                        }
+                        let src_elem = src_arr.and_then(|a| a.get(idx));
+                        if let Value::Object(sub) = &mut arr[idx] {
+                            insert_segs(sub, &segs[1..], val, src_elem);
+                        }
                     }
                 }
             }
@@ -1080,12 +1117,64 @@ fn insert_projected_path(map: &mut serde_json::Map<String, Value>, path: &str, v
                     .entry(clean_key.to_string())
                     .or_insert_with(|| Value::Object(serde_json::Map::new()));
                 if let Value::Object(sub) = entry {
-                    insert_segs(sub, &segs[1..], val);
+                    insert_segs(sub, &segs[1..], val, src_field);
                 }
             }
         }
     }
-    insert_segs(map, &raw_parts, val);
+    insert_segs(map, &raw_parts, val, source_root);
+}
+
+fn split_top_level_preserving_empty(input: &str, delim: char) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut depth = 0usize;
+    let mut in_quote: Option<char> = None;
+    let mut escaped = false;
+    for ch in input.chars() {
+        if let Some(q) = in_quote {
+            cur.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                in_quote = None;
+            }
+            continue;
+        }
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            cur.push(ch);
+            escaped = true;
+            continue;
+        }
+        match ch {
+            '\'' | '"' => {
+                in_quote = Some(ch);
+                cur.push(ch);
+            }
+            '(' | '[' => {
+                depth += 1;
+                cur.push(ch);
+            }
+            ')' | ']' => {
+                depth = depth.saturating_sub(1);
+                cur.push(ch);
+            }
+            c if c == delim && depth == 0 => {
+                out.push(cur);
+                cur = String::new();
+            }
+            _ => cur.push(ch),
+        }
+    }
+    out.push(cur);
+    out
 }
 
 fn camel_to_snake_key(k: &str) -> String {
@@ -1282,17 +1371,17 @@ fn parse_format_expr_full(fmt: &str) -> (String, Vec<String>, String, String) {
     name.push_str(rest[..split_idx].trim());
     rest = rest[split_idx..].trim_start();
 
-    for _ in 0..2 {
+    loop {
         if rest.starts_with('[')
-            && attrs.is_empty()
             && let Some(close) = find_matching_bracket(rest)
         {
             let attr_str = &rest[1..close];
-            attrs = projection::split_top_level(attr_str, ',')
-                .into_iter()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
+            attrs.extend(
+                projection::split_top_level(attr_str, ',')
+                    .into_iter()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
+            );
             rest = rest[close + 1..].trim();
         } else if rest.starts_with('(')
             && inner.is_empty()

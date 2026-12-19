@@ -1052,6 +1052,7 @@ fn parse_surface(
                     .and_modify(|existing| {
                         let existing_had_ga = already_seen_yaml
                             && existing.release_tracks.contains(&ReleaseTrack::Ga);
+                        let prev_tracks = existing.release_tracks.clone();
                         if !already_seen_yaml {
                             // Authoritative YAML release_tracks replace any prior synthetic .py tracks
                             existing.release_tracks = tracks.clone();
@@ -1062,14 +1063,43 @@ fn parse_surface(
                                 }
                             }
                         }
-                        // Prefer GA > BETA > ALPHA/PREVIEW declarative spec so GA commands never
-                        // accidentally inherit v1alpha/v1beta paths from _partials or multi-doc YAML.
+                        // Prefer GA > BETA > ALPHA/PREVIEW as primary declarative spec, while
+                        // preserving per-track api_version and track-scoped params from all YAML docs.
                         let should_replace_decl = declarative.is_some()
                             && (existing.declarative.is_none()
                                 || !already_seen_yaml
                                 || new_is_ga
                                 || (new_is_beta && !existing_had_ga));
-                        if should_replace_decl {
+                        if already_seen_yaml
+                            && existing.declarative.is_some()
+                            && let Some(mut incoming) = declarative.clone()
+                        {
+                            let mut current = existing.declarative.take().unwrap();
+                            // Tag untagged params with their originating doc's release tracks
+                            for p in &mut current.params {
+                                if p.release_tracks.is_empty() {
+                                    p.release_tracks = prev_tracks.clone();
+                                }
+                            }
+                            for p in &mut incoming.params {
+                                if p.release_tracks.is_empty() {
+                                    p.release_tracks = tracks.clone();
+                                }
+                            }
+                            let (mut primary, secondary) = if should_replace_decl {
+                                (incoming, current)
+                            } else {
+                                (current, incoming)
+                            };
+                            for (t, ver) in secondary.track_api_versions {
+                                primary.track_api_versions.entry(t).or_insert(ver);
+                            }
+                            for p in secondary.params {
+                                push_or_merge_param(&mut primary.params, p);
+                            }
+                            existing.declarative = Some(primary);
+                            existing.kind = CommandKind::DeclarativeYaml;
+                        } else if should_replace_decl {
                             existing.declarative = declarative.clone();
                             existing.kind = CommandKind::DeclarativeYaml;
                         }
@@ -1273,6 +1303,29 @@ fn extract_declarative(
     let api_version = lookup_req_track_or_top(req, tracks, "api_version")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
+    let mut track_api_versions: BTreeMap<ReleaseTrack, String> = BTreeMap::new();
+    for (tk_key, tk_enum) in [
+        ("GA", ReleaseTrack::Ga),
+        ("BETA", ReleaseTrack::Beta),
+        ("ALPHA", ReleaseTrack::Alpha),
+        ("PREVIEW", ReleaseTrack::Preview),
+    ] {
+        if let Some(v) = req
+            .get(tk_key)
+            .and_then(|v| v.as_mapping())
+            .and_then(|m| m.get("api_version"))
+            .and_then(|v| v.as_str())
+        {
+            track_api_versions.insert(tk_enum, v.to_string());
+        }
+    }
+    if let Some(ref fallback_ver) = api_version {
+        for &t in tracks {
+            track_api_versions
+                .entry(t)
+                .or_insert_with(|| fallback_ver.clone());
+        }
+    }
     let command_type = map
         .get("command_type")
         .and_then(|v| v.as_str())
@@ -1402,6 +1455,7 @@ fn extract_declarative(
                 yaml_refs,
                 cmd_path,
                 &[],
+                tracks,
                 false,
                 0,
                 explicit_no_repeat,
@@ -1476,6 +1530,7 @@ fn extract_declarative(
 
     Some(DeclarativeCommandSpec {
         api_version,
+        track_api_versions,
         collection,
         method,
         static_fields,
@@ -1536,6 +1591,7 @@ fn collect_params(
     yaml_refs: &BTreeMap<String, serde_yaml_ng::Value>,
     cmd_path: &str,
     inherited_tracks: &[ReleaseTrack],
+    doc_tracks: &[ReleaseTrack],
     in_group: bool,
     depth: usize,
     explicit_no_repeat: &mut BTreeSet<(String, String)>,
@@ -1555,6 +1611,7 @@ fn collect_params(
                     yaml_refs,
                     cmd_path,
                     inherited_tracks,
+                    doc_tracks,
                     in_group,
                     depth + 1,
                     explicit_no_repeat,
@@ -1566,6 +1623,7 @@ fn collect_params(
                     yaml_refs,
                     cmd_path,
                     inherited_tracks,
+                    doc_tracks,
                     in_group,
                     depth + 1,
                     explicit_no_repeat,
@@ -1586,6 +1644,7 @@ fn collect_params(
                             yaml_refs,
                             cmd_path,
                             inherited_tracks,
+                            doc_tracks,
                             in_group,
                             depth + 1,
                             explicit_no_repeat,
@@ -1634,6 +1693,7 @@ fn collect_params(
                     yaml_refs,
                     cmd_path,
                     &grp_tracks,
+                    doc_tracks,
                     true,
                     depth + 1,
                     explicit_no_repeat,
@@ -1642,270 +1702,335 @@ fn collect_params(
             }
             continue;
         }
-        let Some(arg_name) = pmap.get("arg_name").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        let is_primary_res = pmap
-            .get("is_primary_resource")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false)
-            && pmap.get("resource_spec").is_some();
-        let is_positional = pmap
-            .get("is_positional")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        if is_primary_res && is_positional {
-            // Primary positional resource is bound via `res_spec` + `request_id_field`.
-            continue;
-        }
-        let api_field = pmap
-            .get("api_field")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string())
-            .or_else(|| {
-                // Support `resource_method_params: { '<api_field>': '{__relative_name__}' }`
-                // used by 162 autogenerated YAML resource flags that omit top-level `api_field`.
-                pmap.get("resource_method_params")
-                    .and_then(|v| v.as_mapping())
-                    .and_then(|rmp| rmp.keys().next())
-                    .and_then(|k| k.as_str())
-                    .map(|s| s.to_string())
-            })
-            .unwrap_or_default();
-        let required = !in_group
-            && pmap
-                .get("required")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(is_positional);
-        let action = pmap.get("action").and_then(|v| v.as_str()).unwrap_or("");
-        let raw_type = pmap.get("type").and_then(|v| v.as_str()).unwrap_or("");
-        // Autogenerated map params use `spec: [{api_field: key}, {api_field: value}]`
-        let spec_is_kv_map = pmap
-            .get("spec")
-            .and_then(|v| v.as_sequence())
-            .is_some_and(|seq| {
-                seq.len() == 2
-                    && seq.iter().any(|s| {
-                        s.as_mapping()
-                            .and_then(|m| m.get("api_field"))
-                            .and_then(|v| v.as_str())
-                            == Some("key")
-                    })
-                    && seq.iter().any(|s| {
-                        s.as_mapping()
-                            .and_then(|m| m.get("api_field"))
-                            .and_then(|v| v.as_str())
-                            == Some("value")
-                    })
-            });
-        let type_is_dict = raw_type.eq_ignore_ascii_case("arg_dict")
-            || raw_type.contains("ArgDict")
-            || api_field.ends_with(".additionalProperties")
-            || spec_is_kv_map
-            || (pmap.get("type").and_then(|v| v.as_mapping()).is_some()
-                && pmap
-                    .get("type")
-                    .and_then(|v| v.as_mapping())
-                    .and_then(|m| m.get("arg_dict"))
-                    .is_some());
-        let type_is_list = raw_type.eq_ignore_ascii_case("arg_list")
-            || raw_type.contains("ArgList")
-            || (pmap.get("type").and_then(|v| v.as_mapping()).is_some()
-                && pmap
-                    .get("type")
-                    .and_then(|v| v.as_mapping())
-                    .and_then(|m| m.get("arg_list"))
-                    .is_some());
-        let repeated = !type_is_dict
-            && (pmap
-                .get("repeated")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false)
-                || action == "append"
-                || type_is_list);
-        let default_yaml = pmap.get("default");
-        let param_type = if matches!(action, "store_true" | "store_false" | "store_true_false") {
-            "bool".to_string()
-        } else if type_is_dict {
-            "dict".to_string()
-        } else if !raw_type.is_empty() {
-            raw_type.to_string()
-        } else if default_yaml.and_then(|v| v.as_bool()).is_some() {
-            "bool".to_string()
-        } else if default_yaml.and_then(|v| v.as_i64()).is_some() {
-            "int".to_string()
+        // Support param-level track sub-mappings (`GA:`, `BETA:`, `ALPHA:`, `PREVIEW:`)
+        // that override `api_field`, `type`, `default`, `choices`, `required`, etc. per track.
+        const TRACK_KEYS: [(&str, ReleaseTrack); 4] = [
+            ("GA", ReleaseTrack::Ga),
+            ("BETA", ReleaseTrack::Beta),
+            ("ALPHA", ReleaseTrack::Alpha),
+            ("PREVIEW", ReleaseTrack::Preview),
+        ];
+        let mut track_variants: Vec<(serde_yaml_ng::Mapping, Vec<ReleaseTrack>)> = Vec::new();
+        let mut overridden_tracks: Vec<ReleaseTrack> = Vec::new();
+        let effective_scope: &[ReleaseTrack] = if !item_tracks.is_empty() {
+            &item_tracks
         } else {
-            "str".to_string()
+            doc_tracks
         };
-        let default_value = match default_yaml {
-            Some(v) if v.is_null() => Some("__explicit_null__".to_string()),
-            Some(v) => v
-                .as_str()
-                .map(|s| s.to_string())
-                .or_else(|| v.as_bool().map(|b| b.to_string()))
-                .or_else(|| v.as_i64().map(|n| n.to_string())),
-            None if action == "store_true_false" || in_group => {
-                Some("__explicit_null__".to_string())
+        let has_any_track_submap = TRACK_KEYS
+            .iter()
+            .any(|(tk_str, _)| pmap.get(*tk_str).and_then(|v| v.as_mapping()).is_some());
+        for (tk_str, tk_enum) in TRACK_KEYS {
+            if let Some(sub_map) = pmap.get(tk_str).and_then(|v| v.as_mapping()) {
+                overridden_tracks.push(tk_enum);
+                if !effective_scope.is_empty() && !effective_scope.contains(&tk_enum) {
+                    continue;
+                }
+                let mut merged = pmap.clone();
+                for (rm_key, _) in TRACK_KEYS {
+                    merged.remove(serde_yaml_ng::Value::String(rm_key.to_string()));
+                }
+                for (k, v) in sub_map {
+                    merged.insert(k.clone(), v.clone());
+                }
+                track_variants.push((merged, vec![tk_enum]));
             }
-            None => None,
-        };
-        let help_text = pmap
-            .get("help_text")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        let mut choices = BTreeMap::new();
-        if let Some(cseq) = pmap.get("choices").and_then(|v| v.as_sequence()) {
-            for c in cseq {
-                if let Some(cm) = c.as_mapping()
-                    && let (Some(arg), Some(ev)) = (
-                        cm.get("arg_value").and_then(|v| v.as_str()),
-                        cm.get("enum_value").and_then(|v| v.as_str()),
-                    )
-                {
-                    choices.insert(arg.to_string(), ev.to_string());
+        }
+        if has_any_track_submap {
+            // If the base param also specifies an `api_field` / `resource_method_params`,
+            // preserve it for any tracks in `effective_scope` not explicitly overridden above.
+            let has_base_field = pmap.get("api_field").and_then(|v| v.as_str()).is_some()
+                || pmap.get("resource_method_params").is_some();
+            if has_base_field {
+                let candidate_tracks: Vec<ReleaseTrack> = if effective_scope.is_empty() {
+                    TRACK_KEYS.iter().map(|(_, t)| *t).collect()
+                } else {
+                    effective_scope.to_vec()
+                };
+                let rem: Vec<ReleaseTrack> = candidate_tracks
+                    .into_iter()
+                    .filter(|t| !overridden_tracks.contains(t))
+                    .collect();
+                if !rem.is_empty() {
+                    let mut base_clean = pmap.clone();
+                    for (rm_key, _) in TRACK_KEYS {
+                        base_clean.remove(serde_yaml_ng::Value::String(rm_key.to_string()));
+                    }
+                    track_variants.push((base_clean, rem));
                 }
             }
+        } else {
+            track_variants.push((pmap.clone(), item_tracks));
         }
-        let norm_arg_name = arg_name.replace('_', "-");
-        if pmap.get("repeated").and_then(|v| v.as_bool()) == Some(false) {
-            explicit_no_repeat.insert((cmd_path.to_string(), norm_arg_name.clone()));
-        }
-        let is_clearable = pmap
-            .get("clearable")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        if is_clearable && (type_is_dict || norm_arg_name == "labels") {
-            // Autogenerated `clearable: true` map params expose `--update-<name>`,
-            // `--remove-<name>`, `--clear-<name>` (in addition to `--<name>`).
-            let base_field = api_field
-                .strip_suffix(".additionalProperties")
-                .unwrap_or(&api_field)
+
+        for (pmap, item_tracks) in track_variants {
+            let pmap = &pmap;
+            let Some(arg_name) = pmap.get("arg_name").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let is_primary_res = pmap
+                .get("is_primary_resource")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+                && pmap.get("resource_spec").is_some();
+            let is_positional = pmap
+                .get("is_positional")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if is_primary_res && is_positional {
+                // Primary positional resource is bound via `res_spec` + `request_id_field`.
+                continue;
+            }
+            let api_field = pmap
+                .get("api_field")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .or_else(|| {
+                    // Support `resource_method_params: { '<api_field>': '{__relative_name__}' }`
+                    // used by 162 autogenerated YAML resource flags that omit top-level `api_field`.
+                    pmap.get("resource_method_params")
+                        .and_then(|v| v.as_mapping())
+                        .and_then(|rmp| rmp.keys().next())
+                        .and_then(|k| k.as_str())
+                        .map(|s| s.to_string())
+                })
+                .unwrap_or_default();
+            let required = !in_group
+                && pmap
+                    .get("required")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(is_positional);
+            let action = pmap.get("action").and_then(|v| v.as_str()).unwrap_or("");
+            let raw_type = pmap.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            // Autogenerated map params use `spec: [{api_field: key}, {api_field: value}]`
+            let spec_is_kv_map =
+                pmap.get("spec")
+                    .and_then(|v| v.as_sequence())
+                    .is_some_and(|seq| {
+                        seq.len() == 2
+                            && seq.iter().any(|s| {
+                                s.as_mapping()
+                                    .and_then(|m| m.get("api_field"))
+                                    .and_then(|v| v.as_str())
+                                    == Some("key")
+                            })
+                            && seq.iter().any(|s| {
+                                s.as_mapping()
+                                    .and_then(|m| m.get("api_field"))
+                                    .and_then(|v| v.as_str())
+                                    == Some("value")
+                            })
+                    });
+            let type_is_dict = raw_type.eq_ignore_ascii_case("arg_dict")
+                || raw_type.contains("ArgDict")
+                || api_field.ends_with(".additionalProperties")
+                || spec_is_kv_map
+                || (pmap.get("type").and_then(|v| v.as_mapping()).is_some()
+                    && pmap
+                        .get("type")
+                        .and_then(|v| v.as_mapping())
+                        .and_then(|m| m.get("arg_dict"))
+                        .is_some());
+            let type_is_list = raw_type.eq_ignore_ascii_case("arg_list")
+                || raw_type.contains("ArgList")
+                || (pmap.get("type").and_then(|v| v.as_mapping()).is_some()
+                    && pmap
+                        .get("type")
+                        .and_then(|v| v.as_mapping())
+                        .and_then(|m| m.get("arg_list"))
+                        .is_some());
+            let repeated = !type_is_dict
+                && (pmap
+                    .get("repeated")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                    || action == "append"
+                    || type_is_list);
+            let default_yaml = pmap.get("default");
+            let param_type = if matches!(action, "store_true" | "store_false" | "store_true_false")
+            {
+                "bool".to_string()
+            } else if type_is_dict {
+                "dict".to_string()
+            } else if !raw_type.is_empty() {
+                raw_type.to_string()
+            } else if default_yaml.and_then(|v| v.as_bool()).is_some() {
+                "bool".to_string()
+            } else if default_yaml.and_then(|v| v.as_i64()).is_some() {
+                "int".to_string()
+            } else {
+                "str".to_string()
+            };
+            let default_value = match default_yaml {
+                Some(v) if v.is_null() => Some("__explicit_null__".to_string()),
+                Some(v) => v
+                    .as_str()
+                    .map(|s| s.to_string())
+                    .or_else(|| v.as_bool().map(|b| b.to_string()))
+                    .or_else(|| v.as_i64().map(|n| n.to_string())),
+                None if action == "store_true_false" || in_group => {
+                    Some("__explicit_null__".to_string())
+                }
+                None => None,
+            };
+            let help_text = pmap
+                .get("help_text")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
                 .to_string();
+            let mut choices = BTreeMap::new();
+            if let Some(cseq) = pmap.get("choices").and_then(|v| v.as_sequence()) {
+                for c in cseq {
+                    if let Some(cm) = c.as_mapping()
+                        && let (Some(arg), Some(ev)) = (
+                            cm.get("arg_value").and_then(|v| v.as_str()),
+                            cm.get("enum_value").and_then(|v| v.as_str()),
+                        )
+                    {
+                        choices.insert(arg.to_string(), ev.to_string());
+                    }
+                }
+            }
+            let norm_arg_name = arg_name.replace('_', "-");
+            if pmap.get("repeated").and_then(|v| v.as_bool()) == Some(false) {
+                explicit_no_repeat.insert((cmd_path.to_string(), norm_arg_name.clone()));
+            }
+            let is_clearable = pmap
+                .get("clearable")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if is_clearable && (type_is_dict || norm_arg_name == "labels") {
+                // Autogenerated `clearable: true` map params expose `--update-<name>`,
+                // `--remove-<name>`, `--clear-<name>` (in addition to `--<name>`).
+                let base_field = api_field
+                    .strip_suffix(".additionalProperties")
+                    .unwrap_or(&api_field)
+                    .to_string();
+                push_or_merge_param(
+                    out,
+                    DeclarativeParam {
+                        arg_name: format!("update-{norm_arg_name}"),
+                        api_field: format!("__update_map__:{base_field}"),
+                        required: false,
+                        repeated: false,
+                        param_type: "dict".to_string(),
+                        default_value: None,
+                        help_text: help_text.clone(),
+                        choices: BTreeMap::new(),
+                        is_positional: false,
+                        release_tracks: item_tracks.clone(),
+                    },
+                );
+                push_or_merge_param(
+                    out,
+                    DeclarativeParam {
+                        arg_name: format!("remove-{norm_arg_name}"),
+                        api_field: format!("__remove_map__:{base_field}"),
+                        required: false,
+                        repeated: true,
+                        param_type: "str".to_string(),
+                        default_value: None,
+                        help_text: String::new(),
+                        choices: BTreeMap::new(),
+                        is_positional: false,
+                        release_tracks: item_tracks.clone(),
+                    },
+                );
+                push_or_merge_param(
+                    out,
+                    DeclarativeParam {
+                        arg_name: format!("clear-{norm_arg_name}"),
+                        api_field: format!("__clear_map__:{base_field}"),
+                        required: false,
+                        repeated: false,
+                        param_type: "bool".to_string(),
+                        default_value: None,
+                        help_text: String::new(),
+                        choices: BTreeMap::new(),
+                        is_positional: false,
+                        release_tracks: item_tracks.clone(),
+                    },
+                );
+            } else if is_clearable && repeated {
+                push_or_merge_param(
+                    out,
+                    DeclarativeParam {
+                        arg_name: format!("clear-{norm_arg_name}"),
+                        api_field: format!("__clear_list__:{api_field}"),
+                        required: false,
+                        repeated: false,
+                        param_type: "bool".to_string(),
+                        default_value: None,
+                        help_text: String::new(),
+                        choices: BTreeMap::new(),
+                        is_positional: false,
+                        release_tracks: item_tracks.clone(),
+                    },
+                );
+                push_or_merge_param(
+                    out,
+                    DeclarativeParam {
+                        arg_name: format!("add-{norm_arg_name}"),
+                        api_field: format!("__add_list__:{api_field}"),
+                        required: false,
+                        repeated: true,
+                        param_type: param_type.clone(),
+                        default_value: None,
+                        help_text: help_text.clone(),
+                        choices: choices.clone(),
+                        is_positional: false,
+                        release_tracks: item_tracks.clone(),
+                    },
+                );
+                push_or_merge_param(
+                    out,
+                    DeclarativeParam {
+                        arg_name: format!("remove-{norm_arg_name}"),
+                        api_field: format!("__remove_list__:{api_field}"),
+                        required: false,
+                        repeated: true,
+                        param_type: param_type.clone(),
+                        default_value: None,
+                        help_text: String::new(),
+                        choices: choices.clone(),
+                        is_positional: false,
+                        release_tracks: item_tracks.clone(),
+                    },
+                );
+            } else if is_clearable {
+                push_or_merge_param(
+                    out,
+                    DeclarativeParam {
+                        arg_name: format!("clear-{norm_arg_name}"),
+                        api_field: format!("__clear_scalar__:{api_field}"),
+                        required: false,
+                        repeated: false,
+                        param_type: "bool".to_string(),
+                        default_value: None,
+                        help_text: String::new(),
+                        choices: BTreeMap::new(),
+                        is_positional: false,
+                        release_tracks: item_tracks.clone(),
+                    },
+                );
+            }
             push_or_merge_param(
                 out,
                 DeclarativeParam {
-                    arg_name: format!("update-{norm_arg_name}"),
-                    api_field: format!("__update_map__:{base_field}"),
-                    required: false,
-                    repeated: false,
-                    param_type: "dict".to_string(),
-                    default_value: None,
-                    help_text: help_text.clone(),
-                    choices: BTreeMap::new(),
-                    is_positional: false,
-                    release_tracks: item_tracks.clone(),
-                },
-            );
-            push_or_merge_param(
-                out,
-                DeclarativeParam {
-                    arg_name: format!("remove-{norm_arg_name}"),
-                    api_field: format!("__remove_map__:{base_field}"),
-                    required: false,
-                    repeated: true,
-                    param_type: "str".to_string(),
-                    default_value: None,
-                    help_text: String::new(),
-                    choices: BTreeMap::new(),
-                    is_positional: false,
-                    release_tracks: item_tracks.clone(),
-                },
-            );
-            push_or_merge_param(
-                out,
-                DeclarativeParam {
-                    arg_name: format!("clear-{norm_arg_name}"),
-                    api_field: format!("__clear_map__:{base_field}"),
-                    required: false,
-                    repeated: false,
-                    param_type: "bool".to_string(),
-                    default_value: None,
-                    help_text: String::new(),
-                    choices: BTreeMap::new(),
-                    is_positional: false,
-                    release_tracks: item_tracks.clone(),
-                },
-            );
-        } else if is_clearable && repeated {
-            push_or_merge_param(
-                out,
-                DeclarativeParam {
-                    arg_name: format!("clear-{norm_arg_name}"),
-                    api_field: format!("__clear_list__:{api_field}"),
-                    required: false,
-                    repeated: false,
-                    param_type: "bool".to_string(),
-                    default_value: None,
-                    help_text: String::new(),
-                    choices: BTreeMap::new(),
-                    is_positional: false,
-                    release_tracks: item_tracks.clone(),
-                },
-            );
-            push_or_merge_param(
-                out,
-                DeclarativeParam {
-                    arg_name: format!("add-{norm_arg_name}"),
-                    api_field: format!("__add_list__:{api_field}"),
-                    required: false,
-                    repeated: true,
-                    param_type: param_type.clone(),
-                    default_value: None,
-                    help_text: help_text.clone(),
-                    choices: choices.clone(),
-                    is_positional: false,
-                    release_tracks: item_tracks.clone(),
-                },
-            );
-            push_or_merge_param(
-                out,
-                DeclarativeParam {
-                    arg_name: format!("remove-{norm_arg_name}"),
-                    api_field: format!("__remove_list__:{api_field}"),
-                    required: false,
-                    repeated: true,
-                    param_type: param_type.clone(),
-                    default_value: None,
-                    help_text: String::new(),
-                    choices: choices.clone(),
-                    is_positional: false,
-                    release_tracks: item_tracks.clone(),
-                },
-            );
-        } else if is_clearable {
-            push_or_merge_param(
-                out,
-                DeclarativeParam {
-                    arg_name: format!("clear-{norm_arg_name}"),
-                    api_field: format!("__clear_scalar__:{api_field}"),
-                    required: false,
-                    repeated: false,
-                    param_type: "bool".to_string(),
-                    default_value: None,
-                    help_text: String::new(),
-                    choices: BTreeMap::new(),
-                    is_positional: false,
-                    release_tracks: item_tracks.clone(),
+                    arg_name: norm_arg_name,
+                    api_field,
+                    required,
+                    repeated,
+                    param_type,
+                    default_value,
+                    help_text,
+                    choices,
+                    is_positional,
+                    release_tracks: item_tracks,
                 },
             );
         }
-        push_or_merge_param(
-            out,
-            DeclarativeParam {
-                arg_name: norm_arg_name,
-                api_field,
-                required,
-                repeated,
-                param_type,
-                default_value,
-                help_text,
-                choices,
-                is_positional,
-                release_tracks: item_tracks,
-            },
-        );
     }
 }
 
@@ -2526,6 +2651,7 @@ fn synthesize_python_command(
             || method.starts_with("list");
         DeclarativeCommandSpec {
             api_version: Some(ver),
+            track_api_versions: BTreeMap::new(),
             collection: coll,
             method,
             static_fields: BTreeMap::new(),
@@ -2860,71 +2986,71 @@ fn infer_implicit_param_types(
         let Some((api_name, _)) = spec.collection.split_once('.') else {
             continue;
         };
-        let ver = spec
+        let default_ver = spec
             .api_version
             .clone()
             .or_else(|| reg.default_api_versions.get(api_name).cloned());
-        let Some(ver) = ver else {
-            continue;
-        };
-        let api_key = format!("{api_name}/{ver}");
-        let Some(api) = reg.apis.get(&api_key) else {
-            continue;
-        };
         let method_id = format!("{}.{}", spec.collection, spec.method);
-        let Some(method) = api.methods.get(&method_id) else {
-            continue;
-        };
-        let Some(req_type) = method.request_type_name.as_deref() else {
-            continue;
-        };
-        let Some(api_msgs) = msg_types.get(&(api_name.to_string(), ver)) else {
-            continue;
-        };
         for param in &mut spec.params {
-            if param.api_field.is_empty() || param.api_field.starts_with("__") {
+            let param_ver = param
+                .release_tracks
+                .iter()
+                .find_map(|t| spec.track_api_versions.get(t).cloned())
+                .or_else(|| default_ver.clone());
+            let Some(ver) = param_ver else {
                 continue;
-            }
-            let mut cur_msg = req_type;
-            let segs: Vec<&str> = param.api_field.split('.').collect();
-            let mut resolved_type: Option<&'static str> = None;
-            let mut resolved_repeated = false;
-            for (idx, &seg) in segs.iter().enumerate() {
-                let Some(fields) = api_msgs.get(cur_msg) else {
-                    break;
-                };
-                let Some(fi) = fields.get(seg) else {
-                    break;
-                };
-                if idx + 1 == segs.len() {
-                    resolved_repeated = fi.repeated;
-                    resolved_type = match fi.kind {
-                        MsgFieldKind::Bool => Some("bool"),
-                        MsgFieldKind::Int => Some("int"),
-                        MsgFieldKind::Float => Some("float"),
-                        MsgFieldKind::Other | MsgFieldKind::Message(_) => None,
+            };
+            let api_key = format!("{api_name}/{ver}");
+            let Some(api) = reg.apis.get(&api_key) else {
+                continue;
+            };
+            let Some(method) = api.methods.get(&method_id) else {
+                continue;
+            };
+            if !param.api_field.is_empty()
+                && !param.api_field.starts_with("__")
+                && let Some(req_type) = method.request_type_name.as_deref()
+                && let Some(api_msgs) = msg_types.get(&(api_name.to_string(), ver))
+            {
+                let mut cur_msg = req_type;
+                let segs: Vec<&str> = param.api_field.split('.').collect();
+                let mut resolved_type: Option<&'static str> = None;
+                let mut resolved_repeated = false;
+                for (idx, &seg) in segs.iter().enumerate() {
+                    let Some(fields) = api_msgs.get(cur_msg) else {
+                        break;
                     };
-                } else if let MsgFieldKind::Message(ref next_msg) = fi.kind {
-                    cur_msg = next_msg.as_str();
-                } else {
-                    break;
+                    let Some(fi) = fields.get(seg) else {
+                        break;
+                    };
+                    if idx + 1 == segs.len() {
+                        resolved_repeated = fi.repeated;
+                        resolved_type = match fi.kind {
+                            MsgFieldKind::Bool => Some("bool"),
+                            MsgFieldKind::Int => Some("int"),
+                            MsgFieldKind::Float => Some("float"),
+                            MsgFieldKind::Other | MsgFieldKind::Message(_) => None,
+                        };
+                    } else if let MsgFieldKind::Message(ref next_msg) = fi.kind {
+                        cur_msg = next_msg.as_str();
+                    } else {
+                        break;
+                    }
+                }
+                if param.param_type == "str"
+                    && param.choices.is_empty()
+                    && let Some(ty) = resolved_type
+                {
+                    param.param_type = ty.to_string();
+                }
+                if resolved_repeated
+                    && !param.repeated
+                    && param.param_type != "dict"
+                    && !explicit_no_repeat.contains(&(cmd_path.clone(), param.arg_name.clone()))
+                {
+                    param.repeated = true;
                 }
             }
-            if param.param_type == "str"
-                && param.choices.is_empty()
-                && let Some(ty) = resolved_type
-            {
-                param.param_type = ty.to_string();
-            }
-            if resolved_repeated
-                && !param.repeated
-                && param.param_type != "dict"
-                && !explicit_no_repeat.contains(&(cmd_path.clone(), param.arg_name.clone()))
-            {
-                param.repeated = true;
-            }
-        }
-        for param in &mut spec.params {
             if param.default_value.as_deref() == Some("__explicit_null__") {
                 param.default_value = None;
             } else if param.param_type == "bool"

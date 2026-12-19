@@ -80,7 +80,7 @@ impl HttpClient {
             .get_property("core", "custom_ca_certs_file", &ctx.flags);
         let disable_ssl_validation =
             ctx.config
-                .get_bool("core", "disable_ssl_validation", &ctx.flags);
+                .get_bool("auth", "disable_ssl_validation", &ctx.flags);
         let tls_config = build_tls_config(custom_ca.as_deref(), disable_ssl_validation)?;
         let http_proxy = resolve_proxy_config_for_scheme(ctx, false)?;
         let https_proxy = resolve_proxy_config_for_scheme(ctx, true)?;
@@ -382,21 +382,7 @@ impl HttpClient {
             Vec::new()
         };
 
-        let mut final_url = url.to_string();
-        if let Some(trace_tok) = ctx
-            .config
-            .get_property("core", "trace_token", &ctx.flags)
-            .filter(|s| !s.is_empty())
-            && let Ok(mut u) = Url::parse(&final_url)
-        {
-            let has_trace = u.query_pairs().any(|(k, _)| k == "trace");
-            if !has_trace {
-                u.query_pairs_mut()
-                    .append_pair("trace", &format!("token:{trace_tok}"));
-                final_url = u.to_string();
-            }
-        }
-
+        let final_url = url.to_string();
         let _ = ctx.validated_universe_domain()?;
         let mut headers = IndexMap::new();
         headers.insert("user-agent".to_string(), ctx.build_user_agent());
@@ -409,6 +395,15 @@ impl HttpClient {
             headers.insert("content-type".to_string(), "application/json".to_string());
         } else {
             headers.insert("content-length".to_string(), "0".to_string());
+        }
+        if let Some(trace_tok) = ctx
+            .config
+            .get_property("core", "trace_token", &ctx.flags)
+            .filter(|s| !s.is_empty())
+        {
+            // Upstream transport.py sends core/trace_token in the Cookie header (automatically
+            // redacted in --log-http and stripped on cross-origin redirects).
+            upsert_header_ci(&mut headers, "Cookie".to_string(), trace_tok);
         }
         if let Some(extra) = extra_headers {
             for (k, v) in extra {
@@ -1525,47 +1520,41 @@ fn resolve_proxy_config_for_scheme(
         .filter(|s| !s.is_empty());
 
     if proxy_addr.is_some() || proxy_port_raw.is_some() || proxy_type_raw.is_some() {
-        let ptype = proxy_type_raw.as_deref().unwrap_or("http");
+        // Match upstream http_proxy.py: require all three of proxy/type, proxy/address, proxy/port
+        // (fail closed instead of silently falling back to direct/env connections).
+        let (Some(ptype), Some(addr), Some(port_str)) =
+            (proxy_type_raw.as_deref(), proxy_addr, proxy_port_raw)
+        else {
+            return Err(GcloudError::Message(
+                "Please set all or none of the following properties: proxy/type, proxy/address and proxy/port."
+                    .into(),
+            ));
+        };
         if !matches!(ptype, "http" | "http_no_tunnel") {
             return Err(GcloudError::Message(format!(
                 "Unsupported proxy/type '{ptype}': only 'http' proxy is supported without cleartext credential downgrade"
             )));
         }
-        if let Some(addr) = proxy_addr {
-            let port_str = proxy_port_raw.ok_or_else(|| {
-                GcloudError::Message(
-                    "Invalid proxy configuration: [proxy/address] is set without [proxy/port]."
-                        .into(),
-                )
+        let port = port_str
+            .parse::<u16>()
+            .ok()
+            .filter(|&p| p >= 1)
+            .ok_or_else(|| {
+                GcloudError::Message(format!(
+                    "Invalid [proxy/port] value '{port_str}': expected integer 1..=65535."
+                ))
             })?;
-            let port = port_str
-                .parse::<u16>()
-                .ok()
-                .filter(|&p| p >= 1)
-                .ok_or_else(|| {
-                    GcloudError::Message(format!(
-                        "Invalid [proxy/port] value '{port_str}': expected integer 1..=65535."
-                    ))
-                })?;
-            let clean_addr = addr
-                .strip_prefix('[')
-                .and_then(|s| s.strip_suffix(']'))
-                .unwrap_or(&addr);
-            return Ok(Some(ProxyConfig {
-                scheme: "http".to_string(),
-                host: clean_addr.to_string(),
-                port,
-                username: ctx.config.get_property("proxy", "username", &ctx.flags),
-                password: ctx.config.get_property("proxy", "password", &ctx.flags),
-            }));
-        }
-        if let Some(ref port_str) = proxy_port_raw
-            && port_str.parse::<u16>().ok().filter(|&p| p >= 1).is_none()
-        {
-            return Err(GcloudError::Message(format!(
-                "Invalid [proxy/port] value '{port_str}': expected integer 1..=65535."
-            )));
-        }
+        let clean_addr = addr
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(&addr);
+        return Ok(Some(ProxyConfig {
+            scheme: "http".to_string(),
+            host: clean_addr.to_string(),
+            port,
+            username: ctx.config.get_property("proxy", "username", &ctx.flags),
+            password: ctx.config.get_property("proxy", "password", &ctx.flags),
+        }));
     }
 
     let env_vars: &[&str] = if is_https {

@@ -255,13 +255,35 @@ pub fn join_api_url(base: &str, path: &str) -> String {
 }
 
 /// Validate a single non-project GCP resource ID (blocks `/`, `..`, `?`, `#`, control chars,
-/// AND `:` so AIP-136 custom-method suffixes like `my-secret:getIamPolicy` cannot be smuggled).
+/// AND `:` / `%3A` so AIP-136 custom-method suffixes like `my-secret:getIamPolicy` cannot be smuggled).
 pub fn validate_resource_id(seg: &str, label: &str) -> Result<()> {
     gcloud_http::validate_path_segment(seg, label)?;
-    if seg.contains(':') {
+    let decoded = percent_encoding::percent_decode_str(seg).decode_utf8_lossy();
+    if seg.contains(':') || decoded.contains(':') {
         return Err(gcloud_core::GcloudError::Message(format!(
             "Invalid {label} '{seg}': ':' is not allowed in a resource identifier"
         )));
+    }
+    Ok(())
+}
+
+/// Enforce mutual exclusion across a group of CLI flags, returning exit code 2
+/// (`InvalidArgument`) if more than one flag in `flags` was supplied.
+pub fn reject_mutex_flags(ctx: &RuntimeContext, flags: &[(&str, bool)]) -> Result<()> {
+    let active: Vec<&str> = flags
+        .iter()
+        .filter_map(|&(name, set)| set.then_some(name))
+        .collect();
+    if active.len() > 1 {
+        let all_names: Vec<&str> = flags.iter().map(|&(name, _)| name).collect();
+        return Err(gcloud_core::GcloudError::InvalidArgument {
+            command: ctx.command_dot_path.clone(),
+            flag: active.join(" / "),
+            message: format!(
+                "At most one of ({}) can be specified.",
+                all_names.join(" | ")
+            ),
+        });
     }
     Ok(())
 }
@@ -381,6 +403,86 @@ pub fn api_list_paginated_with_headers(
         extra_headers,
         true,
         false,
+        false,
+    )
+}
+
+/// Paginated list helper that ALWAYS fetches every page (ignoring `--limit`), for callers that
+/// apply post-fetch filtering (e.g. `--network`, glob matching) or internal discovery/mutation loops.
+#[allow(clippy::too_many_arguments)]
+pub fn api_list_paginated_with_headers_all(
+    ctx: &RuntimeContext,
+    api_name: &str,
+    default_base: &str,
+    path: &str,
+    base_query: &[(&str, &str)],
+    items_field: &str,
+    page_token_param: &str,
+    extra_headers: Option<&indexmap::IndexMap<String, String>>,
+) -> Result<Vec<Value>> {
+    api_list_paginated_inner(
+        ctx,
+        api_name,
+        default_base,
+        path,
+        base_query,
+        items_field,
+        page_token_param,
+        extra_headers,
+        true,
+        false,
+        true,
+    )
+}
+
+/// Paginated list helper that ALWAYS fetches every page (ignoring `--limit`).
+pub fn api_list_paginated_all(
+    ctx: &RuntimeContext,
+    api_name: &str,
+    default_base: &str,
+    path: &str,
+    base_query: &[(&str, &str)],
+    items_field: &str,
+    page_token_param: &str,
+) -> Result<Vec<Value>> {
+    api_list_paginated_inner(
+        ctx,
+        api_name,
+        default_base,
+        path,
+        base_query,
+        items_field,
+        page_token_param,
+        None,
+        true,
+        false,
+        true,
+    )
+}
+
+/// Eager paginated list helper that ALWAYS fetches every page (ignoring `--limit`) and does NOT
+/// flush `[]\n` on API error (for internal discovery calls such as listing locations before fan-out).
+pub fn api_list_paginated_eager_all(
+    ctx: &RuntimeContext,
+    api_name: &str,
+    default_base: &str,
+    path: &str,
+    base_query: &[(&str, &str)],
+    items_field: &str,
+    page_token_param: &str,
+) -> Result<Vec<Value>> {
+    api_list_paginated_inner(
+        ctx,
+        api_name,
+        default_base,
+        path,
+        base_query,
+        items_field,
+        page_token_param,
+        None,
+        false,
+        false,
+        true,
     )
 }
 
@@ -408,6 +510,7 @@ pub fn api_list_paginated_eager_with_headers(
         extra_headers,
         false,
         false,
+        false,
     )
 }
 
@@ -431,6 +534,7 @@ pub fn api_list_paginated_eager(
         None,
         false,
         false,
+        false,
     )
 }
 
@@ -446,6 +550,7 @@ fn api_list_paginated_inner(
     extra_headers: Option<&indexmap::IndexMap<String, String>>,
     flush_empty_json_on_error: bool,
     server_filtered: bool,
+    ignore_limit: bool,
 ) -> Result<Vec<Value>> {
     validate_api_path(&ctx.command_dot_path, path)?;
     let http = HttpClient::from_context(ctx)?;
@@ -486,7 +591,8 @@ fn api_list_paginated_inner(
         }
         // Match Python `list_pager.YieldFromList(..., limit=args.limit)`: stop paginating once
         // `limit` items are collected (even with `--sort-by`, since Python sorts the yielded page).
-        if let Some(lim) = ctx.flags.limit
+        if !ignore_limit
+            && let Some(lim) = ctx.flags.limit
             && (ctx.flags.filter.is_none() || server_filtered)
             && ctx.flags.flatten.is_empty()
             && all_items.len() >= lim
@@ -550,6 +656,7 @@ pub fn api_list_paginated_server_filtered(
         None,
         false,
         true,
+        false,
     )
 }
 

@@ -514,7 +514,11 @@ fn apply_transform(val: Value, t: &Transform, depth: usize) -> Value {
                     return Value::String(s[pos + needle.len()..].to_string());
                 }
             }
-            Value::String(s.rsplit('/').next().unwrap_or(&s).to_string())
+            if s.starts_with("https://") {
+                Value::String(s.rsplit('/').next().unwrap_or(&s).to_string())
+            } else {
+                Value::String(s)
+            }
         }
         Transform::YesNo { yes, no } => {
             let truthy = match &val {
@@ -822,12 +826,16 @@ fn apply_transform(val: Value, t: &Transform, depth: usize) -> Value {
                     }
                     let in_mult = units_in.as_deref().map(unit_mult).unwrap_or(1.0);
                     let bytes = n * in_mult;
-                    if let Some(uo) = units_out.as_deref() {
+                    if let Some(uo) = units_out.as_deref()
+                        && uo.chars().next().is_some_and(|c| {
+                            matches!(c.to_ascii_uppercase(), 'K' | 'M' | 'G' | 'T' | 'P')
+                        })
+                    {
                         let out_val = bytes / unit_mult(uo);
                         let p = precision.unwrap_or(1).min(20);
                         return Value::String(format!("{out_val:.p$}"));
                     }
-                    let units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
+                    let units = ["bytes", "KiB", "MiB", "GiB", "TiB", "PiB"];
                     let mut v = bytes;
                     let mut u = 0;
                     while v.abs() >= 1024.0 && u + 1 < units.len() {
@@ -1370,21 +1378,41 @@ fn format_sig_figs(f: f64, sig: usize) -> String {
 }
 
 fn parse_tz_offset(s: &str) -> Option<chrono::FixedOffset> {
-    let sign = if s.starts_with('-') { -1 } else { 1 };
-    let rest = s.trim_start_matches(['+', '-']);
-    let (h, m) = if let Some((hs, ms)) = rest.split_once(':') {
+    let sign: i32 = if s.starts_with('-') { -1 } else { 1 };
+    let rest = s
+        .strip_prefix('+')
+        .or_else(|| s.strip_prefix('-'))
+        .unwrap_or(s);
+    if !rest.is_ascii() {
+        return None;
+    }
+    let (h, m): (i32, i32) = if let Some((hs, ms)) = rest.split_once(':') {
+        if hs.is_empty()
+            || ms.is_empty()
+            || !hs.bytes().all(|b| b.is_ascii_digit())
+            || !ms.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
         (hs.parse::<i32>().ok()?, ms.parse::<i32>().ok()?)
-    } else if rest.len() == 4 {
+    } else if rest.len() == 4 && rest.bytes().all(|b| b.is_ascii_digit()) {
         (
             rest[..2].parse::<i32>().ok()?,
             rest[2..].parse::<i32>().ok()?,
         )
-    } else if rest.len() <= 2 {
+    } else if !rest.is_empty() && rest.len() <= 2 && rest.bytes().all(|b| b.is_ascii_digit()) {
         (rest.parse::<i32>().ok()?, 0)
     } else {
         return None;
     };
-    chrono::FixedOffset::east_opt(sign * (h * 3600 + m * 60))
+    if !(0..=23).contains(&h) || !(0..=59).contains(&m) {
+        return None;
+    }
+    let secs = h
+        .checked_mul(3600)?
+        .checked_add(m.checked_mul(60)?)?
+        .checked_mul(sign)?;
+    chrono::FixedOffset::east_opt(secs)
 }
 
 /// Parse a gcloud duration (numeric seconds, suffixed `1h30m5s`, or ISO-8601 `PT1H30M`)
@@ -1405,7 +1433,9 @@ fn format_iso_duration(raw: &str) -> Option<String> {
         && v.is_finite()
         && v >= 0.0
     {
-        (v, false)
+        // Bare numeric seconds roll into calendar days in upstream gcloud (86400 -> P1D),
+        // whereas explicit time-suffixed inputs like `86400s` stay in hours (`PT24H`).
+        (v, true)
     } else {
         let s_up = body.to_ascii_uppercase();
         let mut rem = s_up.as_str();
@@ -1477,6 +1507,9 @@ fn format_iso_duration(raw: &str) -> Option<String> {
         (secs, saw_calendar)
     };
 
+    if !total_secs.is_finite() || total_secs > u64::MAX as f64 {
+        return None;
+    }
     if total_secs == 0.0 {
         return Some("P0".to_string());
     }

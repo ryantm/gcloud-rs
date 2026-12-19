@@ -89,7 +89,7 @@ impl PropertyRegistry {
                 "Path to custom CA certificates PEM file.",
             ),
             (
-                "core",
+                "auth",
                 "disable_ssl_validation",
                 Some("false"),
                 true,
@@ -277,8 +277,6 @@ impl PropertyRegistry {
                 false,
                 "Default Dataproc region.",
             ),
-            // sql
-            ("sql", "region", None, false, "Default Cloud SQL region."),
             // storage
             (
                 "storage",

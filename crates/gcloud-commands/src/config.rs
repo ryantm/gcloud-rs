@@ -133,6 +133,9 @@ fn cmd_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput>
 
     let mut stdout = String::new();
     for (sec, map) in &filtered {
+        if map.is_empty() {
+            continue;
+        }
         stdout.push_str(&format!("[{sec}]\n"));
         for (k, v) in map {
             match v {

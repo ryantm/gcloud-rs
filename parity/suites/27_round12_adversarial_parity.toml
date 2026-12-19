@@ -1,0 +1,126 @@
+suite = "round12_adversarial_parity"
+
+[[cases]]
+name = "version_before_beta_track_exit_0"
+args = ["--version", "beta"]
+check_stderr = true
+
+[[cases]]
+name = "short_v_before_alpha_track_exit_0"
+args = ["-v", "alpha"]
+check_stderr = true
+
+[[cases]]
+name = "beta_help_alpha_exit_0"
+args = ["beta", "help", "alpha"]
+check_stderr = true
+
+[[cases]]
+name = "storage_ls_rejects_limit_exit_2"
+args = ["storage", "ls", "--limit=1"]
+check_stderr = false
+
+[[cases]]
+name = "logging_read_rejects_page_size_exit_2"
+args = ["logging", "read", "--page-size=5"]
+check_stderr = false
+
+[[cases]]
+name = "iam_sa_list_rejects_page_size_exit_2"
+args = ["iam", "service-accounts", "list", "--page-size=5"]
+check_stderr = false
+
+[[cases]]
+name = "services_list_rejects_uri_exit_2"
+args = ["services", "list", "--uri"]
+check_stderr = false
+
+[[cases]]
+name = "scheduler_update_http_rejects_no_uri_exit_2"
+args = ["scheduler", "jobs", "update", "http", "j1", "--no-uri"]
+check_stderr = false
+
+[[cases]]
+name = "workflows_describe_extra_pos_exit_2"
+args = ["workflows", "describe", "wf1", "EXTRA", "--location=us-central1"]
+check_stderr = false
+
+[[cases]]
+name = "ml_video_detect_labels_extra_pos_exit_2"
+args = ["ml", "video", "detect-labels", "gs://b/o", "EXTRA"]
+check_stderr = false
+
+[[cases]]
+name = "workflows_describe_rejects_raw_name_flag_exit_2"
+args = ["workflows", "describe", "wf1", "--location=us-central1", "--name=foo"]
+check_stderr = false
+
+[[cases]]
+name = "workflows_deploy_rejects_bad_dict_arg_exit_2"
+args = ["workflows", "deploy", "wf1", "--location=us-central1", "--labels=notakv"]
+check_stderr = false
+
+[[cases]]
+name = "workflows_deploy_rejects_empty_dict_key_exit_2"
+args = ["workflows", "deploy", "wf1", "--location=us-central1", "--labels==val"]
+check_stderr = false
+
+[[cases]]
+name = "acm_perimeters_rejects_raw_enum_choice_exit_2"
+args = ["access-context-manager", "perimeters", "create", "p1", "--title=t", "--policy=123", "--perimeter-type=PERIMETER_TYPE_REGULAR"]
+check_stderr = false
+
+[[cases]]
+name = "workflows_deploy_rejects_bogus_choice_exit_2"
+args = ["workflows", "deploy", "wf1", "--location=us-central1", "--call-log-level=bogus"]
+check_stderr = false
+
+[[cases]]
+name = "config_auth_disable_ssl_validation_valid"
+args = ["config", "get-value", "auth/disable_ssl_validation"]
+check_stderr = true
+
+[[cases]]
+name = "config_core_disable_ssl_validation_invalid_exit_1"
+args = ["config", "get-value", "core/disable_ssl_validation"]
+check_stderr = false
+
+[[cases]]
+name = "config_sql_region_invalid_exit_1"
+args = ["config", "get-value", "sql/region"]
+check_stderr = false
+
+[[cases]]
+name = "format_multiple_attribute_blocks_exact"
+args = ["config", "configurations", "list", "--format=table[box][no-heading](name)"]
+check_stderr = true
+
+[[cases]]
+name = "format_empty_comma_columns_exit_1"
+args = ["config", "configurations", "list", "--format=table(,)"]
+check_stderr = false
+
+[[cases]]
+name = "filter_not_without_space_exact"
+args = ["config", "configurations", "list", "--filter=NOT(name=nonexistent)", "--format=value(name)"]
+check_stderr = true
+
+[[cases]]
+name = "projects_create_mutex_org_folder_exit_2"
+args = ["projects", "create", "p1", "--organization=1", "--folder=2"]
+check_stderr = false
+
+[[cases]]
+name = "compute_disks_list_mutex_zones_regions_exit_2"
+args = ["compute", "disks", "list", "--zones=us-central1-a", "--regions=us-central1"]
+check_stderr = false
+
+[[cases]]
+name = "compute_addresses_list_mutex_global_regions_exit_2"
+args = ["compute", "addresses", "list", "--global", "--regions=us-central1"]
+check_stderr = false
+
+[[cases]]
+name = "spanner_instances_create_mutex_nodes_pu_exit_2"
+args = ["spanner", "instances", "create", "i1", "--config=c1", "--description=d", "--nodes=1", "--processing-units=100"]
+check_stderr = false

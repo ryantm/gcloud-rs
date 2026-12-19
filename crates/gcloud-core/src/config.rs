@@ -941,6 +941,28 @@ impl ConfigStore {
     pub fn rename_configuration(&self, old_name: &str, new_name: &str) -> Result<()> {
         validate_config_name(old_name)?;
         validate_config_name(new_name)?;
+        let persisted_active = fs::read_to_string(self.config_dir.join("active_config"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if old_name == self.active_config_name {
+            return Err(GcloudError::CommandError {
+                command: "gcloud.config.configurations.rename".into(),
+                message: format!(
+                    "Cannot rename configuration [{old_name}], it is the currently active configuration."
+                ),
+            });
+        }
+        if persisted_active.as_deref() == Some(old_name)
+            || (persisted_active.is_none() && old_name == "default")
+        {
+            return Err(GcloudError::CommandError {
+                command: "gcloud.config.configurations.rename".into(),
+                message: format!(
+                    "Cannot rename configuration [{old_name}], it is currently set as the active configuration in your gcloud properties."
+                ),
+            });
+        }
         let old_path = self.config_file_path(old_name);
         let new_path = self.config_file_path(new_name);
         if !old_path.exists() {
@@ -955,16 +977,7 @@ impl ConfigStore {
                 message: format!("Cannot rename to [{new_name}], it already exists."),
             });
         }
-        let persisted_active = fs::read_to_string(self.config_dir.join("active_config"))
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
         fs::rename(&old_path, &new_path)?;
-        if persisted_active.as_deref() == Some(old_name)
-            || (persisted_active.is_none() && old_name == "default")
-        {
-            Self::atomic_write_file(&self.config_dir.join("active_config"), new_name.as_bytes())?;
-        }
         Ok(())
     }
 }

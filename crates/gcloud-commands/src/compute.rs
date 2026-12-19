@@ -370,6 +370,13 @@ fn routers_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
 }
 
 fn disks_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
+    crate::reject_mutex_flags(
+        ctx,
+        &[
+            ("--zone", args.flag("zone").is_some()),
+            ("--region", args.flag("region").is_some()),
+        ],
+    )?;
     if let Some(region) = args.flag("region") {
         let project = ctx.require_project()?;
         let (ver, hdrs) = compute_version_and_headers(ctx);
@@ -399,6 +406,19 @@ fn disks_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandO
 }
 
 fn disks_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
+    crate::reject_mutex_flags(
+        ctx,
+        &[
+            (
+                "--zones",
+                args.flag("zones").is_some() || args.flag("zone").is_some(),
+            ),
+            (
+                "--regions",
+                args.flag("regions").is_some() || args.flag("region").is_some(),
+            ),
+        ],
+    )?;
     let project = ctx.require_project()?;
     gcloud_http::validate_path_segment(&project, "project")?;
     let (ver, hdrs) = compute_version_and_headers(ctx);
@@ -545,6 +565,7 @@ fn subnets_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
     let project = ctx.require_project()?;
     gcloud_http::validate_path_segment(&project, "project")?;
     let (ver, hdrs) = compute_version_and_headers(ctx);
+    let has_network_filter = args.flag("network").is_some();
     let mut items = if let Some(regions) = args.flag("regions").or_else(|| args.flag("region")) {
         let mut out = Vec::new();
         for r in regions
@@ -553,16 +574,31 @@ fn subnets_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
             .filter(|s| !s.is_empty())
         {
             crate::validate_resource_id(r, "region")?;
-            out.extend(api_list_paginated_with_headers(
-                ctx,
-                "compute",
-                COMPUTE_V1,
-                &format!("compute/{ver}/projects/{project}/regions/{r}/subnetworks"),
-                &[("alt", "json"), ("maxResults", "500")],
-                "items",
-                "pageToken",
-                hdrs.as_ref(),
-            )?);
+            let path = format!("compute/{ver}/projects/{project}/regions/{r}/subnetworks");
+            let page = if has_network_filter {
+                crate::api_list_paginated_with_headers_all(
+                    ctx,
+                    "compute",
+                    COMPUTE_V1,
+                    &path,
+                    &[("alt", "json"), ("maxResults", "500")],
+                    "items",
+                    "pageToken",
+                    hdrs.as_ref(),
+                )?
+            } else {
+                api_list_paginated_with_headers(
+                    ctx,
+                    "compute",
+                    COMPUTE_V1,
+                    &path,
+                    &[("alt", "json"), ("maxResults", "500")],
+                    "items",
+                    "pageToken",
+                    hdrs.as_ref(),
+                )?
+            };
+            out.extend(page);
         }
         out
     } else {
@@ -617,6 +653,16 @@ fn firewalls_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
 }
 
 fn addresses_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
+    crate::reject_mutex_flags(
+        ctx,
+        &[
+            ("--global", args.bool_flag("global")),
+            (
+                "--regions",
+                args.flag("regions").is_some() || args.flag("region").is_some(),
+            ),
+        ],
+    )?;
     let project = ctx.require_project()?;
     gcloud_http::validate_path_segment(&project, "project")?;
     let (ver, hdrs) = compute_version_and_headers(ctx);
@@ -728,11 +774,19 @@ fn split_csv_flags(args: &ParsedCmdArgs, plural: &str, singular: &str) -> Vec<St
 }
 
 fn operations_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
+    let zones = split_csv_flags(args, "zones", "zone");
+    let regions = split_csv_flags(args, "regions", "region");
+    crate::reject_mutex_flags(
+        ctx,
+        &[
+            ("--global", args.bool_flag("global")),
+            ("--zones", !zones.is_empty()),
+            ("--regions", !regions.is_empty()),
+        ],
+    )?;
     let project = ctx.require_project()?;
     gcloud_http::validate_path_segment(&project, "project")?;
     let (ver, hdrs) = compute_version_and_headers(ctx);
-    let zones = split_csv_flags(args, "zones", "zone");
-    let regions = split_csv_flags(args, "regions", "region");
     let items = if args.bool_flag("global") {
         api_list_paginated_with_headers(
             ctx,

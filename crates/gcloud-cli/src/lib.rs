@@ -145,6 +145,16 @@ fn validate_global_flags(
             })
         })
     };
+    let spec_has_bool_flag = |flag_name: &str| -> bool {
+        spec.is_some_and(|s| {
+            s.params.iter().any(|p| {
+                p.arg_name == flag_name
+                    && !p.is_positional
+                    && p.param_type == "bool"
+                    && (p.release_tracks.is_empty() || p.release_tracks.contains(&active_track))
+            })
+        })
+    };
     if !meta.unknown_short_flags.is_empty() {
         return Err(GcloudError::UnrecognizedArguments {
             command: dot_path.to_string(),
@@ -169,7 +179,14 @@ fn validate_global_flags(
             });
         }
     }
-    let is_list_like = if spec.is_some_and(|s| s.disable_paging_flags) {
+    let ga_dot_path = dot_path
+        .strip_prefix("gcloud.alpha.")
+        .or_else(|| dot_path.strip_prefix("gcloud.beta."))
+        .or_else(|| dot_path.strip_prefix("gcloud.preview."))
+        .map(|rest| format!("gcloud.{rest}"))
+        .unwrap_or_else(|| dot_path.to_string());
+    let is_logging_read = ga_dot_path == "gcloud.logging.read";
+    let is_list_like = if spec.is_some_and(|s| s.disable_paging_flags) || is_logging_read {
         false
     } else {
         spec.is_some_and(|s| s.is_list)
@@ -177,16 +194,12 @@ fn validate_global_flags(
                 leaf.starts_with("list")
                     || matches!(
                         leaf,
-                        "ls" | "read"
-                            | "pull"
-                            | "search"
-                            | "search-all-resources"
-                            | "search-all-iam-policies"
+                        "pull" | "search" | "search-all-resources" | "search-all-iam-policies"
                     )
             })
     };
     if let Some(ref raw_lim) = meta.raw_limit {
-        if !is_list_like && !spec_has_flag("limit") {
+        if !is_list_like && !is_logging_read && !spec_has_flag("limit") {
             return Err(GcloudError::UnrecognizedArguments {
                 command: dot_path.to_string(),
                 args: format!("--limit={raw_lim}"),
@@ -210,16 +223,17 @@ fn validate_global_flags(
             Ok(_) => {}
         }
     }
-    let ga_dot_path = dot_path
-        .strip_prefix("gcloud.alpha.")
-        .or_else(|| dot_path.strip_prefix("gcloud.beta."))
-        .or_else(|| dot_path.strip_prefix("gcloud.preview."))
-        .map(|rest| format!("gcloud.{rest}"))
-        .unwrap_or_else(|| dot_path.to_string());
     if let Some(ref raw_ps) = meta.raw_page_size {
         let disallowed_list = matches!(
             ga_dot_path.as_str(),
-            "gcloud.config.list" | "gcloud.config.configurations.list" | "gcloud.components.list"
+            "gcloud.config.list"
+                | "gcloud.config.configurations.list"
+                | "gcloud.components.list"
+                | "gcloud.iam.service-accounts.list"
+                | "gcloud.iam.roles.list"
+                | "gcloud.logging.logs.list"
+                | "gcloud.logging.sinks.list"
+                | "gcloud.logging.metrics.list"
         );
         if (!is_list_like || disallowed_list) && !spec_has_flag("page-size") {
             return Err(GcloudError::UnrecognizedArguments {
@@ -245,21 +259,30 @@ fn validate_global_flags(
             Ok(_) => {}
         }
     }
-    if let Some(uri_flag) = meta.uri_flag_seen
-        && !spec_has_flag("uri")
-        && (!is_list_like
-            || matches!(
-                ga_dot_path.as_str(),
-                "gcloud.config.list"
-                    | "gcloud.config.configurations.list"
-                    | "gcloud.auth.list"
-                    | "gcloud.components.list"
-            ))
-    {
-        return Err(GcloudError::UnrecognizedArguments {
-            command: dot_path.to_string(),
-            args: uri_flag.to_string(),
-        });
+    if let Some(uri_flag) = meta.uri_flag_seen {
+        let uri_disallowed = matches!(
+            ga_dot_path.as_str(),
+            "gcloud.config.list"
+                | "gcloud.config.configurations.list"
+                | "gcloud.auth.list"
+                | "gcloud.components.list"
+                | "gcloud.services.list"
+                | "gcloud.logging.logs.list"
+                | "gcloud.logging.sinks.list"
+                | "gcloud.logging.metrics.list"
+                | "gcloud.artifacts.locations.list"
+        );
+        let uri_allowed_by_spec = if uri_flag == "--no-uri" {
+            spec_has_bool_flag("uri")
+        } else {
+            spec_has_flag("uri")
+        };
+        if !uri_allowed_by_spec && (!is_list_like || uri_disallowed) {
+            return Err(GcloudError::UnrecognizedArguments {
+                command: dot_path.to_string(),
+                args: uri_flag.to_string(),
+            });
+        }
     }
     if let Some(ref raw_sb) = meta.raw_sort_by
         && !is_list_like
@@ -307,7 +330,7 @@ fn execute_parsed(
     meta: ParseMeta,
 ) -> gcloud_core::Result<CommandOutput> {
     if meta.version_before_cmd || (global_flags.version && cmd_tokens.is_empty()) {
-        if track != ReleaseTrack::Ga {
+        if !meta.version_before_cmd && track != ReleaseTrack::Ga {
             let root_dot = match track {
                 ReleaseTrack::Ga => "gcloud",
                 ReleaseTrack::Beta => "gcloud.beta",
@@ -319,8 +342,8 @@ fn execute_parsed(
                 args: "--version (did you mean '--verbosity'?)".into(),
             });
         }
-        // Bare `gcloud --version` short-circuits in Python gcloud before flag validation
-        // (e.g. `gcloud --version -x`, `gcloud --version --verbosity=invalid` exit 0).
+        // Bare `gcloud --version` (or `gcloud --version beta` / `-v alpha`) short-circuits in
+        // Python gcloud before track/flag validation.
         let ctx = RuntimeContext::new(global_flags, "gcloud.version".into());
         return gcloud_commands::meta::cmd_version(&ctx);
     }
@@ -473,9 +496,7 @@ fn execute_parsed(
         }
         let mut rest = &cmd_tokens[1..];
         let mut help_track = track;
-        if help_track == ReleaseTrack::Ga
-            && let Some(first) = rest.first().map(|s| s.as_str())
-        {
+        if let Some(first) = rest.first().map(|s| s.as_str()) {
             match first {
                 "alpha" => {
                     help_track = ReleaseTrack::Alpha;
@@ -1244,7 +1265,6 @@ fn validate_native_arity(
         | ["monitoring", "policies", "list"]
         | ["monitoring", "dashboards", "list"]
         | ["monitoring", "channels", "list"]
-        | ["storage", "buckets", "list"]
         | ["run", "services", "list"]
         | ["run", "jobs", "list"]
         | ["sql", "instances", "list"]
@@ -1334,14 +1354,21 @@ fn validate_declarative_flags(
             }
             allowed.insert(a.attribute_name.replace('_', "-"));
         }
-    }
-    if let Some(api_name) = spec.collection.split('.').next()
-        && let Some(api) = reg.get_api(api_name, spec.api_version.as_deref())
+    } else if let Some(api_name) = spec.collection.split('.').next()
+        && let Some(api) = reg.get_api(
+            api_name,
+            spec.track_api_versions
+                .get(&track)
+                .map(|s| s.as_str())
+                .or(spec.api_version.as_deref()),
+        )
     {
         let full_mid = format!("{}.{}", spec.collection, spec.method);
         if let Some(m) = api.methods.get(&full_mid) {
             for p in &m.path_params {
-                allowed.insert(p.replace('_', "-"));
+                if !matches!(p.as_str(), "parent" | "name" | "resource") {
+                    allowed.insert(p.replace('_', "-"));
+                }
             }
         }
     }

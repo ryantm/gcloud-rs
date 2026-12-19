@@ -965,6 +965,14 @@ pub fn dispatch_logging(
                     });
                 }
             };
+            crate::reject_mutex_flags(
+                ctx,
+                &[
+                    ("--resource-names", args.flag("resource-names").is_some()),
+                    ("--organization", args.flag("organization").is_some()),
+                    ("--folder", args.flag("folder").is_some()),
+                ],
+            )?;
             let resource_names: Vec<String> = if let Some(raw_rns) = args.flag("resource-names") {
                 raw_rns
                     .split(',')
@@ -1385,8 +1393,8 @@ pub fn dispatch_artifacts(
                     (list, err)
                 }
                 _ => {
-                    // Discover all locations first and fan out in parallel (matches Python gcloud)
-                    let locs_raw = api_list_paginated_eager(
+                    // Discover all locations first (never truncated by `--limit`) and fan out in parallel
+                    let locs_raw = crate::api_list_paginated_eager_all(
                         ctx,
                         "artifactregistry",
                         AR_V1,

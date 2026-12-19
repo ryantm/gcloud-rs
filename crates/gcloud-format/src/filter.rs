@@ -590,8 +590,9 @@ fn tokenize(input: &str) -> Vec<Token> {
                 // Keep balanced `(...)` attached to dotted key transforms (`name.lower()=default`)
                 // and top-level transform functions (`firstof(id, name)=core`), while leaving
                 // IN-list `key=(...)` separate.
-                let is_top_level_fn =
-                    !word.is_empty() && word.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+                let is_top_level_fn = !word.is_empty()
+                    && !matches!(word.as_str(), "AND" | "OR" | "NOT")
+                    && word.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
                 if (word.contains('.') || is_top_level_fn)
                     && !has_completed_operator(&word)
                     && !ends_with_dangling_operator(&word)

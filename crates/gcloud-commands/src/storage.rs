@@ -99,7 +99,7 @@ fn strip_gs_bucket(raw: &str) -> (&str, Option<&str>) {
 fn storage_ls(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
     if args.positionals.is_empty() {
         let project = ctx.require_project()?;
-        let items = api_list_paginated(
+        let items = crate::api_list_paginated_all(
             ctx,
             "storage",
             STORAGE_V1,
@@ -677,15 +677,27 @@ fn objects_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
             q.push(("prefix", p));
         }
         let enc_bucket = validate_and_encode_bucket(ctx, bucket)?;
-        let items = api_list_paginated(
-            ctx,
-            "storage",
-            STORAGE_V1,
-            &format!("storage/v1/b/{enc_bucket}/o"),
-            &q,
-            "items",
-            "pageToken",
-        )?;
+        let items = if exact_match.is_some() || glob_pat.is_some() {
+            crate::api_list_paginated_all(
+                ctx,
+                "storage",
+                STORAGE_V1,
+                &format!("storage/v1/b/{enc_bucket}/o"),
+                &q,
+                "items",
+                "pageToken",
+            )?
+        } else {
+            api_list_paginated(
+                ctx,
+                "storage",
+                STORAGE_V1,
+                &format!("storage/v1/b/{enc_bucket}/o"),
+                &q,
+                "items",
+                "pageToken",
+            )?
+        };
         for obj in items {
             let obj_name = obj.get("name").and_then(|v| v.as_str()).unwrap_or("");
             if let Some(target_name) = exact_match
@@ -890,7 +902,7 @@ fn storage_rm(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
             if let Some(p) = prefix_clean.filter(|s| !s.is_empty()) {
                 q.push(("prefix", p));
             }
-            let items = match api_list_paginated(
+            let items = match crate::api_list_paginated_all(
                 ctx,
                 "storage",
                 STORAGE_V1,

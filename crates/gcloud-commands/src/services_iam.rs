@@ -588,6 +588,16 @@ fn sa_remove_iam_policy_binding(
 }
 
 fn roles_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
+    crate::reject_mutex_flags(
+        ctx,
+        &[
+            ("--organization", args.flag("organization").is_some()),
+            (
+                "--project",
+                args.flag("project").is_some() || ctx.flags.project.is_some(),
+            ),
+        ],
+    )?;
     let path = if let Some(org) = args.flag("organization") {
         let org_id = org.trim_start_matches("organizations/");
         crate::validate_resource_id(org_id, "organization")?;
@@ -621,6 +631,16 @@ fn roles_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
 }
 
 fn roles_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
+    crate::reject_mutex_flags(
+        ctx,
+        &[
+            ("--organization", args.flag("organization").is_some()),
+            (
+                "--project",
+                args.flag("project").is_some() || ctx.flags.project.is_some(),
+            ),
+        ],
+    )?;
     let role = args
         .positionals
         .first()

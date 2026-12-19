@@ -159,6 +159,8 @@ pub enum CommandKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeclarativeCommandSpec {
     pub api_version: Option<String>,
+    #[serde(default)]
+    pub track_api_versions: BTreeMap<ReleaseTrack, String>,
     pub collection: String,
     pub method: String,
     /// JSON-serialized static field values (stored as strings for fast zero-any bincode decoding)

@@ -152,27 +152,48 @@ fn split_bq_project_resource<'a>(spec: &'a str, default_proj: &'a str) -> (&'a s
     }
 }
 
-fn bq_flag_val<'a>(args: &'a [String], names: &[&str]) -> Option<&'a str> {
+fn bq_flag_val<'a>(args: &'a [String], names: &[&str], value_flags: &[&str]) -> Option<&'a str> {
     let mut i = 1;
+    let mut last: Option<&'a str> = None;
     while i < args.len() {
         let a = args[i].as_str();
         if a == "--" {
             break;
         }
+        let mut matched_eq = false;
+        let mut matched_sep = false;
         for &n in names {
             if let Some(v) = a.strip_prefix(&format!("{n}=")) {
-                return Some(v);
+                last = Some(v);
+                matched_eq = true;
+                break;
             }
-            if a == n && i + 1 < args.len() {
-                return Some(args[i + 1].as_str());
+            if a == n {
+                if i + 1 < args.len() {
+                    last = Some(args[i + 1].as_str());
+                }
+                matched_sep = true;
+                break;
             }
+        }
+        if matched_sep {
+            i += 2;
+            continue;
+        }
+        if matched_eq {
+            i += 1;
+            continue;
+        }
+        if value_flags.contains(&a) {
+            i += 2;
+            continue;
         }
         i += 1;
     }
-    None
+    last
 }
 
-fn bq_flag_all_vals<'a>(args: &'a [String], name: &str) -> Vec<&'a str> {
+fn bq_flag_all_vals<'a>(args: &'a [String], name: &str, value_flags: &[&str]) -> Vec<&'a str> {
     let mut out = Vec::new();
     let mut i = 1;
     while i < args.len() {
@@ -183,8 +204,12 @@ fn bq_flag_all_vals<'a>(args: &'a [String], name: &str) -> Vec<&'a str> {
         if let Some(v) = a.strip_prefix(&format!("{name}=")) {
             out.push(v);
             i += 1;
-        } else if a == name && i + 1 < args.len() {
-            out.push(args[i + 1].as_str());
+        } else if a == name {
+            if i + 1 < args.len() {
+                out.push(args[i + 1].as_str());
+            }
+            i += 2;
+        } else if value_flags.contains(&a) {
             i += 2;
         } else {
             i += 1;
@@ -193,27 +218,70 @@ fn bq_flag_all_vals<'a>(args: &'a [String], name: &str) -> Vec<&'a str> {
     out
 }
 
-fn bq_bool_flag(args: &[String], name: &str) -> Option<bool> {
-    for a in args.iter().skip(1) {
+fn bq_bool_flag(args: &[String], names: &[&str], value_flags: &[&str]) -> Option<bool> {
+    let mut last: Option<bool> = None;
+    let mut i = 1;
+    while i < args.len() {
+        let a = args[i].as_str();
         if a == "--" {
             break;
         }
-        if a == name {
-            return Some(true);
+        if value_flags.contains(&a) {
+            i += 2;
+            continue;
         }
-        if let Some(v) = a.strip_prefix(&format!("{name}=")) {
-            return Some(matches!(
-                v.to_ascii_lowercase().as_str(),
-                "true" | "1" | "yes"
-            ));
+        for &name in names {
+            if a == name {
+                last = Some(true);
+                break;
+            }
+            if let Some(v) = a.strip_prefix(&format!("{name}=")) {
+                last = Some(matches!(
+                    v.to_ascii_lowercase().as_str(),
+                    "true" | "1" | "yes"
+                ));
+                break;
+            }
+            if let Some(rest) = name.strip_prefix("--")
+                && a == format!("--no{rest}")
+            {
+                last = Some(false);
+                break;
+            }
         }
-        if let Some(rest) = name.strip_prefix("--")
-            && a == &format!("--no{rest}")
-        {
-            return Some(false);
-        }
+        i += 1;
     }
-    None
+    last
+}
+
+fn check_bq_job_errors(val: &Value) -> gcloud_core::Result<()> {
+    if let Some(err_obj) = val.pointer("/status/errorResult").filter(|v| !v.is_null()) {
+        let msg = err_obj
+            .get("message")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| err_obj.to_string());
+        return Err(gcloud_core::GcloudError::CommandError {
+            command: "bq.query".into(),
+            message: msg,
+        });
+    }
+    if let Some(errs) = val
+        .get("errors")
+        .and_then(|v| v.as_array())
+        .filter(|a| !a.is_empty())
+    {
+        let msg = errs[0]
+            .get("message")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| errs[0].to_string());
+        return Err(gcloud_core::GcloudError::CommandError {
+            command: "bq.query".into(),
+            message: msg,
+        });
+    }
+    Ok(())
 }
 
 fn parse_bq_schema_arg(raw: &str) -> Vec<serde_json::Value> {
@@ -257,25 +325,36 @@ fn execute_bq(
             let http = HttpClient::from_context(ctx)?;
             let tok = AuthManager::get_access_token(ctx, &http)?;
             let base = resolve_bq_base(ctx, api_override);
-            let max_results = bq_flag_val(args, &["-n", "--max_results"]);
-            let filter_val = bq_flag_val(args, &["--filter"]);
-            let list_jobs = args.iter().skip(1).any(|a| a == "-j" || a == "--jobs");
-            let list_all = args.iter().skip(1).any(|a| a == "-a" || a == "--all");
+            let ls_value_flags = ["-n", "--max_results", "--filter", "--project_id", "--format"];
+            let max_results = bq_flag_val(args, &["-n", "--max_results"], &ls_value_flags);
+            let filter_val = bq_flag_val(args, &["--filter"], &ls_value_flags);
+            let list_jobs = bq_bool_flag(args, &["-j", "--jobs"], &ls_value_flags).unwrap_or(false);
+            let list_all = bq_bool_flag(args, &["-a", "--all"], &ls_value_flags).unwrap_or(false);
 
-            let pos = bq_positionals(args, &["-n", "--max_results", "--filter"]);
-            let (target_proj, target_ds) = match pos.first().copied() {
-                Some(spec) if spec.ends_with(':') => {
-                    let p = spec.strip_suffix(':').unwrap_or(spec);
-                    (if p.is_empty() { proj.as_str() } else { p }, None)
-                }
-                Some(spec) => {
-                    if let Some((p, d)) = spec.rsplit_once(':') {
-                        (if p.is_empty() { proj.as_str() } else { p }, Some(d))
-                    } else {
-                        (proj.as_str(), Some(spec))
+            let pos = bq_positionals(args, &ls_value_flags);
+            let (target_proj, target_ds) = if list_jobs {
+                match pos.first().copied() {
+                    Some(spec) => {
+                        let p = spec.strip_suffix(':').unwrap_or(spec);
+                        (if p.is_empty() { proj.as_str() } else { p }, None)
                     }
+                    None => (proj.as_str(), None),
                 }
-                None => (proj.as_str(), None),
+            } else {
+                match pos.first().copied() {
+                    Some(spec) if spec.ends_with(':') => {
+                        let p = spec.strip_suffix(':').unwrap_or(spec);
+                        (if p.is_empty() { proj.as_str() } else { p }, None)
+                    }
+                    Some(spec) => {
+                        if let Some((p, d)) = spec.rsplit_once(':') {
+                            (if p.is_empty() { proj.as_str() } else { p }, Some(d))
+                        } else {
+                            (proj.as_str(), Some(spec))
+                        }
+                    }
+                    None => (proj.as_str(), None),
+                }
             };
             let enc_proj = encode_bq_seg(target_proj, "bq.ls", "PROJECT_ID")?;
 
@@ -451,7 +530,7 @@ fn execute_bq(
                     message: "Must specify a dataset, table, or job to show.".into(),
                 }
             })?;
-            let loc = bq_flag_val(args, &["--location"]);
+            let loc = bq_flag_val(args, &["--location"], &show_value_flags);
             let http = HttpClient::from_context(ctx)?;
             let tok = AuthManager::get_access_token(ctx, &http)?;
             let base = resolve_bq_base(ctx, api_override);
@@ -581,19 +660,20 @@ fn execute_bq(
                     message: "Must specify a dataset or table name.".into(),
                 }
             })?;
-            let loc = bq_flag_val(args, &["--location"]);
-            let desc = bq_flag_val(args, &["--description"]);
-            let exp = bq_flag_val(args, &["--default_table_expiration"]);
-            let part_exp = bq_flag_val(args, &["--default_partition_expiration"]);
-            let tbl_exp = bq_flag_val(args, &["--expiration"]);
-            let view_sql = bq_flag_val(args, &["--view"]);
-            let use_legacy_sql = bq_bool_flag(args, "--use_legacy_sql").unwrap_or(false);
-            let tp_type = bq_flag_val(args, &["--time_partitioning_type"]);
-            let tp_field = bq_flag_val(args, &["--time_partitioning_field"]);
-            let tp_exp = bq_flag_val(args, &["--time_partitioning_expiration"]);
-            let cluster_fields = bq_flag_val(args, &["--clustering_fields"]);
-            let kms_key = bq_flag_val(args, &["--destination_kms_key"]);
-            let label_vals = bq_flag_all_vals(args, "--label");
+            let loc = bq_flag_val(args, &["--location"], &mk_value_flags);
+            let desc = bq_flag_val(args, &["--description"], &mk_value_flags);
+            let exp = bq_flag_val(args, &["--default_table_expiration"], &mk_value_flags);
+            let part_exp = bq_flag_val(args, &["--default_partition_expiration"], &mk_value_flags);
+            let tbl_exp = bq_flag_val(args, &["--expiration"], &mk_value_flags);
+            let view_sql = bq_flag_val(args, &["--view"], &mk_value_flags);
+            let use_legacy_sql =
+                bq_bool_flag(args, &["--use_legacy_sql"], &mk_value_flags).unwrap_or(false);
+            let tp_type = bq_flag_val(args, &["--time_partitioning_type"], &mk_value_flags);
+            let tp_field = bq_flag_val(args, &["--time_partitioning_field"], &mk_value_flags);
+            let tp_exp = bq_flag_val(args, &["--time_partitioning_expiration"], &mk_value_flags);
+            let cluster_fields = bq_flag_val(args, &["--clustering_fields"], &mk_value_flags);
+            let kms_key = bq_flag_val(args, &["--destination_kms_key"], &mk_value_flags);
+            let label_vals = bq_flag_all_vals(args, "--label", &mk_value_flags);
             let mut labels_map = serde_json::Map::new();
             for lv in label_vals {
                 let (k, v) = lv.split_once(':').or_else(|| lv.split_once('=')).ok_or_else(|| {
@@ -605,7 +685,8 @@ fn execute_bq(
                 })?;
                 labels_map.insert(k.trim().to_string(), json!(v.trim()));
             }
-            let schema_arg = bq_flag_val(args, &["--schema"]).or_else(|| pos.get(1).copied());
+            let schema_arg =
+                bq_flag_val(args, &["--schema"], &mk_value_flags).or_else(|| pos.get(1).copied());
             let (target_proj, res) = split_bq_project_resource(raw, &proj);
             if want_table && !res.contains('.') {
                 return Err(gcloud_core::GcloudError::InvalidArgument {
@@ -923,18 +1004,16 @@ fn execute_bq(
         "query" => {
             let proj = ctx.require_project()?;
             let enc_proj = encode_bq_seg(&proj, "bq.query", "PROJECT_ID")?;
-            let pos = bq_positionals(
-                args,
-                &[
-                    "-n",
-                    "--max_rows",
-                    "--location",
-                    "--destination_table",
-                    "--parameter",
-                    "--project_id",
-                    "--format",
-                ],
-            );
+            let query_value_flags = [
+                "-n",
+                "--max_rows",
+                "--location",
+                "--destination_table",
+                "--parameter",
+                "--project_id",
+                "--format",
+            ];
+            let pos = bq_positionals(args, &query_value_flags);
             let mut sql = pos.join(" ");
             if sql.trim().is_empty() {
                 use std::io::{IsTerminal, Read};
@@ -949,7 +1028,7 @@ fn execute_bq(
                     message: "Must specify a SQL query.".into(),
                 });
             }
-            let max_rows = match bq_flag_val(args, &["-n", "--max_rows"]) {
+            let max_rows = match bq_flag_val(args, &["-n", "--max_rows"], &query_value_flags) {
                 Some(raw) => {
                     let parsed = raw.trim().parse::<usize>().map_err(|_| {
                         gcloud_core::GcloudError::InvalidArgument {
@@ -962,10 +1041,11 @@ fn execute_bq(
                 }
                 None => None,
             };
-            let loc = bq_flag_val(args, &["--location"]);
-            let dest_tbl = bq_flag_val(args, &["--destination_table"]);
-            let use_legacy_sql = bq_bool_flag(args, "--use_legacy_sql").unwrap_or(false);
-            let params_raw = bq_flag_all_vals(args, "--parameter");
+            let loc = bq_flag_val(args, &["--location"], &query_value_flags);
+            let dest_tbl = bq_flag_val(args, &["--destination_table"], &query_value_flags);
+            let use_legacy_sql =
+                bq_bool_flag(args, &["--use_legacy_sql"], &query_value_flags).unwrap_or(false);
+            let params_raw = bq_flag_all_vals(args, "--parameter", &query_value_flags);
 
             let http = HttpClient::from_context(ctx)?;
             let tok = AuthManager::get_access_token(ctx, &http)?;
@@ -1081,16 +1161,7 @@ fn execute_bq(
                 return Err(format_api_error("bq.query", &resp));
             }
             let mut val = resp.json()?;
-            if let Some(err_obj) = val.pointer("/status/errorResult").filter(|v| !v.is_null()) {
-                let msg = err_obj
-                    .get("message")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("BigQuery job failed");
-                return Err(gcloud_core::GcloudError::CommandError {
-                    command: "bq.query".into(),
-                    message: msg.to_string(),
-                });
-            }
+            check_bq_job_errors(&val)?;
             let job_id = val
                 .pointer("/jobReference/jobId")
                 .and_then(|v| v.as_str())
@@ -1098,7 +1169,8 @@ fn execute_bq(
             let job_loc = val
                 .pointer("/jobReference/location")
                 .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
+                .map(|s| s.to_string())
+                .or_else(|| loc.map(|s| s.to_string()));
             if val.get("jobComplete").and_then(|v| v.as_bool()) == Some(false) {
                 needs_results_fetch = true;
             }
@@ -1131,6 +1203,7 @@ fn execute_bq(
                         return Err(format_api_error("bq.query", &presp));
                     }
                     val = presp.json()?;
+                    check_bq_job_errors(&val)?;
                     if val.get("jobComplete").and_then(|v| v.as_bool()) == Some(true) {
                         completed = true;
                         break;
@@ -1176,6 +1249,7 @@ fn execute_bq(
                     return Err(format_api_error("bq.query", &presp));
                 }
                 let mut pval = presp.json()?;
+                check_bq_job_errors(&pval)?;
                 if pval.get("schema").is_none()
                     && let Some(ref sc) = schema_val
                     && let Some(m) = pval.as_object_mut()

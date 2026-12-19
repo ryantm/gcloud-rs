@@ -300,6 +300,13 @@ fn projects_create(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Command
     let mut body = serde_json::Map::new();
     body.insert("name".into(), json!(name));
     body.insert("projectId".into(), json!(project_id));
+    crate::reject_mutex_flags(
+        ctx,
+        &[
+            ("--organization", args.flag("organization").is_some()),
+            ("--folder", args.flag("folder").is_some()),
+        ],
+    )?;
     if let Some(org) = args.flag("organization") {
         let org_id = org.trim_start_matches("organizations/");
         body.insert(
@@ -1085,6 +1092,13 @@ fn orgs_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOu
 }
 
 fn folders_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
+    crate::reject_mutex_flags(
+        ctx,
+        &[
+            ("--organization", args.flag("organization").is_some()),
+            ("--folder", args.flag("folder").is_some()),
+        ],
+    )?;
     let parent = if let Some(org) = args.flag("organization") {
         let org_id = org.trim_start_matches("organizations/");
         format!("organizations/{org_id}")

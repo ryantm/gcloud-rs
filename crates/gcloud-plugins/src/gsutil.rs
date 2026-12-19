@@ -38,12 +38,28 @@ const GCS_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'_')
     .remove(b'~');
 
+fn is_valid_http_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|b| {
+            matches!(
+                b,
+                b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^'
+                    | b'_' | b'`' | b'|' | b'~' | b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z'
+            )
+        })
+}
+
+fn is_valid_http_header_value(val: &str) -> bool {
+    val.bytes().all(|b| b == b'\t' || (b >= 0x20 && b != 0x7f))
+}
+
 /// Native Rust `gsutil` CLI plugin.
 pub fn run_gsutil(args: &[String]) -> i32 {
     // Parse leading global gsutil flags (`-q`, `-m`, `-D`, `-o key=val`, `-h Header:Val`, `-u proj`, `-i sa`)
     let mut sub_args: Vec<String> = Vec::new();
     let mut gflags = GlobalFlags::default();
     let mut global_headers: IndexMap<String, String> = IndexMap::new();
+    let mut quiet = false;
     let mut i = 0;
     let mut seen_sub = false;
     while i < args.len() {
@@ -60,9 +76,29 @@ pub fn run_gsutil(args: &[String]) -> i32 {
                 continue;
             }
             if a == "-h" && i + 1 < args.len() {
-                if let Some((k, v)) = args[i + 1].split_once(':') {
-                    global_headers.insert(k.trim().to_string(), v.trim().to_string());
+                let raw_hdr = &args[i + 1];
+                let Some((raw_k, raw_v)) = raw_hdr.split_once(':') else {
+                    eprintln!(
+                        "CommandException: Invalid -h header '{raw_hdr}': expected 'Name:Value'."
+                    );
+                    return 1;
+                };
+                let k = raw_k.trim();
+                let v = raw_v.trim();
+                if !is_valid_http_header_name(k) || !is_valid_http_header_value(v) {
+                    eprintln!(
+                        "CommandException: Invalid HTTP header name or value in -h '{raw_hdr}'."
+                    );
+                    return 1;
                 }
+                if k.eq_ignore_ascii_case("transfer-encoding")
+                    || k.eq_ignore_ascii_case("content-length")
+                    || k.eq_ignore_ascii_case("host")
+                {
+                    eprintln!("CommandException: Disallowed HTTP framing header '{k}' in -h.");
+                    return 1;
+                }
+                global_headers.insert(k.to_string(), v.to_string());
                 i += 2;
                 continue;
             }
@@ -83,7 +119,12 @@ pub fn run_gsutil(args: &[String]) -> i32 {
                 i += 1;
                 continue;
             }
-            if matches!(a.as_str(), "-q" | "-m" | "-D" | "-DD" | "-d") {
+            if a == "-q" {
+                quiet = true;
+                i += 1;
+                continue;
+            }
+            if matches!(a.as_str(), "-m" | "-D" | "-DD" | "-d") {
                 i += 1;
                 continue;
             }
@@ -96,7 +137,7 @@ pub fn run_gsutil(args: &[String]) -> i32 {
     }
     let sub = sub_args.first().map(|s| s.as_str()).unwrap_or("help");
     let ctx = RuntimeContext::new(gflags, format!("gsutil.{sub}"));
-    match execute_gsutil(&ctx, &sub_args, &global_headers) {
+    match execute_gsutil(&ctx, &sub_args, &global_headers, quiet) {
         Ok(bytes) => {
             let _ = std::io::stdout().write_all(&bytes);
             0
@@ -233,6 +274,7 @@ fn execute_gsutil(
     ctx: &RuntimeContext,
     args: &[String],
     global_headers: &IndexMap<String, String>,
+    quiet: bool,
 ) -> gcloud_core::Result<Vec<u8>> {
     let sub = args.first().map(|s| s.as_str()).unwrap_or("help");
     match sub {
@@ -539,6 +581,11 @@ fn execute_gsutil(
             }
             let mut extra_hdrs = global_headers.clone();
             if let Some(ref r) = range_val {
+                if !is_valid_http_header_value(r) {
+                    return Err(gcloud_core::GcloudError::Message(format!(
+                        "CommandException: Invalid -r range value '{r}'."
+                    )));
+                }
                 extra_hdrs.insert("Range".into(), format!("bytes={r}"));
             }
             let hdrs_opt = if extra_hdrs.is_empty() {
@@ -732,9 +779,12 @@ fn execute_gsutil(
                                 .map(|d| d.as_nanos())
                                 .unwrap_or(0)
                         );
-                        while data
+                        while meta_bytes
                             .windows(boundary.len())
                             .any(|w| w == boundary.as_bytes())
+                            || data
+                                .windows(boundary.len())
+                                .any(|w| w == boundary.as_bytes())
                         {
                             boundary.push('x');
                         }
@@ -984,9 +1034,13 @@ fn execute_gsutil(
             let http = HttpClient::from_context(ctx)?;
             let tok = AuthManager::get_access_token(ctx, &http)?;
             let base = resolve_storage_base(ctx);
-            let mut out = String::new();
             for t in targets {
-                let (b, _) = strip_gs_preserve_slash(t);
+                let (b, obj) = strip_gs_preserve_slash(t);
+                if obj.is_some() {
+                    return Err(gcloud_core::GcloudError::Message(format!(
+                        "CommandException: \"mb\" command requires a bucket URL (gs://bucket), got {t}."
+                    )));
+                }
                 let _ = encode_gs_bucket(b)?;
                 let qs = build_query_string(&[("alt", "json"), ("project", proj.as_str())]);
                 let url = format!("{}?{qs}", join_gcs_url(&base, "storage/v1/b"));
@@ -1036,9 +1090,11 @@ fn execute_gsutil(
                 if !resp.is_success() {
                     return Err(format_api_error("gsutil.mb", &resp));
                 }
-                out.push_str(&format!("Creating gs://{b}/...\n"));
+                if !quiet {
+                    eprintln!("Creating gs://{b}/...");
+                }
             }
-            Ok(out.into_bytes())
+            Ok(Vec::new())
         }
         "rb" | "rm" => {
             let http = HttpClient::from_context(ctx)?;
@@ -1312,12 +1368,15 @@ fn execute_gsutil(
                 }
             }
             if let Some(err) = first_err {
-                if !out.is_empty() {
+                if !quiet && !out.is_empty() {
                     eprint!("{out}");
                 }
                 return Err(err);
             }
-            Ok(out.into_bytes())
+            if !quiet && !out.is_empty() {
+                eprint!("{out}");
+            }
+            Ok(Vec::new())
         }
         "stat" => {
             let http = HttpClient::from_context(ctx)?;
