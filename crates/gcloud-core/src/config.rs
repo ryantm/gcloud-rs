@@ -569,6 +569,11 @@ impl ConfigStore {
                 if let Some((sec, name)) = split_env_property(rest)
                     && (sec == "api_endpoint_overrides"
                         || sec == "api_client_overrides"
+                        || (sec == "metrics"
+                            && matches!(
+                                name.as_str(),
+                                "environment" | "environment_version" | "command_name"
+                            ))
                         || self.registry.get(&sec, &name).is_some()
                         || crate::upstream_properties::UPSTREAM_ALL_PROPERTIES
                             .iter()

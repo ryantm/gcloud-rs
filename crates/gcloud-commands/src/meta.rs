@@ -124,11 +124,16 @@ pub fn cmd_info(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
         "windows" => "windows",
         other => other,
     };
-    let os_ver_short = std::fs::read_to_string("/proc/sys/kernel/osrelease")
+    let os_ver_full = std::fs::read_to_string("/proc/sys/kernel/osrelease")
         .ok()
-        .map(|s| s.trim().split('-').next().unwrap_or("").to_string())
+        .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "unknown".to_string());
+    let os_ver_short = os_ver_full
+        .split('-')
+        .next()
+        .unwrap_or(&os_ver_full)
+        .to_string();
 
     if let Some(ref fmt) = ctx.flags.format {
         let val = json!({
@@ -141,7 +146,7 @@ pub fn cmd_info(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
                     "file_name": os_file_name,
                     "id": os_id,
                     "name": os_name,
-                    "version": os_ver_short,
+                    "version": os_ver_full,
                 },
                 "python_location": serde_json::Value::Null,
                 "python_version": std::env::var("GCLOUD_RS_COMPAT_PYTHON_VERSION").unwrap_or_else(|_| "3.14.10".to_string()),
