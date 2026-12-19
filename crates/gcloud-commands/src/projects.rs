@@ -57,8 +57,14 @@ fn projects_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
     // Python gcloud passes limit as pageSize when set (default 500), and pushes simple `=`/`:`
     // filters to CRM v1 while keeping regex (`~`, `!~`), `!=`, and ordering (`<`, `>`) client-side.
     let page_size = ctx.flags.limit.unwrap_or(500).min(500).to_string();
+    let user_mentions_lifecycle = ctx
+        .flags
+        .filter
+        .as_deref()
+        .is_some_and(|f| f.contains("lifecycleState"));
     let push_filter_to_server = ctx.flags.filter.as_deref().is_some_and(|f| {
         let bare = f.trim_matches(|c: char| c.is_whitespace() || c == '(' || c == ')');
+        let f_upper = f.to_ascii_uppercase();
         if bare.is_empty()
             || f.contains('~')
             || f.contains("!=")
@@ -66,7 +72,9 @@ fn projects_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
             || f.contains('>')
             || f.contains("=()")
             || f.contains(":()")
-            || f.contains("NOT ")
+            || f_upper.starts_with("NOT ")
+            || f_upper.contains(" NOT ")
+            || f_upper.contains("(NOT ")
             || f.trim_start().starts_with('-')
             || f.contains(" -")
         {
@@ -77,6 +85,9 @@ fn projects_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
             let clean = tok.trim_matches(|c: char| c == '(' || c == ')');
             if matches!(clean, "AND" | "OR" | "") {
                 continue;
+            }
+            if clean.eq_ignore_ascii_case("NOT") {
+                return false;
             }
             if let Some((lhs, _)) = clean.split_once('=').or_else(|| clean.split_once(':')) {
                 let supported = matches!(lhs, "id" | "projectId" | "name" | "lifecycleState")
@@ -89,22 +100,39 @@ fn projects_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
         }
         true
     });
-    let server_filter = if push_filter_to_server {
+    let server_filter: Option<String> = if push_filter_to_server {
         let f = ctx.flags.filter.as_deref().unwrap();
-        let rewritten = f.replace("projectId", "id");
-        if rewritten.contains("lifecycleState") {
-            rewritten
+        // Rewrite `projectId` ONLY when it is the field LHS (not inside RHS values!)
+        let rewritten = f
+            .split_whitespace()
+            .map(|tok| {
+                let lead_parens = tok.chars().take_while(|&c| c == '(').count();
+                let rest = &tok[lead_parens..];
+                if let Some(after) = rest.strip_prefix("projectId=") {
+                    format!("{}id={after}", &tok[..lead_parens])
+                } else if let Some(after) = rest.strip_prefix("projectId:") {
+                    format!("{}id:{after}", &tok[..lead_parens])
+                } else {
+                    tok.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        if user_mentions_lifecycle {
+            Some(rewritten)
         } else {
-            format!("lifecycleState:ACTIVE AND ({rewritten})")
+            Some(format!("lifecycleState:ACTIVE AND ({rewritten})"))
         }
+    } else if user_mentions_lifecycle {
+        None
     } else {
-        "lifecycleState:ACTIVE".to_string()
+        Some("lifecycleState:ACTIVE".to_string())
     };
-    let query = [
-        ("alt", "json"),
-        ("filter", server_filter.as_str()),
-        ("pageSize", page_size.as_str()),
-    ];
+    let mut query: Vec<(&str, &str)> = vec![("alt", "json")];
+    if let Some(ref sf) = server_filter {
+        query.push(("filter", sf.as_str()));
+    }
+    query.push(("pageSize", page_size.as_str()));
     let items = api_list_paginated(
         ctx,
         "cloudresourcemanager",
@@ -361,6 +389,8 @@ pub(crate) fn parse_iam_condition(
         let Some(q) = quote else {
             return t.to_string();
         };
+        // Only strip outer quotes if the opening quote remains open all the way to the closing
+        // quote at the very end (so CEL like `"projects/a" == x || y == "projects/b"` is preserved!)
         let inner = &t[1..t.len() - 1];
         let mut out = String::with_capacity(inner.len());
         let mut chars = inner.chars();
@@ -374,6 +404,9 @@ pub(crate) fn parse_iam_condition(
                     out.push('\\');
                     out.push(nc);
                 }
+            } else if c == q {
+                // Quote closed prematurely in the middle -> not a single outer-quoted scalar
+                return t.to_string();
             } else {
                 out.push(c);
             }

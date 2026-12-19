@@ -102,6 +102,24 @@ pub fn run_cloud_run_proxy(args: &[String]) -> i32 {
     0
 }
 
+fn read_line_bounded_proxy<R: BufRead>(
+    reader: &mut R,
+    max_len: usize,
+) -> std::io::Result<Option<(String, bool)>> {
+    let mut buf = Vec::new();
+    let n = reader
+        .take((max_len + 1) as u64)
+        .read_until(b'\n', &mut buf)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    let truncated = buf.len() > max_len;
+    Ok(Some((
+        String::from_utf8_lossy(&buf).into_owned(),
+        truncated,
+    )))
+}
+
 fn handle_proxy_client(
     mut stream: TcpStream,
     target_base: &str,
@@ -110,11 +128,10 @@ fn handle_proxy_client(
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(30)));
     let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(30)));
     let mut reader = BufReader::new(stream.try_clone()?);
-    let mut req_line = String::new();
-    if reader.read_line(&mut req_line)? == 0 {
+    let Some((req_line, req_too_long)) = read_line_bounded_proxy(&mut reader, 16_384)? else {
         return Ok(());
-    }
-    if req_line.len() > 16_384 {
+    };
+    if req_too_long {
         let _ = stream.write_all(
             b"HTTP/1.1 414 URI Too Long\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
         );
@@ -136,20 +153,20 @@ fn handle_proxy_client(
     }
 
     let mut headers = IndexMap::new();
-    let mut content_len = 0usize;
+    let mut content_len_opt: Option<usize> = None;
     let mut is_chunked = false;
     let mut header_count = 0usize;
-    loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line)? == 0 {
-            break;
+    while let Some((line, hdr_too_long)) = read_line_bounded_proxy(&mut reader, 16_384)? {
+        if hdr_too_long {
+            let _ = stream.write_all(b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            return Ok(());
         }
         let t = line.trim();
         if t.is_empty() {
             break;
         }
         header_count += 1;
-        if header_count > 128 || line.len() > 16_384 {
+        if header_count > 128 {
             let _ = stream.write_all(b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             return Ok(());
         }
@@ -157,7 +174,29 @@ fn handle_proxy_client(
             let kl = k.trim().to_ascii_lowercase();
             let val = v.trim().to_string();
             if kl == "content-length" {
-                content_len = val.parse().unwrap_or(0);
+                let mut valid = true;
+                for part in val.split(',') {
+                    let pt = part.trim();
+                    if pt.is_empty() || !pt.bytes().all(|b| b.is_ascii_digit()) {
+                        valid = false;
+                        break;
+                    }
+                    let Ok(parsed_cl) = pt.parse::<usize>() else {
+                        valid = false;
+                        break;
+                    };
+                    if let Some(prev) = content_len_opt
+                        && prev != parsed_cl
+                    {
+                        valid = false;
+                        break;
+                    }
+                    content_len_opt = Some(parsed_cl);
+                }
+                if !valid {
+                    let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    return Ok(());
+                }
             } else if kl == "transfer-encoding" && val.to_ascii_lowercase().contains("chunked") {
                 is_chunked = true;
             }
@@ -195,6 +234,7 @@ fn handle_proxy_client(
     headers.insert("Accept-Encoding".into(), "gzip, deflate".into());
 
     const MAX_PROXY_BODY: usize = 64 * 1024 * 1024;
+    let content_len = content_len_opt.unwrap_or(0);
     if content_len > MAX_PROXY_BODY {
         let msg = "Payload Too Large";
         let hdr = format!(

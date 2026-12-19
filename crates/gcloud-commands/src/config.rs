@@ -80,7 +80,7 @@ fn cmd_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput>
             }
             filtered.retain(|_, m| !m.is_empty());
             // When a specific valid property is requested and unset, Python prints `[sec]\nprop (unset)`
-            if filtered.is_empty() && PropertyRegistry::new().get(sec, p).is_some() {
+            if filtered.is_empty() && PropertyRegistry::new().is_valid_property(sec, p) {
                 filtered
                     .entry(sec.clone())
                     .or_default()
@@ -105,7 +105,7 @@ fn cmd_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput>
         String::new()
     };
 
-    if let Some(fmt) = fmt_opt {
+    if fmt_opt.is_some() {
         let mut root_map = serde_json::Map::new();
         for (sec, map) in &filtered {
             let mut sec_obj = serde_json::Map::new();
@@ -121,7 +121,7 @@ fn cmd_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput>
             root_map.insert(sec.clone(), serde_json::Value::Object(sec_obj));
         }
         let val = serde_json::Value::Object(root_map);
-        let opts = make_display_options(ctx, fmt);
+        let opts = make_display_options(ctx, "config");
         return Ok(CommandOutput::with_stderr(
             format_single(&val, &opts),
             stderr,
@@ -166,18 +166,18 @@ fn cmd_get(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> 
     }
     let val = ctx.config.get_explicit_property(sec, prop, &ctx.flags);
 
-    if let Some(fmt) = ctx
+    if ctx
         .flags
         .format
         .as_deref()
         .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
+        .is_some_and(|s| !s.is_empty())
     {
         let jval = match val {
             Some(ref v) => json!(v),
             None => serde_json::Value::Null,
         };
-        let opts = make_display_options(ctx, fmt);
+        let opts = make_display_options(ctx, "value(.)");
         return Ok(CommandOutput::ok(format_single(&jval, &opts)));
     }
 

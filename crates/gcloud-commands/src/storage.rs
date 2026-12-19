@@ -38,6 +38,51 @@ pub fn dispatch(
     }
 }
 
+fn validate_and_encode_bucket(ctx: &RuntimeContext, bucket: &str) -> Result<String> {
+    if bucket.is_empty()
+        || bucket.contains(['/', '\\', '?', '#'])
+        || bucket.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || gcloud_http::is_dot_segment(bucket)
+    {
+        return Err(GcloudError::InvalidArgument {
+            command: ctx.command_dot_path.clone(),
+            flag: "URLS".into(),
+            message: format!("Invalid Cloud Storage bucket name: '{bucket}'."),
+        });
+    }
+    let decoded = percent_encoding::percent_decode_str(bucket).decode_utf8_lossy();
+    if gcloud_http::is_dot_segment(&decoded) || decoded.contains(['/', '\\']) {
+        return Err(GcloudError::InvalidArgument {
+            command: ctx.command_dot_path.clone(),
+            flag: "URLS".into(),
+            message: format!("Invalid Cloud Storage bucket name: '{bucket}'."),
+        });
+    }
+    Ok(utf8_percent_encode(bucket, GCS_OBJECT_ENCODE_SET).to_string())
+}
+
+fn validate_and_encode_object(ctx: &RuntimeContext, obj_name: &str) -> Result<String> {
+    if obj_name.is_empty()
+        || obj_name.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || gcloud_http::is_dot_segment(obj_name)
+    {
+        return Err(GcloudError::InvalidArgument {
+            command: ctx.command_dot_path.clone(),
+            flag: "URLS".into(),
+            message: format!("Invalid Cloud Storage object name: '{obj_name}'."),
+        });
+    }
+    let decoded = percent_encoding::percent_decode_str(obj_name).decode_utf8_lossy();
+    if gcloud_http::is_dot_segment(&decoded) {
+        return Err(GcloudError::InvalidArgument {
+            command: ctx.command_dot_path.clone(),
+            flag: "URLS".into(),
+            message: format!("Invalid Cloud Storage object name: '{obj_name}'."),
+        });
+    }
+    Ok(utf8_percent_encode(obj_name, GCS_OBJECT_ENCODE_SET).to_string())
+}
+
 fn encode_bucket(bucket: &str) -> String {
     utf8_percent_encode(bucket, GCS_OBJECT_ENCODE_SET).to_string()
 }
@@ -499,7 +544,7 @@ fn buckets_delete(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandO
     let mut stderr = String::new();
     for raw in &args.positionals {
         let (bucket, _) = strip_gs_bucket(raw);
-        let enc_bucket = encode_bucket(bucket);
+        let enc_bucket = validate_and_encode_bucket(ctx, bucket)?;
         let _ = api_mutate(
             ctx,
             "DELETE",
@@ -657,14 +702,16 @@ fn storage_cat(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutp
             message: "Object URL must include object name.".into(),
         })?;
         let (obj_name, generation) = split_object_generation(obj);
-        let enc_bucket = encode_bucket(bucket);
-        let enc_obj = utf8_percent_encode(obj_name, GCS_OBJECT_ENCODE_SET).to_string();
+        let enc_bucket = validate_and_encode_bucket(ctx, bucket)?;
+        let enc_obj = validate_and_encode_object(ctx, obj_name)?;
+        let rel_path = format!("storage/v1/b/{enc_bucket}/o/{enc_obj}");
+        crate::validate_api_path(&ctx.command_dot_path, &rel_path)?;
         let mut q = vec![("alt", "media")];
         if let Some(g) = generation {
             q.push(("generation", g));
         }
         let qs = build_query_string(&q);
-        let joined = crate::join_api_url(&base, &format!("storage/v1/b/{enc_bucket}/o/{enc_obj}"));
+        let joined = crate::join_api_url(&base, &rel_path);
         let url = format!("{joined}?{qs}");
         let resp = http.api_request(ctx, "GET", &url, Some(&token), None, None)?;
         if !resp.is_success() {
@@ -729,7 +776,7 @@ fn storage_rm(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
     let mut stderr = String::new();
     for raw in &args.positionals {
         let (bucket, obj) = strip_gs_bucket(raw);
-        let enc_bucket = encode_bucket(bucket);
+        let enc_bucket = validate_and_encode_bucket(ctx, bucket)?;
         // Never delete a bare bucket or trailing-slash directory prefix without --recursive
         if obj.is_none() && !recursive {
             return Err(GcloudError::CommandError {
@@ -767,7 +814,7 @@ fn storage_rm(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
                 before_star.split('?').next().unwrap_or(before_star)
             });
             let mut q = vec![("alt", "json"), ("projection", "noAcl")];
-            if all_versions {
+            if all_versions || explicit_gen.is_some() {
                 q.push(("versions", "true"));
             }
             if !recursive && !has_double_star && !has_multi_seg_wild {
@@ -802,7 +849,7 @@ fn storage_rm(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
                 }
                 if is_wildcard && let Some(pat) = obj_no_gen {
                     let matched = if recursive {
-                        let rec_pat = format!("{pat}/**");
+                        let rec_pat = format!("{}/**", pat.trim_end_matches('/'));
                         gcs_glob_match(pat, name) || gcs_glob_match(&rec_pat, name)
                     } else {
                         gcs_glob_match(pat, name)
@@ -822,8 +869,12 @@ fn storage_rm(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
                         continue;
                     }
                 }
-                let enc_obj = utf8_percent_encode(name, GCS_OBJECT_ENCODE_SET).to_string();
-                let gen_str = if all_versions { item_gen } else { None };
+                let enc_obj = validate_and_encode_object(ctx, name)?;
+                let gen_str = if all_versions || explicit_gen.is_some() {
+                    item_gen
+                } else {
+                    None
+                };
                 let mut dq = vec![("alt", "json")];
                 if let Some(ref g) = gen_str {
                     dq.push(("generation", g.as_str()));
@@ -883,7 +934,7 @@ fn storage_rm(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
             }
         } else if let Some(o) = obj {
             let (obj_name, generation) = split_object_generation(o);
-            let enc_obj = utf8_percent_encode(obj_name, GCS_OBJECT_ENCODE_SET).to_string();
+            let enc_obj = validate_and_encode_object(ctx, obj_name)?;
             let mut dq = vec![("alt", "json")];
             if let Some(g) = generation {
                 dq.push(("generation", g));

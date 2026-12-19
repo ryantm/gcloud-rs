@@ -157,6 +157,7 @@ pub fn run_docker_credential(args: &[String], is_gcr: bool) -> i32 {
 pub fn configure_docker_config(registries: &[String], helper_name: &str) -> Result<String, String> {
     let home = std::env::var("DOCKER_CONFIG")
         .ok()
+        .filter(|s| !s.trim().is_empty())
         .map(std::path::PathBuf::from)
         .or_else(|| dirs::home_dir().map(|h| h.join(".docker")))
         .ok_or_else(|| "Could not determine ~/.docker directory".to_string())?;
@@ -229,28 +230,47 @@ pub fn configure_docker_config(registries: &[String], helper_name: &str) -> Resu
 
 fn write_private_atomic(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
+    static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp_name = format!(
-        ".{}.tmp.{}",
+        ".{}.tmp.{}.{}.{}",
         path.file_name().and_then(|s| s.to_str()).unwrap_or("cfg"),
-        std::process::id()
+        std::process::id(),
+        nanos,
+        seq
     );
     let tmp_path = parent.join(tmp_name);
     let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
     let mut f = opts.open(&tmp_path)?;
-    f.write_all(data)?;
-    f.sync_all()?;
+    let write_res = (|| -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        f.write_all(data)?;
+        f.sync_all()?;
+        Ok(())
+    })();
     drop(f);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600))?;
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
     }
-    std::fs::rename(&tmp_path, path)
+    if let Err(e) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    Ok(())
 }

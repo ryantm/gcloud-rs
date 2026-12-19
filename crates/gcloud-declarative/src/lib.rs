@@ -438,7 +438,7 @@ pub fn execute_declarative(
             "cloudresourcemanager",
             "https://cloudresourcemanager.googleapis.com/",
         );
-        let enc_proj = encode_path_segment(&proj);
+        let enc_proj = encode_path_segment_checked(&proj)?;
         let crm_url = format!(
             "{}?alt=json",
             join_declarative_url(&crm_base, &format!("v1/projects/{enc_proj}"))
@@ -541,6 +541,34 @@ pub fn execute_declarative(
             }
             continue;
         }
+        // Handle special labels pseudo-fields BEFORE neg_wins so `--no-clear-labels` is a safe no-op
+        // and never injects `"__clear_labels__": false` into the JSON body.
+        if let Some(rest) = param
+            .api_field
+            .strip_prefix("__clear_labels__")
+            .map(|r| r.strip_prefix(':').unwrap_or("labels"))
+        {
+            let neg_wins = has_neg
+                && match (
+                    args.flags.get_index_of(&param.arg_name),
+                    args.flags.get_index_of(&neg_arg),
+                ) {
+                    (Some(p), Some(n)) => n > p,
+                    (None, Some(_)) => true,
+                    _ => false,
+                };
+            if !neg_wins && args.bool_flag(&param.arg_name) {
+                let target_field = if rest.is_empty() { "labels" } else { rest };
+                insert_dotted_json(&mut body_root, target_field, Value::Object(Map::new()));
+            }
+            continue;
+        }
+        if param.api_field == "__remove_labels__"
+            || param.api_field.starts_with("__remove_labels__:")
+            || param.api_field.is_empty()
+        {
+            continue;
+        }
         if has_neg {
             let neg_wins = match (
                 args.flags.get_index_of(&param.arg_name),
@@ -561,16 +589,6 @@ pub fn execute_declarative(
                 );
                 continue;
             }
-        }
-        // Handle special labels pseudo-fields and dict / additionalProperties maps
-        if param.api_field == "__clear_labels__" {
-            if args.bool_flag(&param.arg_name) {
-                insert_dotted_json(&mut body_root, "labels", Value::Object(Map::new()));
-            }
-            continue;
-        }
-        if param.api_field == "__remove_labels__" || param.api_field.is_empty() {
-            continue;
         }
         let is_dict_field = param.param_type == "dict"
             || param.api_field.ends_with(".additionalProperties")
@@ -627,6 +645,112 @@ pub fn execute_declarative(
         }
     }
 
+    // Perform read-modify-write for PATCH `--remove-labels` (and `--update-labels` without `--clear-labels`)
+    // so removing one label never wipes all existing labels on the resource.
+    let mut labels_modified_field: Option<String> = None;
+    let mut clear_labels_active = false;
+    let mut remove_label_keys: Vec<String> = Vec::new();
+    let mut update_label_pairs: Vec<(String, String)> = Vec::new();
+    for param in &spec.params {
+        if let Some(rest) = param
+            .api_field
+            .strip_prefix("__clear_labels__")
+            .map(|r| r.strip_prefix(':').unwrap_or("labels"))
+        {
+            let neg_arg = format!("no-{}", param.arg_name);
+            let neg_wins = args.has_flag(&neg_arg)
+                && match (
+                    args.flags.get_index_of(&param.arg_name),
+                    args.flags.get_index_of(&neg_arg),
+                ) {
+                    (Some(p), Some(n)) => n > p,
+                    (None, Some(_)) => true,
+                    _ => false,
+                };
+            if !neg_wins && args.bool_flag(&param.arg_name) {
+                clear_labels_active = true;
+                labels_modified_field = Some(if rest.is_empty() { "labels" } else { rest }.into());
+            }
+        } else if let Some(rest) = param
+            .api_field
+            .strip_prefix("__remove_labels__")
+            .map(|r| r.strip_prefix(':').unwrap_or("labels"))
+        {
+            let vals = args.flag_values(&param.arg_name);
+            if !vals.is_empty() {
+                for raw in &vals {
+                    for k in split_gcloud_list_value(raw) {
+                        let kt = k.trim();
+                        if !kt.is_empty() {
+                            remove_label_keys.push(kt.to_string());
+                        }
+                    }
+                }
+                labels_modified_field = Some(if rest.is_empty() { "labels" } else { rest }.into());
+            }
+        } else if param.arg_name == "update-labels" {
+            let vals = args.flag_values(&param.arg_name);
+            if !vals.is_empty() {
+                for raw in &vals {
+                    for entry in split_gcloud_list_value(raw) {
+                        if let Some((k, v)) = entry.split_once('=') {
+                            update_label_pairs.push((k.trim().to_string(), v.trim().to_string()));
+                        }
+                    }
+                }
+                let f = param
+                    .api_field
+                    .strip_suffix(".additionalProperties")
+                    .unwrap_or(&param.api_field);
+                if !f.is_empty() {
+                    labels_modified_field = Some(f.to_string());
+                }
+            }
+        }
+    }
+    if method.http_method == "PATCH"
+        && let Some(ref lbl_field) = labels_modified_field
+        && !remove_label_keys.is_empty()
+    {
+        let mut merged_labels = Map::new();
+        if !clear_labels_active {
+            // Fetch current resource labels via GET before patching
+            let get_base = ctx.resolve_api_base_url(api_name, &default_base);
+            let get_url = format!(
+                "{}?alt=json",
+                join_declarative_url(&get_base, &resolved_path)
+            );
+            let get_resp = http.api_request(ctx, "GET", &get_url, Some(&token), None, None)?;
+            if !get_resp.is_success() {
+                return Err(format_api_error(&ctx.command_dot_path, &get_resp));
+            }
+            let cur_json = get_resp.json()?;
+            let rel_field = if let Some(rf) = &method.request_field {
+                lbl_field
+                    .strip_prefix(&format!("{rf}."))
+                    .unwrap_or(lbl_field)
+            } else {
+                lbl_field.as_str()
+            };
+            let mut cur_ptr = &cur_json;
+            for seg in rel_field.split('.') {
+                cur_ptr = cur_ptr.get(seg).unwrap_or(&Value::Null);
+            }
+            if let Some(existing_map) = cur_ptr.as_object() {
+                for (k, v) in existing_map {
+                    merged_labels.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        for rk in &remove_label_keys {
+            merged_labels.remove(rk);
+        }
+        for (uk, uv) in &update_label_pairs {
+            merged_labels.insert(uk.clone(), Value::String(uv.clone()));
+        }
+        insert_dotted_json(&mut body_root, lbl_field, Value::Object(merged_labels));
+    }
+
     // Auto-compute `updateMask` query parameter on PATCH mutations if supported by the API method
     if method.http_method == "PATCH"
         && method.query_params.iter().any(|q| q == "updateMask")
@@ -637,12 +761,39 @@ pub fn execute_declarative(
             let neg_arg = format!("no-{}", param.arg_name);
             let provided = !args.flag_values(&param.arg_name).is_empty() || args.has_flag(&neg_arg);
             if provided && !param.api_field.is_empty() {
-                if matches!(
-                    param.api_field.as_str(),
-                    "__clear_labels__" | "__remove_labels__"
-                ) {
-                    if !mask_fields.contains(&"labels".to_string()) {
-                        mask_fields.push("labels".to_string());
+                if let Some(rest) = param
+                    .api_field
+                    .strip_prefix("__clear_labels__")
+                    .map(|r| r.strip_prefix(':').unwrap_or("labels"))
+                {
+                    if clear_labels_active {
+                        let raw_lbl = if rest.is_empty() { "labels" } else { rest };
+                        let field = if let Some(rf) = &method.request_field {
+                            raw_lbl.strip_prefix(&format!("{rf}.")).unwrap_or(raw_lbl)
+                        } else {
+                            raw_lbl
+                        };
+                        if !field.is_empty() && !mask_fields.contains(&field.to_string()) {
+                            mask_fields.push(field.to_string());
+                        }
+                    }
+                    continue;
+                }
+                if let Some(rest) = param
+                    .api_field
+                    .strip_prefix("__remove_labels__")
+                    .map(|r| r.strip_prefix(':').unwrap_or("labels"))
+                {
+                    if !remove_label_keys.is_empty() {
+                        let raw_lbl = if rest.is_empty() { "labels" } else { rest };
+                        let field = if let Some(rf) = &method.request_field {
+                            raw_lbl.strip_prefix(&format!("{rf}.")).unwrap_or(raw_lbl)
+                        } else {
+                            raw_lbl
+                        };
+                        if !field.is_empty() && !mask_fields.contains(&field.to_string()) {
+                            mask_fields.push(field.to_string());
+                        }
                     }
                     continue;
                 }
@@ -742,10 +893,12 @@ pub fn execute_declarative(
     };
 
     if spec.method == "list" {
-        // Full `nextPageToken` pagination loop for declarative list commands
+        // Full `nextPageToken` pagination loop for declarative list commands (with cycle/page guard)
+        const MAX_LIST_PAGES: usize = 10_000;
         let mut all_items = Vec::new();
         let mut page_token: Option<String> = None;
-        loop {
+        let mut seen_tokens: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for _page in 0..MAX_LIST_PAGES {
             let mut page_q = query_pairs.clone();
             if let Some(ref pt) = page_token {
                 page_q.push(("pageToken".into(), pt.clone()));
@@ -798,6 +951,9 @@ pub fn execute_declarative(
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.is_empty())
             {
+                if !seen_tokens.insert(next.to_string()) {
+                    break;
+                }
                 page_token = Some(next.to_string());
             } else {
                 break;
@@ -842,19 +998,22 @@ pub fn execute_declarative(
             {
                 let poll_url = if op_name.starts_with("http://") || op_name.starts_with("https://")
                 {
-                    validate_lro_poll_origin(&ctx.command_dot_path, &base, &op_name)?;
-                    if op_name.contains('?') {
-                        op_name.clone()
-                    } else {
-                        format!("{op_name}?alt=json")
+                    let mut parsed =
+                        validate_lro_poll_origin(&ctx.command_dot_path, &base, &op_name)?;
+                    parsed.set_fragment(None);
+                    let has_alt = parsed.query_pairs().any(|(k, _)| k == "alt");
+                    if !has_alt {
+                        parsed.query_pairs_mut().append_pair("alt", "json");
                     }
+                    parsed.to_string()
                 } else {
                     let trimmed_op = op_name.trim_start_matches('/');
+                    let safe_op = gcloud_http::encode_resource_path(trimmed_op)?;
                     let ver_prefix = format!("{}/", api.version);
-                    let poll_path = if trimmed_op.starts_with(&ver_prefix) {
-                        trimmed_op.to_string()
+                    let poll_path = if safe_op.starts_with(&ver_prefix) {
+                        safe_op
                     } else {
-                        format!("{ver_prefix}{trimmed_op}")
+                        format!("{ver_prefix}{safe_op}")
                     };
                     format!("{}?alt=json", join_declarative_url(&base, &poll_path))
                 };
@@ -904,7 +1063,7 @@ pub fn execute_declarative(
     }
 }
 
-fn validate_lro_poll_origin(command: &str, base: &str, op_url: &str) -> Result<()> {
+fn validate_lro_poll_origin(command: &str, base: &str, op_url: &str) -> Result<url::Url> {
     let base_parsed = url::Url::parse(base).map_err(|e| GcloudError::CommandError {
         command: command.to_string(),
         message: format!("Invalid API base URL '{base}': {e}"),
@@ -913,6 +1072,14 @@ fn validate_lro_poll_origin(command: &str, base: &str, op_url: &str) -> Result<(
         command: command.to_string(),
         message: format!("Invalid LRO poll URL '{op_url}': {e}"),
     })?;
+    if !op_parsed.username().is_empty() || op_parsed.password().is_some() {
+        return Err(GcloudError::CommandError {
+            command: command.to_string(),
+            message: format!(
+                "Refusing to poll LRO URL containing embedded credentials: '{op_url}'"
+            ),
+        });
+    }
     let same_origin = base_parsed.scheme() == op_parsed.scheme()
         && base_parsed.host_str() == op_parsed.host_str()
         && base_parsed.port_or_known_default() == op_parsed.port_or_known_default();
@@ -924,7 +1091,7 @@ fn validate_lro_poll_origin(command: &str, base: &str, op_url: &str) -> Result<(
             ),
         });
     }
-    Ok(())
+    Ok(op_parsed)
 }
 
 fn join_declarative_url(base: &str, path: &str) -> String {
@@ -997,19 +1164,12 @@ fn validate_region_label(command: &str, flag: &str, val: &str) -> Result<()> {
     Ok(())
 }
 
-fn encode_path_segment(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.as_bytes() {
-        let unreserved =
-            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b':' | b'@');
-        if unreserved {
-            out.push(*b as char);
-        } else {
-            use std::fmt::Write;
-            let _ = write!(out, "%{b:02X}");
-        }
+fn encode_path_segment_checked(s: &str) -> Result<String> {
+    if s.is_empty() {
+        return Ok(String::new());
     }
-    out
+    gcloud_http::validate_path_segment(s, "resource parameter")?;
+    Ok(gcloud_http::encode_path_segment(s))
 }
 
 fn encode_reserved_path(s: &str) -> Result<String> {
@@ -1063,7 +1223,7 @@ fn substitute_path_template(
             if is_reserved {
                 out.push_str(&encode_reserved_path(val)?);
             } else {
-                out.push_str(&encode_path_segment(val));
+                out.push_str(&encode_path_segment_checked(val)?);
             }
         } else if var_name == "parent" || var_name == "name" {
             // Construct hierarchical resource path (e.g. projects/{projectsId}/locations/{locationsId}...)
@@ -1078,8 +1238,8 @@ fn substitute_path_template(
                     });
                 }
             };
-            let enc_proj = encode_path_segment(proj);
-            let enc_loc = encode_path_segment(loc);
+            let enc_proj = encode_path_segment_checked(proj)?;
+            let enc_loc = encode_path_segment_checked(loc)?;
             if var_name == "parent" {
                 out.push_str(&format!("projects/{enc_proj}/locations/{enc_loc}"));
             } else if let Some(pos) = args.positionals.first() {
@@ -1089,7 +1249,7 @@ fn substitute_path_template(
                     let coll_leaf = res_spec
                         .map(|r| r.collection.rsplit('.').next().unwrap_or("resources"))
                         .unwrap_or("resources");
-                    let enc_pos = encode_path_segment(pos);
+                    let enc_pos = encode_path_segment_checked(pos)?;
                     out.push_str(&format!(
                         "projects/{enc_proj}/locations/{enc_loc}/{coll_leaf}/{enc_pos}"
                     ));
@@ -1129,7 +1289,7 @@ fn substitute_path_template(
             if is_reserved {
                 out.push_str(&encode_reserved_path(first_pos)?);
             } else {
-                out.push_str(&encode_path_segment(first_pos));
+                out.push_str(&encode_path_segment_checked(first_pos)?);
             }
         } else {
             let flag_hint = res_spec

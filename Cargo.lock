@@ -383,6 +383,7 @@ dependencies = [
  "gcloud-core",
  "gcloud-http",
  "indexmap",
+ "libc",
  "percent-encoding",
  "rsa",
  "rusqlite",

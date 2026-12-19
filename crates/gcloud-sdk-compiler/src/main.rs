@@ -846,22 +846,29 @@ fn parse_surface(
                     CommandKind::PythonSurface
                 };
 
-                seen_yaml_cmds.insert(cmd_path.clone());
+                let already_seen_yaml = !seen_yaml_cmds.insert(cmd_path.clone());
                 let new_is_ga = tracks.contains(&ReleaseTrack::Ga);
                 let new_is_beta = tracks.contains(&ReleaseTrack::Beta);
                 reg.commands
                     .entry(cmd_path.clone())
                     .and_modify(|existing| {
-                        let existing_had_ga = existing.release_tracks.contains(&ReleaseTrack::Ga);
-                        for t in &tracks {
-                            if !existing.release_tracks.contains(t) {
-                                existing.release_tracks.push(*t);
+                        let existing_had_ga = already_seen_yaml
+                            && existing.release_tracks.contains(&ReleaseTrack::Ga);
+                        if !already_seen_yaml {
+                            // Authoritative YAML release_tracks replace any prior synthetic .py tracks
+                            existing.release_tracks = tracks.clone();
+                        } else {
+                            for t in &tracks {
+                                if !existing.release_tracks.contains(t) {
+                                    existing.release_tracks.push(*t);
+                                }
                             }
                         }
                         // Prefer GA > BETA > ALPHA/PREVIEW declarative spec so GA commands never
                         // accidentally inherit v1alpha/v1beta paths from _partials or multi-doc YAML.
                         let should_replace_decl = declarative.is_some()
                             && (existing.declarative.is_none()
+                                || !already_seen_yaml
                                 || new_is_ga
                                 || (new_is_beta && !existing_had_ga));
                         if should_replace_decl {
@@ -1133,20 +1140,10 @@ fn extract_declarative(
             };
             if matches!(cmd_leaf, "update" | "edit" | "modify") {
                 push_if_missing(&mut params, "update-labels", &api_field, "dict", false);
-                push_if_missing(
-                    &mut params,
-                    "remove-labels",
-                    "__remove_labels__",
-                    "str",
-                    true,
-                );
-                push_if_missing(
-                    &mut params,
-                    "clear-labels",
-                    "__clear_labels__",
-                    "bool",
-                    false,
-                );
+                let rm_field = format!("__remove_labels__:{api_field}");
+                let clr_field = format!("__clear_labels__:{api_field}");
+                push_if_missing(&mut params, "remove-labels", &rm_field, "str", true);
+                push_if_missing(&mut params, "clear-labels", &clr_field, "bool", false);
             } else {
                 push_if_missing(&mut params, "labels", &api_field, "dict", false);
             }
@@ -1242,7 +1239,8 @@ fn collect_params(
                 .unwrap_or(false);
         let action = pmap.get("action").and_then(|v| v.as_str()).unwrap_or("");
         let raw_type = pmap.get("type").and_then(|v| v.as_str()).unwrap_or("");
-        let type_is_dict = raw_type.contains("ArgDict")
+        let type_is_dict = raw_type.eq_ignore_ascii_case("arg_dict")
+            || raw_type.contains("ArgDict")
             || api_field.ends_with(".additionalProperties")
             || (pmap.get("type").and_then(|v| v.as_mapping()).is_some()
                 && pmap
@@ -1250,7 +1248,8 @@ fn collect_params(
                     .and_then(|v| v.as_mapping())
                     .and_then(|m| m.get("arg_dict"))
                     .is_some());
-        let type_is_list = raw_type.contains("ArgList")
+        let type_is_list = raw_type.eq_ignore_ascii_case("arg_list")
+            || raw_type.contains("ArgList")
             || (pmap.get("type").and_then(|v| v.as_mapping()).is_some()
                 && pmap
                     .get("type")
@@ -1264,16 +1263,21 @@ fn collect_params(
                 .unwrap_or(false)
                 || action == "append"
                 || type_is_list);
+        let default_yaml = pmap.get("default");
         let param_type = if matches!(action, "store_true" | "store_false" | "store_true_false") {
             "bool".to_string()
         } else if type_is_dict {
             "dict".to_string()
         } else if !raw_type.is_empty() {
             raw_type.to_string()
+        } else if default_yaml.and_then(|v| v.as_bool()).is_some() {
+            "bool".to_string()
+        } else if default_yaml.and_then(|v| v.as_i64()).is_some() {
+            "int".to_string()
         } else {
             "str".to_string()
         };
-        let default_value = pmap.get("default").and_then(|v| {
+        let default_value = default_yaml.and_then(|v| {
             v.as_str()
                 .map(|s| s.to_string())
                 .or_else(|| v.as_bool().map(|b| b.to_string()))

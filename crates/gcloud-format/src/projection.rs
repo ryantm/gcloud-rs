@@ -329,7 +329,7 @@ fn parse_transform(s: &str) -> Option<Transform> {
                 } else if let Some(v) = kv.strip_prefix("units_out=") {
                     units_out = Some(unquote(v).to_string());
                 } else if let Some(v) = kv.strip_prefix("precision=") {
-                    precision = unquote(v).parse::<usize>().ok();
+                    precision = unquote(v).parse::<usize>().ok().map(|p| p.min(20));
                 } else if let Some(v) = kv.strip_prefix("zero=") {
                     zero = Some(unquote(v).to_string());
                 }
@@ -343,7 +343,7 @@ fn parse_transform(s: &str) -> Option<Transform> {
         }
         "duration" => Some(Transform::Duration),
         "float" => {
-            let prec = args_str.trim().parse::<usize>().ok();
+            let prec = args_str.trim().parse::<usize>().ok().map(|p| p.min(20));
             Some(Transform::Float(prec))
         }
         "notnull" => Some(Transform::NotNull(unquote(args_str.trim()).to_string())),
@@ -486,7 +486,14 @@ fn apply_transform(val: Value, t: &Transform) -> Value {
             }
             if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&s) {
                 let fmt = format.as_deref().unwrap_or("%Y-%m-%dT%H:%M:%S");
-                Value::String(dt.format(fmt).to_string())
+                let mut formatted = String::new();
+                if std::fmt::Write::write_fmt(&mut formatted, format_args!("{}", dt.format(fmt)))
+                    .is_ok()
+                {
+                    Value::String(formatted)
+                } else {
+                    Value::String(s)
+                }
             } else {
                 let stripped = s.strip_suffix('Z').unwrap_or(&s);
                 Value::String(stripped.to_string())
@@ -691,7 +698,7 @@ fn apply_transform(val: Value, t: &Transform) -> Value {
                     let bytes = n * in_mult;
                     if let Some(uo) = units_out.as_deref() {
                         let out_val = bytes / unit_mult(uo);
-                        let p = precision.unwrap_or(1);
+                        let p = precision.unwrap_or(1).min(20);
                         return Value::String(format!("{out_val:.p$}"));
                     }
                     let units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
@@ -701,7 +708,7 @@ fn apply_transform(val: Value, t: &Transform) -> Value {
                         v /= 1024.0;
                         u += 1;
                     }
-                    let p = precision.unwrap_or(1);
+                    let p = precision.unwrap_or(1).min(20);
                     Value::String(format!("{v:.p$} {}", units[u]))
                 }
                 _ => Value::String(raw_s),
@@ -715,7 +722,7 @@ fn apply_transform(val: Value, t: &Transform) -> Value {
             if let Ok(f) = scalar_to_string(&val).parse::<f64>()
                 && f.is_finite()
             {
-                let p = prec.unwrap_or(2);
+                let p = prec.unwrap_or(2).min(20);
                 Value::String(format!("{f:.p$}"))
             } else {
                 Value::String(scalar_to_string(&val))

@@ -223,7 +223,10 @@ pub fn dispatch_container(
                         .map(|h| std::path::PathBuf::from(h).join(".kube").join("config"))
                 })
                 .unwrap_or_else(|| std::path::PathBuf::from(".kube/config"));
-            if let Some(p) = kubeconfig_path.parent() {
+            if let Some(p) = kubeconfig_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+            {
                 std::fs::create_dir_all(p)?;
             }
             // Non-destructively merge into existing kubeconfig YAML if present (W17);

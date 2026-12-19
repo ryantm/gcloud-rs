@@ -70,7 +70,7 @@ fn cmd_print_access_token(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<
             message: "Credentials are disabled (auth/disable_credentials is set to true).".into(),
         });
     }
-    if let Some(lt) = args.flag("lifetime") {
+    let lifetime_secs: Option<u64> = if let Some(lt) = args.flag("lifetime") {
         let has_imp = ctx
             .config
             .get_explicit_property("auth", "impersonate_service_account", &ctx.flags)
@@ -83,31 +83,73 @@ fn cmd_print_access_token(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<
                     .into(),
             });
         }
-        let trimmed = lt.trim().trim_end_matches('s');
-        if trimmed.parse::<u64>().is_err() {
-            return Err(GcloudError::InvalidArgument {
-                command: ctx.command_dot_path.clone(),
-                flag: "--lifetime".into(),
-                message: format!("Invalid lifetime duration [{lt}]."),
-            });
+        let t = lt.trim();
+        let parsed_secs = if let Some(h) = t.strip_suffix('h') {
+            h.parse::<u64>().ok().and_then(|v| v.checked_mul(3600))
+        } else if let Some(m) = t.strip_suffix('m') {
+            m.parse::<u64>().ok().and_then(|v| v.checked_mul(60))
+        } else if let Some(s) = t.strip_suffix('s') {
+            s.parse::<u64>().ok()
+        } else {
+            t.parse::<u64>().ok()
+        };
+        match parsed_secs {
+            Some(secs) if (1..=43_200).contains(&secs) => Some(secs),
+            _ => {
+                return Err(GcloudError::InvalidArgument {
+                    command: ctx.command_dot_path.clone(),
+                    flag: "--lifetime".into(),
+                    message: format!(
+                        "Invalid lifetime duration [{lt}]: must be between 1s and 43200s (12h)."
+                    ),
+                });
+            }
         }
-    }
+    } else {
+        None
+    };
+    let custom_scopes: Option<Vec<String>> = {
+        let raw_vals = args.flag_values("scopes");
+        if raw_vals.is_empty() {
+            None
+        } else {
+            let list: Vec<String> = raw_vals
+                .iter()
+                .flat_map(|v| v.split(','))
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if list.is_empty() {
+                return Err(GcloudError::InvalidArgument {
+                    command: ctx.command_dot_path.clone(),
+                    flag: "--scopes".into(),
+                    message: "Must specify at least one valid scope.".into(),
+                });
+            }
+            Some(list)
+        }
+    };
     let mut effective_flags = ctx.flags.clone();
     if let Some(pos_account) = args.positionals.first() {
         effective_flags.account = Some(pos_account.clone());
     }
     let effective_ctx = RuntimeContext::new(effective_flags, ctx.command_dot_path.clone());
     let http = HttpClient::from_context(&effective_ctx)?;
-    let tok = AuthManager::get_access_token(&effective_ctx, &http)?;
-    if let Some(fmt) = ctx
+    let (tok, _) = AuthManager::get_access_token_with_options(
+        &effective_ctx,
+        &http,
+        lifetime_secs,
+        custom_scopes.as_deref(),
+    )?;
+    if ctx
         .flags
         .format
         .as_deref()
         .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
+        .is_some_and(|s| !s.is_empty())
     {
         let val = json!({ "token": tok });
-        let opts = make_display_options(ctx, fmt);
+        let opts = make_display_options(ctx, "value(token)");
         return Ok(CommandOutput::ok(gcloud_format::format_single(&val, &opts)));
     }
     Ok(CommandOutput::ok(format!("{tok}\n")))
@@ -116,15 +158,15 @@ fn cmd_print_access_token(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<
 fn cmd_adc_print_token(ctx: &RuntimeContext) -> Result<CommandOutput> {
     let http = HttpClient::from_context(ctx)?;
     let tok = AuthManager::get_adc_access_token(ctx, &http)?;
-    if let Some(fmt) = ctx
+    if ctx
         .flags
         .format
         .as_deref()
         .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
+        .is_some_and(|s| !s.is_empty())
     {
         let val = json!({ "token": tok });
-        let opts = make_display_options(ctx, fmt);
+        let opts = make_display_options(ctx, "value(token)");
         return Ok(CommandOutput::ok(gcloud_format::format_single(&val, &opts)));
     }
     Ok(CommandOutput::ok(format!("{tok}\n")))

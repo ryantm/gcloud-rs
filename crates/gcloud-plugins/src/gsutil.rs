@@ -9,6 +9,29 @@ use std::io::Write;
 
 const STORAGE_BASE: &str = "https://storage.googleapis.com/";
 
+fn encode_gs_bucket(bucket: &str) -> gcloud_core::Result<String> {
+    gcloud_http::validate_path_segment(bucket, "Cloud Storage bucket")?;
+    Ok(gcloud_http::encode_path_segment(bucket))
+}
+
+fn encode_gs_object(obj: &str) -> gcloud_core::Result<String> {
+    if obj.is_empty()
+        || obj.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || gcloud_http::is_dot_segment(obj)
+    {
+        return Err(gcloud_core::GcloudError::Message(format!(
+            "Invalid Cloud Storage object name: '{obj}'"
+        )));
+    }
+    let decoded = percent_encoding::percent_decode_str(obj).decode_utf8_lossy();
+    if gcloud_http::is_dot_segment(&decoded) {
+        return Err(gcloud_core::GcloudError::Message(format!(
+            "Invalid Cloud Storage object name: '{obj}'"
+        )));
+    }
+    Ok(utf8_percent_encode(obj, GCS_ENCODE_SET).to_string())
+}
+
 const GCS_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
     .remove(b'.')
@@ -263,7 +286,7 @@ fn execute_gsutil(
             } else {
                 for t in targets {
                     let (b, pref) = strip_gs_preserve_slash(t);
-                    let enc_b = gcloud_http::encode_path_segment(b);
+                    let enc_b = encode_gs_bucket(b)?;
                     let mut page_token: Option<String> = None;
                     loop {
                         let mut q = vec![("alt", "json"), ("delimiter", "/"), ("projection", "noAcl")];
@@ -329,10 +352,10 @@ fn execute_gsutil(
             let mut out: Vec<u8> = Vec::new();
             for t in collect_positionals_skipping_flags(args, &["-r"]) {
                 let (b, obj) = strip_gs_preserve_slash(t);
-                let enc_b = gcloud_http::encode_path_segment(b);
+                let enc_b = encode_gs_bucket(b)?;
                 if let Some(o_raw) = obj {
                     let (o, obj_gen) = split_obj_gen(o_raw);
-                    let enc = utf8_percent_encode(o, GCS_ENCODE_SET).to_string();
+                    let enc = encode_gs_object(o)?;
                     let mut q = vec![("alt", "media")];
                     if let Some(g) = obj_gen {
                         q.push(("generation", g));
@@ -366,12 +389,12 @@ fn execute_gsutil(
             for &src in sources {
                 if src.starts_with("gs://") && !dst.starts_with("gs://") {
                     let (b, obj) = strip_gs_preserve_slash(src);
-                    let enc_b = gcloud_http::encode_path_segment(b);
+                    let enc_b = encode_gs_bucket(b)?;
                     let o_raw = obj.ok_or_else(|| {
                         gcloud_core::GcloudError::Message("Source URL must include object name".into())
                     })?;
                     let (o, obj_gen) = split_obj_gen(o_raw);
-                    let enc = utf8_percent_encode(o, GCS_ENCODE_SET).to_string();
+                    let enc = encode_gs_object(o)?;
                     let mut q = vec![("alt", "media")];
                     if let Some(g) = obj_gen {
                         q.push(("generation", g));
@@ -409,7 +432,7 @@ fn execute_gsutil(
                         std::fs::read(src)?
                     };
                     let (b, obj_opt) = strip_gs_preserve_slash(dst);
-                    let enc_b = gcloud_http::encode_path_segment(b);
+                    let enc_b = encode_gs_bucket(b)?;
                     let obj_name = match obj_opt {
                         Some(o) if !o.ends_with('/') && sources.len() == 1 => o.to_string(),
                         Some(o) => {
@@ -486,7 +509,7 @@ fn execute_gsutil(
             let mut out = String::new();
             for t in collect_positionals_skipping_flags(args, &["-e"]) {
                 let (b, pref) = strip_gs_preserve_slash(t);
-                let enc_b = gcloud_http::encode_path_segment(b);
+                let enc_b = encode_gs_bucket(b)?;
                 let mut page_token: Option<String> = None;
                 loop {
                     let mut q = vec![("alt", "json"), ("projection", "noAcl")];
@@ -583,32 +606,44 @@ fn execute_gsutil(
             let http = HttpClient::from_context(ctx)?;
             let tok = AuthManager::get_access_token(ctx, &http)?;
             let base = resolve_storage_base(ctx);
-            let recursive = args.iter().skip(1).any(|a| {
-                a == "-r"
-                    || a == "-R"
+            let pre_dash_args: Vec<&String> = args
+                .iter()
+                .skip(1)
+                .take_while(|a| a.as_str() != "--")
+                .collect();
+            let recursive = pre_dash_args.iter().any(|a| {
+                a.as_str() == "-r"
+                    || a.as_str() == "-R"
                     || (a.starts_with('-')
                         && !a.starts_with("--")
                         && a[1..].chars().all(|c| matches!(c, 'r' | 'R' | 'a' | 'f'))
                         && (a.contains('r') || a.contains('R')))
             });
-            let all_versions = args.iter().skip(1).any(|a| {
-                a == "-a"
+            let all_versions = pre_dash_args.iter().any(|a| {
+                a.as_str() == "-a"
                     || (a.starts_with('-')
                         && !a.starts_with("--")
                         && a[1..].chars().all(|c| matches!(c, 'r' | 'R' | 'a' | 'f'))
                         && a.contains('a'))
             });
-            let force = args.iter().skip(1).any(|a| {
-                a == "-f"
+            let force = pre_dash_args.iter().any(|a| {
+                a.as_str() == "-f"
                     || (a.starts_with('-')
                         && !a.starts_with("--")
                         && a[1..].chars().all(|c| matches!(c, 'r' | 'R' | 'a' | 'f'))
                         && a.contains('f'))
             });
+            let targets = collect_positionals_skipping_flags(args, &[]);
+            if targets.is_empty() {
+                return Err(gcloud_core::GcloudError::Message(format!(
+                    "CommandException: Wrong number of arguments for \"{}\".",
+                    sub
+                )));
+            }
             let mut out = String::new();
-            for t in collect_positionals_skipping_flags(args, &[]) {
+            for t in targets {
                 let (b, obj) = strip_gs_preserve_slash(t);
-                let enc_b = gcloud_http::encode_path_segment(b);
+                let enc_b = encode_gs_bucket(b)?;
                 if sub == "rm" && obj.is_none() && !recursive {
                     return Err(gcloud_core::GcloudError::Message(format!(
                         "CommandException: Bucket URLs ({t}) require `gsutil rb` or `gsutil rm -r` to delete."
@@ -627,6 +662,8 @@ fn execute_gsutil(
                     continue;
                 }
                 let is_wildcard = obj.is_some_and(|o| o.contains('*') || o.contains('?'));
+                let has_multi_seg_wild = obj
+                    .is_some_and(|o| o.find(['*', '?']).is_some_and(|pos| o[pos..].contains('/')));
                 if recursive || all_versions || is_wildcard {
                     let (obj_no_gen, explicit_gen) = match obj {
                         Some(o) => {
@@ -643,10 +680,11 @@ fn execute_gsutil(
                     let mut deleted = 0usize;
                     loop {
                         let mut q = vec![("alt", "json"), ("projection", "noAcl")];
-                        if all_versions {
+                        if all_versions || explicit_gen.is_some() {
                             q.push(("versions", "true"));
                         }
-                        if !recursive && !obj.is_some_and(|o| o.contains("**")) {
+                        if !recursive && !obj.is_some_and(|o| o.contains("**")) && !has_multi_seg_wild
+                        {
                             q.push(("delimiter", "/"));
                         }
                         if let Some(p) = prefix_clean.filter(|s| !s.is_empty()) {
@@ -684,7 +722,7 @@ fn execute_gsutil(
                                 if is_wildcard
                                     && let Some(pat) = obj_no_gen
                                 {
-                                    let rec_pat = format!("{pat}/**");
+                                    let rec_pat = format!("{}/**", pat.trim_end_matches('/'));
                                     let m = if recursive {
                                         gs_glob_match(pat, name) || gs_glob_match(&rec_pat, name)
                                     } else {
@@ -704,9 +742,9 @@ fn execute_gsutil(
                                         continue;
                                     }
                                 }
-                                let enc = utf8_percent_encode(name, GCS_ENCODE_SET).to_string();
+                                let enc = encode_gs_object(name)?;
                                 let mut dq = vec![("alt", "json")];
-                                if all_versions
+                                if (all_versions || explicit_gen.is_some())
                                     && let Some(ref g) = item_gen
                                 {
                                     dq.push(("generation", g.as_str()));
@@ -760,7 +798,7 @@ fn execute_gsutil(
                         )));
                     }
                     let (o, obj_gen) = split_obj_gen(o_raw);
-                    let enc = utf8_percent_encode(o, GCS_ENCODE_SET).to_string();
+                    let enc = encode_gs_object(o)?;
                     let mut q = vec![("alt", "json")];
                     if let Some(g) = obj_gen {
                         q.push(("generation", g));
@@ -786,10 +824,10 @@ fn execute_gsutil(
             let mut out = String::new();
             for t in collect_positionals_skipping_flags(args, &[]) {
                 let (b, obj) = strip_gs_preserve_slash(t);
-                let enc_b = gcloud_http::encode_path_segment(b);
+                let enc_b = encode_gs_bucket(b)?;
                 if let Some(o_raw) = obj {
                     let (o, obj_gen) = split_obj_gen(o_raw);
-                    let enc = utf8_percent_encode(o, GCS_ENCODE_SET).to_string();
+                    let enc = encode_gs_object(o)?;
                     let mut q = vec![("alt", "json")];
                     if let Some(g) = obj_gen {
                         q.push(("generation", g));

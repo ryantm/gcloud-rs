@@ -1,0 +1,84 @@
+suite = "round6_adversarial_parity"
+
+[[cases]]
+name = "config_set_storage_check_hashes_never"
+args = ["config", "set", "storage/check_hashes", "never"]
+check_stderr = true
+
+[[cases]]
+name = "config_list_api_endpoint_overrides_unset"
+args = ["config", "list", "api_endpoint_overrides/compute"]
+check_stderr = true
+
+[[cases]]
+name = "config_list_format_bracket_export"
+args = ["config", "list", "--format=[export]"]
+seed_project = "demo-proj"
+check_stderr = true
+
+[[cases]]
+name = "config_list_format_paren_projection"
+args = ["config", "list", "--format=(core.project)"]
+seed_project = "demo-proj"
+check_stderr = true
+
+[[cases]]
+name = "projects_table_space_before_paren"
+args = ["projects", "list", "--limit=2", "--format=table (projectId,name)"]
+seed_project = "demo-proj"
+use_token_file = true
+check_stderr = true
+
+[[cases]]
+name = "projects_format_no_box_override"
+args = ["projects", "list", "--limit=2", "--format=table[box,no-box](projectId,name)"]
+seed_project = "demo-proj"
+use_token_file = true
+check_stderr = true
+
+[[cases]]
+name = "projects_format_title_override"
+args = ["projects", "list", "--limit=2", "--format=table[box,title='Old',title='Custom'](projectId,name)"]
+seed_project = "demo-proj"
+use_token_file = true
+check_stderr = true
+
+[[cases]]
+name = "config_configs_flattened_custom_sep"
+args = ["config", "configurations", "list", "--format=flattened[separator='=']"]
+check_stderr = true
+
+[[cases]]
+name = "alpha_version_help_rejected_exit_2"
+args = ["alpha", "version", "--help"]
+check_stderr = true
+
+[[cases]]
+name = "meridian_help_rejected_exit_2"
+args = ["meridian", "--help"]
+check_stderr = false
+
+[[cases]]
+name = "beta_config_list_page_size_rejected_exit_2"
+args = ["beta", "config", "list", "--page-size=5"]
+check_stderr = false
+
+[[cases]]
+name = "topic_formats_unknown_flag_rejected_exit_2"
+args = ["topic", "formats", "--bogus"]
+check_stderr = true
+
+[[cases]]
+name = "filter_empty_lhs_rejected_exit_1"
+args = ["config", "configurations", "list", "--filter==foo"]
+check_stderr = false
+
+[[cases]]
+name = "filter_compound_empty_parens_rejected_exit_1"
+args = ["config", "configurations", "list", "--filter=name=default AND ()"]
+check_stderr = false
+
+[[cases]]
+name = "beta_ids_operations_list_track_isolated_exit_2"
+args = ["beta", "ids", "operations", "list"]
+check_stderr = true

@@ -99,6 +99,7 @@ fn execute_cbt(
                     q.push(("pageToken", pt.as_str()));
                 }
                 let qs = gcloud_http::build_query_string(&q);
+                gcloud_http::validate_path_segment(&proj, "project")?;
                 let enc_proj = gcloud_http::encode_path_segment(&proj);
                 let url = format!("{base}v2/projects/{enc_proj}/instances?{qs}");
                 let resp = http.api_request(ctx, "GET", &url, Some(&tok), None, None)?;
@@ -143,6 +144,8 @@ fn execute_cbt(
                     q.push(("pageToken", pt.as_str()));
                 }
                 let qs = gcloud_http::build_query_string(&q);
+                gcloud_http::validate_path_segment(&proj, "project")?;
+                gcloud_http::validate_path_segment(inst, "instance")?;
                 let enc_proj = gcloud_http::encode_path_segment(&proj);
                 let enc_inst = gcloud_http::encode_path_segment(inst);
                 let url = format!("{base}v2/projects/{enc_proj}/instances/{enc_inst}/tables?{qs}");
@@ -175,6 +178,9 @@ fn execute_cbt(
             let http = HttpClient::from_context(ctx)?;
             let tok = AuthManager::get_access_token(ctx, &http)?;
             let base = resolve_bt_base(ctx);
+            gcloud_http::validate_path_segment(&proj, "project")?;
+            gcloud_http::validate_path_segment(inst, "instance")?;
+            gcloud_http::validate_path_segment(tbl, "table")?;
             let enc_proj = gcloud_http::encode_path_segment(&proj);
             let enc_inst = gcloud_http::encode_path_segment(inst);
             let url = format!("{base}v2/projects/{enc_proj}/instances/{enc_inst}/tables?alt=json");
@@ -194,6 +200,9 @@ fn execute_cbt(
             let http = HttpClient::from_context(ctx)?;
             let tok = AuthManager::get_access_token(ctx, &http)?;
             let base = resolve_bt_base(ctx);
+            gcloud_http::validate_path_segment(&proj, "project")?;
+            gcloud_http::validate_path_segment(inst, "instance")?;
+            gcloud_http::validate_path_segment(tbl, "table")?;
             let enc_proj = gcloud_http::encode_path_segment(&proj);
             let enc_inst = gcloud_http::encode_path_segment(inst);
             let enc_tbl = gcloud_http::encode_path_segment(tbl);

@@ -49,12 +49,12 @@ pub fn dispatch_emulators(
                 .flag("host-port")
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| format!("localhost:{port}"));
-            if let Some(fmt) = ctx
+            if ctx
                 .flags
                 .format
                 .as_deref()
                 .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
+                .is_some_and(|s| !s.is_empty())
             {
                 let env_key = match *svc {
                     "pubsub" => "PUBSUB_EMULATOR_HOST",
@@ -65,7 +65,7 @@ pub fn dispatch_emulators(
                     _ => "EMULATOR_HOST",
                 };
                 let val = json!({ env_key: hp });
-                let opts = make_display_options(ctx, fmt);
+                let opts = make_display_options(ctx, "config[export]");
                 return Ok(Some(CommandOutput::ok(gcloud_format::format_single(
                     &val, &opts,
                 ))));
@@ -97,6 +97,23 @@ pub fn dispatch_emulators(
                 "spanner" => &["SPANNER_EMULATOR_HOST"],
                 _ => &[],
             };
+            if ctx
+                .flags
+                .format
+                .as_deref()
+                .map(|s| s.trim())
+                .is_some_and(|s| !s.is_empty())
+            {
+                let mut map = serde_json::Map::new();
+                for v in vars {
+                    map.insert((*v).to_string(), serde_json::Value::Null);
+                }
+                let val = serde_json::Value::Object(map);
+                let opts = make_display_options(ctx, "config[unset]");
+                return Ok(Some(CommandOutput::ok(gcloud_format::format_single(
+                    &val, &opts,
+                ))));
+            }
             let out = vars
                 .iter()
                 .map(|v| format!("unset {v}\n"))

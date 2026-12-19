@@ -1,4 +1,4 @@
-use flate2::read::{GzDecoder, ZlibDecoder};
+use flate2::read::{DeflateDecoder, MultiGzDecoder, ZlibDecoder};
 use gcloud_core::{GcloudError, Result, RuntimeContext};
 use indexmap::IndexMap;
 use rustls::pki_types::ServerName;
@@ -99,11 +99,15 @@ impl HttpClient {
         })
     }
 
+    pub fn execute_no_redirects(&self, req: &HttpRequest) -> Result<HttpResponse> {
+        self.execute_once(req)
+    }
+
     pub fn execute(&self, req: &HttpRequest) -> Result<HttpResponse> {
         let mut current = req.clone();
         for hop in 0..=MAX_REDIRECTS {
             let resp = self.execute_once(&current)?;
-            if !matches!(resp.status, 301 | 302 | 303 | 307 | 308) || hop == MAX_REDIRECTS {
+            if !matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
                 return Ok(resp);
             }
             let Some(location) = resp
@@ -115,6 +119,9 @@ impl HttpClient {
             else {
                 return Ok(resp);
             };
+            if hop == MAX_REDIRECTS {
+                return Err(GcloudError::Message("Too many HTTP redirects".into()));
+            }
             let prev_url = Url::parse(&current.url)
                 .map_err(|e| GcloudError::Message(format!("Invalid URL '{}': {e}", current.url)))?;
             let next_url = prev_url.join(&location).map_err(|e| {
@@ -127,16 +134,32 @@ impl HttpClient {
                     redact_url_secrets(next_url.as_str())
                 )));
             }
+            if prev_url.scheme() == "http"
+                && next_url.scheme() == "http"
+                && is_loopback_host(prev_url.host_str().unwrap_or(""))
+                && !is_loopback_host(next_url.host_str().unwrap_or(""))
+            {
+                return Err(GcloudError::Message(format!(
+                    "Refusing loopback HTTP -> non-loopback HTTP redirect to {}",
+                    redact_url_secrets(next_url.as_str())
+                )));
+            }
             let same_origin = prev_url.scheme() == next_url.scheme()
                 && prev_url.host_str() == next_url.host_str()
                 && prev_url.port_or_known_default() == next_url.port_or_known_default();
+            // Always strip any explicit Host header so the redirected request sends the new target's Host
+            current
+                .headers
+                .retain(|k, _| !k.eq_ignore_ascii_case("host"));
             if !same_origin {
                 current.headers.retain(|k, _| !is_sensitive_header(k));
             }
-            if resp.status == 303
+            let converts_to_get = (resp.status == 303
+                && !current.method.eq_ignore_ascii_case("GET")
+                && !current.method.eq_ignore_ascii_case("HEAD"))
                 || ((resp.status == 301 || resp.status == 302)
-                    && current.method.eq_ignore_ascii_case("POST"))
-            {
+                    && current.method.eq_ignore_ascii_case("POST"));
+            if converts_to_get {
                 current.method = "GET".to_string();
                 current.body.clear();
                 current
@@ -147,6 +170,12 @@ impl HttpClient {
                     "content-length".to_string(),
                     "0".to_string(),
                 );
+            } else if !same_origin && !current.body.is_empty() {
+                return Err(GcloudError::Message(format!(
+                    "Refusing cross-origin {} redirect with request body to {}",
+                    resp.status,
+                    redact_url_secrets(next_url.as_str())
+                )));
             }
             current.url = next_url.to_string();
         }
@@ -202,6 +231,8 @@ impl HttpClient {
             for (k, v) in &req.headers {
                 if is_sensitive_header(k) {
                     eprintln!("{k}: --- Token Redacted ---");
+                } else if k.eq_ignore_ascii_case("location") || k.eq_ignore_ascii_case("referer") {
+                    eprintln!("{k}: {}", redact_url_secrets(v));
                 } else {
                     eprintln!("{k}: {v}");
                 }
@@ -243,6 +274,8 @@ impl HttpClient {
             for (k, v) in &resp.headers {
                 if is_sensitive_header(k) {
                     eprintln!("{k}: --- Token Redacted ---");
+                } else if k.eq_ignore_ascii_case("location") || k.eq_ignore_ascii_case("referer") {
+                    eprintln!("{k}: {}", redact_url_secrets(v));
                 } else {
                     eprintln!("{k}: {v}");
                 }
@@ -664,9 +697,22 @@ fn upsert_header_ci(headers: &mut IndexMap<String, String>, key: String, val: St
     }
 }
 
+fn is_loopback_host(host: &str) -> bool {
+    let clean = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    clean.eq_ignore_ascii_case("localhost")
+        || clean
+            .parse::<std::net::IpAddr>()
+            .map(|ip| ip.is_loopback())
+            .unwrap_or(false)
+}
+
 fn is_sensitive_header(name: &str) -> bool {
     name.eq_ignore_ascii_case("authorization")
         || name.eq_ignore_ascii_case("proxy-authorization")
+        || name.eq_ignore_ascii_case("x-serverless-authorization")
         || name.eq_ignore_ascii_case("x-goog-api-key")
         || name.eq_ignore_ascii_case("x-goog-encryption-key")
         || name.eq_ignore_ascii_case("x-goog-copy-source-encryption-key")
@@ -778,10 +824,17 @@ pub fn redact_body_secrets(raw_body: &str) -> String {
         redact_json_value(&mut val);
         return serde_json::to_string_pretty(&val).unwrap_or_else(|_| raw_body.to_string());
     }
-    if trimmed.contains('=') && !trimmed.contains('\n') {
+    if trimmed.contains('=')
+        && !trimmed.contains('\n')
+        && !trimmed.starts_with('{')
+        && !trimmed.starts_with('[')
+        && !trimmed.contains("\":")
+    {
         return redact_form_secrets(trimmed);
     }
-    // Fallback redaction for non-JSON / NDJSON / multipart / truncated bodies
+    // Fallback redaction for non-JSON / NDJSON / multipart / truncated bodies:
+    // always run inline JSON key redaction (even when base64 '=' padding is present)
+    // and also apply form redaction for URL-encoded lines.
     let mut out_lines = Vec::new();
     for line in raw_body.lines() {
         let lt = line.trim();
@@ -790,10 +843,13 @@ pub fn redact_body_secrets(raw_body: &str) -> String {
         {
             redact_json_value(&mut val);
             out_lines.push(serde_json::to_string(&val).unwrap_or_else(|_| line.to_string()));
-        } else if line.contains('=') && !line.contains('{') {
-            out_lines.push(redact_form_secrets(line));
         } else {
-            out_lines.push(redact_inline_json_keys(line));
+            let step1 = redact_inline_json_keys(line);
+            if step1.contains('=') && !step1.contains("\":") && !step1.contains('{') {
+                out_lines.push(redact_form_secrets(&step1));
+            } else {
+                out_lines.push(step1);
+            }
         }
     }
     out_lines.join("\n")
@@ -811,15 +867,22 @@ fn redact_inline_json_keys(line: &str) -> String {
         "client_secret",
         "clientSecret",
         "private_key",
+        "privateKey",
         "privateKeyData",
         "secretData",
+        "data",
         "plaintext",
         "signedJwt",
+        "signed_jwt",
         "signedBlob",
+        "signed_blob",
         "keyString",
+        "key_string",
+        "subject_token",
         "password",
         "assertion",
         "token",
+        "code",
     ] {
         let needle = format!("\"{key}\"");
         let mut start = 0;
@@ -925,7 +988,9 @@ fn read_to_end_bounded<R: Read>(reader: &mut R, max_len: usize) -> Result<Vec<u8
 }
 
 fn read_http1_response<R: Read>(stream: &mut R, method: &str) -> Result<(HttpResponse, bool)> {
+    const MAX_INTERIM_RESPONSES: usize = 16;
     let mut reader = BufReader::new(stream);
+    let mut interim_count = 0usize;
     let (http_ver, status, reason, headers) = loop {
         let status_line =
             read_line_bounded(&mut reader, MAX_HEADER_LINE_BYTES)?.ok_or_else(|| {
@@ -965,20 +1030,33 @@ fn read_http1_response<R: Read>(stream: &mut R, method: &str) -> Result<(HttpRes
         }
         // RFC 9110: skip 1xx interim responses (e.g. `100 Continue`) and read the final response
         if (100..200).contains(&status) && status != 101 {
+            interim_count += 1;
+            if interim_count > MAX_INTERIM_RESPONSES {
+                return Err(GcloudError::Message(
+                    "HTTP response exceeded maximum 1xx interim responses".into(),
+                ));
+            }
             continue;
         }
         break (http_ver, status, reason, headers);
     };
 
-    let is_chunked = headers
+    let te_tokens: Vec<String> = headers
         .get("transfer-encoding")
-        .map(|v| v.to_ascii_lowercase().contains("chunked"))
-        .unwrap_or(false);
+        .map(|v| {
+            v.split(',')
+                .map(|t| t.trim().to_ascii_lowercase())
+                .filter(|t| !t.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let has_te = !te_tokens.is_empty();
+    let is_chunked = te_tokens.last().map(|s| s.as_str()) == Some("chunked");
     let content_length = if let Some(raw_cl) = headers.get("content-length") {
         let mut parsed_cl: Option<usize> = None;
         for part in raw_cl.split(',') {
             let t = part.trim();
-            if t.is_empty() {
+            if t.is_empty() || !t.bytes().all(|b| b.is_ascii_digit()) {
                 return Err(GcloudError::Message(format!(
                     "Malformed Content-Length header: '{raw_cl}'"
                 )));
@@ -1008,7 +1086,9 @@ fn read_http1_response<R: Read>(stream: &mut R, method: &str) -> Result<(HttpRes
                 .collect()
         })
         .unwrap_or_default();
-    let mut should_close = conn_tokens.iter().any(|t| t == "close")
+    // RFC 9112 §6.3: if both Transfer-Encoding and Content-Length are present, do not reuse the connection.
+    let mut should_close = (has_te && content_length.is_some())
+        || conn_tokens.iter().any(|t| t == "close")
         || (!http_ver.eq_ignore_ascii_case("HTTP/1.1")
             && !conn_tokens.iter().any(|t| t == "keep-alive"));
 
@@ -1017,6 +1097,10 @@ fn read_http1_response<R: Read>(stream: &mut R, method: &str) -> Result<(HttpRes
         Vec::new()
     } else if is_chunked {
         read_chunked_body(&mut reader)?
+    } else if has_te {
+        // Non-chunked Transfer-Encoding: ignore Content-Length and read until EOF (RFC 9112 §6.3)
+        should_close = true;
+        read_to_end_bounded(&mut reader, MAX_HTTP_BODY_BYTES)?
     } else if let Some(len) = content_length {
         read_exact_bounded(&mut reader, len)?
     } else {
@@ -1032,12 +1116,18 @@ fn read_http1_response<R: Read>(stream: &mut R, method: &str) -> Result<(HttpRes
             .map(|s| s.to_ascii_lowercase())
         {
             Some(ref enc) if enc.contains("gzip") => {
-                let mut dec = GzDecoder::new(raw_body.as_slice());
+                let mut dec = MultiGzDecoder::new(raw_body.as_slice());
                 read_to_end_bounded(&mut dec, MAX_HTTP_BODY_BYTES)?
             }
             Some(ref enc) if enc.contains("deflate") => {
                 let mut dec = ZlibDecoder::new(raw_body.as_slice());
-                read_to_end_bounded(&mut dec, MAX_HTTP_BODY_BYTES)?
+                match read_to_end_bounded(&mut dec, MAX_HTTP_BODY_BYTES) {
+                    Ok(decoded) => decoded,
+                    Err(_) => {
+                        let mut raw_dec = DeflateDecoder::new(raw_body.as_slice());
+                        read_to_end_bounded(&mut raw_dec, MAX_HTTP_BODY_BYTES)?
+                    }
+                }
             }
             _ => raw_body,
         }
@@ -1062,7 +1152,12 @@ fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>> {
                 "Unexpected EOF reading HTTP chunk size".into(),
             ));
         };
-        let hex_len = line.trim().split(';').next().unwrap_or("0").trim();
+        let hex_len = line.trim().split(';').next().unwrap_or("").trim();
+        if hex_len.is_empty() || !hex_len.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(GcloudError::Message(format!(
+                "Invalid chunk size '{hex_len}'"
+            )));
+        }
         let len = usize::from_str_radix(hex_len, 16)
             .map_err(|e| GcloudError::Message(format!("Invalid chunk size '{hex_len}': {e}")))?;
         if len == 0 {
@@ -1204,33 +1299,60 @@ fn resolve_proxy_config_for_scheme(
     ctx: &RuntimeContext,
     is_https: bool,
 ) -> Result<Option<ProxyConfig>> {
-    if let (Some(addr), Some(port_str)) = (
-        ctx.config.get_property("proxy", "address", &ctx.flags),
-        ctx.config.get_property("proxy", "port", &ctx.flags),
-    ) && let Ok(port) = port_str.parse::<u16>()
-    {
-        let ptype = ctx
-            .config
-            .get_property("proxy", "type", &ctx.flags)
-            .unwrap_or_else(|| "http".to_string())
-            .to_ascii_lowercase();
-        if !matches!(ptype.as_str(), "http" | "http_no_tunnel" | "") {
+    let proxy_addr = ctx
+        .config
+        .get_property("proxy", "address", &ctx.flags)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let proxy_port_raw = ctx
+        .config
+        .get_property("proxy", "port", &ctx.flags)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let proxy_type_raw = ctx
+        .config
+        .get_property("proxy", "type", &ctx.flags)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
+    if proxy_addr.is_some() || proxy_port_raw.is_some() || proxy_type_raw.is_some() {
+        let ptype = proxy_type_raw.as_deref().unwrap_or("http");
+        if !matches!(ptype, "http" | "http_no_tunnel") {
             return Err(GcloudError::Message(format!(
                 "Unsupported proxy/type '{ptype}': only 'http' proxy is supported without cleartext credential downgrade"
             )));
         }
-        let clean_addr = addr
-            .trim()
-            .strip_prefix('[')
-            .and_then(|s| s.strip_suffix(']'))
-            .unwrap_or(addr.trim());
-        return Ok(Some(ProxyConfig {
-            scheme: "http".to_string(),
-            host: clean_addr.to_string(),
-            port,
-            username: ctx.config.get_property("proxy", "username", &ctx.flags),
-            password: ctx.config.get_property("proxy", "password", &ctx.flags),
-        }));
+        if let Some(addr) = proxy_addr {
+            let port_str = proxy_port_raw.ok_or_else(|| {
+                GcloudError::Message(
+                    "Invalid proxy configuration: [proxy/address] is set without [proxy/port]."
+                        .into(),
+                )
+            })?;
+            let port = port_str.parse::<u16>().map_err(|_| {
+                GcloudError::Message(format!(
+                    "Invalid [proxy/port] value '{port_str}': expected integer 1..=65535."
+                ))
+            })?;
+            let clean_addr = addr
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .unwrap_or(&addr);
+            return Ok(Some(ProxyConfig {
+                scheme: "http".to_string(),
+                host: clean_addr.to_string(),
+                port,
+                username: ctx.config.get_property("proxy", "username", &ctx.flags),
+                password: ctx.config.get_property("proxy", "password", &ctx.flags),
+            }));
+        }
+        if let Some(ref port_str) = proxy_port_raw
+            && port_str.parse::<u16>().is_err()
+        {
+            return Err(GcloudError::Message(format!(
+                "Invalid [proxy/port] value '{port_str}': expected integer 1..=65535."
+            )));
+        }
     }
 
     let env_vars: &[&str] = if is_https {
@@ -1249,39 +1371,44 @@ fn resolve_proxy_config_for_scheme(
             } else {
                 format!("http://{val}")
             };
-            if let Ok(u) = Url::parse(&normalized)
-                && let (Some(h), Some(p)) = (u.host_str(), u.port_or_known_default())
-            {
-                let scheme = u.scheme().to_ascii_lowercase();
-                if scheme != "http" {
-                    return Err(GcloudError::Message(format!(
-                        "Unsupported proxy scheme '{scheme}' in {env_var}: refusing to downgrade proxy connection to plaintext HTTP"
-                    )));
-                }
-                let clean_h = h
-                    .strip_prefix('[')
-                    .and_then(|s| s.strip_suffix(']'))
-                    .unwrap_or(h);
-                return Ok(Some(ProxyConfig {
-                    scheme,
-                    host: clean_h.to_string(),
-                    port: p,
-                    username: if u.username().is_empty() {
-                        None
-                    } else {
-                        Some(
-                            percent_encoding::percent_decode_str(u.username())
-                                .decode_utf8_lossy()
-                                .into_owned(),
-                        )
-                    },
-                    password: u.password().map(|s| {
-                        percent_encoding::percent_decode_str(s)
-                            .decode_utf8_lossy()
-                            .into_owned()
-                    }),
-                }));
+            let u = Url::parse(&normalized).map_err(|e| {
+                GcloudError::Message(format!("Invalid proxy URL in {env_var}: {e}"))
+            })?;
+            let scheme = u.scheme().to_ascii_lowercase();
+            if scheme != "http" {
+                return Err(GcloudError::Message(format!(
+                    "Unsupported proxy scheme '{scheme}' in {env_var}: refusing to downgrade proxy connection to plaintext HTTP"
+                )));
             }
+            let h = u.host_str().ok_or_else(|| {
+                GcloudError::Message(format!("Proxy URL in {env_var} is missing host"))
+            })?;
+            let p = u.port_or_known_default().ok_or_else(|| {
+                GcloudError::Message(format!("Proxy URL in {env_var} is missing port"))
+            })?;
+            let clean_h = h
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .unwrap_or(h);
+            return Ok(Some(ProxyConfig {
+                scheme,
+                host: clean_h.to_string(),
+                port: p,
+                username: if u.username().is_empty() {
+                    None
+                } else {
+                    Some(
+                        percent_encoding::percent_decode_str(u.username())
+                            .decode_utf8_lossy()
+                            .into_owned(),
+                    )
+                },
+                password: u.password().map(|s| {
+                    percent_encoding::percent_decode_str(s)
+                        .decode_utf8_lossy()
+                        .into_owned()
+                }),
+            }));
         }
     }
     Ok(None)
@@ -1291,10 +1418,15 @@ fn ip_in_cidr(ip: std::net::IpAddr, cidr: &str) -> bool {
     let Some((net_str, prefix_str)) = cidr.split_once('/') else {
         return false;
     };
-    let Ok(prefix) = prefix_str.parse::<u32>() else {
+    let clean_net = net_str
+        .trim()
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(net_str.trim());
+    let Ok(prefix) = prefix_str.trim().parse::<u32>() else {
         return false;
     };
-    match (ip, net_str.parse::<std::net::IpAddr>()) {
+    match (ip, clean_net.parse::<std::net::IpAddr>()) {
         (std::net::IpAddr::V4(a), Ok(std::net::IpAddr::V4(b))) if prefix <= 32 => {
             let mask = if prefix == 0 {
                 0u32
@@ -1388,6 +1520,11 @@ fn should_bypass_proxy(host: &str, port: u16) -> bool {
             if suffix.is_empty() {
                 continue;
             }
+            if let (Some(tip), Ok(eip)) = (target_ip, suffix.parse::<std::net::IpAddr>())
+                && tip == eip
+            {
+                return true;
+            }
             if clean == suffix {
                 return true;
             }
@@ -1419,17 +1556,60 @@ pub fn encode_path_segment(s: &str) -> String {
     utf8_percent_encode(s, PATH_SEG_SET).to_string()
 }
 
-/// Encode a multi-segment GCP resource name (preserving `/` separators while rejecting `.` and `..` traversal
-/// segments and RFC 3986-encoding `?`, `#`, `%`, whitespace, etc. inside each segment).
+/// Returns true if a URL path segment is a WHATWG dot-segment (`.`, `..`, `%2e`, `%2e%2e`, etc.).
+pub fn is_dot_segment(seg: &str) -> bool {
+    let lower = seg.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "." | "%2e" | ".." | ".%2e" | "%2e." | "%2e%2e"
+    )
+}
+
+/// Validate a single resource identifier segment against path traversal (`.`, `..`, `%2e`, `/`, `\`),
+/// query/fragment injection (`?`, `#`), control characters, and empty segments.
+pub fn validate_path_segment(seg: &str, label: &str) -> Result<()> {
+    if seg.is_empty() {
+        return Err(GcloudError::Message(format!(
+            "Invalid {label}: value must not be empty"
+        )));
+    }
+    if seg.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(GcloudError::Message(format!(
+            "Invalid {label}: contains control characters"
+        )));
+    }
+    if seg.contains(['/', '\\', '?', '#']) || is_dot_segment(seg) {
+        return Err(GcloudError::Message(format!(
+            "Invalid {label} '{seg}': path traversal or reserved URL characters are not allowed"
+        )));
+    }
+    // Also reject percent-decoded dot segments or slash/backslash smuggling
+    let decoded = percent_encoding::percent_decode_str(seg).decode_utf8_lossy();
+    if decoded.contains(['/', '\\', '?', '#']) || is_dot_segment(&decoded) {
+        return Err(GcloudError::Message(format!(
+            "Invalid {label} '{seg}': encoded path traversal or separator is not allowed"
+        )));
+    }
+    Ok(())
+}
+
+/// Encode a multi-segment GCP resource name (preserving `/` separators while rejecting `.`, `..`,
+/// `%2e`, `\`, `?`, `#`, and control characters, and RFC 3986-encoding each segment).
 pub fn encode_resource_path(s: &str) -> Result<String> {
-    if s.contains('\r') || s.contains('\n') || s.contains('\0') {
+    if s.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return Err(GcloudError::Message(
             "Invalid resource path: contains control characters".into(),
         ));
     }
+    if s.contains(['\\', '?', '#']) {
+        return Err(GcloudError::Message(format!(
+            "Invalid resource path '{s}': contains forbidden URL characters"
+        )));
+    }
     let mut encoded = Vec::new();
     for seg in s.split('/') {
-        if seg == "." || seg == ".." {
+        let decoded = percent_encoding::percent_decode_str(seg).decode_utf8_lossy();
+        if is_dot_segment(seg) || is_dot_segment(&decoded) || decoded.contains(['/', '\\']) {
             return Err(GcloudError::Message(format!(
                 "Invalid resource path '{s}': path traversal segment '{seg}' is not allowed"
             )));

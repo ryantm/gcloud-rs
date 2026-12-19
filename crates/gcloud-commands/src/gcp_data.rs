@@ -170,13 +170,16 @@ pub fn dispatch_spanner(
             };
             body.insert("createStatement".into(), json!(create_stmt));
             let mut ddls = args.flag_values("ddl");
+            let is_postgres = args
+                .flag("database-dialect")
+                .is_some_and(|d| d.eq_ignore_ascii_case("POSTGRESQL"));
             if let Some(ddl_file) = args.flag("ddl-file") {
                 let raw =
                     std::fs::read_to_string(ddl_file).map_err(|e| GcloudError::CommandError {
                         command: ctx.command_dot_path.clone(),
                         message: format!("Unable to read file [{ddl_file}]: {e}"),
                     })?;
-                for stmt in split_sql_ddl_statements(&raw) {
+                for stmt in split_sql_ddl_statements(&raw, is_postgres) {
                     ddls.push(stmt);
                 }
             }
@@ -812,7 +815,43 @@ fn poll_spanner_lro(ctx: &RuntimeContext, mut op: serde_json::Value) -> Result<s
     Ok(op)
 }
 
-fn split_sql_ddl_statements(raw: &str) -> Vec<String> {
+fn has_non_comment_sql(stmt: &str, is_postgres: bool) -> bool {
+    let chars: Vec<char> = stmt.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        if c == '-' && i + 1 < chars.len() && chars[i + 1] == '-' {
+            i += 2;
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if !is_postgres && c == '#' {
+            i += 1;
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if c == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
+            i += 2;
+            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+                i += 1;
+            }
+            i = (i + 2).min(chars.len());
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
+fn split_sql_ddl_statements(raw: &str, is_postgres: bool) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let chars: Vec<char> = raw.chars().collect();
@@ -843,7 +882,8 @@ fn split_sql_ddl_statements(raw: &str) -> Vec<String> {
         }
         if let Some(q) = in_quote {
             cur.push(c);
-            if c == '\\' && i + 1 < chars.len() {
+            // GoogleSQL uses backslash escapes inside string literals; standard PostgreSQL `'...'` does not
+            if !is_postgres && c == '\\' && i + 1 < chars.len() {
                 cur.push(chars[i + 1]);
                 i += 2;
                 continue;
@@ -866,6 +906,12 @@ fn split_sql_ddl_statements(raw: &str) -> Vec<String> {
             i += 2;
             continue;
         }
+        if !is_postgres && c == '#' {
+            cur.push(c);
+            in_line_comment = true;
+            i += 1;
+            continue;
+        }
         if c == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
             cur.push(c);
             cur.push('*');
@@ -881,7 +927,7 @@ fn split_sql_ddl_statements(raw: &str) -> Vec<String> {
         }
         if c == ';' {
             let trimmed = cur.trim();
-            if !trimmed.is_empty() {
+            if !trimmed.is_empty() && has_non_comment_sql(trimmed, is_postgres) {
                 out.push(trimmed.to_string());
             }
             cur.clear();
@@ -892,7 +938,7 @@ fn split_sql_ddl_statements(raw: &str) -> Vec<String> {
         i += 1;
     }
     let trimmed = cur.trim();
-    if !trimmed.is_empty() {
+    if !trimmed.is_empty() && has_non_comment_sql(trimmed, is_postgres) {
         out.push(trimmed.to_string());
     }
     out

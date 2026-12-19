@@ -4,8 +4,8 @@
   "total_api_methods": 23560,
   "total_collections": 4612,
   "total_resource_specs": 1463,
-  "total_declarative_commands": 3368,
-  "total_synthesized_python_commands": 2700,
-  "total_python_commands": 1851,
+  "total_declarative_commands": 3373,
+  "total_synthesized_python_commands": 2705,
+  "total_python_commands": 1841,
   "total_command_groups": 1945
 }

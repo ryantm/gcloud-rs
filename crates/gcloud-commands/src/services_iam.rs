@@ -413,6 +413,13 @@ fn sa_keys_delete(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandO
             message: "Must be specified.".into(),
         })?;
     let key_id = key_raw.rsplit('/').next().unwrap_or(key_raw);
+    gcloud_http::validate_path_segment(key_id, "KEY-ID").map_err(|_| {
+        GcloudError::InvalidArgument {
+            command: ctx.command_dot_path.clone(),
+            flag: "KEY-ID".into(),
+            message: format!("Invalid service account key ID: '{key_raw}'."),
+        }
+    })?;
     let _ = api_mutate(
         ctx,
         "DELETE",

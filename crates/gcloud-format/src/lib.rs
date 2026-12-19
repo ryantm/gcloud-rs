@@ -429,6 +429,31 @@ fn project_object(item: &Value, inner: &str) -> Value {
     Value::Object(root)
 }
 
+fn shell_quote_config_value(s: &str) -> String {
+    if !s.is_empty()
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(b, b'_' | b'-' | b'.' | b'/' | b':' | b'@' | b'+' | b'%')
+        })
+    {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "'\"'\"'"))
+    }
+}
+
+fn sanitize_shell_var_name(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
 fn render_config(items: &[Value], attrs: &[String]) -> String {
     let is_export = attrs.iter().any(|a| a == "export");
     let is_unset = attrs.iter().any(|a| a == "unset");
@@ -449,13 +474,14 @@ fn render_config(items: &[Value], attrs: &[String]) -> String {
                             let sv = &sub[sk];
                             if is_export {
                                 if !sv.is_null() {
-                                    out.push_str(&format!(
-                                        "export {k}_{sk}={}\n",
-                                        projection::scalar_to_string(sv)
-                                    ));
+                                    let var_name = sanitize_shell_var_name(&format!("{k}_{sk}"));
+                                    let val =
+                                        shell_quote_config_value(&projection::scalar_to_string(sv));
+                                    out.push_str(&format!("export {var_name}={val}\n"));
                                 }
                             } else if is_unset {
-                                out.push_str(&format!("unset {k}_{sk}\n"));
+                                let var_name = sanitize_shell_var_name(&format!("{k}_{sk}"));
+                                out.push_str(&format!("unset {var_name}\n"));
                             } else {
                                 if !wrote_sec {
                                     out.push_str(&format!("[{k}]\n"));
@@ -474,19 +500,21 @@ fn render_config(items: &[Value], attrs: &[String]) -> String {
                     }
                     Value::Null => {
                         if is_unset {
-                            out.push_str(&format!("unset {k}\n"));
+                            let var_name = sanitize_shell_var_name(k);
+                            out.push_str(&format!("unset {var_name}\n"));
                         } else if !is_export {
                             out.push_str(&format!("{k} (unset)\n"));
                         }
                     }
                     other => {
                         if is_export {
-                            out.push_str(&format!(
-                                "export {k}={}\n",
-                                projection::scalar_to_string(other)
-                            ));
+                            let var_name = sanitize_shell_var_name(k);
+                            let val =
+                                shell_quote_config_value(&projection::scalar_to_string(other));
+                            out.push_str(&format!("export {var_name}={val}\n"));
                         } else if is_unset {
-                            out.push_str(&format!("unset {k}\n"));
+                            let var_name = sanitize_shell_var_name(k);
+                            out.push_str(&format!("unset {var_name}\n"));
                         } else {
                             out.push_str(&format!(
                                 "{k} = {}\n",
@@ -651,6 +679,7 @@ fn render_flattened_projected(
     let no_pad = attrs.iter().any(|a| a == "no-pad");
     let sep = attrs
         .iter()
+        .rev()
         .find_map(|a| a.strip_prefix("separator="))
         .map(unescape_format_attr)
         .unwrap_or_else(|| ":".to_string());
@@ -658,10 +687,32 @@ fn render_flattened_projected(
     if cols.is_empty() {
         let mut out = String::new();
         for item in items {
+            let mut pairs: Vec<(String, String)> = Vec::new();
+            collect_flattened_pairs(item, "", &mut pairs);
+            pairs.sort_by(|a, b| a.0.cmp(&b.0));
+            if pairs.is_empty() {
+                continue;
+            }
             if is_list {
                 out.push_str("---\n");
             }
-            flatten_text(item, "", &mut out);
+            let max_k = pairs
+                .iter()
+                .map(|(k, _)| k.chars().count())
+                .max()
+                .unwrap_or(0);
+            let default_sep = sep == ":";
+            for (k, v) in pairs {
+                let k_w = k.chars().count();
+                let pad = if no_pad {
+                    if default_sep { 1 } else { 0 }
+                } else if default_sep {
+                    max_k.saturating_sub(k_w) + 1
+                } else {
+                    max_k.saturating_sub(k_w)
+                };
+                out.push_str(&format!("{k}{sep}{}{v}\n", " ".repeat(pad)));
+            }
         }
         return out;
     }
@@ -750,7 +801,7 @@ fn parse_format_expr_full(fmt: &str) -> (String, Vec<String>, String, String) {
         .find(|c: char| c == '[' || c == '(' || c.is_whitespace())
         .unwrap_or(rest.len());
     name.push_str(rest[..split_idx].trim());
-    rest = &rest[split_idx..];
+    rest = rest[split_idx..].trim_start();
 
     if rest.starts_with('[')
         && let Some(close) = find_matching_bracket(rest)
@@ -812,16 +863,42 @@ fn render_table(items: &[Value], attrs: &[String], inner: &str, explicit_sort: b
     if cols.is_empty() {
         return String::new();
     }
-    let no_heading = attrs.iter().any(|a| a == "no-heading");
-    let boxed = attrs.iter().any(|a| a == "box");
+    let no_heading = attrs
+        .iter()
+        .rev()
+        .find_map(|a| match a.as_str() {
+            "no-heading" => Some(true),
+            "heading" => Some(false),
+            _ => None,
+        })
+        .unwrap_or(false);
+    let boxed = attrs
+        .iter()
+        .rev()
+        .find_map(|a| match a.as_str() {
+            "box" => Some(true),
+            "no-box" => Some(false),
+            _ => None,
+        })
+        .unwrap_or(false);
     let pad = attrs
         .iter()
+        .rev()
         .find_map(|a| a.strip_prefix("pad=").and_then(|n| n.parse::<usize>().ok()))
-        .unwrap_or(2);
+        .unwrap_or(2)
+        .min(256);
     let title = attrs
         .iter()
-        .find_map(|a| a.strip_prefix("title="))
-        .map(|s| strip_one_quote_pair(s).to_string());
+        .rev()
+        .find_map(|a| {
+            if a == "no-title" {
+                Some(None)
+            } else {
+                a.strip_prefix("title=")
+                    .map(|s| Some(strip_one_quote_pair(s).to_string()))
+            }
+        })
+        .flatten();
 
     let mut rows: Vec<Vec<String>> = Vec::with_capacity(items.len());
     for item in items {
@@ -871,8 +948,18 @@ fn render_table(items: &[Value], attrs: &[String], inner: &str, explicit_sort: b
         }
     }
 
-    // Use Unicode char counts (and max line width for multi-line cells) so non-ASCII & `\n` cells align properly
-    let char_width = |s: &str| -> usize { s.lines().map(|l| l.chars().count()).max().unwrap_or(0) };
+    // Use Unicode char counts (and max line width for multi-line cells) consistently stripping `\r`
+    let split_cell_lines = |s: &str| -> Vec<String> {
+        let normalized = s.replace("\r\n", "\n").replace('\r', "");
+        normalized.split('\n').map(|l| l.to_string()).collect()
+    };
+    let char_width = |s: &str| -> usize {
+        split_cell_lines(s)
+            .iter()
+            .map(|l| l.chars().count())
+            .max()
+            .unwrap_or(0)
+    };
     let mut widths: Vec<usize> = cols
         .iter()
         .map(|c| if no_heading { 0 } else { char_width(&c.label) })
@@ -951,35 +1038,35 @@ fn render_table(items: &[Value], attrs: &[String], inner: &str, explicit_sort: b
             out.push_str(&top_no_title);
         }
         if !no_heading {
-            out.push('│');
-            for (i, c) in cols.iter().enumerate() {
-                let w = widths[i];
-                let pad_total = w.saturating_sub(c.label.chars().count());
-                let pad_left = pad_total.div_ceil(2);
-                let pad_right = pad_total - pad_left;
-                out.push_str(&format!(
-                    " {}{}{} │",
-                    " ".repeat(pad_left),
-                    c.label,
-                    " ".repeat(pad_right)
-                ));
+            let hdr_lines: Vec<Vec<String>> =
+                cols.iter().map(|c| split_cell_lines(&c.label)).collect();
+            let max_hdr = hdr_lines.iter().map(|v| v.len()).max().unwrap_or(1);
+            for line_idx in 0..max_hdr {
+                out.push('│');
+                for (i, hl) in hdr_lines.iter().enumerate() {
+                    let seg = hl.get(line_idx).map(|s| s.as_str()).unwrap_or("");
+                    let w = widths[i];
+                    let pad_total = w.saturating_sub(seg.chars().count());
+                    let pad_left = pad_total.div_ceil(2);
+                    let pad_right = pad_total - pad_left;
+                    out.push_str(&format!(
+                        " {}{}{} │",
+                        " ".repeat(pad_left),
+                        seg,
+                        " ".repeat(pad_right)
+                    ));
+                }
+                out.push('\n');
             }
-            out.push('\n');
             out.push_str(&mid);
         }
         for row in &rows {
-            let split_cells: Vec<Vec<&str>> = row
-                .iter()
-                .map(|c| {
-                    let ls: Vec<&str> = c.split('\n').collect();
-                    if ls.is_empty() { vec![""] } else { ls }
-                })
-                .collect();
+            let split_cells: Vec<Vec<String>> = row.iter().map(|c| split_cell_lines(c)).collect();
             let max_lines = split_cells.iter().map(|v| v.len()).max().unwrap_or(1);
             for line_idx in 0..max_lines {
                 out.push('│');
                 for (i, cell_lines) in split_cells.iter().enumerate() {
-                    let seg = cell_lines.get(line_idx).copied().unwrap_or("");
+                    let seg = cell_lines.get(line_idx).map(|s| s.as_str()).unwrap_or("");
                     let w = widths[i];
                     let seg_w = seg.chars().count();
                     let pad_total = w.saturating_sub(seg_w);
@@ -1001,7 +1088,11 @@ fn render_table(items: &[Value], attrs: &[String], inner: &str, explicit_sort: b
     }
 
     if let Some(t) = title {
-        let table_width = widths.iter().sum::<usize>() + widths.len().saturating_sub(1) * pad;
+        let table_width = widths
+            .iter()
+            .copied()
+            .fold(0usize, usize::saturating_add)
+            .saturating_add(widths.len().saturating_sub(1).saturating_mul(pad));
         let t_pad = table_width.saturating_sub(t.chars().count()) / 2;
         if t_pad > 0 {
             out.push_str(&" ".repeat(t_pad));
@@ -1021,10 +1112,7 @@ fn render_table(items: &[Value], attrs: &[String], inner: &str, explicit_sort: b
         out.push('\n');
     }
     for row in &rows {
-        let split_cells: Vec<Vec<String>> = row
-            .iter()
-            .map(|c| c.split('\n').map(|s| s.to_string()).collect())
-            .collect();
+        let split_cells: Vec<Vec<String>> = row.iter().map(|c| split_cell_lines(c)).collect();
         let max_lines = split_cells.iter().map(|v| v.len()).max().unwrap_or(1);
         for line_idx in 0..max_lines {
             let line_row: Vec<String> = split_cells
@@ -1113,16 +1201,19 @@ fn render_value(items: &[Value], attrs: &[String], inner: &str) -> String {
     let cols = projection::parse_columns(inner);
     let sep = attrs
         .iter()
+        .rev()
         .find_map(|a| a.strip_prefix("separator="))
         .map(unescape_format_attr)
         .unwrap_or_else(|| "\t".to_string());
     let term = attrs
         .iter()
+        .rev()
         .find_map(|a| a.strip_prefix("terminator="))
         .map(unescape_format_attr)
         .unwrap_or_else(|| "\n".to_string());
     let delim = attrs
         .iter()
+        .rev()
         .find_map(|a| a.strip_prefix("delimiter="))
         .map(unescape_format_attr)
         .unwrap_or_else(|| ";".to_string());
@@ -1147,16 +1238,19 @@ fn render_csv(items: &[Value], attrs: &[String], inner: &str) -> String {
     let no_quote = attrs.iter().any(|a| a == "no-quote");
     let sep = attrs
         .iter()
+        .rev()
         .find_map(|a| a.strip_prefix("separator="))
         .map(unescape_format_attr)
         .unwrap_or_else(|| ",".to_string());
     let term = attrs
         .iter()
+        .rev()
         .find_map(|a| a.strip_prefix("terminator="))
         .map(unescape_format_attr)
         .unwrap_or_else(|| "\n".to_string());
     let delim = attrs
         .iter()
+        .rev()
         .find_map(|a| a.strip_prefix("delimiter="))
         .map(unescape_format_attr)
         .unwrap_or_else(|| ";".to_string());
@@ -1248,16 +1342,38 @@ fn format_yaml_single(item: &Value) -> String {
             block_parent_indent = None;
         }
 
-        // Check if this line starts a YAML block scalar (`key: |`, `key: |-`, `key: >`, `- |`, etc.)
+        // Check if this line starts a YAML block scalar (`key: |`, `key: |2-`, `- |2+`, `key: >2`, etc.)
+        let is_block_header = |s: &str| -> bool {
+            let mut chars = s.chars();
+            let Some(style) = chars.next() else {
+                return false;
+            };
+            if style != '|' && style != '>' {
+                return false;
+            }
+            let rest: String = chars.collect();
+            match rest.as_str() {
+                "" | "-" | "+" => true,
+                _ => {
+                    let b = rest.as_bytes();
+                    match b.len() {
+                        1 => matches!(b[0], b'1'..=b'9'),
+                        2 => {
+                            (matches!(b[0], b'1'..=b'9') && matches!(b[1], b'-' | b'+'))
+                                || (matches!(b[0], b'-' | b'+') && matches!(b[1], b'1'..=b'9'))
+                        }
+                        _ => false,
+                    }
+                }
+            }
+        };
         let trimmed = &body[indent..];
         let starts_block = if let Some(colon_pos) = trimmed.find(": ") {
-            let val_part = trimmed[colon_pos + 2..].trim();
-            matches!(
-                val_part,
-                "|" | "|-" | "|+" | ">" | ">-" | ">+" | "|2" | "|-2" | "|+2" | ">2" | ">-2" | ">+2"
-            )
+            is_block_header(trimmed[colon_pos + 2..].trim())
+        } else if let Some(after_dash) = trimmed.strip_prefix("- ") {
+            is_block_header(after_dash.trim())
         } else {
-            matches!(trimmed, "- |" | "- |-" | "- |+" | "- >" | "- >-" | "- >+")
+            false
         };
         if starts_block {
             block_parent_indent = Some(indent);
@@ -1294,8 +1410,10 @@ fn wrap_yaml_single_line(body: &str) -> String {
     };
     let key_part = &trimmed[..colon_pos + 2];
     let val_part = &trimmed[colon_pos + 2..];
-    // Only wrap plain or single-quoted scalar values containing spaces (skip block/flow/double-quoted)
+    // Only wrap plain or single-quoted scalar values containing single spaces (skip block/flow/double-quoted
+    // and multi-space runs where YAML line-folding would collapse whitespace)
     if !val_part.contains(' ')
+        || val_part.contains("  ")
         || val_part.starts_with('"')
         || val_part.starts_with('|')
         || val_part.starts_with('>')
@@ -1304,8 +1422,15 @@ fn wrap_yaml_single_line(body: &str) -> String {
     {
         return body.to_string();
     }
+    // For sequence mapping entries (`- key: value`), the mapping key starts at `indent + 2`,
+    // so scalar continuation lines MUST be indented strictly deeper (`indent + 4`) to remain valid YAML.
+    let cont_spaces = if trimmed.starts_with("- ") {
+        indent + 4
+    } else {
+        indent + 2
+    };
     let mut out = String::with_capacity(body.len() + 16);
-    let cont_indent = " ".repeat(indent + 2);
+    let cont_indent = " ".repeat(cont_spaces);
     let prefix = format!("{}{}", &body[..indent], key_part);
     let mut col = prefix.len();
     out.push_str(&prefix);
@@ -1317,7 +1442,7 @@ fn wrap_yaml_single_line(body: &str) -> String {
             out.push('\n');
             out.push_str(&cont_indent);
             out.push_str(word);
-            col = indent + 2 + word.len();
+            col = cont_spaces + word.len();
         } else {
             out.push(' ');
             out.push_str(word);
@@ -1356,9 +1481,13 @@ fn render_flattened_unprojected(items: &[Value], is_list: bool) -> String {
         if is_list {
             out.push_str("---\n");
         }
-        let max_k = pairs.iter().map(|(k, _)| k.len()).max().unwrap_or(0);
+        let max_k = pairs
+            .iter()
+            .map(|(k, _)| k.chars().count())
+            .max()
+            .unwrap_or(0);
         for (k, v) in pairs {
-            let pad = max_k + 1 - k.len();
+            let pad = max_k + 1 - k.chars().count();
             out.push_str(&format!("{k}:{}{v}\n", " ".repeat(pad)));
         }
     }
@@ -1386,33 +1515,6 @@ fn collect_flattened_pairs(val: &Value, prefix: &str, out: &mut Vec<(String, Str
         Value::Null => {}
         _ => {
             out.push((prefix.to_string(), projection::scalar_to_string(val)));
-        }
-    }
-}
-
-fn flatten_text(val: &Value, prefix: &str, out: &mut String) {
-    match val {
-        Value::Object(map) => {
-            for (k, v) in map {
-                let next = if prefix.is_empty() {
-                    k.clone()
-                } else {
-                    format!("{prefix}.{k}")
-                };
-                flatten_text(v, &next, out);
-            }
-        }
-        Value::Array(arr) => {
-            for (i, v) in arr.iter().enumerate() {
-                let next = format!("{prefix}[{i}]");
-                flatten_text(v, &next, out);
-            }
-        }
-        _ => {
-            out.push_str(&format!(
-                "{prefix}: {}\n",
-                projection::scalar_to_string(val)
-            ));
         }
     }
 }

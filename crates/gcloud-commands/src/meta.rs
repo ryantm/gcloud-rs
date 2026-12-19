@@ -75,12 +75,12 @@ fn resolve_component_versions() -> BTreeMap<String, String> {
 
 pub fn cmd_version(ctx: &RuntimeContext) -> Result<CommandOutput> {
     let comps = resolve_component_versions();
-    if let Some(fmt) = ctx
+    if ctx
         .flags
         .format
         .as_deref()
         .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
+        .is_some_and(|s| !s.is_empty())
     {
         let mut map = serde_json::Map::new();
         map.insert("Google Cloud SDK".into(), json!(ctx.sdk_version));
@@ -88,7 +88,7 @@ pub fn cmd_version(ctx: &RuntimeContext) -> Result<CommandOutput> {
             map.insert(k.clone(), json!(v));
         }
         let val = serde_json::Value::Object(map);
-        let opts = make_display_options(ctx, fmt);
+        let opts = make_display_options(ctx, "yaml");
         return Ok(CommandOutput::ok(format_single(&val, &opts)));
     }
     let mut stdout = format!("Google Cloud SDK {}\n", ctx.sdk_version);
@@ -171,12 +171,12 @@ pub fn cmd_info(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
     if args.bool_flag("show-log") {
         return Ok(CommandOutput::ok("No log files found.\n".to_string()));
     }
-    if let Some(fmt) = ctx
+    if ctx
         .flags
         .format
         .as_deref()
         .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
+        .is_some_and(|s| !s.is_empty())
     {
         let val = json!({
             "basic": {
@@ -228,7 +228,7 @@ pub fn cmd_info(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
             },
             "tools": {},
         });
-        let opts = make_display_options(ctx, fmt);
+        let opts = make_display_options(ctx, "yaml");
         return Ok(CommandOutput::ok(format_single(&val, &opts)));
     }
     let mut stdout = format!(

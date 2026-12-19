@@ -84,8 +84,10 @@ pub fn validate_filter(expr: &str) -> Result<(), String> {
                 prev_was_term = false;
             }
             Token::RParen => {
-                let is_empty_parens = idx > 0 && tokens[idx - 1] == Token::LParen;
-                if !prev_was_term && !is_empty_parens {
+                // Standalone `()` is a valid no-op in Python gcloud, but `a=1 AND ()` is an error
+                let is_standalone_empty_parens =
+                    tokens.len() == 2 && idx == 1 && tokens[0] == Token::LParen;
+                if !prev_was_term && !is_standalone_empty_parens {
                     return Err(format!("Term operand expected in filter [{trimmed}]."));
                 }
                 scope_has_and.pop();
@@ -157,6 +159,11 @@ pub fn validate_filter(expr: &str) -> Result<(), String> {
                     }
                 }
                 if let Some((pos, op)) = find_operator_outside_quotes(w) {
+                    if pos == 0 {
+                        return Err(format!(
+                            "Non-empty key name expected in filter [{trimmed}]."
+                        ));
+                    }
                     let rhs_raw = &w[pos + op.len()..];
                     if rhs_raw.is_empty() {
                         return Err(format!("Term operand expected in filter [{trimmed}]."));
@@ -393,11 +400,11 @@ fn tokenize(input: &str) -> Vec<Token> {
                 out.last(),
                 Some(Token::Word(w))
                     if matches!(w.as_str(), "=" | ":")
-                        || (w.ends_with('=')
+                        || (ends_with_dangling_operator(w)
+                            && (w.ends_with('=') || w.ends_with(':'))
                             && !w.ends_with("!=")
                             && !w.ends_with("<=")
                             && !w.ends_with(">="))
-                        || w.ends_with(':')
             );
             paren_is_in_list.push(is_in_list_paren);
             out.push(Token::LParen);

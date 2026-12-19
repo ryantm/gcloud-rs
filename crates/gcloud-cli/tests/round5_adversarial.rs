@@ -180,23 +180,22 @@ fn test_path_traversal_and_fragment_injection_blocked_on_deletes() {
     assert_ne!(out2.status.code(), Some(0));
     assert!(captured.lock().unwrap().is_empty());
 
-    // 3. gsutil rm gs://my-bucket#x/obj must percent-encode `#` (NEVER DELETE /storage/v1/b/my-bucket!)
+    // 3. gsutil rm gs://my-bucket#x/obj must be rejected BEFORE hitting network (NEVER DELETE /storage/v1/b/my-bucket!)
     let (gs_base, gs_cap, _gsh) = spawn_capture_http_server(vec![
         "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}".to_string(),
     ]);
-    let _ = Command::new(gcloud_bin())
+    let out3 = Command::new(gcloud_bin())
         .args(["--multicall", "gsutil", "rm", "gs://my-bucket#x/obj"])
         .env("CLOUDSDK_CONFIG", tmp.path())
         .env("CLOUDSDK_AUTH_ACCESS_TOKEN", "ya29.test")
         .env("STORAGE_EMULATOR_HOST", &gs_base)
         .output()
         .unwrap();
+    assert_ne!(out3.status.code(), Some(0));
     let reqs = gs_cap.lock().unwrap();
-    assert_eq!(reqs.len(), 1);
     assert!(
-        reqs[0].contains("/storage/v1/b/my-bucket%23x/o/obj"),
-        "gsutil must percent-encode # in bucket name, got: {}",
-        reqs[0]
+        reqs.is_empty(),
+        "gsutil must reject # in bucket name before sending HTTP, got: {reqs:?}"
     );
 }
 

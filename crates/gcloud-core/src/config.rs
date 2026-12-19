@@ -84,7 +84,7 @@ impl ConfigStore {
     }
 
     pub fn validate_active_config(&self) -> Result<()> {
-        if !self.active_config_name.eq_ignore_ascii_case("NONE") {
+        if self.active_config_name != "NONE" {
             validate_config_name(&self.active_config_name)?;
         }
         Ok(())
@@ -103,7 +103,7 @@ impl ConfigStore {
     }
 
     pub fn ensure_default_config(&self) -> Result<()> {
-        if self.active_config_name.eq_ignore_ascii_case("NONE") {
+        if self.active_config_name == "NONE" {
             return Err(GcloudError::CommandError {
                 command: "gcloud.config".into(),
                 message: "Configuration [NONE] cannot be modified.".into(),
@@ -265,11 +265,13 @@ impl ConfigStore {
         }
 
         // 3. Active configuration INI file
-        let ini = Self::read_ini(&self.active_config_file());
-        if let Some(sec_map) = ini.get(section)
-            && let Some(val) = sec_map.get(name)
-        {
-            return Some(val.clone());
+        if self.active_config_name != "NONE" {
+            let ini = Self::read_ini(&self.active_config_file());
+            if let Some(sec_map) = ini.get(section)
+                && let Some(val) = sec_map.get(name)
+            {
+                return Some(val.clone());
+            }
         }
 
         // 3b. Installation-level properties file (<sdk_root>/properties)
@@ -340,9 +342,11 @@ impl ConfigStore {
             return Some(val);
         }
 
-        let ini = Self::read_ini(&self.active_config_file());
-        if let Some(val) = ini.get(section).and_then(|m| m.get(name)).cloned() {
-            return Some(val);
+        if self.active_config_name != "NONE" {
+            let ini = Self::read_ini(&self.active_config_file());
+            if let Some(val) = ini.get(section).and_then(|m| m.get(name)).cloned() {
+                return Some(val);
+            }
         }
         if let Some(sdk_root) = Self::find_sdk_root() {
             let inst_ini = Self::read_ini(&sdk_root.join("properties"));
@@ -394,7 +398,7 @@ impl ConfigStore {
 
     pub fn set_property(&self, section: &str, name: &str, value: &str) -> Result<()> {
         Self::validate_ini_kv(section, name, value)?;
-        if self.active_config_name.eq_ignore_ascii_case("NONE") {
+        if self.active_config_name == "NONE" {
             return Err(GcloudError::CommandError {
                 command: "gcloud.config.set".into(),
                 message: "Properties in configuration [NONE] cannot be set.".into(),
@@ -448,7 +452,7 @@ impl ConfigStore {
     }
 
     pub fn unset_property(&self, section: &str, name: &str) -> Result<bool> {
-        if self.active_config_name.eq_ignore_ascii_case("NONE") {
+        if self.active_config_name == "NONE" {
             return Err(GcloudError::CommandError {
                 command: "gcloud.config.unset".into(),
                 message: "Properties in configuration [NONE] cannot be unset.".into(),
@@ -597,10 +601,12 @@ impl ConfigStore {
         }
 
         // 2. Active configuration INI file
-        for (sec, map) in Self::read_ini(&self.active_config_file()) {
-            let sec_map = props.entry(sec).or_default();
-            for (k, v) in map {
-                sec_map.insert(k, Some(v));
+        if self.active_config_name != "NONE" {
+            for (sec, map) in Self::read_ini(&self.active_config_file()) {
+                let sec_map = props.entry(sec).or_default();
+                for (k, v) in map {
+                    sec_map.insert(k, Some(v));
+                }
             }
         }
 

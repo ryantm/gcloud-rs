@@ -178,25 +178,25 @@ pub fn validate_region_label(command: &str, flag: &str, val: &str) -> Result<()>
     Ok(())
 }
 
-/// Reject `?`, `#`, control chars, and `.`/`..` traversal segments in relative API paths
-/// so user-supplied resource names can never truncate/mutate a REST endpoint (e.g. child delete -> parent delete).
+/// Reject `?`, `#`, `\`, control chars, and WHATWG dot-segments (`.`, `..`, `%2e`, `%2e%2e`, etc.)
+/// in relative API paths so user-supplied resource names can never truncate/mutate a REST endpoint
+/// (e.g. child delete -> parent delete).
 pub fn validate_api_path(command: &str, path: &str) -> Result<()> {
-    if path.contains('?')
-        || path.contains('#')
-        || path.contains('\r')
-        || path.contains('\n')
-        || path.contains('\0')
-    {
+    if path.contains(['?', '#', '\\']) || path.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return Err(gcloud_core::GcloudError::InvalidArgument {
             command: command.to_string(),
             flag: "RESOURCE".into(),
             message: format!(
-                "Invalid resource path '{path}': contains disallowed URL character ('?', '#', or control byte)."
+                "Invalid resource path '{path}': contains disallowed URL character ('?', '#', '\\\\', or control byte)."
             ),
         });
     }
     for seg in path.split('/') {
-        if seg == "." || seg == ".." {
+        let decoded = percent_encoding::percent_decode_str(seg).decode_utf8_lossy();
+        if gcloud_http::is_dot_segment(seg)
+            || gcloud_http::is_dot_segment(&decoded)
+            || decoded.contains('\\')
+        {
             return Err(gcloud_core::GcloudError::InvalidArgument {
                 command: command.to_string(),
                 flag: "RESOURCE".into(),
