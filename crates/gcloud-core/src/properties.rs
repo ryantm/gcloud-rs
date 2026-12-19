@@ -295,6 +295,14 @@ impl PropertyRegistry {
                 true,
                 "Enable screen reader mode.",
             ),
+            // core (additional)
+            (
+                "core",
+                "http_timeout",
+                None,
+                false,
+                "Timeout in seconds for HTTP requests.",
+            ),
             // component_manager
             (
                 "component_manager",
@@ -318,12 +326,34 @@ impl PropertyRegistry {
         }
         // Register all 301 upstream Google Cloud SDK properties so validation & --all match 100%
         for &(section, name) in crate::upstream_properties::UPSTREAM_ALL_PROPERTIES {
+            let inferred_bool = matches!(
+                (section, name),
+                ("core", "disable_color")
+                    | ("core", "disable_file_logging")
+                    | ("core", "enable_gri")
+                    | ("core", "show_structured_logs")
+                    | ("context_aware", "use_client_certificate")
+                    | ("gcloudignore", "enabled")
+                    | ("storage", "use_gcloud_crc32c")
+                    | ("storage", "check_hashes")
+                    | ("survey", "disable_prompts")
+                    | ("compute", "use_new_list_usable_subnets_api")
+                    | ("builds", "use_kaniko")
+                    | ("app", "use_runtime_builders")
+                    | ("app", "promote_by_default")
+                    | ("app", "stop_previous_version")
+                    | ("component_manager", "fixed_sdk_version")
+                    | ("proxy", "rdns")
+                    | ("auth", "disable_load_config_context")
+            ) || name.starts_with("disable_")
+                || name.starts_with("enable_")
+                || name.starts_with("use_");
             defs.entry((section.to_string(), name.to_string()))
                 .or_insert(PropertyDef {
                     section,
                     name,
                     default: None,
-                    is_bool: false,
+                    is_bool: inferred_bool,
                     description: "",
                 });
         }
@@ -338,6 +368,11 @@ impl PropertyRegistry {
         self.defs.values()
     }
 
+    pub fn is_valid_section(&self, section: &str) -> bool {
+        matches!(section, "api_endpoint_overrides" | "api_client_overrides")
+            || self.defs.keys().any(|(s, _)| s == section)
+    }
+
     pub fn is_valid_property(&self, section: &str, name: &str) -> bool {
         if self
             .defs
@@ -345,19 +380,12 @@ impl PropertyRegistry {
         {
             return true;
         }
-        // Dynamic sections like api_endpoint_overrides/* and api_client_overrides/* accept any API name
-        matches!(
-            section,
-            "api_endpoint_overrides"
-                | "api_client_overrides"
-                | "context_aware"
-                | "secrets"
-                | "kms"
-                | "dns"
-                | "pubsub"
-                | "logging"
-                | "iam"
-        )
+        // Dynamic sections like api_endpoint_overrides/* and api_client_overrides/* accept valid API names
+        matches!(section, "api_endpoint_overrides" | "api_client_overrides")
+            && !name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
     }
 
     pub fn parse_property_name(raw: &str) -> (&str, &str) {

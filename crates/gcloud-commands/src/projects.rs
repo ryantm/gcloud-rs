@@ -59,11 +59,35 @@ fn projects_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
     let page_size = ctx.flags.limit.unwrap_or(500).min(500).to_string();
     let push_filter_to_server = ctx.flags.filter.as_deref().is_some_and(|f| {
         let bare = f.trim_matches(|c: char| c.is_whitespace() || c == '(' || c == ')');
-        !bare.is_empty()
-            && !f.contains('~')
-            && !f.contains("!=")
-            && !f.contains('<')
-            && !f.contains('>')
+        if bare.is_empty()
+            || f.contains('~')
+            || f.contains("!=")
+            || f.contains('<')
+            || f.contains('>')
+            || f.contains("=()")
+            || f.contains(":()")
+            || f.contains("NOT ")
+            || f.trim_start().starts_with('-')
+            || f.contains(" -")
+        {
+            return false;
+        }
+        // Only push filters whose field names are supported by CRM v1 (`id`, `projectId`, `name`, `lifecycleState`, `labels.*`, `parent.*`)
+        for tok in bare.split_whitespace() {
+            let clean = tok.trim_matches(|c: char| c == '(' || c == ')');
+            if matches!(clean, "AND" | "OR" | "") {
+                continue;
+            }
+            if let Some((lhs, _)) = clean.split_once('=').or_else(|| clean.split_once(':')) {
+                let supported = matches!(lhs, "id" | "projectId" | "name" | "lifecycleState")
+                    || lhs.starts_with("labels.")
+                    || lhs.starts_with("parent.");
+                if !supported {
+                    return false;
+                }
+            }
+        }
+        true
     });
     let server_filter = if push_filter_to_server {
         let f = ctx.flags.filter.as_deref().unwrap();
@@ -264,52 +288,97 @@ pub(crate) fn parse_iam_condition(
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
         return Ok(None);
     }
-    // Split on top-level commas not inside quotes or parentheses
-    let mut parts: Vec<String> = Vec::new();
-    let mut cur = String::new();
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut paren_depth: usize = 0;
-    let mut escape = false;
-    for ch in trimmed.chars() {
-        if escape {
-            cur.push(ch);
-            escape = false;
-            continue;
-        }
-        if ch == '\\' && (in_single || in_double) {
-            cur.push(ch);
-            escape = true;
-            continue;
-        }
-        match ch {
-            '\'' if !in_double => {
-                in_single = !in_single;
+    // Support custom `^DELIM^` gcloud list/dict delimiter syntax as well as quote/paren-aware comma splitting
+    let parts: Vec<String> = if let Some(rest) = trimmed.strip_prefix('^')
+        && let Some(end) = rest.find('^')
+        && end > 0
+    {
+        let delim = &rest[..end];
+        let body = &rest[end + 1..];
+        body.split(delim)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    } else {
+        let mut parts: Vec<String> = Vec::new();
+        let mut cur = String::new();
+        let mut in_single = false;
+        let mut in_double = false;
+        let mut paren_depth: usize = 0;
+        let mut escape = false;
+        for ch in trimmed.chars() {
+            if escape {
                 cur.push(ch);
+                escape = false;
+                continue;
             }
-            '"' if !in_single => {
-                in_double = !in_double;
+            if ch == '\\' && (in_single || in_double) {
                 cur.push(ch);
+                escape = true;
+                continue;
             }
-            '(' if !in_single && !in_double => {
-                paren_depth += 1;
-                cur.push(ch);
-            }
-            ')' if !in_single && !in_double => {
-                paren_depth = paren_depth.saturating_sub(1);
-                cur.push(ch);
-            }
-            ',' if !in_single && !in_double && paren_depth == 0 => {
-                if !cur.trim().is_empty() {
-                    parts.push(cur.trim().to_string());
+            match ch {
+                '\'' if !in_double => {
+                    in_single = !in_single;
+                    cur.push(ch);
                 }
-                cur.clear();
+                '"' if !in_single => {
+                    in_double = !in_double;
+                    cur.push(ch);
+                }
+                '(' if !in_single && !in_double => {
+                    paren_depth += 1;
+                    cur.push(ch);
+                }
+                ')' if !in_single && !in_double => {
+                    paren_depth = paren_depth.saturating_sub(1);
+                    cur.push(ch);
+                }
+                ',' if !in_single && !in_double && paren_depth == 0 => {
+                    if !cur.trim().is_empty() {
+                        parts.push(cur.trim().to_string());
+                    }
+                    cur.clear();
+                }
+                _ => cur.push(ch),
             }
-            _ => cur.push(ch),
         }
-    }
-    if !cur.trim().is_empty() {
-        parts.push(cur.trim().to_string());
+        if !cur.trim().is_empty() {
+            parts.push(cur.trim().to_string());
+        }
+        parts
+    };
+
+    fn unquote_cond_val(v: &str) -> String {
+        let t = v.trim();
+        let quote = if t.len() >= 2 && t.starts_with('"') && t.ends_with('"') {
+            Some('"')
+        } else if t.len() >= 2 && t.starts_with('\'') && t.ends_with('\'') {
+            Some('\'')
+        } else {
+            None
+        };
+        let Some(q) = quote else {
+            return t.to_string();
+        };
+        let inner = &t[1..t.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\'
+                && let Some(nc) = chars.next()
+            {
+                if nc == q || nc == '\\' {
+                    out.push(nc);
+                } else {
+                    out.push('\\');
+                    out.push(nc);
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
     }
 
     let mut cond_map = serde_json::Map::new();
@@ -322,7 +391,7 @@ pub(crate) fn parse_iam_condition(
             });
         };
         let key = k.trim();
-        let val = v.trim();
+        let val = unquote_cond_val(v);
         match key {
             "expression" | "title" | "description" => {
                 cond_map.insert(key.to_string(), json!(val));
@@ -611,14 +680,12 @@ pub(crate) fn iam_set_policy_from_file(
         policy["etag"] = json!(std_b64);
     }
     let mut req_body = serde_json::Map::new();
-    let mask_fields: Vec<&str> = ["bindings", "etag", "auditConfigs"]
-        .into_iter()
-        .filter(|k| policy.get(*k).is_some())
-        .collect();
-    req_body.insert("policy".into(), policy);
-    if !mask_fields.is_empty() {
-        req_body.insert("updateMask".into(), json!(mask_fields.join(",")));
+    let mut mask_fields: Vec<&str> = vec!["bindings", "etag"];
+    if policy.get("auditConfigs").is_some() {
+        mask_fields.push("auditConfigs");
     }
+    req_body.insert("policy".into(), policy);
+    req_body.insert("updateMask".into(), json!(mask_fields.join(",")));
     let mut updated = api_mutate(
         ctx,
         "POST",

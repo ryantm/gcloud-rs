@@ -118,6 +118,85 @@ fn split_bq_project_resource<'a>(spec: &'a str, default_proj: &'a str) -> (&'a s
     }
 }
 
+fn bq_flag_val<'a>(args: &'a [String], names: &[&str]) -> Option<&'a str> {
+    let mut i = 1;
+    while i < args.len() {
+        let a = args[i].as_str();
+        for &n in names {
+            if let Some(v) = a.strip_prefix(&format!("{n}=")) {
+                return Some(v);
+            }
+            if a == n && i + 1 < args.len() {
+                return Some(args[i + 1].as_str());
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn bq_flag_all_vals<'a>(args: &'a [String], name: &str) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    let mut i = 1;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if let Some(v) = a.strip_prefix(&format!("{name}=")) {
+            out.push(v);
+            i += 1;
+        } else if a == name && i + 1 < args.len() {
+            out.push(args[i + 1].as_str());
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+fn bq_bool_flag(args: &[String], name: &str) -> Option<bool> {
+    for a in args.iter().skip(1) {
+        if a == name {
+            return Some(true);
+        }
+        if let Some(v) = a.strip_prefix(&format!("{name}=")) {
+            return Some(matches!(
+                v.to_ascii_lowercase().as_str(),
+                "true" | "1" | "yes"
+            ));
+        }
+        if let Some(rest) = name.strip_prefix("--")
+            && a == &format!("--no{rest}")
+        {
+            return Some(false);
+        }
+    }
+    None
+}
+
+fn parse_bq_schema_arg(raw: &str) -> Vec<serde_json::Value> {
+    if let Ok(content) = std::fs::read_to_string(raw)
+        && let Ok(serde_json::Value::Array(arr)) =
+            serde_json::from_str::<serde_json::Value>(&content)
+    {
+        return arr;
+    }
+    if raw.trim_start().starts_with('[')
+        && let Ok(serde_json::Value::Array(arr)) = serde_json::from_str::<serde_json::Value>(raw)
+    {
+        return arr;
+    }
+    raw.split(',')
+        .filter_map(|col| {
+            let col = col.trim();
+            if col.is_empty() {
+                return None;
+            }
+            let (name, ty) = col.split_once(':').unwrap_or((col, "STRING"));
+            Some(json!({"name": name.trim(), "type": ty.trim().to_ascii_uppercase()}))
+        })
+        .collect()
+}
+
 fn execute_bq(
     ctx: &RuntimeContext,
     args: &[String],
@@ -135,6 +214,10 @@ fn execute_bq(
             let http = HttpClient::from_context(ctx)?;
             let tok = AuthManager::get_access_token(ctx, &http)?;
             let base = resolve_bq_base(ctx, api_override);
+            let max_results = bq_flag_val(args, &["-n", "--max_results"]);
+            let filter_val = bq_flag_val(args, &["--filter"]);
+            let list_jobs = args.iter().skip(1).any(|a| a == "-j" || a == "--jobs");
+            let list_all = args.iter().skip(1).any(|a| a == "-a" || a == "--all");
 
             let pos = bq_positionals(args, &["-n", "--max_results", "--filter"]);
             let (target_proj, target_ds) = match pos.first().copied() {
@@ -151,17 +234,66 @@ fn execute_bq(
                 }
                 None => (proj.as_str(), None),
             };
+            let enc_proj = gcloud_http::encode_path_segment(target_proj);
 
-            if let Some(ds) = target_ds {
+            if list_jobs {
                 let mut items = Vec::new();
                 let mut page_token: Option<String> = None;
                 loop {
                     let mut q = vec![("alt", "json")];
+                    if let Some(mr) = max_results {
+                        q.push(("maxResults", mr));
+                    }
+                    if list_all {
+                        q.push(("allUsers", "true"));
+                    }
                     if let Some(ref pt) = page_token {
                         q.push(("pageToken", pt.as_str()));
                     }
                     let qs = build_query_string(&q);
-                    let url = format!("{base}bigquery/v2/projects/{target_proj}/datasets/{ds}/tables?{qs}");
+                    let url = format!("{base}bigquery/v2/projects/{enc_proj}/jobs?{qs}");
+                    let resp = http.api_request(ctx, "GET", &url, Some(&tok), None, None)?;
+                    if !resp.is_success() {
+                        return Err(format_api_error("bq.ls", &resp));
+                    }
+                    let val = resp.json()?;
+                    if let Some(arr) = val.get("jobs").and_then(|v| v.as_array()) {
+                        items.extend(arr.iter().cloned());
+                    }
+                    if let Some(mr) = max_results.and_then(|s| s.parse::<usize>().ok())
+                        && items.len() >= mr
+                    {
+                        items.truncate(mr);
+                        break;
+                    }
+                    match val.get("nextPageToken").and_then(|v| v.as_str()) {
+                        Some(pt) if !pt.is_empty() => page_token = Some(pt.to_string()),
+                        _ => break,
+                    }
+                }
+                let opts = DisplayOptions {
+                    format: ctx.flags.format.clone(),
+                    default_format: "table(jobReference.jobId:label=jobId, state:label=State)"
+                        .into(),
+                    ..Default::default()
+                };
+                return Ok(format_list(items, &opts));
+            }
+
+            if let Some(ds) = target_ds {
+                let enc_ds = gcloud_http::encode_path_segment(ds);
+                let mut items = Vec::new();
+                let mut page_token: Option<String> = None;
+                loop {
+                    let mut q = vec![("alt", "json")];
+                    if let Some(mr) = max_results {
+                        q.push(("maxResults", mr));
+                    }
+                    if let Some(ref pt) = page_token {
+                        q.push(("pageToken", pt.as_str()));
+                    }
+                    let qs = build_query_string(&q);
+                    let url = format!("{base}bigquery/v2/projects/{enc_proj}/datasets/{enc_ds}/tables?{qs}");
                     let resp = http.api_request(ctx, "GET", &url, Some(&tok), None, None)?;
                     if !resp.is_success() {
                         return Err(format_api_error("bq.ls", &resp));
@@ -169,6 +301,12 @@ fn execute_bq(
                     let val = resp.json()?;
                     if let Some(arr) = val.get("tables").and_then(|v| v.as_array()) {
                         items.extend(arr.iter().cloned());
+                    }
+                    if let Some(mr) = max_results.and_then(|s| s.parse::<usize>().ok())
+                        && items.len() >= mr
+                    {
+                        items.truncate(mr);
+                        break;
                     }
                     match val.get("nextPageToken").and_then(|v| v.as_str()) {
                         Some(pt) if !pt.is_empty() => page_token = Some(pt.to_string()),
@@ -187,11 +325,20 @@ fn execute_bq(
                 let mut page_token: Option<String> = None;
                 loop {
                     let mut q = vec![("alt", "json")];
+                    if let Some(mr) = max_results {
+                        q.push(("maxResults", mr));
+                    }
+                    if let Some(f) = filter_val {
+                        q.push(("filter", f));
+                    }
+                    if list_all {
+                        q.push(("all", "true"));
+                    }
                     if let Some(ref pt) = page_token {
                         q.push(("pageToken", pt.as_str()));
                     }
                     let qs = build_query_string(&q);
-                    let url = format!("{base}bigquery/v2/projects/{target_proj}/datasets?{qs}");
+                    let url = format!("{base}bigquery/v2/projects/{enc_proj}/datasets?{qs}");
                     let resp = http.api_request(ctx, "GET", &url, Some(&tok), None, None)?;
                     if !resp.is_success() {
                         return Err(format_api_error("bq.ls", &resp));
@@ -199,6 +346,12 @@ fn execute_bq(
                     let val = resp.json()?;
                     if let Some(arr) = val.get("datasets").and_then(|v| v.as_array()) {
                         items.extend(arr.iter().cloned());
+                    }
+                    if let Some(mr) = max_results.and_then(|s| s.parse::<usize>().ok())
+                        && items.len() >= mr
+                    {
+                        items.truncate(mr);
+                        break;
                     }
                     match val.get("nextPageToken").and_then(|v| v.as_str()) {
                         Some(pt) if !pt.is_empty() => page_token = Some(pt.to_string()),
@@ -228,10 +381,14 @@ fn execute_bq(
             let tok = AuthManager::get_access_token(ctx, &http)?;
             let base = resolve_bq_base(ctx, api_override);
             let (target_proj, clean) = split_bq_project_resource(target, &proj);
+            let enc_proj = gcloud_http::encode_path_segment(target_proj);
             let url = if let Some((ds, tbl)) = clean.split_once('.') {
-                format!("{base}bigquery/v2/projects/{target_proj}/datasets/{ds}/tables/{tbl}?alt=json")
+                let enc_ds = gcloud_http::encode_path_segment(ds);
+                let enc_tbl = gcloud_http::encode_path_segment(tbl);
+                format!("{base}bigquery/v2/projects/{enc_proj}/datasets/{enc_ds}/tables/{enc_tbl}?alt=json")
             } else {
-                format!("{base}bigquery/v2/projects/{target_proj}/datasets/{clean}?alt=json")
+                let enc_ds = gcloud_http::encode_path_segment(clean);
+                format!("{base}bigquery/v2/projects/{enc_proj}/datasets/{enc_ds}?alt=json")
             };
             let resp = http.api_request(ctx, "GET", &url, Some(&tok), None, None)?;
             if !resp.is_success() {
@@ -255,22 +412,73 @@ fn execute_bq(
                     message: "Must specify a dataset or table name.".into(),
                 }
             })?;
+            let loc = bq_flag_val(args, &["--location"]);
+            let desc = bq_flag_val(args, &["--description"]);
+            let exp = bq_flag_val(args, &["--default_table_expiration"]);
+            let schema_arg = bq_flag_val(args, &["--schema"]).or_else(|| pos.get(1).copied());
             let (target_proj, res) = split_bq_project_resource(raw, &proj);
+            let enc_proj = gcloud_http::encode_path_segment(target_proj);
             let http = HttpClient::from_context(ctx)?;
             let tok = AuthManager::get_access_token(ctx, &http)?;
             let base = resolve_bq_base(ctx, api_override);
             if let Some((ds, tbl)) = res.split_once('.') {
-                let url = format!("{base}bigquery/v2/projects/{target_proj}/datasets/{ds}/tables?alt=json");
-                let body = json!({"tableReference": {"projectId": target_proj, "datasetId": ds, "tableId": tbl}});
-                let resp = http.api_request(ctx, "POST", &url, Some(&tok), Some(&body), None)?;
+                let enc_ds = gcloud_http::encode_path_segment(ds);
+                let url = format!("{base}bigquery/v2/projects/{enc_proj}/datasets/{enc_ds}/tables?alt=json");
+                let mut body = serde_json::Map::new();
+                body.insert(
+                    "tableReference".into(),
+                    json!({"projectId": target_proj, "datasetId": ds, "tableId": tbl}),
+                );
+                if let Some(d) = desc {
+                    body.insert("description".into(), json!(d));
+                }
+                if let Some(sc) = schema_arg {
+                    let fields = parse_bq_schema_arg(sc);
+                    if !fields.is_empty() {
+                        body.insert("schema".into(), json!({"fields": fields}));
+                    }
+                }
+                let resp = http.api_request(
+                    ctx,
+                    "POST",
+                    &url,
+                    Some(&tok),
+                    Some(&serde_json::Value::Object(body)),
+                    None,
+                )?;
                 if !resp.is_success() {
                     return Err(format_api_error("bq.mk", &resp));
                 }
                 Ok(format!("Table '{target_proj}:{ds}.{tbl}' successfully created.\n"))
             } else {
-                let url = format!("{base}bigquery/v2/projects/{target_proj}/datasets?alt=json");
-                let body = json!({"datasetReference": {"datasetId": res, "projectId": target_proj}});
-                let resp = http.api_request(ctx, "POST", &url, Some(&tok), Some(&body), None)?;
+                let url = format!("{base}bigquery/v2/projects/{enc_proj}/datasets?alt=json");
+                let mut body = serde_json::Map::new();
+                body.insert(
+                    "datasetReference".into(),
+                    json!({"datasetId": res, "projectId": target_proj}),
+                );
+                if let Some(l) = loc {
+                    body.insert("location".into(), json!(l));
+                }
+                if let Some(d) = desc {
+                    body.insert("description".into(), json!(d));
+                }
+                if let Some(e) = exp
+                    && let Ok(secs) = e.parse::<u64>()
+                {
+                    body.insert(
+                        "defaultTableExpirationMs".into(),
+                        json!((secs * 1000).to_string()),
+                    );
+                }
+                let resp = http.api_request(
+                    ctx,
+                    "POST",
+                    &url,
+                    Some(&tok),
+                    Some(&serde_json::Value::Object(body)),
+                    None,
+                )?;
                 if !resp.is_success() {
                     return Err(format_api_error("bq.mk", &resp));
                 }
@@ -290,35 +498,45 @@ fn execute_bq(
                         && a.contains('r'))
             });
             let pos = bq_positionals(args, &[]);
-            let raw = pos.last().copied().filter(|s| !s.is_empty()).ok_or_else(|| {
-                gcloud_core::GcloudError::InvalidArgument {
+            if pos.is_empty() {
+                return Err(gcloud_core::GcloudError::InvalidArgument {
                     command: "bq.rm".into(),
                     flag: "DATASET_OR_TABLE".into(),
                     message: "Must specify a dataset or table to remove.".into(),
-                }
-            })?;
-            let (target_proj, res) = split_bq_project_resource(raw, &proj);
+                });
+            }
             let http = HttpClient::from_context(ctx)?;
             let tok = AuthManager::get_access_token(ctx, &http)?;
             let base = resolve_bq_base(ctx, api_override);
-            let url = if let Some((ds, tbl)) = res.split_once('.') {
-                format!("{base}bigquery/v2/projects/{target_proj}/datasets/{ds}/tables/{tbl}?alt=json")
-            } else {
-                let mut q = vec![("alt", "json")];
-                if recursive {
-                    q.push(("deleteContents", "true"));
+            for raw in pos {
+                if raw.is_empty() {
+                    continue;
                 }
-                let qs = build_query_string(&q);
-                format!("{base}bigquery/v2/projects/{target_proj}/datasets/{res}?{qs}")
-            };
-            let resp = http.api_request(ctx, "DELETE", &url, Some(&tok), None, None)?;
-            if !resp.is_success() {
-                return Err(format_api_error("bq.rm", &resp));
+                let (target_proj, res) = split_bq_project_resource(raw, &proj);
+                let enc_proj = gcloud_http::encode_path_segment(target_proj);
+                let url = if let Some((ds, tbl)) = res.split_once('.') {
+                    let enc_ds = gcloud_http::encode_path_segment(ds);
+                    let enc_tbl = gcloud_http::encode_path_segment(tbl);
+                    format!("{base}bigquery/v2/projects/{enc_proj}/datasets/{enc_ds}/tables/{enc_tbl}?alt=json")
+                } else {
+                    let enc_ds = gcloud_http::encode_path_segment(res);
+                    let mut q = vec![("alt", "json")];
+                    if recursive {
+                        q.push(("deleteContents", "true"));
+                    }
+                    let qs = build_query_string(&q);
+                    format!("{base}bigquery/v2/projects/{enc_proj}/datasets/{enc_ds}?{qs}")
+                };
+                let resp = http.api_request(ctx, "DELETE", &url, Some(&tok), None, None)?;
+                if !resp.is_success() {
+                    return Err(format_api_error("bq.rm", &resp));
+                }
             }
             Ok(String::new())
         }
         "query" => {
             let proj = ctx.require_project()?;
+            let enc_proj = gcloud_http::encode_path_segment(&proj);
             let pos = bq_positionals(
                 args,
                 &[
@@ -331,7 +549,13 @@ fn execute_bq(
                     "--format",
                 ],
             );
-            let sql = pos.join(" ");
+            let mut sql = pos.join(" ");
+            if sql.trim().is_empty() {
+                use std::io::{IsTerminal, Read};
+                if !std::io::stdin().is_terminal() {
+                    let _ = std::io::stdin().read_to_string(&mut sql);
+                }
+            }
             if sql.trim().is_empty() {
                 return Err(gcloud_core::GcloudError::InvalidArgument {
                     command: "bq.query".into(),
@@ -339,14 +563,53 @@ fn execute_bq(
                     message: "Must specify a SQL query.".into(),
                 });
             }
+            let max_rows = bq_flag_val(args, &["-n", "--max_rows"])
+                .and_then(|s| s.parse::<usize>().ok());
+            let loc = bq_flag_val(args, &["--location"]);
+            let dest_tbl = bq_flag_val(args, &["--destination_table"]);
+            let use_legacy_sql = bq_bool_flag(args, "--use_legacy_sql").unwrap_or(false);
+            let params_raw = bq_flag_all_vals(args, "--parameter");
+
             let http = HttpClient::from_context(ctx)?;
             let tok = AuthManager::get_access_token(ctx, &http)?;
             let base = resolve_bq_base(ctx, api_override);
-            let url = format!("{base}bigquery/v2/projects/{proj}/queries?alt=json");
-            let body = json!({
-                "query": sql,
-                "useLegacySql": false
-            });
+            let url = format!("{base}bigquery/v2/projects/{enc_proj}/queries?alt=json");
+            let mut body_map = serde_json::Map::new();
+            body_map.insert("query".into(), json!(sql));
+            body_map.insert("useLegacySql".into(), json!(use_legacy_sql));
+            if let Some(mr) = max_rows {
+                body_map.insert("maxResults".into(), json!(mr));
+            }
+            if let Some(l) = loc {
+                body_map.insert("location".into(), json!(l));
+            }
+            if let Some(dt) = dest_tbl {
+                let (dp, dres) = split_bq_project_resource(dt, &proj);
+                if let Some((dds, dtbl)) = dres.split_once('.') {
+                    body_map.insert(
+                        "destinationTable".into(),
+                        json!({"projectId": dp, "datasetId": dds, "tableId": dtbl}),
+                    );
+                }
+            }
+            if !params_raw.is_empty() {
+                let mut qparams = Vec::new();
+                for p in params_raw {
+                    let parts: Vec<&str> = p.splitn(3, ':').collect();
+                    if parts.len() == 3 {
+                        qparams.push(json!({
+                            "name": parts[0],
+                            "parameterType": {"type": if parts[1].is_empty() { "STRING" } else { parts[1] }},
+                            "parameterValue": {"value": parts[2]}
+                        }));
+                    }
+                }
+                if !qparams.is_empty() {
+                    body_map.insert("parameterMode".into(), json!("NAMED"));
+                    body_map.insert("queryParameters".into(), json!(qparams));
+                }
+            }
+            let body = serde_json::Value::Object(body_map);
             let resp = http.api_request(ctx, "POST", &url, Some(&tok), Some(&body), None)?;
             if !resp.is_success() {
                 return Err(format_api_error("bq.query", &resp));
@@ -364,6 +627,8 @@ fn execute_bq(
             if val.get("jobComplete").and_then(|v| v.as_bool()) == Some(false)
                 && let Some(ref jid) = job_id
             {
+                let enc_jid = gcloud_http::encode_path_segment(jid);
+                let mut completed = false;
                 for _ in 0..120 {
                     std::thread::sleep(std::time::Duration::from_millis(500));
                     let mut q = vec![("alt", "json")];
@@ -371,15 +636,22 @@ fn execute_bq(
                         q.push(("location", loc.as_str()));
                     }
                     let qs = build_query_string(&q);
-                    let poll_url = format!("{base}bigquery/v2/projects/{proj}/queries/{jid}?{qs}");
+                    let poll_url = format!("{base}bigquery/v2/projects/{enc_proj}/queries/{enc_jid}?{qs}");
                     let presp = http.api_request(ctx, "GET", &poll_url, Some(&tok), None, None)?;
                     if !presp.is_success() {
                         return Err(format_api_error("bq.query", &presp));
                     }
                     val = presp.json()?;
                     if val.get("jobComplete").and_then(|v| v.as_bool()) == Some(true) {
+                        completed = true;
                         break;
                     }
+                }
+                if !completed {
+                    return Err(gcloud_core::GcloudError::CommandError {
+                        command: "bq.query".into(),
+                        message: format!("Timed out waiting for BigQuery job [{jid}] to complete."),
+                    });
                 }
             }
             let mut rows = parse_bq_rows(&val);
@@ -390,12 +662,19 @@ fn execute_bq(
                 .filter(|s| !s.is_empty())
                 .map(|s| s.to_string());
             while let (Some(pt), Some(jid)) = (page_token.take(), job_id.as_deref()) {
+                if let Some(mr) = max_rows
+                    && rows.len() >= mr
+                {
+                    rows.truncate(mr);
+                    break;
+                }
+                let enc_jid = gcloud_http::encode_path_segment(jid);
                 let mut q = vec![("alt", "json"), ("pageToken", pt.as_str())];
                 if let Some(ref loc) = job_loc {
                     q.push(("location", loc.as_str()));
                 }
                 let qs = build_query_string(&q);
-                let page_url = format!("{base}bigquery/v2/projects/{proj}/queries/{jid}?{qs}");
+                let page_url = format!("{base}bigquery/v2/projects/{enc_proj}/queries/{enc_jid}?{qs}");
                 let presp = http.api_request(ctx, "GET", &page_url, Some(&tok), None, None)?;
                 if !presp.is_success() {
                     return Err(format_api_error("bq.query", &presp));
@@ -413,6 +692,9 @@ fn execute_bq(
                     .and_then(|v| v.as_str())
                     .filter(|s| !s.is_empty())
                     .map(|s| s.to_string());
+            }
+            if let Some(mr) = max_rows {
+                rows.truncate(mr);
             }
             let opts = DisplayOptions {
                 format: ctx.flags.format.clone(),

@@ -59,12 +59,23 @@ pub fn dispatch_spanner(
             let mut instance_obj = serde_json::Map::new();
             instance_obj.insert("config".into(), json!(full_cfg));
             instance_obj.insert("displayName".into(), json!(desc));
-            if let Some(pu) = args
-                .flag("processing-units")
-                .and_then(|s| s.parse::<i64>().ok())
-            {
+            if let Some(raw_pu) = args.flag("processing-units") {
+                let pu = raw_pu
+                    .parse::<i64>()
+                    .map_err(|_| GcloudError::InvalidArgument {
+                        command: ctx.command_dot_path.clone(),
+                        flag: "--processing-units".into(),
+                        message: format!("Invalid integer value: '{raw_pu}'."),
+                    })?;
                 instance_obj.insert("processingUnits".into(), json!(pu));
-            } else if let Some(n) = args.flag("nodes").and_then(|s| s.parse::<i64>().ok()) {
+            } else if let Some(raw_n) = args.flag("nodes") {
+                let n = raw_n
+                    .parse::<i64>()
+                    .map_err(|_| GcloudError::InvalidArgument {
+                        command: ctx.command_dot_path.clone(),
+                        flag: "--nodes".into(),
+                        message: format!("Invalid integer value: '{raw_n}'."),
+                    })?;
                 instance_obj.insert("nodeCount".into(), json!(n));
             }
             let mut val = api_mutate(
@@ -165,8 +176,8 @@ pub fn dispatch_spanner(
                         command: ctx.command_dot_path.clone(),
                         message: format!("Unable to read file [{ddl_file}]: {e}"),
                     })?;
-                for stmt in raw.split(';').map(|s| s.trim()).filter(|s| !s.is_empty()) {
-                    ddls.push(stmt.to_string());
+                for stmt in split_sql_ddl_statements(&raw) {
+                    ddls.push(stmt);
                 }
             }
             if !ddls.is_empty() {
@@ -799,6 +810,92 @@ fn poll_spanner_lro(ctx: &RuntimeContext, mut op: serde_json::Value) -> Result<s
         });
     }
     Ok(op)
+}
+
+fn split_sql_ddl_statements(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let chars: Vec<char> = raw.chars().collect();
+    let mut i = 0;
+    let mut in_quote: Option<char> = None;
+    let mut in_line_comment = false;
+    let mut in_block_comment = false;
+    while i < chars.len() {
+        let c = chars[i];
+        if in_line_comment {
+            cur.push(c);
+            if c == '\n' {
+                in_line_comment = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_block_comment {
+            cur.push(c);
+            if c == '*' && i + 1 < chars.len() && chars[i + 1] == '/' {
+                cur.push('/');
+                in_block_comment = false;
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(q) = in_quote {
+            cur.push(c);
+            if c == '\\' && i + 1 < chars.len() {
+                cur.push(chars[i + 1]);
+                i += 2;
+                continue;
+            }
+            if c == q {
+                if i + 1 < chars.len() && chars[i + 1] == q {
+                    cur.push(chars[i + 1]);
+                    i += 2;
+                    continue;
+                }
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if c == '-' && i + 1 < chars.len() && chars[i + 1] == '-' {
+            cur.push(c);
+            cur.push('-');
+            in_line_comment = true;
+            i += 2;
+            continue;
+        }
+        if c == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
+            cur.push(c);
+            cur.push('*');
+            in_block_comment = true;
+            i += 2;
+            continue;
+        }
+        if matches!(c, '\'' | '"' | '`') {
+            in_quote = Some(c);
+            cur.push(c);
+            i += 1;
+            continue;
+        }
+        if c == ';' {
+            let trimmed = cur.trim();
+            if !trimmed.is_empty() {
+                out.push(trimmed.to_string());
+            }
+            cur.clear();
+            i += 1;
+            continue;
+        }
+        cur.push(c);
+        i += 1;
+    }
+    let trimmed = cur.trim();
+    if !trimmed.is_empty() {
+        out.push(trimmed.to_string());
+    }
+    out
 }
 
 fn req_pos<'a>(ctx: &RuntimeContext, args: &'a ParsedCmdArgs, label: &str) -> Result<&'a str> {

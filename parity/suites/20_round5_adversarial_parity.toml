@@ -1,0 +1,105 @@
+suite = "round5_adversarial_parity"
+
+[[cases]]
+name = "config_set_core_http_timeout"
+args = ["config", "set", "core/http_timeout", "120"]
+check_stderr = true
+
+[[cases]]
+name = "config_list_unknown_section_exit_1"
+args = ["config", "list", "bogus/"]
+check_stderr = true
+
+[[cases]]
+name = "beta_version_rejected_exit_2"
+args = ["beta", "--version"]
+check_stderr = false
+
+[[cases]]
+name = "alpha_version_invalid_choice_exit_2"
+args = ["alpha", "version"]
+check_stderr = true
+
+[[cases]]
+name = "project_short_flag_value_rejected_exit_2"
+args = ["--project", "-h", "version"]
+check_stderr = false
+
+[[cases]]
+name = "format_slice_single_index"
+args = ["projects", "list", "--limit=1", "--format=value(projectId.slice(1))"]
+seed_project = "demo-proj"
+use_token_file = true
+check_stderr = true
+
+[[cases]]
+name = "format_default_modifier_box"
+args = ["projects", "list", "--limit=1", "--format=[box]"]
+seed_project = "demo-proj"
+use_token_file = true
+check_stderr = true
+
+[[cases]]
+name = "format_flattened_nested_object"
+args = ["config", "list", "--format=flattened(core)"]
+seed_project = "demo-proj"
+seed_region = "us-central1"
+check_stderr = true
+
+[[cases]]
+name = "format_config_export"
+args = ["config", "list", "--format=config[export]"]
+seed_project = "demo-proj"
+check_stderr = true
+
+[[cases]]
+name = "version_empty_format_default"
+args = ["version", "--format="]
+check_stderr = true
+
+[[cases]]
+name = "filter_utf8_unquoted_non_ascii"
+args = ["config", "configurations", "list", "--filter=name=café", "--format=json"]
+check_stderr = true
+
+[[cases]]
+name = "filter_adjacent_trailing_equals_term"
+args = ["config", "configurations", "list", "--filter=name!=foo= name=default", "--format=value(name)"]
+check_stderr = true
+
+[[cases]]
+name = "filter_escaped_quote_double_equals"
+args = ["config", "configurations", "list", "--filter=name=\"a\\\"==b\"", "--format=json"]
+check_stderr = true
+
+[[cases]]
+name = "filter_lt_list_rejected_exit_1"
+args = ["projects", "list", "--filter=projectId<(1)"]
+seed_project = "demo-proj"
+use_token_file = true
+check_stderr = false
+
+[[cases]]
+name = "filter_empty_in_list_matches_zero"
+args = ["projects", "list", "--filter=projectId=()", "--format=json"]
+seed_project = "demo-proj"
+use_token_file = true
+check_stderr = true
+
+[[cases]]
+name = "firstof_method_chained"
+args = ["config", "list", "--format=value(core.firstof(missing, project))"]
+seed_project = "demo-proj"
+check_stderr = true
+
+[[cases]]
+name = "meridian_ga_rejected_exit_2"
+args = ["meridian"]
+check_stderr = false
+
+[[cases]]
+name = "compute_machine_types_memory_gb"
+args = ["compute", "machine-types", "list", "--zones=us-central1-a"]
+seed_project = "demo-proj"
+use_token_file = true
+check_stderr = true

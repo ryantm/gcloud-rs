@@ -1173,9 +1173,16 @@ fn handle_compute(
             200,
             &json!({"items": {"zones/us-central1-a": {"machineTypes": st.machine_types}}}),
         ),
+        ("GET", ["zones", _zone, "machineTypes"]) => {
+            MockHttpResponse::json(200, &json!({"items": st.machine_types}))
+        }
         ("GET", ["global", "operations"]) => {
             MockHttpResponse::json(200, &json!({"items": st.compute_ops}))
         }
+        ("GET", ["aggregated", "operations"]) => MockHttpResponse::json(
+            200,
+            &json!({"items": {"global": {"operations": st.compute_ops}}}),
+        ),
         _ => MockHttpResponse::not_found(&format!("Unknown compute route: {method} {path}")),
     }
 }

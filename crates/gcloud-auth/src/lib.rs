@@ -106,14 +106,24 @@ impl AuthManager {
                 .filter(|s| !s.is_empty())
                 .collect();
             if let Some(&final_sa) = parts.last() {
+                if final_sa.contains('/')
+                    || final_sa.contains('?')
+                    || final_sa.contains('#')
+                    || final_sa.contains("..")
+                {
+                    return Err(GcloudError::AuthError(format!(
+                        "Invalid impersonate_service_account email: [{final_sa}]"
+                    )));
+                }
                 Self::warn_impersonation_once(ctx, final_sa);
                 let base = ctx.resolve_api_base_url(
                     "iamcredentials",
                     "https://iamcredentials.googleapis.com/",
                 );
+                let encoded_sa = gcloud_http::encode_path_segment(final_sa);
                 let url = format!(
                     "{}v1/projects/-/serviceAccounts/{}:generateAccessToken?alt=json",
-                    base, final_sa
+                    base, encoded_sa
                 );
                 let mut body_obj = serde_json::Map::new();
                 body_obj.insert(
@@ -160,6 +170,14 @@ impl AuthManager {
         http: &HttpClient,
         audience: &str,
     ) -> Result<String> {
+        if ctx
+            .config
+            .get_bool("auth", "disable_credentials", &ctx.flags)
+        {
+            return Err(GcloudError::AuthError(
+                "Credentials are disabled (auth/disable_credentials=true).".into(),
+            ));
+        }
         // 1. Impersonation ALWAYS takes precedence (fail closed on API errors; never fall back to caller's cached id_token)
         if let Some(target_sa_chain) =
             ctx.config
@@ -172,15 +190,25 @@ impl AuthManager {
                 .filter(|s| !s.is_empty())
                 .collect();
             if let Some(&final_sa) = parts.last() {
+                if final_sa.contains('/')
+                    || final_sa.contains('?')
+                    || final_sa.contains('#')
+                    || final_sa.contains("..")
+                {
+                    return Err(GcloudError::AuthError(format!(
+                        "Invalid impersonate_service_account email: [{final_sa}]"
+                    )));
+                }
                 Self::warn_impersonation_once(ctx, final_sa);
                 let (base_token, _) = Self::get_base_access_token_with_expiry(ctx, http)?;
                 let base = ctx.resolve_api_base_url(
                     "iamcredentials",
                     "https://iamcredentials.googleapis.com/",
                 );
+                let encoded_sa = gcloud_http::encode_path_segment(final_sa);
                 let url = format!(
                     "{}v1/projects/-/serviceAccounts/{}:generateIdToken?alt=json",
-                    base, final_sa
+                    base, encoded_sa
                 );
                 let mut body_obj = serde_json::Map::new();
                 body_obj.insert("audience".into(), serde_json::json!(audience));
@@ -210,7 +238,7 @@ impl AuthManager {
                     });
             }
         }
-        // 2. credential_file_override service account
+        // 2. credential_file_override (fail closed — never fall through to active account / ADC / metadata)
         if let Some(cred_file) =
             ctx.config
                 .get_explicit_property("auth", "credential_file_override", &ctx.flags)
@@ -221,30 +249,83 @@ impl AuthManager {
                     "Failed to read credential_file_override [{cred_file}]: {e}"
                 ))
             })?;
-            if let Ok(val) = serde_json::from_str::<Value>(&raw)
-                && val.get("type").and_then(|v| v.as_str()) == Some("service_account")
-                && let Ok(sa) = serde_json::from_value::<ServiceAccountKey>(val)
-            {
+            let val: Value = serde_json::from_str(&raw).map_err(|e| {
+                GcloudError::AuthError(format!(
+                    "Malformed JSON in credential_file_override [{cred_file}]: {e}"
+                ))
+            })?;
+            if val.get("type").and_then(|v| v.as_str()) == Some("service_account") {
+                let sa: ServiceAccountKey = serde_json::from_value(val).map_err(|e| {
+                    GcloudError::AuthError(format!("Invalid service account JSON: {e}"))
+                })?;
                 return Self::exchange_service_account_id_token(ctx, http, &sa, audience);
             }
+            return Err(GcloudError::AuthError(format!(
+                "credential_file_override [{cred_file}] does not support minting OIDC identity tokens."
+            )));
         }
-        // 3. Active stored service account
-        if let Some(account) = ctx.account()
-            && let Some(cred_json) = Self::read_stored_credential(ctx, &account)?
-            && let Ok(val) = serde_json::from_str::<Value>(&cred_json)
-            && val.get("type").and_then(|v| v.as_str()) == Some("service_account")
-            && let Ok(sa) = serde_json::from_value::<ServiceAccountKey>(val)
+        // 3. Explicit active account (fail closed — never fall through to ADC / metadata for a different identity!)
+        if let Some(account) = ctx.account() {
+            let Some(cred_json) = Self::read_stored_credential(ctx, &account)? else {
+                // Allow GCE VM metadata account if explicitly matching
+                if let Ok(tok) = Self::fetch_metadata_identity_token_for(&account, audience) {
+                    return Ok(tok);
+                }
+                return Err(GcloudError::AuthError(format!(
+                    "The account [{account}] does not have valid credentials for minting an identity token."
+                )));
+            };
+            let val: Value = serde_json::from_str(&cred_json).map_err(|e| {
+                GcloudError::AuthError(format!("Malformed credentials for [{account}]: {e}"))
+            })?;
+            let cred_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            if cred_type == "service_account" {
+                let sa: ServiceAccountKey = serde_json::from_value(val).map_err(|e| {
+                    GcloudError::AuthError(format!("Invalid service account JSON: {e}"))
+                })?;
+                return Self::exchange_service_account_id_token(ctx, http, &sa, audience);
+            }
+            // Authorized user: check cached id_token first, then refresh via OAuth2 token endpoint
+            if let Some(id_tok) = Self::read_cached_id_token(ctx, &account)?
+                && jwt_id_token_valid_for_audience(&id_tok, audience)
+            {
+                return Ok(id_tok);
+            }
+            if matches!(cred_type, "authorized_user" | "")
+                && let Ok(au) = serde_json::from_value::<AuthorizedUserCreds>(val)
+                && let Ok((_, _, Some(refreshed_id_tok))) =
+                    Self::exchange_refresh_token_full(ctx, http, &au)
+                && jwt_id_token_valid_for_audience(&refreshed_id_tok, audience)
+            {
+                return Ok(refreshed_id_tok);
+            }
+            return Err(GcloudError::AuthError(format!(
+                "Unable to obtain a valid OIDC identity token for account [{account}]."
+            )));
+        }
+        // 4. ADC service account key (only when no explicit account is set)
+        if let Ok(gac) = std::env::var("GOOGLE_APPLICATION_CREDENTIALS")
+            && !gac.is_empty()
         {
-            return Self::exchange_service_account_id_token(ctx, http, &sa, audience);
+            let raw = fs::read_to_string(&gac).map_err(|e| {
+                GcloudError::AuthError(format!(
+                    "File {gac} was not found or could not be read (GOOGLE_APPLICATION_CREDENTIALS): {e}"
+                ))
+            })?;
+            let val: Value = serde_json::from_str(&raw).map_err(|e| {
+                GcloudError::AuthError(format!("Invalid GOOGLE_APPLICATION_CREDENTIALS JSON: {e}"))
+            })?;
+            if val.get("type").and_then(|v| v.as_str()) == Some("service_account") {
+                let sa: ServiceAccountKey = serde_json::from_value(val).map_err(|e| {
+                    GcloudError::AuthError(format!("Invalid service account JSON: {e}"))
+                })?;
+                return Self::exchange_service_account_id_token(ctx, http, &sa, audience);
+            }
+            return Err(GcloudError::AuthError(
+                "GOOGLE_APPLICATION_CREDENTIALS does not support minting OIDC identity tokens."
+                    .into(),
+            ));
         }
-        // 4. Cached user id_token (only if valid, unexpired, and matching audience when requested)
-        if let Some(account) = ctx.account()
-            && let Some(id_tok) = Self::read_cached_id_token(ctx, &account)?
-            && jwt_id_token_valid_for_audience(&id_tok, audience)
-        {
-            return Ok(id_tok);
-        }
-        // 5. ADC service account key
         let adc = Self::adc_path(ctx);
         if adc.exists()
             && let Ok(raw) = fs::read_to_string(&adc)
@@ -254,7 +335,7 @@ impl AuthManager {
         {
             return Self::exchange_service_account_id_token(ctx, http, &sa, audience);
         }
-        // 6. GCE metadata server
+        // 5. GCE metadata server
         if let Ok(tok) = Self::fetch_metadata_identity_token(audience) {
             return Ok(tok);
         }
@@ -324,13 +405,17 @@ impl AuthManager {
         }
 
         if let Some(account) = ctx.account() {
-            if let Some((cached, exp)) = Self::read_cached_token_with_expiry(ctx, &account)? {
-                return Ok((cached, exp));
-            }
             if let Some(cred_json) = Self::read_stored_credential(ctx, &account)? {
+                if let Some((cached, exp)) = Self::read_cached_token_with_expiry(ctx, &account)? {
+                    return Ok((cached, exp));
+                }
                 let (token, expiry) = Self::exchange_credential_json(ctx, http, &cred_json)?;
                 let _ = Self::write_cached_token(ctx, &account, &token, expiry);
                 return Ok((token, Some(expiry)));
+            }
+            // Support GCE VM service account when active account is on GCE metadata server
+            if let Ok((tok, exp)) = Self::fetch_metadata_access_token_for(&account) {
+                return Ok((tok, Some(exp)));
             }
             return Err(GcloudError::AuthError(format!(
                 "The account [{account}] does not have valid credentials.\nPlease run:\n\n  $ gcloud auth login\n\nto obtain new credentials."
@@ -374,6 +459,20 @@ impl AuthManager {
         ctx: &RuntimeContext,
         http: &HttpClient,
     ) -> Result<(String, Option<DateTime<Utc>>)> {
+        if let Ok(gac) = std::env::var("GOOGLE_APPLICATION_CREDENTIALS")
+            && !gac.is_empty()
+        {
+            let raw = fs::read_to_string(&gac).map_err(|e| {
+                GcloudError::CommandError {
+                    command: "gcloud.auth.application-default.print-access-token".into(),
+                    message: format!(
+                        "File {gac} was not found or could not be read (GOOGLE_APPLICATION_CREDENTIALS): {e}"
+                    ),
+                }
+            })?;
+            let (token, expiry) = Self::exchange_credential_json(ctx, http, &raw)?;
+            return Self::maybe_impersonate(ctx, http, token, Some(expiry));
+        }
         let adc = Self::adc_path(ctx);
         let (base_tok, base_exp) = if adc.exists() {
             let raw = fs::read_to_string(&adc)?;
@@ -444,11 +543,18 @@ impl AuthManager {
         );
         s.write_all(req.as_bytes())?;
         let mut resp = Vec::new();
-        s.read_to_end(&mut resp)?;
-        let resp_str = String::from_utf8_lossy(&resp);
-        let (head, body_raw) = resp_str
-            .split_once("\r\n\r\n")
-            .ok_or_else(|| GcloudError::AuthError("Malformed metadata response".into()))?;
+        let mut limited = s.take(1024 * 1024 + 1);
+        limited.read_to_end(&mut resp)?;
+        if resp.len() > 1024 * 1024 {
+            return Err(GcloudError::AuthError(
+                "Metadata response exceeded 1 MiB limit".into(),
+            ));
+        }
+        let Some(sep_pos) = resp.windows(4).position(|w| w == b"\r\n\r\n") else {
+            return Err(GcloudError::AuthError("Malformed metadata response".into()));
+        };
+        let head = String::from_utf8_lossy(&resp[..sep_pos]);
+        let body_bytes = &resp[sep_pos + 4..];
         let status_code = head
             .lines()
             .next()
@@ -459,6 +565,19 @@ impl AuthManager {
                 status_code.unwrap_or("unknown")
             )));
         }
+        let has_google_flavor = head.lines().any(|l| {
+            l.split_once(':')
+                .map(|(k, v)| {
+                    k.trim().eq_ignore_ascii_case("metadata-flavor")
+                        && v.trim().eq_ignore_ascii_case("google")
+                })
+                .unwrap_or(false)
+        });
+        if !has_google_flavor {
+            return Err(GcloudError::AuthError(
+                "Metadata response missing required 'Metadata-Flavor: Google' header".into(),
+            ));
+        }
         let is_chunked = head.lines().any(|l| {
             l.split_once(':')
                 .map(|(k, v)| {
@@ -467,17 +586,26 @@ impl AuthManager {
                 })
                 .unwrap_or(false)
         });
-        if is_chunked {
-            decode_chunked_str(body_raw)
+        let decoded = if is_chunked {
+            decode_chunked_bytes(body_bytes)?
         } else {
-            Ok(body_raw.to_string())
-        }
+            body_bytes.to_vec()
+        };
+        Ok(String::from_utf8_lossy(&decoded).into_owned())
     }
 
-    fn fetch_metadata_access_token() -> Result<(String, DateTime<Utc>)> {
-        let body = Self::fetch_metadata_raw(
-            "/computeMetadata/v1/instance/service-accounts/default/token",
-        )?;
+    fn fetch_metadata_access_token_for(account: &str) -> Result<(String, DateTime<Utc>)> {
+        if account.contains('/')
+            || account.contains('?')
+            || account.contains('#')
+            || account.contains("..")
+        {
+            return Err(GcloudError::AuthError("Invalid metadata account".into()));
+        }
+        let encoded = gcloud_http::encode_path_segment(account);
+        let body = Self::fetch_metadata_raw(&format!(
+            "/computeMetadata/v1/instance/service-accounts/{encoded}/token"
+        ))?;
         let val: Value = serde_json::from_str(body.trim())
             .map_err(|e| GcloudError::AuthError(format!("Metadata JSON error: {e}")))?;
         let tok = val
@@ -489,20 +617,44 @@ impl AuthManager {
             .get("expires_in")
             .and_then(|v| v.as_i64())
             .unwrap_or(3600);
-        Ok((tok, Utc::now() + Duration::seconds(exp_secs)))
+        Ok((tok, safe_expiry_from_secs(exp_secs)?))
+    }
+
+    fn fetch_metadata_access_token() -> Result<(String, DateTime<Utc>)> {
+        Self::fetch_metadata_access_token_for("default")
+    }
+
+    fn fetch_metadata_identity_token_for(account: &str, audience: &str) -> Result<String> {
+        if account.contains('/')
+            || account.contains('?')
+            || account.contains('#')
+            || account.contains("..")
+        {
+            return Err(GcloudError::AuthError("Invalid metadata account".into()));
+        }
+        let encoded = gcloud_http::encode_path_segment(account);
+        let qs = gcloud_http::build_query_string(&[("audience", audience)]);
+        let body = Self::fetch_metadata_raw(&format!(
+            "/computeMetadata/v1/instance/service-accounts/{encoded}/identity?{qs}"
+        ))?;
+        Ok(body.trim().to_string())
     }
 
     fn fetch_metadata_identity_token(audience: &str) -> Result<String> {
-        let qs = gcloud_http::build_query_string(&[("audience", audience)]);
-        let body = Self::fetch_metadata_raw(&format!(
-            "/computeMetadata/v1/instance/service-accounts/default/identity?{qs}"
-        ))?;
-        Ok(body.trim().to_string())
+        Self::fetch_metadata_identity_token_for("default", audience)
     }
 
     fn precreate_private_file(path: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
+        }
+        if let Ok(meta) = fs::symlink_metadata(path)
+            && meta.file_type().is_symlink()
+        {
+            return Err(GcloudError::AuthError(format!(
+                "Refusing to write credentials to symlink [{}]",
+                path.display()
+            )));
         }
         if !path.exists() {
             #[cfg(unix)]
@@ -527,7 +679,7 @@ impl AuthManager {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
         }
         Ok(())
     }
@@ -549,6 +701,7 @@ impl AuthManager {
         let conn = Connection::open(path)
             .map_err(|e| GcloudError::AuthError(format!("Failed to open credentials.db: {e}")))?;
         let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
+        let _ = conn.pragma_update(None, "journal_mode", "MEMORY");
         conn.execute(
             "CREATE TABLE IF NOT EXISTS credentials (account_id TEXT PRIMARY KEY, value BLOB)",
             [],
@@ -562,6 +715,7 @@ impl AuthManager {
         let conn = Connection::open(path)
             .map_err(|e| GcloudError::AuthError(format!("Failed to open access_tokens.db: {e}")))?;
         let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
+        let _ = conn.pragma_update(None, "journal_mode", "MEMORY");
         conn.execute(
             "CREATE TABLE IF NOT EXISTS access_tokens (account_id TEXT PRIMARY KEY, access_token TEXT, token_expiry TIMESTAMP, rapt_token TEXT, id_token TEXT, regional_access_boundary TEXT, regional_access_boundary_expiry TIMESTAMP)",
             [],
@@ -803,7 +957,15 @@ impl AuthManager {
         };
 
         let mut removed = Vec::new();
+        let mut tokens_to_revoke: Vec<String> = Vec::new();
         for acc in &to_remove {
+            if let Ok(Some(cred_json)) = Self::read_stored_credential(ctx, acc)
+                && let Ok(val) = serde_json::from_str::<Value>(&cred_json)
+                && let Some(rt) = val.get("refresh_token").and_then(|v| v.as_str())
+                && !rt.is_empty()
+            {
+                tokens_to_revoke.push(rt.to_string());
+            }
             let n = conn
                 .execute(
                     "DELETE FROM credentials WHERE account_id = ?1",
@@ -815,6 +977,28 @@ impl AuthManager {
                 if active.as_deref() == Some(acc.as_str()) {
                     let _ = ctx.config.unset_property("core", "account");
                 }
+            }
+        }
+        // Best-effort server-side OAuth2 revocation for revoked user refresh tokens
+        if !tokens_to_revoke.is_empty()
+            && let Ok(http) = HttpClient::from_context(ctx)
+        {
+            let revoke_url = format!("https://oauth2.{}/revoke", ctx.universe_domain());
+            for rt in tokens_to_revoke {
+                let form = gcloud_http::build_query_string(&[("token", &rt)]);
+                let mut hdrs = IndexMap::new();
+                hdrs.insert("user-agent".into(), ctx.build_user_agent());
+                hdrs.insert(
+                    "content-type".into(),
+                    "application/x-www-form-urlencoded".into(),
+                );
+                hdrs.insert("content-length".into(), form.len().to_string());
+                let _ = http.execute(&HttpRequest {
+                    method: "POST".into(),
+                    url: revoke_url.clone(),
+                    headers: hdrs,
+                    body: form.into_bytes(),
+                });
             }
         }
         let tok_db = Self::access_tokens_db_path(ctx);
@@ -861,6 +1045,7 @@ impl AuthManager {
                                 .into(),
                         )
                     })?;
+                validate_token_endpoint_url(imp_url)?;
                 let src_raw = serde_json::to_string(src).unwrap_or_default();
                 let (src_tok, _) = Self::exchange_credential_json(ctx, http, &src_raw)?;
                 let mut body_obj = serde_json::Map::new();
@@ -917,6 +1102,7 @@ impl AuthManager {
             .as_deref()
             .filter(|s| !s.is_empty())
             .unwrap_or(&default_token_uri);
+        validate_token_endpoint_url(token_uri)?;
         let now = Utc::now().timestamp();
         let exp = now + 3600;
         let mut header_map = serde_json::Map::new();
@@ -984,6 +1170,7 @@ impl AuthManager {
             .as_deref()
             .filter(|s| !s.is_empty())
             .unwrap_or(&default_token_uri);
+        validate_token_endpoint_url(token_uri)?;
         let now = Utc::now().timestamp();
         let exp = now + 3600;
 
@@ -1021,24 +1208,34 @@ impl AuthManager {
         Self::post_token_form(ctx, http, token_uri, &form_body)
     }
 
-    fn exchange_refresh_token(
+    fn exchange_refresh_token_full(
         ctx: &RuntimeContext,
         http: &HttpClient,
         au: &AuthorizedUserCreds,
-    ) -> Result<(String, DateTime<Utc>)> {
+    ) -> Result<(String, DateTime<Utc>, Option<String>)> {
         let default_token_uri = format!("https://oauth2.{}/token", ctx.universe_domain());
         let token_uri = au
             .token_uri
             .as_deref()
             .filter(|s| !s.is_empty())
             .unwrap_or(&default_token_uri);
+        validate_token_endpoint_url(token_uri)?;
         let form_body = gcloud_http::build_query_string(&[
             ("client_id", &au.client_id),
             ("client_secret", &au.client_secret),
             ("grant_type", "refresh_token"),
             ("refresh_token", &au.refresh_token),
         ]);
-        Self::post_token_form(ctx, http, token_uri, &form_body)
+        Self::post_token_form_full(ctx, http, token_uri, &form_body)
+    }
+
+    fn exchange_refresh_token(
+        ctx: &RuntimeContext,
+        http: &HttpClient,
+        au: &AuthorizedUserCreds,
+    ) -> Result<(String, DateTime<Utc>)> {
+        let (tok, exp, _) = Self::exchange_refresh_token_full(ctx, http, au)?;
+        Ok((tok, exp))
     }
 
     fn post_token_form(
@@ -1047,6 +1244,17 @@ impl AuthManager {
         token_uri: &str,
         form_body: &str,
     ) -> Result<(String, DateTime<Utc>)> {
+        let (tok, exp, _) = Self::post_token_form_full(ctx, http, token_uri, form_body)?;
+        Ok((tok, exp))
+    }
+
+    fn post_token_form_full(
+        ctx: &RuntimeContext,
+        http: &HttpClient,
+        token_uri: &str,
+        form_body: &str,
+    ) -> Result<(String, DateTime<Utc>, Option<String>)> {
+        validate_token_endpoint_url(token_uri)?;
         let mut headers = IndexMap::new();
         headers.insert("user-agent".into(), ctx.build_user_agent());
         headers.insert("accept-encoding".into(), "gzip, deflate".into());
@@ -1081,28 +1289,84 @@ impl AuthManager {
             .get("expires_in")
             .and_then(|v| v.as_i64())
             .unwrap_or(3600);
-        let expiry = Utc::now() + Duration::seconds(expires_in);
-        Ok((access_token, expiry))
+        let expiry = safe_expiry_from_secs(expires_in)?;
+        let id_token = json
+            .get("id_token")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+        Ok((access_token, expiry, id_token))
     }
 }
 
-fn decode_chunked_str(raw: &str) -> Result<String> {
-    let mut out = String::new();
+fn safe_expiry_from_secs(secs: i64) -> Result<DateTime<Utc>> {
+    if !(0..=365 * 24 * 3600 * 100).contains(&secs) {
+        return Err(GcloudError::AuthError(format!(
+            "Invalid OAuth2 expires_in value: {secs}"
+        )));
+    }
+    let delta = chrono::TimeDelta::try_seconds(secs).ok_or_else(|| {
+        GcloudError::AuthError(format!("Invalid OAuth2 expires_in value: {secs}"))
+    })?;
+    Utc::now()
+        .checked_add_signed(delta)
+        .ok_or_else(|| GcloudError::AuthError(format!("OAuth2 expires_in overflow: {secs}")))
+}
+
+fn validate_token_endpoint_url(url: &str) -> Result<()> {
+    let parsed = url::Url::parse(url)
+        .map_err(|e| GcloudError::AuthError(format!("Invalid token endpoint URL '{url}': {e}")))?;
+    match parsed.scheme() {
+        "https" => Ok(()),
+        "http" => {
+            let host = parsed.host_str().unwrap_or("");
+            if matches!(host, "127.0.0.1" | "localhost" | "[::1]" | "::1") {
+                Ok(())
+            } else {
+                Err(GcloudError::AuthError(format!(
+                    "Refusing cleartext HTTP token endpoint '{url}': HTTPS is required"
+                )))
+            }
+        }
+        other => Err(GcloudError::AuthError(format!(
+            "Unsupported token endpoint scheme '{other}' in '{url}'"
+        ))),
+    }
+}
+
+fn decode_chunked_bytes(raw: &[u8]) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
     let mut rest = raw;
-    while let Some((len_line, after_len)) = rest.split_once("\r\n") {
+    let mut saw_terminator = false;
+    while let Some(pos) = rest.windows(2).position(|w| w == b"\r\n") {
+        let len_line = String::from_utf8_lossy(&rest[..pos]);
+        let after_len = &rest[pos + 2..];
         let hex = len_line.split(';').next().unwrap_or("0").trim();
         let len = usize::from_str_radix(hex, 16)
             .map_err(|e| GcloudError::AuthError(format!("Invalid metadata chunk size: {e}")))?;
         if len == 0 {
+            saw_terminator = true;
             break;
         }
-        if after_len.len() < len {
-            return Err(GcloudError::AuthError("Truncated metadata chunk".into()));
+        if after_len.len() < len || out.len().saturating_add(len) > 1024 * 1024 {
+            return Err(GcloudError::AuthError(
+                "Truncated or oversized metadata chunk".into(),
+            ));
         }
-        out.push_str(&after_len[..len]);
-        rest = after_len[len..]
-            .strip_prefix("\r\n")
-            .unwrap_or(&after_len[len..]);
+        out.extend_from_slice(&after_len[..len]);
+        let after_chunk = &after_len[len..];
+        if let Some(stripped) = after_chunk.strip_prefix(b"\r\n") {
+            rest = stripped;
+        } else {
+            return Err(GcloudError::AuthError(
+                "Malformed metadata chunk terminator".into(),
+            ));
+        }
+    }
+    if !saw_terminator {
+        return Err(GcloudError::AuthError(
+            "Truncated chunked metadata response (missing terminating 0 chunk)".into(),
+        ));
     }
     Ok(out)
 }

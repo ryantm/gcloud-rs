@@ -31,7 +31,14 @@ fn cmd_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput>
     let mut filter_prop: Option<String> = None;
 
     if let Some(target) = raw_target {
+        let reg = PropertyRegistry::new();
         if let Some(sec) = target.strip_suffix('/') {
+            if sec.is_empty() || sec.contains('/') || !reg.is_valid_section(sec) {
+                return Err(GcloudError::CommandError {
+                    command: ctx.command_dot_path.clone(),
+                    message: format!("Section \"{sec}\" does not exist."),
+                });
+            }
             filter_section = Some(sec.to_string());
         } else if include_all {
             return Err(GcloudError::CommandError {
@@ -39,10 +46,7 @@ fn cmd_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput>
                 message: "Commands with the `--all` flag must be in the format `gcloud config list <SECTION>/` without a property specified.".into(),
             });
         } else if let Some((sec, prop)) = target.split_once('/') {
-            let reg = PropertyRegistry::new();
-            let is_dynamic_section =
-                matches!(sec, "api_endpoint_overrides" | "api_client_overrides");
-            if !is_dynamic_section && reg.get(sec, prop).is_none() {
+            if !reg.is_valid_property(sec, prop) {
                 return Err(GcloudError::CommandError {
                     command: ctx.command_dot_path.clone(),
                     message: format!("Section [{sec}] has no property [{prop}]."),
@@ -52,7 +56,6 @@ fn cmd_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput>
             filter_prop = Some(prop.to_string());
         } else {
             // Bare name without trailing `/` is always treated as a property in `[core]`
-            let reg = PropertyRegistry::new();
             if reg.get("core", target).is_none() {
                 return Err(GcloudError::CommandError {
                     command: ctx.command_dot_path.clone(),
@@ -155,8 +158,7 @@ fn cmd_get(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> 
     })?;
     let (sec, prop) = PropertyRegistry::parse_property_name(raw);
     let reg = PropertyRegistry::new();
-    let is_dynamic_section = matches!(sec, "api_endpoint_overrides" | "api_client_overrides");
-    if !is_dynamic_section && reg.get(sec, prop).is_none() {
+    if !reg.is_valid_property(sec, prop) {
         return Err(GcloudError::CommandError {
             command: ctx.command_dot_path.clone(),
             message: format!("Section [{sec}] has no property [{prop}]."),
@@ -164,7 +166,13 @@ fn cmd_get(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> 
     }
     let val = ctx.config.get_explicit_property(sec, prop, &ctx.flags);
 
-    if let Some(ref fmt) = ctx.flags.format {
+    if let Some(fmt) = ctx
+        .flags
+        .format
+        .as_deref()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
         let jval = match val {
             Some(ref v) => json!(v),
             None => serde_json::Value::Null,
@@ -199,8 +207,7 @@ fn cmd_set(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> 
     }
     let (sec, prop) = PropertyRegistry::parse_property_name(&args.positionals[0]);
     let reg = PropertyRegistry::new();
-    let is_dynamic_section = matches!(sec, "api_endpoint_overrides" | "api_client_overrides");
-    if !is_dynamic_section && reg.get(sec, prop).is_none() {
+    if !reg.is_valid_property(sec, prop) {
         return Err(GcloudError::CommandError {
             command: ctx.command_dot_path.clone(),
             message: format!("Section [{sec}] has no property [{prop}]."),
@@ -264,8 +271,7 @@ fn cmd_unset(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput
     })?;
     let (sec, prop) = PropertyRegistry::parse_property_name(raw);
     let reg = PropertyRegistry::new();
-    let is_dynamic_section = matches!(sec, "api_endpoint_overrides" | "api_client_overrides");
-    if !is_dynamic_section && reg.get(sec, prop).is_none() {
+    if !reg.is_valid_property(sec, prop) {
         return Err(GcloudError::CommandError {
             command: ctx.command_dot_path.clone(),
             message: format!("Section [{sec}] has no property [{prop}]."),

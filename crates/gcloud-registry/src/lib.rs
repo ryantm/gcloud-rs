@@ -186,6 +186,46 @@ pub struct DeclarativeParam {
     pub choices: BTreeMap<String, String>,
 }
 
+const MAX_REGISTRY_DECOMPRESSED_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_SHARD_DECOMPRESSED_BYTES: u64 = 64 * 1024 * 1024;
+
+fn bincode_deserialize_bounded<T: serde::de::DeserializeOwned>(
+    bytes: &[u8],
+    limit: u64,
+) -> Result<T, RegistryError> {
+    use bincode::Options;
+    Ok(bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .allow_trailing_bytes()
+        .with_limit(limit)
+        .deserialize(bytes)?)
+}
+
+fn read_zstd_bounded(slice: &[u8], limit: u64) -> Result<Vec<u8>, RegistryError> {
+    let mut decoder = zstd::Decoder::new(slice)?;
+    let mut raw = Vec::new();
+    decoder
+        .by_ref()
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut raw)?;
+    if raw.len() as u64 > limit {
+        return Err(RegistryError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("Decompressed registry payload exceeds {limit} byte limit"),
+        )));
+    }
+    Ok(raw)
+}
+
+fn to_u32_checked(val: usize, label: &str) -> Result<u32, RegistryError> {
+    u32::try_from(val).map_err(|_| {
+        RegistryError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{label} ({val}) exceeds u32::MAX"),
+        ))
+    })
+}
+
 impl SdkRegistry {
     pub fn to_compressed_bytes(&self) -> Result<Vec<u8>, RegistryError> {
         let raw = bincode::serialize(self)?;
@@ -194,11 +234,8 @@ impl SdkRegistry {
     }
 
     pub fn from_compressed_bytes(bytes: &[u8]) -> Result<Self, RegistryError> {
-        let mut decoder = zstd::Decoder::new(bytes)?;
-        let mut raw = Vec::new();
-        decoder.read_to_end(&mut raw)?;
-        let reg = bincode::deserialize(&raw)?;
-        Ok(reg)
+        let raw = read_zstd_bounded(bytes, MAX_REGISTRY_DECOMPRESSED_BYTES)?;
+        bincode_deserialize_bounded(&raw, MAX_REGISTRY_DECOMPRESSED_BYTES)
     }
 
     pub fn save_to_file(&self, path: &Path) -> Result<(), RegistryError> {
@@ -325,8 +362,8 @@ impl SdkRegistry {
         let mut payload: Vec<u8> = Vec::new();
         let mut append_shard = |data: &[u8]| -> Result<(u32, u32), RegistryError> {
             let compressed = zstd::encode_all(data, 6)?;
-            let off = payload.len() as u32;
-            let len = compressed.len() as u32;
+            let off = to_u32_checked(payload.len(), "shard offset")?;
+            let len = to_u32_checked(compressed.len(), "shard length")?;
             payload.extend_from_slice(&compressed);
             Ok((off, len))
         };
@@ -398,9 +435,10 @@ impl SdkRegistry {
             group_shards,
         };
         let index_bytes = bincode::serialize(&index)?;
+        let idx_len_u32 = to_u32_checked(index_bytes.len(), "index length")?;
         let mut out = Vec::with_capacity(12 + index_bytes.len() + payload.len());
         out.extend_from_slice(SHARD_MAGIC);
-        out.extend_from_slice(&(index_bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(&idx_len_u32.to_le_bytes());
         out.extend_from_slice(&index_bytes);
         out.extend_from_slice(&payload);
         Ok(out)
@@ -437,7 +475,8 @@ impl<'a> ShardedRegistryView<'a> {
                 "Truncated sharded registry index",
             ))
         })?;
-        let index: ShardIndex = bincode::deserialize(idx_slice)?;
+        let index: ShardIndex =
+            bincode_deserialize_bounded(idx_slice, MAX_SHARD_DECOMPRESSED_BYTES)?;
         let payload = &bytes[idx_end..];
         Ok(Self { index, payload })
     }
@@ -459,10 +498,8 @@ impl<'a> ShardedRegistryView<'a> {
                 "Shard span out of bounds",
             ))
         })?;
-        let mut dec = zstd::Decoder::new(slice)?;
-        let mut raw = Vec::new();
-        dec.read_to_end(&mut raw)?;
-        Ok(bincode::deserialize(&raw)?)
+        let raw = read_zstd_bounded(slice, MAX_SHARD_DECOMPRESSED_BYTES)?;
+        bincode_deserialize_bounded(&raw, MAX_SHARD_DECOMPRESSED_BYTES)
     }
 
     pub fn get_command(&self, path: &str) -> Option<CommandEntry> {
@@ -563,8 +600,8 @@ pub fn build_sharded_help_bytes(
     for (top, map) in buckets {
         let raw = bincode::serialize(&map)?;
         let compressed = zstd::encode_all(raw.as_slice(), 19)?;
-        let off = payload.len() as u32;
-        let len = compressed.len() as u32;
+        let off = to_u32_checked(payload.len(), "help shard offset")?;
+        let len = to_u32_checked(compressed.len(), "help shard length")?;
         payload.extend_from_slice(&compressed);
         shards.insert(top, (off, len));
     }
@@ -575,9 +612,10 @@ pub fn build_sharded_help_bytes(
         shards,
     };
     let index_bytes = bincode::serialize(&index)?;
+    let idx_len_u32 = to_u32_checked(index_bytes.len(), "help index length")?;
     let mut out = Vec::with_capacity(12 + index_bytes.len() + payload.len());
     out.extend_from_slice(HELP_SHARD_MAGIC);
-    out.extend_from_slice(&(index_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(&idx_len_u32.to_le_bytes());
     out.extend_from_slice(&index_bytes);
     out.extend_from_slice(&payload);
     Ok(out)
@@ -617,7 +655,8 @@ impl<'a> ShardedHelpView<'a> {
                 "Truncated sharded help index",
             ))
         })?;
-        let index: HelpShardIndex = bincode::deserialize(idx_slice)?;
+        let index: HelpShardIndex =
+            bincode_deserialize_bounded(idx_slice, MAX_SHARD_DECOMPRESSED_BYTES)?;
         let payload = &bytes[idx_end..];
         Ok(Self { index, payload })
     }
@@ -632,10 +671,9 @@ impl<'a> ShardedHelpView<'a> {
         let start = span.0 as usize;
         let end = start.checked_add(span.1 as usize)?;
         let slice = self.payload.get(start..end)?;
-        let mut dec = zstd::Decoder::new(slice).ok()?;
-        let mut raw = Vec::new();
-        dec.read_to_end(&mut raw).ok()?;
-        let map: BTreeMap<String, String> = bincode::deserialize(&raw).ok()?;
+        let raw = read_zstd_bounded(slice, MAX_SHARD_DECOMPRESSED_BYTES).ok()?;
+        let map: BTreeMap<String, String> =
+            bincode_deserialize_bounded(&raw, MAX_SHARD_DECOMPRESSED_BYTES).ok()?;
         map.get(key).cloned()
     }
 }

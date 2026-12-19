@@ -108,12 +108,33 @@ pub fn run_docker_credential(args: &[String], is_gcr: bool) -> i32 {
         }
         "store" | "erase" => 0,
         "configure-docker" => {
-            let regs: Vec<String> = args
-                .iter()
-                .skip(1)
-                .filter(|a| !a.starts_with('-'))
-                .cloned()
-                .collect();
+            let mut regs: Vec<String> = Vec::new();
+            let mut i = 1;
+            while i < args.len() {
+                let a = args[i].as_str();
+                if let Some(v) = a.strip_prefix("--registries=") {
+                    for r in v.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                        regs.push(r.to_string());
+                    }
+                    i += 1;
+                } else if a == "--registries" && i + 1 < args.len() {
+                    for r in args[i + 1]
+                        .split(',')
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                    {
+                        regs.push(r.to_string());
+                    }
+                    i += 2;
+                } else if a.starts_with('-') {
+                    i += 1;
+                } else {
+                    for r in a.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                        regs.push(r.to_string());
+                    }
+                    i += 1;
+                }
+            }
             let helper = if is_gcr { "gcr" } else { "gcloud" };
             match configure_docker_config(&regs, helper) {
                 Ok(msg) => {

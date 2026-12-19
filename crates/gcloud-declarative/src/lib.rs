@@ -262,39 +262,111 @@ pub fn execute_declarative(
         }
     }
 
-    let http = HttpClient::from_context(ctx)?;
-    let token = AuthManager::get_access_token(ctx, &http)?;
-
-    // Upstream `pubsublite` resolves project ID -> project number via Cloud Resource Manager v1
-    // and routes admin requests to the regional endpoint `https://<region>-pubsublite.googleapis.com/`.
-    if api_name == "pubsublite"
-        && let Some(proj) = path_vars.get("projectsId").cloned()
-        && !proj.is_empty()
-        && !proj.chars().all(|c| c.is_ascii_digit())
+    // Validate unexpected positional arguments, required params, and choices BEFORE auth / network I/O
+    if !args.positionals.is_empty()
+        && !spec.resource_is_positional
+        && !matches!(
+            spec.method.as_str(),
+            "create" | "insert" | "get" | "delete" | "patch" | "update"
+        )
     {
-        let crm_base = ctx.resolve_api_base_url(
-            "cloudresourcemanager",
-            "https://cloudresourcemanager.googleapis.com/",
-        );
-        let crm_url = format!(
-            "{}?alt=json",
-            join_declarative_url(&crm_base, &format!("v1/projects/{proj}"))
-        );
-        let crm_resp = http.api_request(ctx, "GET", &crm_url, Some(&token), None, None)?;
-        if !crm_resp.is_success() {
-            return Err(format_api_error(&ctx.command_dot_path, &crm_resp));
-        }
-        let crm_json = crm_resp.json()?;
-        if let Some(pnum) = crm_json.get("projectNumber").and_then(|v| v.as_str()) {
-            path_vars.insert("projectsId".into(), pnum.to_string());
-            path_vars.insert("project".into(), pnum.to_string());
-            path_vars.insert("projectId".into(), pnum.to_string());
+        let template_check = method.flat_path.as_deref().unwrap_or(&method.relative_path);
+        let template_accepts_pos = res_spec.is_none()
+            && !template_check.is_empty()
+            && (template_check.contains("{name}")
+                || template_check.contains("{+name}")
+                || template_check.contains("{resource}")
+                || template_check.contains("{+resource}"));
+        if !template_accepts_pos {
+            return Err(GcloudError::UnrecognizedArguments {
+                command: ctx.command_dot_path.clone(),
+                args: args.positionals.join(" "),
+            });
         }
     }
 
+    for param in &spec.params {
+        let neg_arg = format!("no-{}", param.arg_name);
+        let pos_vals = args.flag_values(&param.arg_name);
+        let has_neg = args.has_flag(&neg_arg);
+        if param.required && pos_vals.is_empty() && !has_neg && param.default_value.is_none() {
+            return Err(GcloudError::InvalidArgument {
+                command: ctx.command_dot_path.clone(),
+                flag: format!("--{}", param.arg_name),
+                message: "Must be specified.".into(),
+            });
+        }
+        if !param.choices.is_empty() && !pos_vals.is_empty() {
+            let vals_to_check: Vec<String> = if param.repeated {
+                pos_vals
+                    .iter()
+                    .flat_map(|v| split_gcloud_list_value(v))
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            } else {
+                pos_vals.iter().map(|s| (*s).to_string()).collect()
+            };
+            for raw in vals_to_check {
+                let valid = param.choices.contains_key(&raw)
+                    || param.choices.keys().any(|k| k.eq_ignore_ascii_case(&raw))
+                    || param.choices.values().any(|v| v.eq_ignore_ascii_case(&raw));
+                if !valid {
+                    let allowed: Vec<&str> = param.choices.keys().map(|s| s.as_str()).collect();
+                    return Err(GcloudError::InvalidArgument {
+                        command: ctx.command_dot_path.clone(),
+                        flag: format!("--{}", param.arg_name),
+                        message: format!(
+                            "Invalid choice: '{raw}'. Valid choices are [{}].",
+                            allowed.join(", ")
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    // Validate regional labels BEFORE auth / network I/O
+    let default_base = if api_name == "aiplatform" {
+        if let Some(loc) = path_vars
+            .get("locationsId")
+            .or_else(|| path_vars.get("location"))
+            .or_else(|| path_vars.get("region"))
+            .filter(|l| !l.is_empty() && *l != "global")
+        {
+            validate_region_label(&ctx.command_dot_path, "--region", loc)?;
+            format!("https://{loc}-aiplatform.googleapis.com/")
+        } else {
+            api.base_url.clone()
+        }
+    } else if api_name == "pubsublite" {
+        if let Some(loc) = path_vars
+            .get("locationsId")
+            .or_else(|| path_vars.get("location"))
+            .or_else(|| path_vars.get("region"))
+            .filter(|l| !l.is_empty() && *l != "global")
+        {
+            validate_region_label(&ctx.command_dot_path, "--location", loc)?;
+            // Strip zone suffix if a zone like `us-central1-a` was provided
+            let parts: Vec<&str> = loc.split('-').collect();
+            let region = if parts.len() >= 3
+                && parts
+                    .last()
+                    .is_some_and(|z| z.len() == 1 && z.chars().all(|c| c.is_ascii_lowercase()))
+            {
+                parts[..parts.len() - 1].join("-")
+            } else {
+                loc.clone()
+            };
+            format!("https://{region}-pubsublite.googleapis.com/")
+        } else {
+            api.base_url.clone()
+        }
+    } else {
+        api.base_url.clone()
+    };
+
     // If the user passed a full resource name (`projects/p/locations/l/...`) as the positional
-    // resource argument, extract its path segments into `path_vars` and/or substitute directly
-    // on `{+name}` / `{+parent}` / `{+resource}` so `flat_path` never double-prefixes it.
+    // resource argument, extract its path segments into `path_vars` and validate path template BEFORE auth.
     let first_pos_is_full_resource = args.positionals.first().is_some_and(|p| {
         p.starts_with("projects/") || p.starts_with("organizations/") || p.starts_with("folders/")
     });
@@ -312,23 +384,77 @@ pub fn execute_declarative(
             j += 2;
         }
     }
-    let resolved_path = if first_pos_is_full_resource
-        && let Some(full_name) = args.positionals.first()
-        && let Some(ph) = ["{+name}", "{+parent}", "{+resource}"]
-            .into_iter()
-            .find(|ph| method.relative_path.contains(ph))
-    {
-        method
-            .relative_path
-            .replace(ph, &encode_reserved_path(full_name))
-    } else {
-        let template = method
-            .flat_path
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&method.relative_path);
-        substitute_path_template(ctx, template, &path_vars, args, res_spec.as_ref())?
+
+    let resolve_path = |pvars: &BTreeMap<String, String>| -> Result<String> {
+        if first_pos_is_full_resource
+            && let Some(full_name) = args.positionals.first()
+            && let Some(ph) = ["{+name}", "{+parent}", "{+resource}"]
+                .into_iter()
+                .find(|ph| method.relative_path.contains(ph))
+        {
+            let target_val =
+                if ph == "{+parent}" && matches!(spec.method.as_str(), "create" | "insert") {
+                    // Strip child collection + resource id (`projects/p/schemas/s` -> `projects/p`)
+                    let segs: Vec<&str> = full_name.split('/').collect();
+                    if segs.len() >= 4 {
+                        segs[..segs.len() - 2].join("/")
+                    } else {
+                        full_name.clone()
+                    }
+                } else {
+                    full_name.clone()
+                };
+            let encoded = encode_reserved_path(&target_val)?;
+            let partially_resolved = method.relative_path.replace(ph, &encoded);
+            if partially_resolved.contains('{') {
+                substitute_path_template(ctx, &partially_resolved, pvars, args, res_spec.as_ref())
+            } else {
+                Ok(partially_resolved)
+            }
+        } else {
+            let template = method
+                .flat_path
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&method.relative_path);
+            substitute_path_template(ctx, template, pvars, args, res_spec.as_ref())
+        }
     };
+
+    // Validate path resolution BEFORE acquiring auth tokens so missing required flags exit 2 cleanly
+    let mut resolved_path = resolve_path(&path_vars)?;
+
+    let http = HttpClient::from_context(ctx)?;
+    let token = AuthManager::get_access_token(ctx, &http)?;
+
+    // Upstream `pubsublite` resolves project ID -> project number via Cloud Resource Manager v1
+    // and routes admin requests to the regional endpoint `https://<region>-pubsublite.googleapis.com/`.
+    if api_name == "pubsublite"
+        && let Some(proj) = path_vars.get("projectsId").cloned()
+        && !proj.is_empty()
+        && !proj.chars().all(|c| c.is_ascii_digit())
+    {
+        let crm_base = ctx.resolve_api_base_url(
+            "cloudresourcemanager",
+            "https://cloudresourcemanager.googleapis.com/",
+        );
+        let enc_proj = encode_path_segment(&proj);
+        let crm_url = format!(
+            "{}?alt=json",
+            join_declarative_url(&crm_base, &format!("v1/projects/{enc_proj}"))
+        );
+        let crm_resp = http.api_request(ctx, "GET", &crm_url, Some(&token), None, None)?;
+        if !crm_resp.is_success() {
+            return Err(format_api_error(&ctx.command_dot_path, &crm_resp));
+        }
+        let crm_json = crm_resp.json()?;
+        if let Some(pnum) = crm_json.get("projectNumber").and_then(|v| v.as_str()) {
+            path_vars.insert("projectsId".into(), pnum.to_string());
+            path_vars.insert("project".into(), pnum.to_string());
+            path_vars.insert("projectId".into(), pnum.to_string());
+            resolved_path = resolve_path(&path_vars)?;
+        }
+    }
 
     // Build query parameters & JSON body
     let mut query_pairs: Vec<(String, String)> = vec![("alt".into(), "json".into())];
@@ -336,7 +462,8 @@ pub fn execute_declarative(
         && spec.method == "list"
         && method.query_params.iter().any(|q| q == "maxResults")
     {
-        query_pairs.push(("maxResults".into(), "500".into()));
+        let max_res = ctx.flags.page_size.unwrap_or(500);
+        query_pairs.push(("maxResults".into(), max_res.to_string()));
     }
     let mut body_root = Value::Object(Map::new());
 
@@ -435,6 +562,37 @@ pub fn execute_declarative(
                 continue;
             }
         }
+        // Handle special labels pseudo-fields and dict / additionalProperties maps
+        if param.api_field == "__clear_labels__" {
+            if args.bool_flag(&param.arg_name) {
+                insert_dotted_json(&mut body_root, "labels", Value::Object(Map::new()));
+            }
+            continue;
+        }
+        if param.api_field == "__remove_labels__" || param.api_field.is_empty() {
+            continue;
+        }
+        let is_dict_field = param.param_type == "dict"
+            || param.api_field.ends_with(".additionalProperties")
+            || matches!(param.arg_name.as_str(), "labels" | "update-labels");
+        if is_dict_field {
+            let target_field = param
+                .api_field
+                .strip_suffix(".additionalProperties")
+                .unwrap_or(&param.api_field);
+            let mut map_obj = Map::new();
+            for raw in &pos_vals {
+                for entry in split_gcloud_list_value(raw) {
+                    if let Some((k, v)) = entry.split_once('=') {
+                        map_obj.insert(k.trim().to_string(), Value::String(v.trim().to_string()));
+                    }
+                }
+            }
+            if !target_field.is_empty() {
+                insert_dotted_json(&mut body_root, target_field, Value::Object(map_obj));
+            }
+            continue;
+        }
         if param.repeated {
             let expanded: Vec<String> = pos_vals
                 .iter()
@@ -446,7 +604,7 @@ pub fn execute_declarative(
                     let mapped = map_choice_value(param, v);
                     query_pairs.push((param.api_field.clone(), mapped));
                 }
-            } else {
+            } else if !method.path_params.iter().any(|p| p == &param.api_field) {
                 let arr: Vec<Value> = expanded
                     .iter()
                     .map(|v| {
@@ -479,18 +637,30 @@ pub fn execute_declarative(
             let neg_arg = format!("no-{}", param.arg_name);
             let provided = !args.flag_values(&param.arg_name).is_empty() || args.has_flag(&neg_arg);
             if provided && !param.api_field.is_empty() {
+                if matches!(
+                    param.api_field.as_str(),
+                    "__clear_labels__" | "__remove_labels__"
+                ) {
+                    if !mask_fields.contains(&"labels".to_string()) {
+                        mask_fields.push("labels".to_string());
+                    }
+                    continue;
+                }
                 if method.query_params.iter().any(|q| q == &param.api_field)
                     || method.path_params.iter().any(|p| p == &param.api_field)
                 {
                     continue;
                 }
+                let cleaned_api_field = param
+                    .api_field
+                    .strip_suffix(".additionalProperties")
+                    .unwrap_or(&param.api_field);
                 let field = if let Some(rf) = &method.request_field {
-                    param
-                        .api_field
+                    cleaned_api_field
                         .strip_prefix(&format!("{rf}."))
-                        .unwrap_or(&param.api_field)
+                        .unwrap_or(cleaned_api_field)
                 } else {
-                    &param.api_field
+                    cleaned_api_field
                 };
                 if !field.is_empty() && !mask_fields.contains(&field.to_string()) {
                     mask_fields.push(field.to_string());
@@ -508,44 +678,6 @@ pub fn execute_declarative(
         query_pairs.push(("pageSize".into(), ps.to_string()));
     }
 
-    let default_base = if api_name == "aiplatform" {
-        if let Some(loc) = path_vars
-            .get("locationsId")
-            .or_else(|| path_vars.get("location"))
-            .or_else(|| path_vars.get("region"))
-            .filter(|l| !l.is_empty() && *l != "global")
-        {
-            validate_region_label(&ctx.command_dot_path, "--region", loc)?;
-            format!("https://{loc}-aiplatform.googleapis.com/")
-        } else {
-            api.base_url.clone()
-        }
-    } else if api_name == "pubsublite" {
-        if let Some(loc) = path_vars
-            .get("locationsId")
-            .or_else(|| path_vars.get("location"))
-            .or_else(|| path_vars.get("region"))
-            .filter(|l| !l.is_empty() && *l != "global")
-        {
-            validate_region_label(&ctx.command_dot_path, "--location", loc)?;
-            // Strip zone suffix if a zone like `us-central1-a` was provided
-            let parts: Vec<&str> = loc.split('-').collect();
-            let region = if parts.len() >= 3
-                && parts
-                    .last()
-                    .is_some_and(|z| z.len() == 1 && z.chars().all(|c| c.is_ascii_lowercase()))
-            {
-                parts[..parts.len() - 1].join("-")
-            } else {
-                loc.clone()
-            };
-            format!("https://{region}-pubsublite.googleapis.com/")
-        } else {
-            api.base_url.clone()
-        }
-    } else {
-        api.base_url.clone()
-    };
     let base = ctx.resolve_api_base_url(api_name, &default_base);
     let qrefs: Vec<(&str, &str)> = query_pairs
         .iter()
@@ -555,16 +687,28 @@ pub fn execute_declarative(
     let url = format!("{}?{}", join_declarative_url(&base, &resolved_path), qs);
 
     let body_to_send = if matches!(method.http_method.as_str(), "POST" | "PUT" | "PATCH") {
-        // Unwrap request_field if body_root contains it
+        // Unwrap request_field if body_root contains it, preserving any sibling top-level keys
         if let Some(rf) = &method.request_field {
-            if let Some(inner) = body_root.get(rf) {
-                Some(inner.clone())
-            } else if body_root
-                .as_object()
-                .map(|m| !m.is_empty())
-                .unwrap_or(false)
-            {
-                Some(body_root)
+            if let Some(obj) = body_root.as_object() {
+                if let Some(inner) = obj.get(rf) {
+                    if obj.len() == 1 {
+                        Some(inner.clone())
+                    } else if let Some(inner_map) = inner.as_object() {
+                        let mut merged = inner_map.clone();
+                        for (k, v) in obj {
+                            if k != rf {
+                                merged.entry(k.clone()).or_insert_with(|| v.clone());
+                            }
+                        }
+                        Some(Value::Object(merged))
+                    } else {
+                        Some(inner.clone())
+                    }
+                } else if !obj.is_empty() {
+                    Some(body_root)
+                } else {
+                    Some(Value::Object(Map::new()))
+                }
             } else {
                 Some(Value::Object(Map::new()))
             }
@@ -621,7 +765,20 @@ pub fn execute_declarative(
                 extra_headers.as_ref(),
             )?;
             if !resp.is_success() {
-                if ctx.flags.format.as_deref() == Some("json") && all_items.is_empty() {
+                let user_out_enabled = ctx
+                    .config
+                    .get_property("core", "user_output_enabled", &ctx.flags)
+                    .map(|v| {
+                        !matches!(
+                            v.trim().to_ascii_lowercase().as_str(),
+                            "false" | "0" | "no" | "n" | "off"
+                        )
+                    })
+                    .unwrap_or(true);
+                if user_out_enabled
+                    && ctx.flags.format.as_deref() == Some("json")
+                    && all_items.is_empty()
+                {
                     use std::io::Write;
                     let _ = std::io::stdout().write_all(b"[]\n");
                 }
@@ -631,7 +788,7 @@ pub fn execute_declarative(
             all_items.extend(extract_list_items(&json));
             if let Some(lim) = ctx.flags.limit
                 && ctx.flags.filter.is_none()
-                && ctx.flags.sort_by.is_empty()
+                && ctx.flags.flatten.is_empty()
                 && all_items.len() >= lim
             {
                 break;
@@ -685,6 +842,7 @@ pub fn execute_declarative(
             {
                 let poll_url = if op_name.starts_with("http://") || op_name.starts_with("https://")
                 {
+                    validate_lro_poll_origin(&ctx.command_dot_path, &base, &op_name)?;
                     if op_name.contains('?') {
                         op_name.clone()
                     } else {
@@ -746,6 +904,29 @@ pub fn execute_declarative(
     }
 }
 
+fn validate_lro_poll_origin(command: &str, base: &str, op_url: &str) -> Result<()> {
+    let base_parsed = url::Url::parse(base).map_err(|e| GcloudError::CommandError {
+        command: command.to_string(),
+        message: format!("Invalid API base URL '{base}': {e}"),
+    })?;
+    let op_parsed = url::Url::parse(op_url).map_err(|e| GcloudError::CommandError {
+        command: command.to_string(),
+        message: format!("Invalid LRO poll URL '{op_url}': {e}"),
+    })?;
+    let same_origin = base_parsed.scheme() == op_parsed.scheme()
+        && base_parsed.host_str() == op_parsed.host_str()
+        && base_parsed.port_or_known_default() == op_parsed.port_or_known_default();
+    if !same_origin {
+        return Err(GcloudError::CommandError {
+            command: command.to_string(),
+            message: format!(
+                "Refusing to poll cross-origin or scheme-mismatched operation URL '{op_url}' (expected origin of '{base}')."
+            ),
+        });
+    }
+    Ok(())
+}
+
 fn join_declarative_url(base: &str, path: &str) -> String {
     let base_slash = if base.ends_with('/') {
         base.to_string()
@@ -757,8 +938,21 @@ fn join_declarative_url(base: &str, path: &str) -> String {
         let after_scheme = &base_slash[scheme_end + 3..];
         if let Some(slash_idx) = after_scheme.find('/') {
             let base_path = after_scheme[slash_idx + 1..].trim_start_matches('/');
-            if !base_path.is_empty() && rel.starts_with(base_path) {
-                return format!("{}{}", base_slash, &rel[base_path.len()..]);
+            if !base_path.is_empty() {
+                if let Some(stripped) = rel.strip_prefix(base_path) {
+                    return format!("{base_slash}{stripped}");
+                }
+                // Also deduplicate trailing version segment (e.g. base `.../prefix/v1/` + rel `v1/...`)
+                let last_seg = base_path
+                    .trim_end_matches('/')
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or("");
+                if !last_seg.is_empty()
+                    && let Some(stripped) = rel.strip_prefix(&format!("{last_seg}/"))
+                {
+                    return format!("{base_slash}{stripped}");
+                }
             }
         }
     }
@@ -818,19 +1012,8 @@ fn encode_path_segment(s: &str) -> String {
     out
 }
 
-fn encode_reserved_path(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.as_bytes() {
-        let allowed = b.is_ascii_alphanumeric()
-            || matches!(b, b'-' | b'.' | b'_' | b'~' | b'/' | b':' | b'@');
-        if allowed {
-            out.push(*b as char);
-        } else {
-            use std::fmt::Write;
-            let _ = write!(out, "%{b:02X}");
-        }
-    }
-    out
+fn encode_reserved_path(s: &str) -> Result<String> {
+    gcloud_http::encode_resource_path(s)
 }
 
 fn split_gcloud_list_value(raw: &str) -> Vec<String> {
@@ -878,7 +1061,7 @@ fn substitute_path_template(
         let is_last_placeholder = !remaining_after.contains('{');
         if let Some(val) = lookup_path_var(vars, var_name) {
             if is_reserved {
-                out.push_str(&encode_reserved_path(val));
+                out.push_str(&encode_reserved_path(val)?);
             } else {
                 out.push_str(&encode_path_segment(val));
             }
@@ -901,7 +1084,7 @@ fn substitute_path_template(
                 out.push_str(&format!("projects/{enc_proj}/locations/{enc_loc}"));
             } else if let Some(pos) = args.positionals.first() {
                 if pos.contains('/') {
-                    out.push_str(&encode_reserved_path(pos));
+                    out.push_str(&encode_reserved_path(pos)?);
                 } else {
                     let coll_leaf = res_spec
                         .map(|r| r.collection.rsplit('.').next().unwrap_or("resources"))
@@ -911,6 +1094,19 @@ fn substitute_path_template(
                         "projects/{enc_proj}/locations/{enc_loc}/{coll_leaf}/{enc_pos}"
                     ));
                 }
+            } else {
+                let flag_hint = res_spec
+                    .and_then(|rs| {
+                        rs.attributes
+                            .last()
+                            .map(|a| a.attribute_name.replace('_', "-"))
+                    })
+                    .unwrap_or_else(|| "name".to_string());
+                return Err(GcloudError::InvalidArgument {
+                    command: ctx.command_dot_path.clone(),
+                    flag: format!("--{flag_hint}"),
+                    message: "Must be specified.".into(),
+                });
             }
         } else if res_spec.is_none()
             && is_last_placeholder
@@ -931,7 +1127,7 @@ fn substitute_path_template(
             && let Some(first_pos) = args.positionals.first()
         {
             if is_reserved {
-                out.push_str(&encode_reserved_path(first_pos));
+                out.push_str(&encode_reserved_path(first_pos)?);
             } else {
                 out.push_str(&encode_path_segment(first_pos));
             }
@@ -984,10 +1180,17 @@ fn apply_param(
 
 fn parse_typed_value(s: &str, param_type: &str) -> Value {
     match param_type {
-        "int" | "long" => s
+        "int" | "long" | "int32" | "int64" | "uint32" | "uint64" => s
             .parse::<i64>()
             .map(|n| Value::Number(n.into()))
             .unwrap_or_else(|_| Value::String(s.to_string())),
+        "float" | "double" => s
+            .parse::<f64>()
+            .ok()
+            .filter(|f| f.is_finite())
+            .and_then(serde_json::Number::from_f64)
+            .map(Value::Number)
+            .unwrap_or_else(|| Value::String(s.to_string())),
         "bool" => Value::Bool(matches!(
             s.to_ascii_lowercase().as_str(),
             "true" | "1" | "yes"

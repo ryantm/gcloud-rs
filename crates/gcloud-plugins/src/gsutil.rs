@@ -17,14 +17,33 @@ const GCS_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
 
 /// Native Rust `gsutil` CLI plugin.
 pub fn run_gsutil(args: &[String]) -> i32 {
-    // Strip leading global gsutil flags (`-q`, `-m`, `-D`, `-o key=val`, `-h Header:Val`, `-u proj`, `-i sa`)
+    // Parse leading global gsutil flags (`-q`, `-m`, `-D`, `-o key=val`, `-h Header:Val`, `-u proj`, `-i sa`)
     let mut sub_args: Vec<String> = Vec::new();
+    let mut gflags = GlobalFlags::default();
+    let mut global_headers: IndexMap<String, String> = IndexMap::new();
     let mut i = 0;
     let mut seen_sub = false;
     while i < args.len() {
         let a = &args[i];
         if !seen_sub && a.starts_with('-') && a != "--help" {
-            if matches!(a.as_str(), "-o" | "-u" | "-i" | "-h") && i + 1 < args.len() {
+            if a == "-i" && i + 1 < args.len() {
+                gflags.impersonate_service_account = Some(args[i + 1].clone());
+                i += 2;
+                continue;
+            }
+            if a == "-u" && i + 1 < args.len() {
+                gflags.billing_project = Some(args[i + 1].clone());
+                i += 2;
+                continue;
+            }
+            if a == "-h" && i + 1 < args.len() {
+                if let Some((k, v)) = args[i + 1].split_once(':') {
+                    global_headers.insert(k.trim().to_string(), v.trim().to_string());
+                }
+                i += 2;
+                continue;
+            }
+            if a == "-o" && i + 1 < args.len() {
                 i += 2;
                 continue;
             }
@@ -43,8 +62,8 @@ pub fn run_gsutil(args: &[String]) -> i32 {
         i += 1;
     }
     let sub = sub_args.first().map(|s| s.as_str()).unwrap_or("help");
-    let ctx = RuntimeContext::new(GlobalFlags::default(), format!("gsutil.{sub}"));
-    match execute_gsutil(&ctx, &sub_args) {
+    let ctx = RuntimeContext::new(gflags, format!("gsutil.{sub}"));
+    match execute_gsutil(&ctx, &sub_args, &global_headers) {
         Ok(bytes) => {
             let _ = std::io::stdout().write_all(&bytes);
             0
@@ -116,7 +135,7 @@ fn collect_positionals_skipping_flags<'a>(
             i += 2;
             continue;
         }
-        if a.starts_with('-') {
+        if a.starts_with('-') && a != "-" {
             i += 1;
             continue;
         }
@@ -140,7 +159,38 @@ fn resolve_storage_base(ctx: &RuntimeContext) -> String {
     ctx.resolve_api_base_url("storage", STORAGE_BASE)
 }
 
-fn execute_gsutil(ctx: &RuntimeContext, args: &[String]) -> gcloud_core::Result<Vec<u8>> {
+fn gs_glob_match(pat: &str, text: &str) -> bool {
+    let p: Vec<char> = pat.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (m, n) = (p.len(), t.len());
+    let mut dp = vec![vec![false; n + 1]; m + 1];
+    dp[0][0] = true;
+    for i in 1..=m {
+        if p[i - 1] == '*' {
+            dp[i][0] = dp[i - 1][0];
+        }
+    }
+    for i in 1..=m {
+        let is_double_star =
+            p[i - 1] == '*' && ((i >= 2 && p[i - 2] == '*') || (i < m && p[i] == '*'));
+        for j in 1..=n {
+            if p[i - 1] == '*' {
+                dp[i][j] = dp[i - 1][j] || (dp[i][j - 1] && (is_double_star || t[j - 1] != '/'));
+            } else if p[i - 1] == '?' {
+                dp[i][j] = t[j - 1] != '/' && dp[i - 1][j - 1];
+            } else {
+                dp[i][j] = p[i - 1] == t[j - 1] && dp[i - 1][j - 1];
+            }
+        }
+    }
+    dp[m][n]
+}
+
+fn execute_gsutil(
+    ctx: &RuntimeContext,
+    args: &[String],
+    global_headers: &IndexMap<String, String>,
+) -> gcloud_core::Result<Vec<u8>> {
     let sub = args.first().map(|s| s.as_str()).unwrap_or("help");
     match sub {
         "version" => Ok(b"gsutil version: 5.38\n".to_vec()),
@@ -213,6 +263,7 @@ fn execute_gsutil(ctx: &RuntimeContext, args: &[String]) -> gcloud_core::Result<
             } else {
                 for t in targets {
                     let (b, pref) = strip_gs_preserve_slash(t);
+                    let enc_b = gcloud_http::encode_path_segment(b);
                     let mut page_token: Option<String> = None;
                     loop {
                         let mut q = vec![("alt", "json"), ("delimiter", "/"), ("projection", "noAcl")];
@@ -223,7 +274,7 @@ fn execute_gsutil(ctx: &RuntimeContext, args: &[String]) -> gcloud_core::Result<
                             q.push(("pageToken", pt.as_str()));
                         }
                         let qs = build_query_string(&q);
-                        let url = format!("{}?{qs}", join_gcs_url(&base, &format!("storage/v1/b/{b}/o")));
+                        let url = format!("{}?{qs}", join_gcs_url(&base, &format!("storage/v1/b/{enc_b}/o")));
                         let resp = http.api_request(ctx, "GET", &url, Some(&tok), None, None)?;
                         if !resp.is_success() {
                             return Err(format_api_error("gsutil.ls", &resp));
@@ -256,9 +307,29 @@ fn execute_gsutil(ctx: &RuntimeContext, args: &[String]) -> gcloud_core::Result<
             let http = HttpClient::from_context(ctx)?;
             let tok = AuthManager::get_access_token(ctx, &http)?;
             let base = resolve_storage_base(ctx);
+            let mut range_val: Option<String> = None;
+            let mut idx = 1;
+            while idx < args.len() {
+                if args[idx] == "-r" && idx + 1 < args.len() {
+                    range_val = Some(args[idx + 1].clone());
+                    idx += 2;
+                } else {
+                    idx += 1;
+                }
+            }
+            let mut extra_hdrs = global_headers.clone();
+            if let Some(ref r) = range_val {
+                extra_hdrs.insert("Range".into(), format!("bytes={r}"));
+            }
+            let hdrs_opt = if extra_hdrs.is_empty() {
+                None
+            } else {
+                Some(&extra_hdrs)
+            };
             let mut out: Vec<u8> = Vec::new();
             for t in collect_positionals_skipping_flags(args, &["-r"]) {
                 let (b, obj) = strip_gs_preserve_slash(t);
+                let enc_b = gcloud_http::encode_path_segment(b);
                 if let Some(o_raw) = obj {
                     let (o, obj_gen) = split_obj_gen(o_raw);
                     let enc = utf8_percent_encode(o, GCS_ENCODE_SET).to_string();
@@ -267,8 +338,8 @@ fn execute_gsutil(ctx: &RuntimeContext, args: &[String]) -> gcloud_core::Result<
                         q.push(("generation", g));
                     }
                     let qs = build_query_string(&q);
-                    let url = format!("{}?{qs}", join_gcs_url(&base, &format!("storage/v1/b/{b}/o/{enc}")));
-                    let resp = http.api_request(ctx, "GET", &url, Some(&tok), None, None)?;
+                    let url = format!("{}?{qs}", join_gcs_url(&base, &format!("storage/v1/b/{enc_b}/o/{enc}")));
+                    let resp = http.api_request(ctx, "GET", &url, Some(&tok), None, hdrs_opt)?;
                     if !resp.is_success() {
                         return Err(format_api_error("gsutil.cat", &resp));
                     }
@@ -291,9 +362,11 @@ fn execute_gsutil(ctx: &RuntimeContext, args: &[String]) -> gcloud_core::Result<
             let http = HttpClient::from_context(ctx)?;
             let tok = AuthManager::get_access_token(ctx, &http)?;
             let base = resolve_storage_base(ctx);
+            let mut stdout_bytes: Vec<u8> = Vec::new();
             for &src in sources {
                 if src.starts_with("gs://") && !dst.starts_with("gs://") {
                     let (b, obj) = strip_gs_preserve_slash(src);
+                    let enc_b = gcloud_http::encode_path_segment(b);
                     let o_raw = obj.ok_or_else(|| {
                         gcloud_core::GcloudError::Message("Source URL must include object name".into())
                     })?;
@@ -304,47 +377,88 @@ fn execute_gsutil(ctx: &RuntimeContext, args: &[String]) -> gcloud_core::Result<
                         q.push(("generation", g));
                     }
                     let qs = build_query_string(&q);
-                    let url = format!("{}?{qs}", join_gcs_url(&base, &format!("storage/v1/b/{b}/o/{enc}")));
-                    let resp = http.api_request(ctx, "GET", &url, Some(&tok), None, None)?;
+                    let url = format!("{}?{qs}", join_gcs_url(&base, &format!("storage/v1/b/{enc_b}/o/{enc}")));
+                    let hdrs_opt = if global_headers.is_empty() {
+                        None
+                    } else {
+                        Some(global_headers)
+                    };
+                    let resp = http.api_request(ctx, "GET", &url, Some(&tok), None, hdrs_opt)?;
                     if !resp.is_success() {
                         return Err(format_api_error("gsutil.cp", &resp));
                     }
-                    let dst_path = std::path::Path::new(dst);
-                    let target_path = if dst_path.is_dir() || dst.ends_with('/') {
-                        let fname = o.rsplit('/').next().unwrap_or("object");
-                        dst_path.join(fname)
+                    if dst == "-" {
+                        stdout_bytes.extend_from_slice(&resp.body);
                     } else {
-                        dst_path.to_path_buf()
-                    };
-                    std::fs::write(target_path, &resp.body)?;
+                        let dst_path = std::path::Path::new(dst);
+                        let target_path = if dst_path.is_dir() || dst.ends_with('/') {
+                            let fname = o.rsplit('/').next().unwrap_or("object");
+                            dst_path.join(fname)
+                        } else {
+                            dst_path.to_path_buf()
+                        };
+                        std::fs::write(target_path, &resp.body)?;
+                    }
                 } else if !src.starts_with("gs://") && dst.starts_with("gs://") {
-                    let data = std::fs::read(src)?;
+                    let data = if src == "-" {
+                        use std::io::Read;
+                        let mut buf = Vec::new();
+                        std::io::stdin().read_to_end(&mut buf)?;
+                        buf
+                    } else {
+                        std::fs::read(src)?
+                    };
                     let (b, obj_opt) = strip_gs_preserve_slash(dst);
+                    let enc_b = gcloud_http::encode_path_segment(b);
                     let obj_name = match obj_opt {
                         Some(o) if !o.ends_with('/') && sources.len() == 1 => o.to_string(),
                         Some(o) => {
-                            let fname = std::path::Path::new(src)
-                                .file_name()
-                                .and_then(|s| s.to_str())
-                                .unwrap_or("object");
+                            let fname = if src == "-" {
+                                "stdin"
+                            } else {
+                                std::path::Path::new(src)
+                                    .file_name()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("object")
+                            };
                             if o.ends_with('/') {
                                 format!("{o}{fname}")
                             } else {
                                 format!("{o}/{fname}")
                             }
                         }
-                        None => std::path::Path::new(src)
-                            .file_name()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("object")
-                            .to_string(),
+                        None => {
+                            if src == "-" {
+                                return Err(gcloud_core::GcloudError::Message(
+                                    "Destination object name required when copying from stdin (-)".into(),
+                                ));
+                            }
+                            std::path::Path::new(src)
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("object")
+                                .to_string()
+                        }
                     };
                     let qs = build_query_string(&[("name", obj_name.as_str()), ("uploadType", "media")]);
-                    let url = format!("{}?{qs}", join_gcs_url(&base, &format!("upload/storage/v1/b/{b}/o")));
+                    let url = format!("{}?{qs}", join_gcs_url(&base, &format!("upload/storage/v1/b/{enc_b}/o")));
                     let mut headers = IndexMap::new();
                     headers.insert("user-agent".into(), ctx.build_user_agent());
-                    headers.insert("content-type".into(), "application/octet-stream".into());
+                    let ct = global_headers
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                        .map(|(_, v)| v.clone())
+                        .unwrap_or_else(|| "application/octet-stream".into());
+                    headers.insert("content-type".into(), ct);
                     headers.insert("content-length".into(), data.len().to_string());
+                    for (k, v) in global_headers {
+                        if !k.eq_ignore_ascii_case("content-type") {
+                            headers.insert(k.clone(), v.clone());
+                        }
+                    }
+                    if let Some(qp) = ctx.flags.billing_project.as_deref() {
+                        headers.insert("X-Goog-User-Project".into(), qp.to_string());
+                    }
                     if !tok.is_empty() {
                         headers.insert("authorization".into(), format!("Bearer {tok}"));
                     }
@@ -363,7 +477,7 @@ fn execute_gsutil(ctx: &RuntimeContext, args: &[String]) -> gcloud_core::Result<
                     ));
                 }
             }
-            Ok(Vec::new())
+            Ok(stdout_bytes)
         }
         "du" => {
             let http = HttpClient::from_context(ctx)?;
@@ -372,6 +486,7 @@ fn execute_gsutil(ctx: &RuntimeContext, args: &[String]) -> gcloud_core::Result<
             let mut out = String::new();
             for t in collect_positionals_skipping_flags(args, &["-e"]) {
                 let (b, pref) = strip_gs_preserve_slash(t);
+                let enc_b = gcloud_http::encode_path_segment(b);
                 let mut page_token: Option<String> = None;
                 loop {
                     let mut q = vec![("alt", "json"), ("projection", "noAcl")];
@@ -382,7 +497,7 @@ fn execute_gsutil(ctx: &RuntimeContext, args: &[String]) -> gcloud_core::Result<
                         q.push(("pageToken", pt.as_str()));
                     }
                     let qs = build_query_string(&q);
-                    let url = format!("{}?{qs}", join_gcs_url(&base, &format!("storage/v1/b/{b}/o")));
+                    let url = format!("{}?{qs}", join_gcs_url(&base, &format!("storage/v1/b/{enc_b}/o")));
                     let resp = http.api_request(ctx, "GET", &url, Some(&tok), None, None)?;
                     if !resp.is_success() {
                         return Err(format_api_error("gsutil.du", &resp));
@@ -468,15 +583,182 @@ fn execute_gsutil(ctx: &RuntimeContext, args: &[String]) -> gcloud_core::Result<
             let http = HttpClient::from_context(ctx)?;
             let tok = AuthManager::get_access_token(ctx, &http)?;
             let base = resolve_storage_base(ctx);
+            let recursive = args.iter().skip(1).any(|a| {
+                a == "-r"
+                    || a == "-R"
+                    || (a.starts_with('-')
+                        && !a.starts_with("--")
+                        && a[1..].chars().all(|c| matches!(c, 'r' | 'R' | 'a' | 'f'))
+                        && (a.contains('r') || a.contains('R')))
+            });
+            let all_versions = args.iter().skip(1).any(|a| {
+                a == "-a"
+                    || (a.starts_with('-')
+                        && !a.starts_with("--")
+                        && a[1..].chars().all(|c| matches!(c, 'r' | 'R' | 'a' | 'f'))
+                        && a.contains('a'))
+            });
+            let force = args.iter().skip(1).any(|a| {
+                a == "-f"
+                    || (a.starts_with('-')
+                        && !a.starts_with("--")
+                        && a[1..].chars().all(|c| matches!(c, 'r' | 'R' | 'a' | 'f'))
+                        && a.contains('f'))
+            });
             let mut out = String::new();
             for t in collect_positionals_skipping_flags(args, &[]) {
                 let (b, obj) = strip_gs_preserve_slash(t);
-                if sub == "rm" && obj.is_none() {
+                let enc_b = gcloud_http::encode_path_segment(b);
+                if sub == "rm" && obj.is_none() && !recursive {
                     return Err(gcloud_core::GcloudError::Message(format!(
-                        "CommandException: Bucket URLs ({t}) require `gsutil rb` to delete."
+                        "CommandException: Bucket URLs ({t}) require `gsutil rb` or `gsutil rm -r` to delete."
                     )));
                 }
-                let url = if let Some(o_raw) = obj {
+                if sub == "rb" {
+                    let url = format!(
+                        "{}?alt=json",
+                        join_gcs_url(&base, &format!("storage/v1/b/{enc_b}"))
+                    );
+                    let resp = http.api_request(ctx, "DELETE", &url, Some(&tok), None, None)?;
+                    if !resp.is_success() {
+                        return Err(format_api_error("gsutil.rb", &resp));
+                    }
+                    out.push_str(&format!("Removing {t}...\n"));
+                    continue;
+                }
+                let is_wildcard = obj.is_some_and(|o| o.contains('*') || o.contains('?'));
+                if recursive || all_versions || is_wildcard {
+                    let (obj_no_gen, explicit_gen) = match obj {
+                        Some(o) => {
+                            let (n, g) = split_obj_gen(o);
+                            (Some(n), g)
+                        }
+                        None => (None, None),
+                    };
+                    let prefix_clean = obj_no_gen.map(|o| {
+                        let before_star = o.split('*').next().unwrap_or(o);
+                        before_star.split('?').next().unwrap_or(before_star)
+                    });
+                    let mut page_token: Option<String> = None;
+                    let mut deleted = 0usize;
+                    loop {
+                        let mut q = vec![("alt", "json"), ("projection", "noAcl")];
+                        if all_versions {
+                            q.push(("versions", "true"));
+                        }
+                        if !recursive && !obj.is_some_and(|o| o.contains("**")) {
+                            q.push(("delimiter", "/"));
+                        }
+                        if let Some(p) = prefix_clean.filter(|s| !s.is_empty()) {
+                            q.push(("prefix", p));
+                        }
+                        if let Some(ref pt) = page_token {
+                            q.push(("pageToken", pt.as_str()));
+                        }
+                        let qs = build_query_string(&q);
+                        let list_url = format!(
+                            "{}?{qs}",
+                            join_gcs_url(&base, &format!("storage/v1/b/{enc_b}/o"))
+                        );
+                        let lresp =
+                            http.api_request(ctx, "GET", &list_url, Some(&tok), None, None)?;
+                        if !lresp.is_success() {
+                            return Err(format_api_error("gsutil.rm", &lresp));
+                        }
+                        let val = lresp.json()?;
+                        if let Some(items) = val.get("items").and_then(|v| v.as_array()) {
+                            for item in items {
+                                let Some(name) = item.get("name").and_then(|v| v.as_str()) else {
+                                    continue;
+                                };
+                                let item_gen = item.get("generation").and_then(|v| {
+                                    v.as_str()
+                                        .map(|s| s.to_string())
+                                        .or_else(|| v.as_i64().map(|n| n.to_string()))
+                                });
+                                if let Some(eg) = explicit_gen
+                                    && item_gen.as_deref() != Some(eg)
+                                {
+                                    continue;
+                                }
+                                if is_wildcard
+                                    && let Some(pat) = obj_no_gen
+                                {
+                                    let rec_pat = format!("{pat}/**");
+                                    let m = if recursive {
+                                        gs_glob_match(pat, name) || gs_glob_match(&rec_pat, name)
+                                    } else {
+                                        gs_glob_match(pat, name)
+                                    };
+                                    if !m {
+                                        continue;
+                                    }
+                                } else if let Some(target) = obj_no_gen.filter(|o| !o.ends_with('/'))
+                                {
+                                    let dir_prefix = format!("{target}/");
+                                    if recursive {
+                                        if name != target && !name.starts_with(&dir_prefix) {
+                                            continue;
+                                        }
+                                    } else if name != target {
+                                        continue;
+                                    }
+                                }
+                                let enc = utf8_percent_encode(name, GCS_ENCODE_SET).to_string();
+                                let mut dq = vec![("alt", "json")];
+                                if all_versions
+                                    && let Some(ref g) = item_gen
+                                {
+                                    dq.push(("generation", g.as_str()));
+                                }
+                                let dqs = build_query_string(&dq);
+                                let durl = format!(
+                                    "{}?{dqs}",
+                                    join_gcs_url(&base, &format!("storage/v1/b/{enc_b}/o/{enc}"))
+                                );
+                                let dresp =
+                                    http.api_request(ctx, "DELETE", &durl, Some(&tok), None, None)?;
+                                if !dresp.is_success() {
+                                    if !force {
+                                        return Err(format_api_error("gsutil.rm", &dresp));
+                                    }
+                                } else {
+                                    deleted += 1;
+                                    out.push_str(&format!("Removing gs://{b}/{name}...\n"));
+                                }
+                            }
+                        }
+                        match val.get("nextPageToken").and_then(|v| v.as_str()) {
+                            Some(pt) if !pt.is_empty() => page_token = Some(pt.to_string()),
+                            _ => break,
+                        }
+                    }
+                    if obj.is_none() && recursive {
+                        let burl = format!(
+                            "{}?alt=json",
+                            join_gcs_url(&base, &format!("storage/v1/b/{enc_b}"))
+                        );
+                        let bresp =
+                            http.api_request(ctx, "DELETE", &burl, Some(&tok), None, None)?;
+                        if !bresp.is_success() && !force {
+                            return Err(format_api_error("gsutil.rm", &bresp));
+                        }
+                        deleted += 1;
+                        out.push_str(&format!("Removing gs://{b}/...\n"));
+                    }
+                    if deleted == 0 && !force {
+                        return Err(gcloud_core::GcloudError::Message(format!(
+                            "CommandException: 1 files/objects could not be removed ({t})."
+                        )));
+                    }
+                    continue;
+                }
+                if let Some(o_raw) = obj {
+                    if o_raw.ends_with('/') {
+                        return Err(gcloud_core::GcloudError::Message(format!(
+                            "CommandException: Cannot delete directory prefix ({t}) without -r."
+                        )));
+                    }
                     let (o, obj_gen) = split_obj_gen(o_raw);
                     let enc = utf8_percent_encode(o, GCS_ENCODE_SET).to_string();
                     let mut q = vec![("alt", "json")];
@@ -484,15 +766,16 @@ fn execute_gsutil(ctx: &RuntimeContext, args: &[String]) -> gcloud_core::Result<
                         q.push(("generation", g));
                     }
                     let qs = build_query_string(&q);
-                    format!("{}?{qs}", join_gcs_url(&base, &format!("storage/v1/b/{b}/o/{enc}")))
-                } else {
-                    format!("{}?alt=json", join_gcs_url(&base, &format!("storage/v1/b/{b}")))
-                };
-                let resp = http.api_request(ctx, "DELETE", &url, Some(&tok), None, None)?;
-                if !resp.is_success() {
-                    return Err(format_api_error("gsutil.rm", &resp));
+                    let url = format!(
+                        "{}?{qs}",
+                        join_gcs_url(&base, &format!("storage/v1/b/{enc_b}/o/{enc}"))
+                    );
+                    let resp = http.api_request(ctx, "DELETE", &url, Some(&tok), None, None)?;
+                    if !resp.is_success() && !force {
+                        return Err(format_api_error("gsutil.rm", &resp));
+                    }
+                    out.push_str(&format!("Removing {t}...\n"));
                 }
-                out.push_str(&format!("Removing {t}...\n"));
             }
             Ok(out.into_bytes())
         }
@@ -503,6 +786,7 @@ fn execute_gsutil(ctx: &RuntimeContext, args: &[String]) -> gcloud_core::Result<
             let mut out = String::new();
             for t in collect_positionals_skipping_flags(args, &[]) {
                 let (b, obj) = strip_gs_preserve_slash(t);
+                let enc_b = gcloud_http::encode_path_segment(b);
                 if let Some(o_raw) = obj {
                     let (o, obj_gen) = split_obj_gen(o_raw);
                     let enc = utf8_percent_encode(o, GCS_ENCODE_SET).to_string();
@@ -511,7 +795,7 @@ fn execute_gsutil(ctx: &RuntimeContext, args: &[String]) -> gcloud_core::Result<
                         q.push(("generation", g));
                     }
                     let qs = build_query_string(&q);
-                    let url = format!("{}?{qs}", join_gcs_url(&base, &format!("storage/v1/b/{b}/o/{enc}")));
+                    let url = format!("{}?{qs}", join_gcs_url(&base, &format!("storage/v1/b/{enc_b}/o/{enc}")));
                     let resp = http.api_request(ctx, "GET", &url, Some(&tok), None, None)?;
                     if !resp.is_success() {
                         return Err(format_api_error("gsutil.stat", &resp));

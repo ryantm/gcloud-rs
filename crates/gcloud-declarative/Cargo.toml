@@ -16,3 +16,4 @@ serde_yaml_ng.workspace = true
 thiserror.workspace = true
 indexmap.workspace = true
 percent-encoding.workspace = true
+url.workspace = true

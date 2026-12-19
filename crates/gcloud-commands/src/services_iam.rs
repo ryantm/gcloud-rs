@@ -284,11 +284,26 @@ fn sa_keys_create(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandO
             });
         }
     };
-    // Verify parent directory exists/writable before creating a server-side key
+    // Verify output file target is a valid non-directory file path in an existing parent directory BEFORE creating a server-side key
     if output_file != "-" {
         let out_path = std::path::Path::new(output_file);
+        if output_file.ends_with('/')
+            || out_path.file_name().is_none()
+            || out_path.is_dir()
+            || matches!(
+                out_path.file_name().and_then(|n| n.to_str()),
+                Some("." | "..")
+            )
+        {
+            return Err(GcloudError::CommandError {
+                command: ctx.command_dot_path.clone(),
+                message: format!(
+                    "Output path [{output_file}] is a directory or invalid file path."
+                ),
+            });
+        }
         if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty())
-            && !parent.exists()
+            && !parent.is_dir()
         {
             return Err(GcloudError::CommandError {
                 command: ctx.command_dot_path.clone(),
@@ -341,15 +356,19 @@ fn sa_keys_create(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandO
         });
     }
     let out_path = std::path::Path::new(output_file);
-    let tmp_path = out_path.with_extension(format!(
-        "tmp.{}.{}",
+    let fname = out_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("sa-key");
+    let tmp_path = out_path.with_file_name(format!(
+        ".{fname}.tmp.{}.{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0)
     ));
-    {
+    let write_res: Result<()> = (|| {
         use std::io::Write;
         #[cfg(unix)]
         let mut f = {
@@ -367,8 +386,13 @@ fn sa_keys_create(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandO
             .open(&tmp_path)?;
         f.write_all(&raw_bytes)?;
         f.sync_all()?;
+        std::fs::rename(&tmp_path, out_path)?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
     }
-    std::fs::rename(&tmp_path, out_path)?;
+    write_res?;
     Ok(CommandOutput::with_stderr(String::new(), stderr))
 }
 
@@ -507,11 +531,11 @@ fn sa_remove_iam_policy_binding(
 }
 
 fn roles_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
-    let path = if let Some(proj) = args.flag("project").or(ctx.flags.project.as_deref()) {
-        format!("v1/projects/{proj}/roles")
-    } else if let Some(org) = args.flag("organization") {
+    let path = if let Some(org) = args.flag("organization") {
         let org_id = org.trim_start_matches("organizations/");
         format!("v1/organizations/{org_id}/roles")
+    } else if let Some(proj) = args.flag("project").or(ctx.flags.project.as_deref()) {
+        format!("v1/projects/{proj}/roles")
     } else {
         "v1/roles".to_string()
     };
@@ -551,11 +575,11 @@ fn roles_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandO
         || role.starts_with("roles/")
     {
         format!("v1/{role}")
-    } else if let Some(proj) = args.flag("project").or(ctx.flags.project.as_deref()) {
-        format!("v1/projects/{proj}/roles/{role}")
     } else if let Some(org) = args.flag("organization") {
         let org_id = org.trim_start_matches("organizations/");
         format!("v1/organizations/{org_id}/roles/{role}")
+    } else if let Some(proj) = args.flag("project").or(ctx.flags.project.as_deref()) {
+        format!("v1/projects/{proj}/roles/{role}")
     } else {
         format!("v1/roles/{role}")
     };

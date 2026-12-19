@@ -14,7 +14,7 @@ pub fn dispatch(
 ) -> Result<Option<CommandOutput>> {
     match sub {
         ["list"] => Ok(Some(cmd_list(ctx, args)?)),
-        ["print-access-token"] => Ok(Some(cmd_print_access_token(ctx)?)),
+        ["print-access-token"] => Ok(Some(cmd_print_access_token(ctx, args)?)),
         ["activate-service-account"] => Ok(Some(cmd_activate_sa(ctx, args)?)),
         ["revoke"] => Ok(Some(cmd_revoke(ctx, args)?)),
         ["configure-docker"] => Ok(Some(cmd_configure_docker(ctx, args)?)),
@@ -60,7 +60,7 @@ fn cmd_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput>
     Ok(CommandOutput::with_stderr(stdout, stderr))
 }
 
-fn cmd_print_access_token(ctx: &RuntimeContext) -> Result<CommandOutput> {
+fn cmd_print_access_token(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
     if ctx
         .config
         .get_bool("auth", "disable_credentials", &ctx.flags)
@@ -70,9 +70,42 @@ fn cmd_print_access_token(ctx: &RuntimeContext) -> Result<CommandOutput> {
             message: "Credentials are disabled (auth/disable_credentials is set to true).".into(),
         });
     }
-    let http = HttpClient::from_context(ctx)?;
-    let tok = AuthManager::get_access_token(ctx, &http)?;
-    if let Some(ref fmt) = ctx.flags.format {
+    if let Some(lt) = args.flag("lifetime") {
+        let has_imp = ctx
+            .config
+            .get_explicit_property("auth", "impersonate_service_account", &ctx.flags)
+            .is_some_and(|s| !s.is_empty());
+        if !has_imp {
+            return Err(GcloudError::InvalidArgument {
+                command: ctx.command_dot_path.clone(),
+                flag: "--lifetime".into(),
+                message: "Lifetime flag can only be used when impersonating a service account."
+                    .into(),
+            });
+        }
+        let trimmed = lt.trim().trim_end_matches('s');
+        if trimmed.parse::<u64>().is_err() {
+            return Err(GcloudError::InvalidArgument {
+                command: ctx.command_dot_path.clone(),
+                flag: "--lifetime".into(),
+                message: format!("Invalid lifetime duration [{lt}]."),
+            });
+        }
+    }
+    let mut effective_flags = ctx.flags.clone();
+    if let Some(pos_account) = args.positionals.first() {
+        effective_flags.account = Some(pos_account.clone());
+    }
+    let effective_ctx = RuntimeContext::new(effective_flags, ctx.command_dot_path.clone());
+    let http = HttpClient::from_context(&effective_ctx)?;
+    let tok = AuthManager::get_access_token(&effective_ctx, &http)?;
+    if let Some(fmt) = ctx
+        .flags
+        .format
+        .as_deref()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
         let val = json!({ "token": tok });
         let opts = make_display_options(ctx, fmt);
         return Ok(CommandOutput::ok(gcloud_format::format_single(&val, &opts)));
@@ -83,7 +116,13 @@ fn cmd_print_access_token(ctx: &RuntimeContext) -> Result<CommandOutput> {
 fn cmd_adc_print_token(ctx: &RuntimeContext) -> Result<CommandOutput> {
     let http = HttpClient::from_context(ctx)?;
     let tok = AuthManager::get_adc_access_token(ctx, &http)?;
-    if let Some(ref fmt) = ctx.flags.format {
+    if let Some(fmt) = ctx
+        .flags
+        .format
+        .as_deref()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
         let val = json!({ "token": tok });
         let opts = make_display_options(ctx, fmt);
         return Ok(CommandOutput::ok(gcloud_format::format_single(&val, &opts)));
@@ -117,6 +156,27 @@ fn cmd_activate_sa(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Command
 
 fn cmd_revoke(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
     let all = args.bool_flag("all");
+    if all && !args.positionals.is_empty() {
+        return Err(GcloudError::InvalidArgument {
+            command: ctx.command_dot_path.clone(),
+            flag: "--all".into(),
+            message: "At most one of --all | ACCOUNTS may be specified.".into(),
+        });
+    }
+    if !args.positionals.is_empty() {
+        let known: std::collections::HashSet<String> = AuthManager::list_accounts(ctx)?
+            .into_iter()
+            .map(|a| a.account)
+            .collect();
+        for acc in &args.positionals {
+            if !known.contains(acc) {
+                return Err(GcloudError::CommandError {
+                    command: ctx.command_dot_path.clone(),
+                    message: format!("Unknown value for [accounts]: {acc}"),
+                });
+            }
+        }
+    }
     let removed = AuthManager::revoke_accounts(ctx, &args.positionals, all)?;
     if removed.is_empty() {
         return Err(GcloudError::CommandError {

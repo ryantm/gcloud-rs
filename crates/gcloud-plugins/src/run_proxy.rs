@@ -237,6 +237,14 @@ fn handle_proxy_client(
         },
     };
     headers.insert("Authorization".into(), format!("Bearer {tok}"));
+    if !body.is_empty()
+        || matches!(
+            method.to_ascii_uppercase().as_str(),
+            "POST" | "PUT" | "PATCH"
+        )
+    {
+        headers.insert("Content-Length".into(), body.len().to_string());
+    }
 
     let full_url = format!("{target_base}{path}");
     match http.execute(&HttpRequest {

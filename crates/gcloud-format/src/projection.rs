@@ -7,6 +7,7 @@ pub struct ColumnSpec {
     pub label: String,
     pub transforms: Vec<Transform>,
     pub align_right: bool,
+    pub align_center: bool,
     pub sort_order: Option<usize>,
     pub reverse: bool,
     pub optional: bool,
@@ -17,18 +18,46 @@ pub enum Transform {
     Basename,
     Segment(i32),
     Scope(Vec<String>),
-    YesNo { yes: Option<String>, no: String },
-    List { separator: String },
+    YesNo {
+        yes: Option<String>,
+        no: String,
+    },
+    List {
+        separator: String,
+        show: Option<String>,
+        undefined: String,
+    },
     Len,
-    Date,
+    Date {
+        format: Option<String>,
+    },
     Iso,
     Lower,
     Upper,
-    Slice(Option<isize>, Option<isize>, Option<isize>),
+    Slice {
+        start: Option<isize>,
+        end: Option<isize>,
+        step: Option<isize>,
+        single_index: Option<isize>,
+    },
     Encode(String),
     Decode(String),
     FirstOf(Vec<String>),
     Quota,
+    Sub(String, String),
+    Split(String),
+    Join(String),
+    Sort,
+    Size {
+        units_in: Option<String>,
+        units_out: Option<String>,
+        precision: Option<usize>,
+        zero: Option<String>,
+    },
+    Duration,
+    Float(Option<usize>),
+    NotNull(String),
+    Uri,
 }
 
 /// Parse a projection column list like `projectId:label=PROJECT_ID,name,zone.basename():label=ZONE`
@@ -47,23 +76,28 @@ pub fn parse_columns(spec_str: &str) -> Vec<ColumnSpec> {
 
 fn parse_single_column(raw: &str) -> ColumnSpec {
     let segments = split_top_level(raw, ':');
-    let expr = segments[0].trim();
+    let expr = segments.first().map(|s| s.trim()).unwrap_or("");
     let mut label: Option<String> = None;
     let mut align_right = false;
+    let mut align_center = false;
     let mut sort_order = None;
     let mut reverse = false;
     let mut optional = false;
 
-    for attr in &segments[1..] {
+    for attr in segments.iter().skip(1) {
         let attr = attr.trim();
         if let Some(l) = attr.strip_prefix("label=") {
             label = Some(unquote(l).to_string());
         } else if attr == "align=right" {
             align_right = true;
+        } else if attr == "align=center" {
+            align_center = true;
         } else if let Some(s) = attr.strip_prefix("sort=") {
             sort_order = s.parse().ok();
         } else if attr == "reverse" {
             reverse = true;
+        } else if attr == "no-reverse" {
+            reverse = false;
         } else if attr == "optional" {
             optional = true;
         }
@@ -78,6 +112,7 @@ fn parse_single_column(raw: &str) -> ColumnSpec {
         let keys: Vec<String> = split_top_level(inner, ',')
             .into_iter()
             .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
             .collect();
         let default_label = keys
             .first()
@@ -89,10 +124,11 @@ fn parse_single_column(raw: &str) -> ColumnSpec {
             transforms.extend(extra_transforms);
         }
         return ColumnSpec {
-            key: keys.first().cloned().unwrap_or_default(),
+            key: String::new(),
             label: label.unwrap_or(default_label),
             transforms,
             align_right,
+            align_center,
             sort_order,
             reverse,
             optional,
@@ -108,6 +144,7 @@ fn parse_single_column(raw: &str) -> ColumnSpec {
         label: final_label,
         transforms,
         align_right,
+        align_center,
         sort_order,
         reverse,
         optional,
@@ -145,12 +182,23 @@ fn parse_transform(s: &str) -> Option<Transform> {
             Some(Transform::Segment(idx))
         }
         "scope" => {
-            let scopes: Vec<String> = split_top_level(args_str, ',')
+            let mut scopes: Vec<String> = split_top_level(args_str, ',')
                 .into_iter()
                 .map(|a| unquote(a.trim()).to_string())
                 .filter(|s| !s.is_empty())
                 .collect();
+            if scopes.is_empty() {
+                scopes = vec!["regions".to_string(), "zones".to_string()];
+            }
             Some(Transform::Scope(scopes))
+        }
+        "firstof" => {
+            let keys: Vec<String> = split_top_level(args_str, ',')
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            Some(Transform::FirstOf(keys))
         }
         "yesno" => {
             let mut yes: Option<String> = None;
@@ -177,35 +225,137 @@ fn parse_transform(s: &str) -> Option<Transform> {
         }
         "list" => {
             let mut separator = ",".to_string();
+            let mut show = None;
+            let mut undefined = String::new();
             for kv in split_top_level(args_str, ',') {
                 let kv = kv.trim();
                 if let Some(v) = kv.strip_prefix("separator=") {
                     separator = unquote(v).to_string();
+                } else if let Some(v) = kv.strip_prefix("show=") {
+                    show = Some(unquote(v).to_string());
+                } else if let Some(v) = kv.strip_prefix("undefined=") {
+                    undefined = unquote(v).to_string();
                 }
             }
-            Some(Transform::List { separator })
+            Some(Transform::List {
+                separator,
+                show,
+                undefined,
+            })
         }
-        "len" => Some(Transform::Len),
-        "date" => Some(Transform::Date),
+        "len" | "count" => Some(Transform::Len),
+        "date" => {
+            let mut format = None;
+            for kv in split_top_level(args_str, ',') {
+                let kv = kv.trim();
+                if kv.is_empty() {
+                    continue;
+                }
+                if let Some(v) = kv.strip_prefix("format=") {
+                    format = Some(unquote(v).to_string());
+                } else if !kv.contains('=') && format.is_none() {
+                    format = Some(unquote(kv).to_string());
+                }
+            }
+            Some(Transform::Date { format })
+        }
         "iso" => Some(Transform::Iso),
         "lower" => Some(Transform::Lower),
         "upper" => Some(Transform::Upper),
-        "encode" => Some(Transform::Encode(unquote(args_str.trim()).to_string())),
         "slice" => {
-            let mut parts = args_str.split(':');
-            let start = parts.next().and_then(|x| x.trim().parse::<isize>().ok());
-            let end = parts.next().and_then(|x| x.trim().parse::<isize>().ok());
-            let step = parts.next().and_then(|x| x.trim().parse::<isize>().ok());
-            Some(Transform::Slice(start, end, step))
+            let slice_arg = split_top_level(args_str, ',')
+                .into_iter()
+                .next()
+                .unwrap_or_default();
+            let slice_arg = unquote(slice_arg.trim());
+            if !slice_arg.contains(':') {
+                let idx = slice_arg.trim().parse::<isize>().ok();
+                Some(Transform::Slice {
+                    start: None,
+                    end: None,
+                    step: None,
+                    single_index: idx,
+                })
+            } else {
+                let mut parts = slice_arg.split(':');
+                let start = parts.next().and_then(|x| x.trim().parse::<isize>().ok());
+                let end = parts.next().and_then(|x| x.trim().parse::<isize>().ok());
+                let step = parts.next().and_then(|x| x.trim().parse::<isize>().ok());
+                Some(Transform::Slice {
+                    start,
+                    end,
+                    step,
+                    single_index: None,
+                })
+            }
         }
+        "encode" => Some(Transform::Encode(unquote(args_str.trim()).to_string())),
         "decode" => Some(Transform::Decode(unquote(args_str.trim()).to_string())),
         "quota" => Some(Transform::Quota),
+        "sub" => {
+            let parts = split_top_level(args_str, ',');
+            let pat = parts
+                .first()
+                .map(|s| unquote(s.trim()).to_string())
+                .unwrap_or_default();
+            let rep = parts
+                .get(1)
+                .map(|s| unquote(s.trim()).to_string())
+                .unwrap_or_default();
+            Some(Transform::Sub(pat, rep))
+        }
+        "split" => {
+            let sep = unquote(args_str.trim()).to_string();
+            Some(Transform::Split(if sep.is_empty() {
+                " ".to_string()
+            } else {
+                sep
+            }))
+        }
+        "join" => {
+            let sep = unquote(args_str.trim()).to_string();
+            Some(Transform::Join(sep))
+        }
+        "sort" => Some(Transform::Sort),
+        "size" => {
+            let mut units_in = None;
+            let mut units_out = None;
+            let mut precision = None;
+            let mut zero = None;
+            for kv in split_top_level(args_str, ',') {
+                let kv = kv.trim();
+                if let Some(v) = kv.strip_prefix("units_in=") {
+                    units_in = Some(unquote(v).to_string());
+                } else if let Some(v) = kv.strip_prefix("units_out=") {
+                    units_out = Some(unquote(v).to_string());
+                } else if let Some(v) = kv.strip_prefix("precision=") {
+                    precision = unquote(v).parse::<usize>().ok();
+                } else if let Some(v) = kv.strip_prefix("zero=") {
+                    zero = Some(unquote(v).to_string());
+                }
+            }
+            Some(Transform::Size {
+                units_in,
+                units_out,
+                precision,
+                zero,
+            })
+        }
+        "duration" => Some(Transform::Duration),
+        "float" => {
+            let prec = args_str.trim().parse::<usize>().ok();
+            Some(Transform::Float(prec))
+        }
+        "notnull" => Some(Transform::NotNull(unquote(args_str.trim()).to_string())),
+        "uri" => Some(Transform::Uri),
         _ => None,
     }
 }
 
 pub fn eval_column_value(res: &Value, col: &ColumnSpec) -> Value {
-    if let Some(Transform::FirstOf(keys)) = col.transforms.first() {
+    if col.key.is_empty()
+        && let Some(Transform::FirstOf(keys)) = col.transforms.first()
+    {
         let mut chosen = Value::Null;
         for k in keys {
             if (k.starts_with('\'') && k.ends_with('\''))
@@ -288,20 +438,39 @@ fn apply_transform(val: Value, t: &Transform) -> Value {
                 Value::String(no.clone())
             }
         }
-        Transform::List { separator } => match val {
-            Value::Array(arr) => Value::String(
-                arr.iter()
-                    .map(scalar_to_string)
-                    .filter(|s| !s.is_empty())
-                    .collect::<Vec<_>>()
-                    .join(separator),
-            ),
-            Value::Object(map) => Value::String(
-                map.iter()
-                    .map(|(k, v)| format!("{k}={}", scalar_to_string(v)))
-                    .collect::<Vec<_>>()
-                    .join(separator),
-            ),
+        Transform::List {
+            separator,
+            show,
+            undefined,
+        } => match val {
+            Value::Null => Value::String(undefined.clone()),
+            Value::Array(arr) => {
+                if arr.is_empty() {
+                    Value::String(undefined.clone())
+                } else {
+                    Value::String(
+                        arr.iter()
+                            .map(scalar_to_string)
+                            .filter(|s| !s.is_empty())
+                            .collect::<Vec<_>>()
+                            .join(separator),
+                    )
+                }
+            }
+            Value::Object(map) => {
+                if map.is_empty() {
+                    return Value::String(undefined.clone());
+                }
+                let parts: Vec<String> = map
+                    .iter()
+                    .map(|(k, v)| match show.as_deref() {
+                        Some("keys") => k.clone(),
+                        Some("values") => scalar_to_string(v),
+                        _ => format!("{k}={}", scalar_to_string(v)),
+                    })
+                    .collect();
+                Value::String(parts.join(separator))
+            }
             other => other,
         },
         Transform::Len => match val {
@@ -310,10 +479,18 @@ fn apply_transform(val: Value, t: &Transform) -> Value {
             Value::String(s) => Value::Number(s.chars().count().into()),
             _ => Value::Number(0.into()),
         },
-        Transform::Date => {
+        Transform::Date { format } => {
             let s = scalar_to_string(&val);
-            let stripped = s.strip_suffix('Z').unwrap_or(&s);
-            Value::String(stripped.to_string())
+            if s.is_empty() {
+                return Value::String(String::new());
+            }
+            if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&s) {
+                let fmt = format.as_deref().unwrap_or("%Y-%m-%dT%H:%M:%S");
+                Value::String(dt.format(fmt).to_string())
+            } else {
+                let stripped = s.strip_suffix('Z').unwrap_or(&s);
+                Value::String(stripped.to_string())
+            }
         }
         Transform::Iso => {
             let s = scalar_to_string(&val);
@@ -326,7 +503,59 @@ fn apply_transform(val: Value, t: &Transform) -> Value {
         }
         Transform::Lower => Value::String(scalar_to_string(&val).to_ascii_lowercase()),
         Transform::Upper => Value::String(scalar_to_string(&val).to_ascii_uppercase()),
-        Transform::Slice(start, end, step) => {
+        Transform::FirstOf(keys) => {
+            // Chained method form `x.firstof(a, b)`: evaluate keys against `val`!
+            for k in keys {
+                if (k.starts_with('\'') && k.ends_with('\''))
+                    || (k.starts_with('"') && k.ends_with('"'))
+                {
+                    return Value::String(unquote(k).to_string());
+                }
+                let sub_col = parse_single_column(k);
+                let v = eval_column_value(&val, &sub_col);
+                let s = scalar_to_string(&v);
+                if !s.is_empty() {
+                    return v;
+                }
+            }
+            Value::Null
+        }
+        Transform::Slice {
+            start,
+            end,
+            step,
+            single_index,
+        } => {
+            if let Some(idx) = single_index {
+                return match val {
+                    Value::Array(arr) => {
+                        let resolved = if *idx < 0 {
+                            arr.len() as isize + *idx
+                        } else {
+                            *idx
+                        };
+                        if resolved >= 0 && (resolved as usize) < arr.len() {
+                            arr[resolved as usize].clone()
+                        } else {
+                            Value::Null
+                        }
+                    }
+                    Value::String(str_val) => {
+                        let chars: Vec<char> = str_val.chars().collect();
+                        let resolved = if *idx < 0 {
+                            chars.len() as isize + *idx
+                        } else {
+                            *idx
+                        };
+                        if resolved >= 0 && (resolved as usize) < chars.len() {
+                            Value::String(chars[resolved as usize].to_string())
+                        } else {
+                            Value::String(String::new())
+                        }
+                    }
+                    other => other,
+                };
+            }
             let step = step.unwrap_or(1);
             if step == 0 {
                 return Value::Array(vec![]);
@@ -339,7 +568,11 @@ fn apply_transform(val: Value, t: &Transform) -> Value {
             ) -> Vec<usize> {
                 let ilen = len as isize;
                 let norm = |idx: isize| {
-                    let v = if idx < 0 { ilen + idx } else { idx };
+                    let v = if idx < 0 {
+                        ilen.saturating_add(idx)
+                    } else {
+                        idx
+                    };
                     v.clamp(0, ilen)
                 };
                 let mut out = Vec::new();
@@ -348,17 +581,25 @@ fn apply_transform(val: Value, t: &Transform) -> Value {
                     let e = end.map(norm).unwrap_or(ilen);
                     while i < e {
                         out.push(i as usize);
-                        i += step;
+                        match i.checked_add(step) {
+                            Some(next) if next > i => i = next,
+                            _ => break,
+                        }
                     }
                 } else {
                     let mut i = start
-                        .map(|x| if x < 0 { ilen + x } else { x })
+                        .map(|x| if x < 0 { ilen.saturating_add(x) } else { x })
                         .unwrap_or(ilen - 1)
                         .min(ilen - 1);
-                    let e = end.map(|x| if x < 0 { ilen + x } else { x }).unwrap_or(-1);
+                    let e = end
+                        .map(|x| if x < 0 { ilen.saturating_add(x) } else { x })
+                        .unwrap_or(-1);
                     while i > e && i >= 0 {
                         out.push(i as usize);
-                        i += step;
+                        match i.checked_add(step) {
+                            Some(next) if next < i => i = next,
+                            _ => break,
+                        }
                     }
                 }
                 out
@@ -381,6 +622,123 @@ fn apply_transform(val: Value, t: &Transform) -> Value {
                 other => other,
             }
         }
+        Transform::Sub(pat, rep) => {
+            let s = scalar_to_string(&val);
+            if let Ok(re) = regex::Regex::new(pat) {
+                Value::String(re.replace_all(&s, rep.as_str()).into_owned())
+            } else {
+                Value::String(s)
+            }
+        }
+        Transform::Split(sep) => {
+            let s = scalar_to_string(&val);
+            Value::Array(
+                s.split(sep.as_str())
+                    .map(|p| Value::String(p.to_string()))
+                    .collect(),
+            )
+        }
+        Transform::Join(sep) => match val {
+            Value::Array(arr) => Value::String(
+                arr.iter()
+                    .map(scalar_to_string)
+                    .collect::<Vec<_>>()
+                    .join(sep),
+            ),
+            other => other,
+        },
+        Transform::Sort => match val {
+            Value::Array(mut arr) => {
+                arr.sort_by_key(scalar_to_string);
+                Value::Array(arr)
+            }
+            other => other,
+        },
+        Transform::Size {
+            units_in,
+            units_out,
+            precision,
+            zero,
+        } => {
+            fn unit_mult(u: &str) -> f64 {
+                match u {
+                    "B" | "" => 1.0,
+                    "K" | "kB" | "KB" => 1_000.0,
+                    "Ki" | "KiB" => 1024.0,
+                    "M" | "MB" => 1_000_000.0,
+                    "Mi" | "MiB" => 1024.0 * 1024.0,
+                    "G" | "GB" => 1_000_000_000.0,
+                    "Gi" | "GiB" => 1024.0 * 1024.0 * 1024.0,
+                    "T" | "TB" => 1_000_000_000_000.0,
+                    "Ti" | "TiB" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
+                    _ => 1.0,
+                }
+            }
+            let raw_s = scalar_to_string(&val);
+            let parsed = if raw_s.is_empty() {
+                Some(0.0)
+            } else {
+                raw_s.parse::<f64>().ok()
+            };
+            match parsed {
+                Some(n) if n.is_finite() => {
+                    if n == 0.0
+                        && let Some(z) = zero
+                    {
+                        return Value::String(z.clone());
+                    }
+                    let in_mult = units_in.as_deref().map(unit_mult).unwrap_or(1.0);
+                    let bytes = n * in_mult;
+                    if let Some(uo) = units_out.as_deref() {
+                        let out_val = bytes / unit_mult(uo);
+                        let p = precision.unwrap_or(1);
+                        return Value::String(format!("{out_val:.p$}"));
+                    }
+                    let units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
+                    let mut v = bytes;
+                    let mut u = 0;
+                    while v.abs() >= 1024.0 && u + 1 < units.len() {
+                        v /= 1024.0;
+                        u += 1;
+                    }
+                    let p = precision.unwrap_or(1);
+                    Value::String(format!("{v:.p$} {}", units[u]))
+                }
+                _ => Value::String(raw_s),
+            }
+        }
+        Transform::Duration => {
+            let s = scalar_to_string(&val);
+            Value::String(s)
+        }
+        Transform::Float(prec) => {
+            if let Ok(f) = scalar_to_string(&val).parse::<f64>()
+                && f.is_finite()
+            {
+                let p = prec.unwrap_or(2);
+                Value::String(format!("{f:.p$}"))
+            } else {
+                Value::String(scalar_to_string(&val))
+            }
+        }
+        Transform::NotNull(fallback) => {
+            if val.is_null() || scalar_to_string(&val).is_empty() {
+                Value::String(fallback.clone())
+            } else {
+                val
+            }
+        }
+        Transform::Uri => {
+            if let Value::Object(map) = &val
+                && let Some(u) = map
+                    .get("selfLink")
+                    .or_else(|| map.get("uri"))
+                    .and_then(|v| v.as_str())
+            {
+                return Value::String(u.to_string());
+            }
+            val
+        }
         Transform::Encode(enc) => {
             let s = scalar_to_string(&val);
             if enc.eq_ignore_ascii_case("base64") {
@@ -401,7 +759,6 @@ fn apply_transform(val: Value, t: &Transform) -> Value {
                 Value::String(s)
             }
         }
-        Transform::FirstOf(_) => val,
         Transform::Quota => {
             let usage = val.get("usage").and_then(|v| v.as_f64());
             let limit = val.get("limit").and_then(|v| v.as_f64());
@@ -584,21 +941,20 @@ fn apply_bracket_ops(target: &Value, ops: &[&str], rest: &[&str]) -> Option<Valu
         }
         return None;
     }
-    if let Ok(idx) = idx_raw.parse::<isize>() {
-        if let Value::Array(arr) = target {
-            let resolved = if idx < 0 {
-                let p = arr.len() as isize + idx;
-                if p < 0 {
-                    return None;
-                }
-                p as usize
-            } else {
-                idx as usize
-            };
-            let elem = arr.get(resolved)?;
-            return apply_bracket_ops(elem, next_ops, rest);
-        }
-        return None;
+    if let Ok(idx) = idx_raw.parse::<isize>()
+        && let Value::Array(arr) = target
+    {
+        let resolved = if idx < 0 {
+            let p = arr.len() as isize + idx;
+            if p < 0 {
+                return None;
+            }
+            p as usize
+        } else {
+            idx as usize
+        };
+        let elem = arr.get(resolved)?;
+        return apply_bracket_ops(elem, next_ops, rest);
     }
     let map_key = unquote(idx_raw);
     if let Value::Object(map) = target {

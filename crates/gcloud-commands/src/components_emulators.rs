@@ -49,7 +49,59 @@ pub fn dispatch_emulators(
                 .flag("host-port")
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| format!("localhost:{port}"));
+            if let Some(fmt) = ctx
+                .flags
+                .format
+                .as_deref()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+            {
+                let env_key = match *svc {
+                    "pubsub" => "PUBSUB_EMULATOR_HOST",
+                    "firestore" => "FIRESTORE_EMULATOR_HOST",
+                    "datastore" => "DATASTORE_EMULATOR_HOST",
+                    "bigtable" => "BIGTABLE_EMULATOR_HOST",
+                    "spanner" => "SPANNER_EMULATOR_HOST",
+                    _ => "EMULATOR_HOST",
+                };
+                let val = json!({ env_key: hp });
+                let opts = make_display_options(ctx, fmt);
+                return Ok(Some(CommandOutput::ok(gcloud_format::format_single(
+                    &val, &opts,
+                ))));
+            }
             Ok(Some(CommandOutput::ok(emulator_env_init(svc, &hp))))
+        }
+        [svc, "env-unset"] => {
+            if !matches!(
+                *svc,
+                "pubsub" | "firestore" | "datastore" | "bigtable" | "spanner"
+            ) {
+                return Err(GcloudError::InvalidChoice {
+                    command: ctx.command_dot_path.clone(),
+                    choice: (*svc).to_string(),
+                    detail: String::new(),
+                });
+            }
+            let vars: &[&str] = match *svc {
+                "pubsub" => &["PUBSUB_EMULATOR_HOST"],
+                "firestore" => &["FIRESTORE_EMULATOR_HOST"],
+                "datastore" => &[
+                    "DATASTORE_DATASET",
+                    "DATASTORE_EMULATOR_HOST",
+                    "DATASTORE_EMULATOR_HOST_PATH",
+                    "DATASTORE_HOST",
+                    "DATASTORE_PROJECT_ID",
+                ],
+                "bigtable" => &["BIGTABLE_EMULATOR_HOST"],
+                "spanner" => &["SPANNER_EMULATOR_HOST"],
+                _ => &[],
+            };
+            let out = vars
+                .iter()
+                .map(|v| format!("unset {v}\n"))
+                .collect::<String>();
+            Ok(Some(CommandOutput::ok(out)))
         }
         [svc, "start"] => {
             if !matches!(
@@ -107,7 +159,18 @@ fn components_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Command
         "windows" => "Windows",
         other => other,
     };
-    let os_id = std::env::consts::OS.to_ascii_uppercase();
+    let os_id = match std::env::consts::OS {
+        "linux" => "LINUX",
+        "macos" => "MACOSX",
+        "windows" => "WINDOWS",
+        other => other,
+    };
+    let os_file_name = match std::env::consts::OS {
+        "linux" => "linux",
+        "macos" => "darwin",
+        "windows" => "windows",
+        other => other,
+    };
 
     let items: Vec<Value> = OFFICIAL_COMPONENTS
         .iter()
@@ -139,7 +202,7 @@ fn components_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Command
                         "name": std::env::consts::ARCH,
                     },
                     "operating_system": {
-                        "file_name": std::env::consts::OS,
+                        "file_name": os_file_name,
                         "id": os_id,
                         "name": os_name,
                     }
@@ -227,18 +290,33 @@ fn components_remove(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comma
     }
     let mut extras = load_installed_extras(ctx);
     let mut stderr = String::new();
+    let mut changed = false;
     for id in &args.positionals {
+        if find_component(id).is_none() {
+            return Err(GcloudError::CommandError {
+                command: ctx.command_dot_path.clone(),
+                message: format!(
+                    "The following components are unknown [{id}]. Run `gcloud components list` to see all 38 official components."
+                ),
+            });
+        }
         if extras.remove(id) {
+            changed = true;
             stderr.push_str(&format!("Removed component [{id}].\n"));
         } else if is_native_builtin(id) {
             stderr.push_str(&format!(
                 "Component [{id}] is natively built into gcloud-rs and cannot be removed.\n"
             ));
         } else {
-            stderr.push_str(&format!("Component [{id}] is not currently installed.\n"));
+            return Err(GcloudError::CommandError {
+                command: ctx.command_dot_path.clone(),
+                message: format!("Component [{id}] is not currently installed."),
+            });
         }
     }
-    save_installed_extras(ctx, &extras)?;
+    if changed {
+        save_installed_extras(ctx, &extras)?;
+    }
     Ok(CommandOutput::with_stderr(String::new(), stderr))
 }
 

@@ -46,11 +46,14 @@ pub fn validate_filter(expr: &str) -> Result<(), String> {
             if w == "==" || contains_unquoted(w, "==") {
                 return Err(format!("Malformed operator in filter [{trimmed}]."));
             }
-            let is_neq_list = (w.ends_with("!=")
-                && i + 1 < raw_tokens.len()
-                && raw_tokens[i + 1] == Token::LParen)
-                || (w == "!=" && i + 1 < raw_tokens.len() && raw_tokens[i + 1] == Token::LParen);
-            if is_neq_list {
+            // Only `=` and `:` allow list operands `(...)`; `!=`, `<`, `<=`, `>`, `>=`, `~`, `!~` before `(` are invalid
+            let is_bad_op_before_list = i + 1 < raw_tokens.len()
+                && raw_tokens[i + 1] == Token::LParen
+                && (matches!(w.as_str(), "!=" | "<=" | ">=" | "<" | ">" | "~" | "!~")
+                    || ["!=", "<=", ">=", "!~", "<", ">", "~"]
+                        .iter()
+                        .any(|op| w.ends_with(op) && !has_completed_operator(w)));
+            if is_bad_op_before_list {
                 return Err(format!("Term operand expected in filter [{trimmed}]."));
             }
         }
@@ -153,12 +156,16 @@ pub fn validate_filter(expr: &str) -> Result<(), String> {
                         *has_and = true;
                     }
                 }
-                if let Some((pos, op)) = find_operator_outside_quotes(w)
-                    && matches!(op, "~" | "!~")
-                {
-                    let pat = unquote(&w[pos + op.len()..]);
-                    if let Err(e) = Regex::new(pat) {
-                        return Err(format!("Filter expression RE pattern [{pat}]: {e}"));
+                if let Some((pos, op)) = find_operator_outside_quotes(w) {
+                    let rhs_raw = &w[pos + op.len()..];
+                    if rhs_raw.is_empty() {
+                        return Err(format!("Term operand expected in filter [{trimmed}]."));
+                    }
+                    if matches!(op, "~" | "!~") {
+                        let pat = unquote_unescape(rhs_raw);
+                        if let Err(e) = Regex::new(&pat) {
+                            return Err(format!("Filter expression RE pattern [{pat}]: {e}"));
+                        }
                     }
                 }
                 prev_was_term = true;
@@ -172,65 +179,82 @@ pub fn validate_filter(expr: &str) -> Result<(), String> {
 }
 
 fn contains_unquoted(s: &str, needle: &str) -> bool {
-    let bytes = s.as_bytes();
-    let mut in_quote: Option<u8> = None;
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
+    let mut in_quote: Option<char> = None;
+    let mut escaped = false;
+    for (i, ch) in s.char_indices() {
         if let Some(q) = in_quote {
-            if b == b'\\' && i + 1 < bytes.len() {
-                i += 2;
+            if escaped {
+                escaped = false;
                 continue;
             }
-            if b == q {
+            if ch == '\\' {
+                escaped = true;
+                continue;
+            }
+            if ch == q {
                 in_quote = None;
             }
-            i += 1;
             continue;
         }
-        if b == b'"' || b == b'\'' {
-            in_quote = Some(b);
-            i += 1;
+        if ch == '"' || ch == '\'' {
+            in_quote = Some(ch);
             continue;
         }
         if s[i..].starts_with(needle) {
             return true;
         }
-        i += 1;
     }
     false
 }
 
 fn find_operator_outside_quotes(term: &str) -> Option<(usize, &'static str)> {
     const OPS: &[&str] = &["!=", "!~", "<=", ">=", "=", "~", ":", "<", ">"];
-    let bytes = term.as_bytes();
-    let mut in_quote: Option<u8> = None;
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
+    let mut in_quote: Option<char> = None;
+    let mut escaped = false;
+    for (i, ch) in term.char_indices() {
         if let Some(q) = in_quote {
-            if b == b'\\' && i + 1 < bytes.len() {
-                i += 2;
+            if escaped {
+                escaped = false;
                 continue;
             }
-            if b == q {
+            if ch == '\\' {
+                escaped = true;
+                continue;
+            }
+            if ch == q {
                 in_quote = None;
             }
-            i += 1;
             continue;
         }
-        if b == b'"' || b == b'\'' {
-            in_quote = Some(b);
-            i += 1;
+        if ch == '"' || ch == '\'' {
+            in_quote = Some(ch);
             continue;
         }
         let rest = &term[i..];
         if let Some(&op) = OPS.iter().find(|&&op| rest.starts_with(op)) {
             return Some((i, op));
         }
-        i += 1;
     }
     None
+}
+
+/// Returns true iff `w` already has a comparison operator with a non-empty RHS (e.g. `id!=foo=`),
+/// so a trailing `=`/`:`/etc. is part of the value, NOT a dangling operator awaiting the next token.
+fn has_completed_operator(w: &str) -> bool {
+    if let Some((pos, op)) = find_operator_outside_quotes(w) {
+        pos + op.len() < w.len()
+    } else {
+        false
+    }
+}
+
+/// Returns true iff `w` ends with a comparison operator that has no RHS yet (e.g. `name=`, `count>=`).
+fn ends_with_dangling_operator(w: &str) -> bool {
+    if let Some((pos, op)) = find_operator_outside_quotes(w) {
+        pos + op.len() == w.len()
+    } else {
+        false
+    }
 }
 
 /// Evaluate a gcloud `--filter` expression against a JSON resource.
@@ -255,6 +279,7 @@ fn merge_spaced_operators(tokens: Vec<Token>) -> Vec<Token> {
         let in_list = if i + 1 < tokens.len()
             && let Token::Word(lhs) = &tokens[i]
             && tokens[i + 1] == Token::LParen
+            && ends_with_dangling_operator(lhs)
             && ((lhs.ends_with('=')
                 && !lhs.ends_with("!=")
                 && !lhs.ends_with("<=")
@@ -264,6 +289,7 @@ fn merge_spaced_operators(tokens: Vec<Token>) -> Vec<Token> {
             Some((lhs.clone(), i + 2))
         } else if i + 2 < tokens.len()
             && let Token::Word(lhs) = &tokens[i]
+            && !has_completed_operator(lhs)
             && let Token::Word(op) = &tokens[i + 1]
             && matches!(op.as_str(), "=" | ":")
             && tokens[i + 2] == Token::LParen
@@ -275,10 +301,10 @@ fn merge_spaced_operators(tokens: Vec<Token>) -> Vec<Token> {
         if let Some((prefix, start)) = in_list {
             let mut j = start;
             let mut vals = Vec::new();
-            let mut valid = false;
+            let mut closed_cleanly = false;
             while j < tokens.len() {
                 if tokens[j] == Token::RParen {
-                    valid = !vals.is_empty();
+                    closed_cleanly = true;
                     j += 1;
                     break;
                 }
@@ -294,21 +320,27 @@ fn merge_spaced_operators(tokens: Vec<Token>) -> Vec<Token> {
                     break;
                 }
             }
-            if valid {
-                out.push(Token::LParen);
-                for (vi, v) in vals.into_iter().enumerate() {
-                    if vi > 0 {
-                        out.push(Token::Or);
+            if closed_cleanly {
+                if vals.is_empty() {
+                    // Empty IN-list `key=()` is valid in Python gcloud and matches nothing
+                    out.push(Token::Word("__GCLOUD_RS_NEVER_MATCH__=1".to_string()));
+                } else {
+                    out.push(Token::LParen);
+                    for (vi, v) in vals.into_iter().enumerate() {
+                        if vi > 0 {
+                            out.push(Token::Or);
+                        }
+                        out.push(Token::Word(format!("{prefix}{v}")));
                     }
-                    out.push(Token::Word(format!("{prefix}{v}")));
+                    out.push(Token::RParen);
                 }
-                out.push(Token::RParen);
                 i = j;
                 continue;
             }
         }
         if i + 2 < tokens.len()
             && let Token::Word(lhs) = &tokens[i]
+            && !has_completed_operator(lhs)
             && let Token::Word(op) = &tokens[i + 1]
             && matches!(
                 op.as_str(),
@@ -320,12 +352,10 @@ fn merge_spaced_operators(tokens: Vec<Token>) -> Vec<Token> {
             i += 3;
             continue;
         }
-        // Also handle `name= default` (operator attached to lhs)
+        // Also handle `name= default` (only when `lhs` has a dangling operator, NOT `id!=foo=`)
         if i + 1 < tokens.len()
             && let Token::Word(lhs) = &tokens[i]
-            && ["!=", "!~", "<=", ">=", "=", "~", ":", "<", ">"]
-                .iter()
-                .any(|op| lhs.ends_with(op))
+            && ends_with_dangling_operator(lhs)
             && let Token::Word(rhs) = &tokens[i + 1]
         {
             out.push(Token::Word(format!("{lhs}{rhs}")));
@@ -389,9 +419,7 @@ fn tokenize(input: &str) -> Vec<Token> {
                 Some(Token::Word(w))
                     if matches!(w.as_str(), "=" | "!=" | ":" | "~" | "!~" | "<" | "<=" | ">" | ">=")
                         || w.ends_with(',')
-                        || ["!=", "!~", "<=", ">=", "=", "~", ":", "<", ">"]
-                            .iter()
-                            .any(|op| w.ends_with(op))
+                        || ends_with_dangling_operator(w)
             );
         if chars[i] == '-'
             && !prev_is_value_context
@@ -410,17 +438,11 @@ fn tokenize(input: &str) -> Vec<Token> {
                 i += 1;
                 while i < chars.len() && chars[i] != q {
                     if chars[i] == '\\' && i + 1 < chars.len() {
-                        let next_c = chars[i + 1];
-                        if next_c == q || next_c == '\\' {
-                            i += 1;
-                            word.push(chars[i]);
-                            i += 1;
-                        } else {
-                            // Preserve regex escapes like `\d`, `\w`, `\.` inside quoted strings!
-                            word.push('\\');
-                            word.push(next_c);
-                            i += 2;
-                        }
+                        // Preserve backslash escapes verbatim in Token::Word so quote-aware
+                        // scanners never misidentify escaped inner quotes (`\"`) as closing quotes.
+                        word.push('\\');
+                        word.push(chars[i + 1]);
+                        i += 2;
                     } else {
                         word.push(chars[i]);
                         i += 1;
@@ -511,56 +533,52 @@ fn eval_atom(res: &Value, tokens: &[Token], pos: &mut usize) -> bool {
 }
 
 fn eval_term(res: &Value, term: &str) -> bool {
-    // Find the earliest comparison operator outside quotes so `foo:a=b` splits on `:` not `=`
-    let ops = ["!=", "!~", "<=", ">=", "=", "~", ":", "<", ">"];
-    let bytes = term.as_bytes();
-    let mut in_quote: Option<u8> = None;
-    let mut best: Option<(usize, &str)> = None;
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = in_quote {
-            if b == b'\\' && i + 1 < bytes.len() {
-                i += 2;
-                continue;
-            }
-            if b == q {
-                in_quote = None;
-            }
-            i += 1;
-            continue;
-        }
-        if b == b'"' || b == b'\'' {
-            in_quote = Some(b);
-            i += 1;
-            continue;
-        }
-        let rest = &term[i..];
-        if let Some(&op) = ops.iter().find(|&&op| rest.starts_with(op)) {
-            best = Some((i, op));
-            break;
-        }
-        i += 1;
+    if term == "__GCLOUD_RS_NEVER_MATCH__=1" {
+        return false;
     }
-    if let Some((pos, op)) = best {
+    if let Some((pos, op)) = find_operator_outside_quotes(term) {
         let lhs = term[..pos].trim();
         let rhs = &term[pos + op.len()..];
-        return eval_comparison(res, lhs, op, unquote(rhs));
+        let rhs_unescaped = unquote_unescape(rhs);
+        return eval_comparison(res, lhs, op, &rhs_unescaped);
     }
     // Global substring search on whole serialized resource
-    let needle = unquote(term).to_ascii_lowercase();
+    let needle = unquote_unescape(term).to_ascii_lowercase();
     res.to_string().to_ascii_lowercase().contains(&needle)
 }
 
-fn unquote(s: &str) -> &str {
+fn unquote_unescape(s: &str) -> String {
     let s = s.trim();
-    if (s.starts_with('"') && s.ends_with('"') && s.len() >= 2)
-        || (s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2)
-    {
-        &s[1..s.len() - 1]
+    let quote = if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
+        Some('"')
+    } else if s.len() >= 2 && s.starts_with('\'') && s.ends_with('\'') {
+        Some('\'')
     } else {
-        s
+        None
+    };
+    let Some(q) = quote else {
+        return s.to_string();
+    };
+    let inner = &s[1..s.len() - 1];
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if let Some(next_c) = chars.next() {
+                if next_c == q || next_c == '\\' {
+                    out.push(next_c);
+                } else {
+                    out.push('\\');
+                    out.push(next_c);
+                }
+            } else {
+                out.push('\\');
+            }
+        } else {
+            out.push(c);
+        }
     }
+    out
 }
 
 fn eval_comparison(res: &Value, path: &str, op: &str, rhs: &str) -> bool {

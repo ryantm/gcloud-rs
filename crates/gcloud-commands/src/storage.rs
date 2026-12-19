@@ -88,19 +88,35 @@ fn storage_ls(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
         return Ok(CommandOutput::ok(stdout));
     }
 
+    let recursive = args.bool_flag("recursive");
+    let all_versions = args.bool_flag("all-versions");
     let mut stdout = String::new();
     for target in &args.positionals {
-        let (bucket, prefix) = strip_gs_bucket(target);
+        let (bucket, prefix_opt) = strip_gs_bucket(target);
+        let enc_bucket = encode_bucket(bucket);
+        let is_wildcard = prefix_opt.is_some_and(|p| p.contains('*') || p.contains('?'));
+        let has_multi_seg_wild = prefix_opt.is_some_and(|p| {
+            p.contains("**") || p.find(['*', '?']).is_some_and(|pos| p[pos..].contains('/'))
+        });
+        let api_prefix = prefix_opt.map(|p| {
+            let before_star = p.split('*').next().unwrap_or(p);
+            before_star.split('?').next().unwrap_or(before_star)
+        });
         let mut page_token: Option<String> = None;
         loop {
-            let mut q = vec![("alt", "json"), ("delimiter", "/"), ("projection", "noAcl")];
-            if let Some(p) = prefix {
+            let mut q = vec![("alt", "json"), ("projection", "noAcl")];
+            if !recursive && !has_multi_seg_wild {
+                q.push(("delimiter", "/"));
+            }
+            if all_versions {
+                q.push(("versions", "true"));
+            }
+            if let Some(p) = api_prefix.filter(|s| !s.is_empty()) {
                 q.push(("prefix", p));
             }
             if let Some(ref pt) = page_token {
                 q.push(("pageToken", pt.as_str()));
             }
-            let enc_bucket = encode_bucket(bucket);
             let val = api_get(
                 ctx,
                 "storage",
@@ -111,13 +127,48 @@ fn storage_ls(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
             if let Some(items) = val.get("items").and_then(|v| v.as_array()) {
                 for obj in items {
                     if let Some(name) = obj.get("name").and_then(|v| v.as_str()) {
-                        stdout.push_str(&format!("gs://{bucket}/{name}\n"));
+                        if let Some(pat) = prefix_opt {
+                            if is_wildcard {
+                                if !gcs_glob_match(pat, name) {
+                                    continue;
+                                }
+                            } else if !pat.ends_with('/') {
+                                let dir_prefix = format!("{pat}/");
+                                if name != pat && !name.starts_with(&dir_prefix) {
+                                    continue;
+                                }
+                            }
+                        }
+                        if all_versions
+                            && let Some(gen_s) = obj.get("generation").and_then(|v| {
+                                v.as_str()
+                                    .map(|s| s.to_string())
+                                    .or_else(|| v.as_i64().map(|n| n.to_string()))
+                            })
+                        {
+                            stdout.push_str(&format!("gs://{bucket}/{name}#{gen_s}\n"));
+                        } else {
+                            stdout.push_str(&format!("gs://{bucket}/{name}\n"));
+                        }
                     }
                 }
             }
-            if let Some(prefixes) = val.get("prefixes").and_then(|v| v.as_array()) {
+            if !recursive && let Some(prefixes) = val.get("prefixes").and_then(|v| v.as_array()) {
                 for p in prefixes {
                     if let Some(ps) = p.as_str() {
+                        if let Some(pat) = prefix_opt {
+                            if is_wildcard {
+                                let trimmed_p = ps.trim_end_matches('/');
+                                if !gcs_glob_match(pat, ps) && !gcs_glob_match(pat, trimmed_p) {
+                                    continue;
+                                }
+                            } else if !pat.ends_with('/') {
+                                let dir_prefix = format!("{pat}/");
+                                if ps != dir_prefix && !ps.starts_with(&dir_prefix) {
+                                    continue;
+                                }
+                            }
+                        }
                         stdout.push_str(&format!("gs://{bucket}/{ps}\n"));
                     }
                 }
@@ -679,12 +730,39 @@ fn storage_rm(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
     for raw in &args.positionals {
         let (bucket, obj) = strip_gs_bucket(raw);
         let enc_bucket = encode_bucket(bucket);
+        // Never delete a bare bucket or trailing-slash directory prefix without --recursive
+        if obj.is_none() && !recursive {
+            return Err(GcloudError::CommandError {
+                command: ctx.command_dot_path.clone(),
+                message: format!(
+                    "Cannot delete bucket [gs://{bucket}/] without --recursive. Use --recursive or `gcloud storage buckets delete`."
+                ),
+            });
+        }
+        if let Some(o) = obj
+            && o.ends_with('/')
+            && !recursive
+        {
+            return Err(GcloudError::CommandError {
+                command: ctx.command_dot_path.clone(),
+                message: format!(
+                    "Cannot delete directory prefix [gs://{bucket}/{o}] without --recursive."
+                ),
+            });
+        }
         let is_wildcard = obj.is_some_and(|o| o.contains('*') || o.contains('?'));
         let has_double_star = obj.is_some_and(|o| o.contains("**"));
         let has_multi_seg_wild =
             obj.is_some_and(|o| o.find(['*', '?']).is_some_and(|pos| o[pos..].contains('/')));
-        if recursive || all_versions || is_wildcard || obj.is_some_and(|o| o.ends_with('/')) {
-            let prefix_clean = obj.map(|o| {
+        if recursive || all_versions || is_wildcard {
+            let (obj_no_gen, explicit_gen) = match obj {
+                Some(o) => {
+                    let (n, g) = split_object_generation(o);
+                    (Some(n), g)
+                }
+                None => (None, None),
+            };
+            let prefix_clean = obj_no_gen.map(|o| {
                 let before_star = o.split('*').next().unwrap_or(o);
                 before_star.split('?').next().unwrap_or(before_star)
             });
@@ -707,17 +785,33 @@ fn storage_rm(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
                 "items",
                 "pageToken",
             )?;
+            let mut deleted_count = 0usize;
             for item in items {
                 let Some(name) = item.get("name").and_then(|v| v.as_str()) else {
                     continue;
                 };
-                if is_wildcard
-                    && let Some(pat) = obj
-                    && !gcs_glob_match(pat, name)
+                let item_gen = item.get("generation").and_then(|v| {
+                    v.as_str()
+                        .map(|s| s.to_string())
+                        .or_else(|| v.as_i64().map(|n| n.to_string()))
+                });
+                if let Some(eg) = explicit_gen
+                    && item_gen.as_deref() != Some(eg)
                 {
                     continue;
                 }
-                if !is_wildcard && let Some(target) = obj.filter(|o| !o.ends_with('/')) {
+                if is_wildcard && let Some(pat) = obj_no_gen {
+                    let matched = if recursive {
+                        let rec_pat = format!("{pat}/**");
+                        gcs_glob_match(pat, name) || gcs_glob_match(&rec_pat, name)
+                    } else {
+                        gcs_glob_match(pat, name)
+                    };
+                    if !matched {
+                        continue;
+                    }
+                }
+                if !is_wildcard && let Some(target) = obj_no_gen.filter(|o| !o.ends_with('/')) {
                     if recursive {
                         // Never delete sibling prefixes (e.g. `rm -r gs://b/dir` must NOT delete `dir2/keep.txt`)
                         let dir_prefix = format!("{target}/");
@@ -729,15 +823,7 @@ fn storage_rm(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
                     }
                 }
                 let enc_obj = utf8_percent_encode(name, GCS_OBJECT_ENCODE_SET).to_string();
-                let gen_str = if all_versions {
-                    item.get("generation").and_then(|v| {
-                        v.as_str()
-                            .map(|s| s.to_string())
-                            .or_else(|| v.as_i64().map(|n| n.to_string()))
-                    })
-                } else {
-                    None
-                };
+                let gen_str = if all_versions { item_gen } else { None };
                 let mut dq = vec![("alt", "json")];
                 if let Some(ref g) = gen_str {
                     dq.push(("generation", g.as_str()));
@@ -752,6 +838,7 @@ fn storage_rm(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
                     None,
                 ) {
                     Ok(_) => {
+                        deleted_count += 1;
                         if ctx.user_output_enabled() {
                             if let Some(ref g) = gen_str {
                                 stderr.push_str(&format!("Removing gs://{bucket}/{name}#{g}...\n"));
@@ -767,7 +854,7 @@ fn storage_rm(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
                 }
             }
             if obj.is_none() && recursive {
-                let _ = api_mutate(
+                match api_mutate(
                     ctx,
                     "DELETE",
                     "storage",
@@ -775,10 +862,24 @@ fn storage_rm(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
                     &format!("storage/v1/b/{enc_bucket}"),
                     &[("alt", "json")],
                     None,
-                )?;
-                if ctx.user_output_enabled() {
-                    stderr.push_str(&format!("Removing gs://{bucket}/...\n"));
+                ) {
+                    Ok(_) => {
+                        deleted_count += 1;
+                        if ctx.user_output_enabled() {
+                            stderr.push_str(&format!("Removing gs://{bucket}/...\n"));
+                        }
+                    }
+                    Err(e) if continue_on_error => {
+                        stderr.push_str(&format!("{e}\n"));
+                    }
+                    Err(e) => return Err(e),
                 }
+            }
+            if deleted_count == 0 && !continue_on_error {
+                return Err(GcloudError::CommandError {
+                    command: ctx.command_dot_path.clone(),
+                    message: format!("The following URLs matched no objects or files:\n-{raw}"),
+                });
             }
         } else if let Some(o) = obj {
             let (obj_name, generation) = split_object_generation(o);

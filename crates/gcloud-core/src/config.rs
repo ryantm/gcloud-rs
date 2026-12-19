@@ -83,6 +83,13 @@ impl ConfigStore {
         }
     }
 
+    pub fn validate_active_config(&self) -> Result<()> {
+        if !self.active_config_name.eq_ignore_ascii_case("NONE") {
+            validate_config_name(&self.active_config_name)?;
+        }
+        Ok(())
+    }
+
     pub fn configurations_dir(&self) -> PathBuf {
         self.config_dir.join("configurations")
     }
@@ -162,19 +169,51 @@ impl ConfigStore {
                 out.push_str(&format!("{k} = {v}\n"));
             }
         }
-        let tmp_path = path.with_extension(format!(
-            "tmp.{}.{}",
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("config");
+        let tmp_path = path.with_file_name(format!(
+            ".{file_name}.tmp.{}.{}",
             std::process::id(),
             uuid::Uuid::new_v4().simple()
         ));
-        {
+        let preserve_private = {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let existing_private = fs::metadata(path)
+                    .map(|m| (m.permissions().mode() & 0o077) == 0)
+                    .unwrap_or(false);
+                let has_secret = sections
+                    .get("proxy")
+                    .is_some_and(|m| m.contains_key("password"));
+                existing_private || has_secret
+            }
+            #[cfg(not(unix))]
+            {
+                false
+            }
+        };
+        let write_res = (|| -> Result<()> {
             use std::io::Write;
-            let mut f = fs::File::create(&tmp_path)?;
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            if preserve_private {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts.open(&tmp_path)?;
             f.write_all(out.as_bytes())?;
             f.sync_all()?;
+            fs::rename(&tmp_path, path)?;
+            Ok(())
+        })();
+        if write_res.is_err() {
+            let _ = fs::remove_file(&tmp_path);
         }
-        fs::rename(&tmp_path, path)?;
-        Ok(())
+        write_res
     }
 
     pub fn get_property(&self, section: &str, name: &str, flags: &GlobalFlags) -> Option<String> {
@@ -316,11 +355,16 @@ impl ConfigStore {
 
     pub fn get_bool(&self, section: &str, name: &str, flags: &GlobalFlags) -> bool {
         self.get_property(section, name, flags)
-            .map(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes" | "on"))
+            .map(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "true" | "1" | "yes" | "y" | "on"
+                )
+            })
             .unwrap_or(false)
     }
 
-    pub fn set_property(&self, section: &str, name: &str, value: &str) -> Result<()> {
+    fn validate_ini_kv(section: &str, name: &str, value: &str) -> Result<()> {
         if section.contains('\n')
             || section.contains('\r')
             || name.contains('\n')
@@ -334,12 +378,29 @@ impl ConfigStore {
                     .into(),
             });
         }
+        if section.is_empty()
+            || name.is_empty()
+            || section.contains(['[', ']', '=', '#', ';'])
+            || name.contains(['[', ']', '=', '#', ';'])
+            || name.chars().any(char::is_whitespace)
+        {
+            return Err(GcloudError::CommandError {
+                command: "gcloud.config.set".into(),
+                message: format!("Invalid property name [{section}/{name}]."),
+            });
+        }
+        Ok(())
+    }
+
+    pub fn set_property(&self, section: &str, name: &str, value: &str) -> Result<()> {
+        Self::validate_ini_kv(section, name, value)?;
         if self.active_config_name.eq_ignore_ascii_case("NONE") {
             return Err(GcloudError::CommandError {
                 command: "gcloud.config.set".into(),
                 message: "Properties in configuration [NONE] cannot be set.".into(),
             });
         }
+        self.validate_active_config()?;
         let path = self.active_config_file();
         if self.active_config_name != "default" && !path.exists() {
             return Err(GcloudError::CommandError {
@@ -359,19 +420,7 @@ impl ConfigStore {
     }
 
     pub fn set_installation_property(&self, section: &str, name: &str, value: &str) -> Result<()> {
-        if section.contains('\n')
-            || section.contains('\r')
-            || name.contains('\n')
-            || name.contains('\r')
-            || value.contains('\n')
-            || value.contains('\r')
-        {
-            return Err(GcloudError::CommandError {
-                command: "gcloud.config.set".into(),
-                message: "Property sections, names, and values may not contain newline characters."
-                    .into(),
-            });
-        }
+        Self::validate_ini_kv(section, name, value)?;
         let root = Self::find_sdk_root().ok_or_else(|| GcloudError::CommandError {
             command: "gcloud.config.set".into(),
             message: "Unable to locate Google Cloud SDK installation directory.".into(),
@@ -492,12 +541,14 @@ impl ConfigStore {
             None
         }
 
-        if let Ok(root) = std::env::var("GCLOUD_SDK_ROOT")
-            && !root.is_empty()
-        {
-            let p = PathBuf::from(root);
-            if p.exists() {
-                return Some(p);
+        for env_key in ["GCLOUD_SDK_ROOT", "CLOUDSDK_ROOT_DIR"] {
+            if let Ok(root) = std::env::var(env_key)
+                && !root.is_empty()
+            {
+                let p = PathBuf::from(root);
+                if p.exists() {
+                    return Some(p);
+                }
             }
         }
         let mut found_gcloud_on_path = false;
@@ -784,7 +835,9 @@ impl ConfigStore {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
         fs::rename(&old_path, &new_path)?;
-        if old_name == self.active_config_name || persisted_active.as_deref() == Some(old_name) {
+        if persisted_active.as_deref() == Some(old_name)
+            || (persisted_active.is_none() && old_name == "default")
+        {
             fs::write(self.config_dir.join("active_config"), new_name)?;
         }
         Ok(())
@@ -995,12 +1048,14 @@ impl RuntimeContext {
             format!("gl-rust/{}", env!("CARGO_PKG_VERSION"))
         };
 
-        let env_name = std::env::var("CLOUDSDK_METRICS_ENVIRONMENT")
-            .ok()
+        let env_name = self
+            .config
+            .get_property("metrics", "environment", &self.flags)
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "None".to_string());
-        let env_ver = std::env::var("CLOUDSDK_METRICS_ENVIRONMENT_VERSION")
-            .ok()
+        let env_ver = self
+            .config
+            .get_property("metrics", "environment_version", &self.flags)
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "None".to_string());
         let os_ver_short = os_release.split('-').next().unwrap_or(&os_release);

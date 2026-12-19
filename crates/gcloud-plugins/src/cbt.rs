@@ -99,7 +99,8 @@ fn execute_cbt(
                     q.push(("pageToken", pt.as_str()));
                 }
                 let qs = gcloud_http::build_query_string(&q);
-                let url = format!("{base}v2/projects/{proj}/instances?{qs}");
+                let enc_proj = gcloud_http::encode_path_segment(&proj);
+                let url = format!("{base}v2/projects/{enc_proj}/instances?{qs}");
                 let resp = http.api_request(ctx, "GET", &url, Some(&tok), None, None)?;
                 if !resp.is_success() {
                     return Err(format_api_error("cbt.listinstances", &resp));
@@ -142,7 +143,9 @@ fn execute_cbt(
                     q.push(("pageToken", pt.as_str()));
                 }
                 let qs = gcloud_http::build_query_string(&q);
-                let url = format!("{base}v2/projects/{proj}/instances/{inst}/tables?{qs}");
+                let enc_proj = gcloud_http::encode_path_segment(&proj);
+                let enc_inst = gcloud_http::encode_path_segment(inst);
+                let url = format!("{base}v2/projects/{enc_proj}/instances/{enc_inst}/tables?{qs}");
                 let resp = http.api_request(ctx, "GET", &url, Some(&tok), None, None)?;
                 if !resp.is_success() {
                     return Err(format_api_error("cbt.ls", &resp));
@@ -172,7 +175,9 @@ fn execute_cbt(
             let http = HttpClient::from_context(ctx)?;
             let tok = AuthManager::get_access_token(ctx, &http)?;
             let base = resolve_bt_base(ctx);
-            let url = format!("{base}v2/projects/{proj}/instances/{inst}/tables?alt=json");
+            let enc_proj = gcloud_http::encode_path_segment(&proj);
+            let enc_inst = gcloud_http::encode_path_segment(inst);
+            let url = format!("{base}v2/projects/{enc_proj}/instances/{enc_inst}/tables?alt=json");
             let body = json!({"tableId": tbl, "table": {}});
             let resp = http.api_request(ctx, "POST", &url, Some(&tok), Some(&body), None)?;
             if !resp.is_success() {
@@ -189,7 +194,10 @@ fn execute_cbt(
             let http = HttpClient::from_context(ctx)?;
             let tok = AuthManager::get_access_token(ctx, &http)?;
             let base = resolve_bt_base(ctx);
-            let url = format!("{base}v2/projects/{proj}/instances/{inst}/tables/{tbl}?alt=json");
+            let enc_proj = gcloud_http::encode_path_segment(&proj);
+            let enc_inst = gcloud_http::encode_path_segment(inst);
+            let enc_tbl = gcloud_http::encode_path_segment(tbl);
+            let url = format!("{base}v2/projects/{enc_proj}/instances/{enc_inst}/tables/{enc_tbl}?alt=json");
             let resp = http.api_request(ctx, "DELETE", &url, Some(&tok), None, None)?;
             if !resp.is_success() {
                 return Err(format_api_error("cbt.deletetable", &resp));

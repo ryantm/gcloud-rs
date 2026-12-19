@@ -178,6 +178,37 @@ pub fn validate_region_label(command: &str, flag: &str, val: &str) -> Result<()>
     Ok(())
 }
 
+/// Reject `?`, `#`, control chars, and `.`/`..` traversal segments in relative API paths
+/// so user-supplied resource names can never truncate/mutate a REST endpoint (e.g. child delete -> parent delete).
+pub fn validate_api_path(command: &str, path: &str) -> Result<()> {
+    if path.contains('?')
+        || path.contains('#')
+        || path.contains('\r')
+        || path.contains('\n')
+        || path.contains('\0')
+    {
+        return Err(gcloud_core::GcloudError::InvalidArgument {
+            command: command.to_string(),
+            flag: "RESOURCE".into(),
+            message: format!(
+                "Invalid resource path '{path}': contains disallowed URL character ('?', '#', or control byte)."
+            ),
+        });
+    }
+    for seg in path.split('/') {
+        if seg == "." || seg == ".." {
+            return Err(gcloud_core::GcloudError::InvalidArgument {
+                command: command.to_string(),
+                flag: "RESOURCE".into(),
+                message: format!(
+                    "Invalid resource path '{path}': path traversal segment '{seg}' is not allowed."
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Join an API base URL (potentially overridden with a versioned path like
 /// `http://127.0.0.1:4443/storage/v1/`) with a relative API path without duplicating
 /// an overlapping path prefix (e.g. `storage/v1/` or `v1/`).
@@ -209,6 +240,7 @@ pub fn api_get_with_headers(
     query: &[(&str, &str)],
     extra_headers: Option<&indexmap::IndexMap<String, String>>,
 ) -> Result<Value> {
+    validate_api_path(&ctx.command_dot_path, path)?;
     let http = HttpClient::from_context(ctx)?;
     let token = AuthManager::get_access_token(ctx, &http)?;
     let base = ctx.resolve_api_base_url(api_name, default_base);
@@ -323,6 +355,7 @@ fn api_list_paginated_inner(
     extra_headers: Option<&indexmap::IndexMap<String, String>>,
     flush_empty_json_on_error: bool,
 ) -> Result<Vec<Value>> {
+    validate_api_path(&ctx.command_dot_path, path)?;
     let http = HttpClient::from_context(ctx)?;
     let token = AuthManager::get_access_token(ctx, &http)?;
     let base = ctx.resolve_api_base_url(api_name, default_base);
@@ -344,6 +377,7 @@ fn api_list_paginated_inner(
         let resp = http.api_request(ctx, "GET", &url, Some(&token), None, extra_headers)?;
         if !resp.is_success() {
             if flush_empty_json_on_error
+                && ctx.user_output_enabled()
                 && ctx.flags.format.as_deref() == Some("json")
                 && all_items.is_empty()
             {
@@ -358,6 +392,7 @@ fn api_list_paginated_inner(
         }
         if let Some(lim) = ctx.flags.limit
             && ctx.flags.filter.is_none()
+            && ctx.flags.flatten.is_empty()
             && all_items.len() >= lim
         {
             break;
@@ -406,6 +441,7 @@ pub fn api_mutate(
     query: &[(&str, &str)],
     body: Option<&Value>,
 ) -> Result<Value> {
+    validate_api_path(&ctx.command_dot_path, path)?;
     let http = HttpClient::from_context(ctx)?;
     let token = AuthManager::get_access_token(ctx, &http)?;
     let base = ctx.resolve_api_base_url(api_name, default_base);

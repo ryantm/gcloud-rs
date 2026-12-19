@@ -1,289 +1,307 @@
 # gcloud-rs Byte-for-Byte Parity & Benchmark Report
 
 - **Upstream Google Cloud SDK**: `594.0.0` (`python/3.14.10`)
-- **Parity Pass Rate**: **280/280** (100.0%)
-- **Wire Byte-for-Byte Exact**: **179/179**
-- **Speedup vs Python gcloud**: **median 93.2x** (mean 140.6x, max 459.5x; median Python `413.16ms` vs Rust `4.78ms`)
+- **Parity Pass Rate**: **298/298** (100.0%)
+- **Wire Byte-for-Byte Exact**: **183/183**
+- **Speedup vs Python gcloud**: **median 103.7x** (mean 154.8x, max 582.0x; median Python `603.96ms` vs Rust `6.67ms`)
 
 | Suite / Case | Command | Wire Parity | Output Parity | Python (ms) | Rust (ms) | Speedup |
 |---|---|---|---|---:|---:|---:|
-| `config/set_project` | `gcloud config set project demo-proj` | local | EXACT | 401.95 | 4.37 | **92.0x** |
-| `config/get_value_project` | `gcloud config get-value project` | local | EXACT | 329.14 | 1.67 | **197.4x** |
-| `config/get_project` | `gcloud config get core/project` | local | EXACT | 345.85 | 2.22 | **155.7x** |
-| `config/get_value_unset` | `gcloud config get-value compute/zone` | local | EXACT | 347.17 | 1.44 | **240.6x** |
-| `config/unset_project` | `gcloud config unset project` | local | EXACT | 333.62 | 4.39 | **75.9x** |
-| `config/list_properties` | `gcloud config list` | local | EXACT | 373.41 | 1.53 | **244.5x** |
-| `config/list_properties_json` | `gcloud config list --format=json` | local | EXACT | 385.38 | 1.41 | **273.5x** |
-| `config/configurations_list` | `gcloud config configurations list` | local | EXACT | 363.79 | 1.70 | **213.7x** |
-| `config/configurations_create` | `gcloud config configurations create staging` | local | EXACT | 393.52 | 1.82 | **216.6x** |
-| `config/configurations_create_no_activate` | `gcloud config configurations create staging --no-activate` | local | EXACT | 364.35 | 1.41 | **257.9x** |
-| `auth/print_access_token_from_file` | `gcloud auth print-access-token` | local | EXACT | 387.64 | 1.53 | **253.2x** |
-| `auth/auth_list_empty` | `gcloud auth list` | local | EXACT | 363.86 | 1.69 | **215.7x** |
-| `projects/list_default_table` | `gcloud projects list` | EXACT (1 req) | EXACT | 413.39 | 4.73 | **87.4x** |
-| `projects/list_json` | `gcloud projects list --format=json` | EXACT (1 req) | EXACT | 423.89 | 5.17 | **82.0x** |
-| `projects/list_value_projection` | `gcloud projects list --format=value(projectId,projectNumber)` | EXACT (1 req) | EXACT | 408.30 | 4.77 | **85.6x** |
-| `projects/list_filter` | `gcloud projects list --filter=projectId=demo-proj` | EXACT (1 req) | EXACT | 411.96 | 4.84 | **85.2x** |
-| `projects/list_sort_and_limit` | `gcloud projects list --sort-by=~projectId --limit=2` | EXACT (1 req) | EXACT | 430.03 | 4.89 | **87.9x** |
-| `projects/list_paginated` | `gcloud projects list --page-size=2` | EXACT (1 req) | EXACT | 407.08 | 4.57 | **89.1x** |
-| `projects/describe_project` | `gcloud projects describe demo-proj` | EXACT (1 req) | EXACT | 413.16 | 5.54 | **74.6x** |
-| `projects/describe_project_json` | `gcloud projects describe demo-proj --format=json` | EXACT (1 req) | EXACT | 404.92 | 4.90 | **82.6x** |
-| `projects/get_iam_policy` | `gcloud projects get-iam-policy demo-proj` | EXACT (1 req) | EXACT | 463.78 | 6.07 | **76.4x** |
-| `projects/organizations_list` | `gcloud organizations list` | EXACT (1 req) | EXACT | 453.21 | 4.55 | **99.5x** |
-| `projects/organizations_describe` | `gcloud organizations describe 111222333444` | EXACT (1 req) | EXACT | 411.56 | 6.12 | **67.3x** |
-| `projects/folders_list` | `gcloud resource-manager folders list --organization=111222333444` | EXACT (1 req) | EXACT | 400.89 | 4.70 | **85.2x** |
-| `projects/folders_describe` | `gcloud resource-manager folders describe 444555666` | EXACT (1 req) | EXACT | 404.45 | 6.29 | **64.3x** |
-| `compute/instances_list` | `gcloud compute instances list` | EXACT (1 req) | EXACT | 653.24 | 5.15 | **126.9x** |
-| `compute/instances_list_zonal` | `gcloud compute instances list --zones=us-central1-a` | EXACT (1 req) | EXACT | 585.74 | 4.86 | **120.5x** |
-| `compute/instances_describe` | `gcloud compute instances describe web-1 --zone=us-central1-a` | EXACT (1 req) | EXACT | 586.75 | 6.37 | **92.2x** |
-| `compute/zones_list` | `gcloud compute zones list` | EXACT (1 req) | EXACT | 618.84 | 5.03 | **123.0x** |
-| `compute/zones_describe` | `gcloud compute zones describe us-central1-a` | EXACT (1 req) | EXACT | 557.85 | 6.56 | **85.1x** |
-| `compute/regions_list` | `gcloud compute regions list` | EXACT (1 req) | EXACT | 623.97 | 4.72 | **132.1x** |
-| `compute/networks_list` | `gcloud compute networks list` | EXACT (1 req) | EXACT | 630.34 | 4.90 | **128.7x** |
-| `compute/networks_describe` | `gcloud compute networks describe default` | EXACT (1 req) | EXACT | 616.59 | 6.50 | **94.9x** |
-| `compute/firewall_rules_describe` | `gcloud compute firewall-rules describe default-allow-ssh` | EXACT (1 req) | EXACT | 597.52 | 6.28 | **95.1x** |
-| `compute/project_info_describe` | `gcloud compute project-info describe` | EXACT (1 req) | EXACT | 590.95 | 6.13 | **96.3x** |
-| `iam_services_billing/iam_sa_list` | `gcloud iam service-accounts list` | EXACT (1 req) | EXACT | 416.60 | 4.69 | **88.8x** |
-| `iam_services_billing/iam_sa_describe` | `gcloud iam service-accounts describe runner@demo-proj.iam.gserviceaccount.com` | EXACT (1 req) | EXACT | 417.92 | 6.01 | **69.6x** |
-| `iam_services_billing/iam_sa_keys_list` | `gcloud iam service-accounts keys list --iam-account=runner@demo-proj.iam.gserviceaccount.com` | EXACT (1 req) | EXACT | 424.06 | 5.14 | **82.4x** |
-| `iam_services_billing/iam_roles_describe` | `gcloud iam roles describe roles/viewer` | EXACT (1 req) | EXACT | 392.92 | 6.37 | **61.7x** |
-| `iam_services_billing/services_list` | `gcloud services list` | EXACT (1 req) | EXACT | 415.67 | 5.23 | **79.4x** |
-| `iam_services_billing/billing_accounts_list` | `gcloud billing accounts list` | EXACT (1 req) | EXACT | 398.90 | 4.72 | **84.4x** |
-| `iam_services_billing/billing_accounts_describe` | `gcloud billing accounts describe 012345-6789AB-CDEF01` | EXACT (1 req) | EXACT | 415.95 | 6.38 | **65.1x** |
-| `iam_services_billing/billing_projects_describe` | `gcloud billing projects describe demo-proj` | EXACT (1 req) | EXACT | 407.02 | 5.09 | **79.9x** |
-| `cloud_services/pubsub_topics_list` | `gcloud pubsub topics list` | EXACT (1 req) | EXACT | 416.23 | 5.63 | **73.9x** |
-| `cloud_services/pubsub_topics_describe` | `gcloud pubsub topics describe events` | EXACT (1 req) | EXACT | 414.24 | 6.19 | **67.0x** |
-| `cloud_services/pubsub_subscriptions_list` | `gcloud pubsub subscriptions list` | EXACT (1 req) | EXACT | 414.18 | 6.26 | **66.1x** |
-| `cloud_services/secrets_list` | `gcloud secrets list` | EXACT (1 req) | EXACT | 408.14 | 4.74 | **86.2x** |
-| `cloud_services/secrets_describe` | `gcloud secrets describe db-password` | EXACT (1 req) | EXACT | 422.89 | 6.29 | **67.3x** |
-| `cloud_services/secrets_versions_list` | `gcloud secrets versions list db-password` | EXACT (1 req) | EXACT | 411.43 | 5.09 | **80.8x** |
-| `cloud_services/secrets_versions_access` | `gcloud secrets versions access 1 --secret=db-password` | EXACT (1 req) | EXACT | 417.11 | 5.02 | **83.1x** |
-| `cloud_services/dns_zones_list` | `gcloud dns managed-zones list` | EXACT (1 req) | EXACT | 415.74 | 4.76 | **87.3x** |
-| `cloud_services/dns_zones_describe` | `gcloud dns managed-zones describe example-zone` | EXACT (1 req) | EXACT | 425.22 | 6.00 | **70.8x** |
-| `cloud_services/kms_keyrings_list` | `gcloud kms keyrings list --location=global` | EXACT (1 req) | EXACT | 412.49 | 5.21 | **79.1x** |
-| `cloud_services/kms_keys_list` | `gcloud kms keys list --location=global --keyring=prod-ring` | EXACT (1 req) | EXACT | 417.09 | 5.00 | **83.4x** |
-| `cloud_services/sql_instances_list` | `gcloud sql instances list` | EXACT (1 req) | EXACT | 423.48 | 5.11 | **82.9x** |
-| `cloud_services/sql_instances_describe` | `gcloud sql instances describe prod-pg` | EXACT (1 req) | EXACT | 435.65 | 7.72 | **56.4x** |
-| `cloud_services/sql_databases_list` | `gcloud sql databases list --instance=prod-pg` | EXACT (1 req) | EXACT | 427.76 | 4.76 | **89.9x** |
-| `cloud_services/artifacts_repos_list` | `gcloud artifacts repositories list --location=us-central1` | EXACT (1 req) | EXACT | 486.85 | 4.94 | **98.6x** |
-| `cloud_services/builds_list` | `gcloud builds list` | EXACT (1 req) | EXACT | 498.51 | 5.35 | **93.2x** |
-| `cloud_services/builds_describe` | `gcloud builds describe b-1001` | EXACT (1 req) | EXACT | 502.56 | 6.88 | **73.0x** |
-| `cloud_services/container_clusters_list` | `gcloud container clusters list` | EXACT (1 req) | EXACT | 586.35 | 4.73 | **124.0x** |
-| `cloud_services/container_clusters_describe` | `gcloud container clusters describe prod-cluster --region=us-central1` | EXACT (1 req) | EXACT | 584.01 | 6.16 | **94.8x** |
-| `cloud_services/logging_logs_list` | `gcloud logging logs list` | EXACT (1 req) | EXACT | 405.16 | 4.75 | **85.2x** |
-| `cloud_services/logging_sinks_list` | `gcloud logging sinks list` | EXACT (1 req) | EXACT | 433.46 | 5.19 | **83.6x** |
-| `mutations_formats_errors/format_csv` | `gcloud projects list --format=csv(projectId,name)` | EXACT (1 req) | EXACT | 422.21 | 4.72 | **89.5x** |
-| `mutations_formats_errors/format_yaml` | `gcloud projects list --format=yaml` | EXACT (1 req) | EXACT | 425.76 | 7.74 | **55.0x** |
-| `mutations_formats_errors/format_none` | `gcloud projects list --format=none` | EXACT (1 req) | EXACT | 401.62 | 4.42 | **91.0x** |
-| `mutations_formats_errors/compute_zones_uri` | `gcloud compute zones list --uri` | EXACT (1 req) | EXACT | 613.32 | 5.34 | **114.9x** |
-| `mutations_formats_errors/compute_instances_filter_running` | `gcloud compute instances list --filter=status=RUNNING` | EXACT (1 req) | EXACT | 591.22 | 5.07 | **116.6x** |
-| `mutations_formats_errors/compute_networks_json` | `gcloud compute networks list --format=json` | EXACT (1 req) | EXACT | 644.29 | 5.14 | **125.4x** |
-| `mutations_formats_errors/pubsub_topics_create` | `gcloud pubsub topics create new-topic` | EXACT (1 req) | EXACT | 487.98 | 6.56 | **74.4x** |
-| `mutations_formats_errors/pubsub_topics_delete` | `gcloud pubsub topics delete events` | EXACT (1 req) | EXACT | 436.32 | 4.95 | **88.1x** |
-| `mutations_formats_errors/pubsub_topics_publish` | `gcloud pubsub topics publish events --message=hello-rust` | EXACT (1 req) | EXACT | 453.69 | 7.87 | **57.6x** |
-| `mutations_formats_errors/iam_sa_create` | `gcloud iam service-accounts create ci-bot --display-name=CI Bot` | EXACT (1 req) | EXACT | 467.44 | 4.70 | **99.4x** |
-| `mutations_formats_errors/iam_sa_delete` | `gcloud iam service-accounts delete runner@demo-proj.iam.gserviceaccount.com --quiet` | EXACT (1 req) | EXACT | 390.49 | 4.58 | **85.3x** |
-| `mutations_formats_errors/projects_delete_quiet` | `gcloud projects delete beta-proj --quiet` | EXACT (1 req) | EXACT | 439.02 | 5.01 | **87.6x** |
-| `mutations_formats_errors/projects_undelete` | `gcloud projects undelete demo-proj` | EXACT (1 req) | EXACT | 450.73 | 5.00 | **90.1x** |
-| `mutations_formats_errors/error_404_project_not_found` | `gcloud projects describe does-not-exist-proj` | EXACT (1 req) | EXACT | 395.01 | 4.78 | **82.7x** |
-| `declarative_yaml/workflows_list_declarative` | `gcloud workflows list --location=us-central1 --format=json` | EXACT (1 req) | EXACT | 394.70 | 4.91 | **80.4x** |
-| `declarative_yaml/workflows_describe_declarative` | `gcloud workflows describe my-wf --location=us-central1 --format=json` | EXACT (1 req) | EXACT | 422.80 | 5.47 | **77.3x** |
-| `declarative_yaml/active_directory_domains_list_declarative` | `gcloud active-directory domains list --format=json` | EXACT (1 req) | EXACT | 423.41 | 5.44 | **77.8x** |
-| `data_services/spanner_instances_list` | `gcloud spanner instances list --format=json` | EXACT (1 req) | EXACT | 412.23 | 4.83 | **85.4x** |
-| `data_services/spanner_instances_describe` | `gcloud spanner instances describe prod-spanner` | EXACT (1 req) | EXACT | 435.91 | 6.01 | **72.6x** |
-| `data_services/spanner_databases_list` | `gcloud spanner databases list --instance=prod-spanner --format=json` | EXACT (1 req) | EXACT | 416.92 | 4.97 | **83.9x** |
-| `data_services/spanner_databases_describe` | `gcloud spanner databases describe orders --instance=prod-spanner` | EXACT (1 req) | EXACT | 421.44 | 6.58 | **64.1x** |
-| `data_services/bigtable_instances_list` | `gcloud bigtable instances list --format=json` | EXACT (1 req) | EXACT | 417.71 | 4.92 | **85.0x** |
-| `data_services/bigtable_instances_describe` | `gcloud bigtable instances describe bt-prod` | EXACT (1 req) | EXACT | 440.52 | 6.13 | **71.9x** |
-| `data_services/bigtable_clusters_list` | `gcloud bigtable clusters list --format=json` | EXACT (1 req) | EXACT | 435.72 | 4.65 | **93.8x** |
-| `data_services/firestore_databases_list` | `gcloud firestore databases list --format=json` | EXACT (1 req) | EXACT | 374.17 | 5.52 | **67.7x** |
-| `data_services/firestore_databases_describe` | `gcloud firestore databases describe --database=(default)` | EXACT (1 req) | EXACT | 405.87 | 6.15 | **66.0x** |
-| `data_services/alloydb_clusters_list` | `gcloud alloydb clusters list --region=us-central1 --format=json` | EXACT (1 req) | EXACT | 417.06 | 4.92 | **84.7x** |
-| `data_services/alloydb_clusters_describe` | `gcloud alloydb clusters describe alloy-1 --region=us-central1` | EXACT (1 req) | EXACT | 406.36 | 5.89 | **69.0x** |
-| `data_services/dataproc_clusters_list` | `gcloud dataproc clusters list --region=us-central1 --format=json` | EXACT (1 req) | EXACT | 460.53 | 5.17 | **89.0x** |
-| `data_services/dataproc_clusters_describe` | `gcloud dataproc clusters describe spark-1 --region=us-central1` | EXACT (1 req) | EXACT | 428.39 | 6.62 | **64.7x** |
-| `data_services/composer_environments_list` | `gcloud composer environments list --locations=us-central1 --format=json` | EXACT (1 req) | EXACT | 425.46 | 4.14 | **102.7x** |
-| `data_services/scheduler_jobs_list` | `gcloud scheduler jobs list --location=us-central1 --format=json` | EXACT (1 req) | EXACT | 454.44 | 4.46 | **101.8x** |
-| `data_services/scheduler_jobs_describe` | `gcloud scheduler jobs describe daily-backup --location=us-central1` | EXACT (1 req) | EXACT | 447.29 | 6.37 | **70.2x** |
-| `platform_ai_security/tasks_queues_list` | `gcloud tasks queues list --location=us-central1 --format=json` | EXACT (1 req) | EXACT | 414.33 | 4.75 | **87.3x** |
-| `platform_ai_security/tasks_queues_describe` | `gcloud tasks queues describe email-queue --location=us-central1` | EXACT (1 req) | EXACT | 438.64 | 6.39 | **68.7x** |
-| `platform_ai_security/monitoring_policies_list` | `gcloud monitoring policies list --format=json` | EXACT (1 req) | EXACT | 422.80 | 5.01 | **84.4x** |
-| `platform_ai_security/monitoring_channels_list_beta` | `gcloud beta monitoring channels list --format=json` | EXACT (1 req) | EXACT | 423.96 | 5.48 | **77.3x** |
-| `platform_ai_security/deploy_pipelines_list` | `gcloud deploy delivery-pipelines list --region=us-central1 --format=json` | EXACT (1 req) | EXACT | 439.94 | 4.76 | **92.4x** |
-| `platform_ai_security/eventarc_triggers_list` | `gcloud eventarc triggers list --location=us-central1 --format=json` | EXACT (1 req) | EXACT | 430.38 | 4.08 | **105.4x** |
-| `platform_ai_security/redis_instances_list` | `gcloud redis instances list --region=us-central1 --format=json` | EXACT (1 req) | EXACT | 430.54 | 5.00 | **86.1x** |
-| `platform_ai_security/redis_instances_describe` | `gcloud redis instances describe cache-1 --region=us-central1` | EXACT (1 req) | EXACT | 440.31 | 5.51 | **79.9x** |
-| `platform_ai_security/memcache_instances_list` | `gcloud memcache instances list --region=us-central1 --format=json` | EXACT (1 req) | EXACT | 423.13 | 4.96 | **85.3x** |
-| `platform_ai_security/filestore_instances_describe` | `gcloud filestore instances describe nfs-1 --zone=us-central1-a` | EXACT (1 req) | EXACT | 416.66 | 6.27 | **66.4x** |
-| `platform_ai_security/app_describe` | `gcloud app describe` | EXACT (1 req) | EXACT | 435.91 | 5.98 | **72.8x** |
-| `platform_ai_security/ai_custom_jobs_list` | `gcloud ai custom-jobs list --region=us-central1 --format=json` | EXACT (1 req) | EXACT | 498.73 | 4.97 | **100.4x** |
-| `platform_ai_security/ai_models_list` | `gcloud ai models list --region=us-central1 --format=json` | EXACT (1 req) | EXACT | 502.89 | 5.14 | **97.9x** |
-| `platform_ai_security/ai_endpoints_list` | `gcloud ai endpoints list --region=us-central1 --format=json` | EXACT (1 req) | EXACT | 489.57 | 5.01 | **97.7x** |
-| `platform_ai_security/org_policies_list` | `gcloud org-policies list --project=demo-proj --format=json` | EXACT (1 req) | EXACT | 398.85 | 4.85 | **82.3x** |
-| `platform_ai_security/privateca_pools_list` | `gcloud privateca pools list --location=us-central1 --format=json` | EXACT (1 req) | EXACT | 403.88 | 5.41 | **74.7x** |
-| `platform_ai_security/api_gateway_apis_list` | `gcloud api-gateway apis list --format=json` | EXACT (1 req) | EXACT | 428.13 | 4.46 | **95.9x** |
-| `storage_and_tracks/beta_projects_list` | `gcloud beta projects list` | EXACT (1 req) | EXACT | 432.24 | 4.63 | **93.3x** |
-| `storage_and_tracks/alpha_projects_describe` | `gcloud alpha projects describe demo-proj` | EXACT (1 req) | EXACT | 405.12 | 5.60 | **72.4x** |
-| `storage_and_tracks/beta_compute_zones_list` | `gcloud beta compute zones list` | EXACT (1 req) | EXACT | 645.71 | 4.78 | **135.0x** |
-| `storage_and_tracks/container_clusters_get_credentials` | `gcloud container clusters get-credentials prod-cluster --region=us-central1` | EXACT (1 req) | EXACT | 579.25 | 6.18 | **93.7x** |
-| `real_world_fidelity/iam_sa_list_proto3_json` | `gcloud iam service-accounts list --format=json` | EXACT (1 req) | EXACT | 412.81 | 4.45 | **92.8x** |
-| `real_world_fidelity/iam_sa_list_proto3_table` | `gcloud iam service-accounts list` | EXACT (1 req) | EXACT | 420.13 | 4.95 | **84.8x** |
-| `real_world_fidelity/logging_logs_list_json` | `gcloud logging logs list --format=json` | EXACT (1 req) | EXACT | 392.02 | 4.83 | **81.1x** |
-| `real_world_fidelity/org_policies_list_missing_scope` | `gcloud org-policies list --format=json` | local | EXACT | 290.56 | 1.32 | **219.5x** |
-| `real_world_fidelity/projects_describe_retry_429` | `gcloud projects describe flaky-429-proj --format=json` | EXACT (2 req) | EXACT | 1410.35 | 1005.09 | **1.4x** |
-| `real_world_fidelity/projects_describe_retry_503` | `gcloud projects describe flaky-503-proj --format=json` | EXACT (2 req) | EXACT | 2397.00 | 1005.80 | **2.4x** |
-| `real_world_fidelity/billing_project_describe_disabled` | `gcloud billing projects describe billing-disabled-proj --format=json` | EXACT (1 req) | EXACT | 406.14 | 4.72 | **86.1x** |
-| `real_world_fidelity/kms_keyrings_billing_disabled_400` | `gcloud kms keyrings list --project=billing-disabled-proj --location=global --format=json` | EXACT (1 req) | EXACT | 408.44 | 4.65 | **87.8x** |
-| `real_world_fidelity/alloydb_clusters_billing_disabled_403` | `gcloud alloydb clusters list --project=billing-disabled-proj --region=us-central1 --format=json` | EXACT (1 req) | EXACT | 410.60 | 5.34 | **76.9x** |
-| `pagination_auth_formats/services_list_paginated_2req_keepalive` | `gcloud services list --page-size=1 --format=json` | EXACT (2 req) | EXACT | 402.85 | 5.17 | **78.0x** |
-| `pagination_auth_formats/services_list_paginated_early_limit` | `gcloud services list --page-size=1 --limit=1 --format=json` | EXACT (1 req) | EXACT | 396.46 | 4.68 | **84.7x** |
-| `pagination_auth_formats/projects_list_paginated_all` | `gcloud projects list --page-size=2 --format=json` | EXACT (1 req) | EXACT | 427.68 | 4.88 | **87.7x** |
-| `pagination_auth_formats/projects_list_paginated_early_limit` | `gcloud projects list --page-size=2 --limit=2 --format=json` | EXACT (1 req) | EXACT | 422.06 | 5.25 | **80.4x** |
-| `pagination_auth_formats/pubsub_list_with_quota_project_header` | `gcloud pubsub topics list --format=json` | EXACT (1 req) | EXACT | 419.30 | 5.08 | **82.6x** |
-| `pagination_auth_formats/format_value_multi_col` | `gcloud projects list --format=value(projectId,name)` | EXACT (1 req) | EXACT | 415.38 | 4.63 | **89.7x** |
-| `pagination_auth_formats/format_csv_multi_col` | `gcloud projects list --format=csv(projectId,name)` | EXACT (1 req) | EXACT | 425.93 | 5.00 | **85.2x** |
-| `pagination_auth_formats/format_list_bullet` | `gcloud projects list --format=list(projectId)` | EXACT (1 req) | EXACT | 416.58 | 5.01 | **83.1x** |
-| `pagination_auth_formats/format_text_key_val` | `gcloud projects describe demo-proj --format=text(projectId,name)` | EXACT (1 req) | EXACT | 411.82 | 5.26 | **78.3x** |
-| `pagination_auth_formats/format_flattened` | `gcloud projects describe demo-proj --format=flattened(projectId,name)` | EXACT (1 req) | EXACT | 410.97 | 4.77 | **86.2x** |
-| `pagination_auth_formats/format_get_single` | `gcloud projects describe demo-proj --format=get(projectId)` | EXACT (1 req) | EXACT | 409.22 | 5.07 | **80.7x** |
-| `pagination_auth_formats/sort_by_reverse_project_id` | `gcloud projects list --sort-by=~projectId --format=value(projectId)` | EXACT (1 req) | EXACT | 429.19 | 4.99 | **86.0x** |
-| `pagination_auth_formats/filter_compound_or` | `gcloud projects list --filter=projectId=alpha-proj OR projectId=beta-proj --format=value(projectId)` | EXACT (1 req) | EXACT | 412.51 | 5.03 | **81.9x** |
-| `pagination_auth_formats/compute_instances_flatten_nics` | `gcloud compute instances list --flatten=networkInterfaces[] --format=value(name,networkInterfaces.networkIP)` | EXACT (1 req) | EXACT | 615.82 | 5.25 | **117.3x** |
-| `discrepancy_report_fixes/unrecognized_flag_rejected_exit_2` | `gcloud projects list --not-a-real-flag` | local | EXACT | 329.33 | 1.47 | **224.2x** |
-| `discrepancy_report_fixes/compute_routers_list_aggregated` | `gcloud compute routers list --format=json` | EXACT (1 req) | EXACT | 634.12 | 4.61 | **137.7x** |
-| `discrepancy_report_fixes/artifacts_repos_list_all_locations` | `gcloud artifacts repositories list --format=json` | EXACT (2 req) | EXACT | 511.62 | 7.62 | **67.1x** |
-| `discrepancy_report_fixes/storage_ls_empty_project_exits_1` | `gcloud storage ls --project=empty-storage-proj` | EXACT (1 req) | EXACT | 557.21 | 4.88 | **114.2x** |
-| `discrepancy_report_fixes/monitoring_channels_ga_rejected_exit_2` | `gcloud monitoring channels list --format=json` | local | EXACT | 299.37 | 1.41 | **212.5x** |
-| `discrepancy_report_fixes/config_get_value_unknown_prop_exit_1` | `gcloud config get-value core/nonexistent_prop` | local | EXACT | 328.29 | 1.60 | **204.7x** |
-| `discrepancy_report_fixes/projects_get_iam_policy_urlsafe_etag` | `gcloud projects get-iam-policy demo-proj --format=json` | EXACT (1 req) | EXACT | 474.51 | 4.94 | **96.0x** |
-| `discrepancy_report_fixes/artifacts_locations_list_projected_json` | `gcloud artifacts locations list --format=json` | EXACT (1 req) | EXACT | 489.32 | 5.53 | **88.5x** |
-| `discrepancy_report_fixes/compute_project_info_quota_floats` | `gcloud compute project-info describe --format=json` | EXACT (1 req) | EXACT | 594.38 | 5.07 | **117.2x** |
-| `discrepancy_report_fixes/format_table_unicode_box` | `gcloud compute zones list --format=table[box](name,status)` | EXACT (1 req) | EXACT | 605.27 | 5.24 | **115.6x** |
-| `discrepancy_report_fixes/format_flattened_bare_sorted_aligned` | `gcloud projects describe demo-proj --format=flattened` | EXACT (1 req) | EXACT | 416.76 | 5.16 | **80.8x** |
-| `version_help_errors/version_flag_exact` | `gcloud --version` | local | EXACT | 366.64 | 1.46 | **250.8x** |
-| `version_help_errors/version_cmd_exact` | `gcloud version` | local | EXACT | 350.65 | 1.31 | **268.3x** |
-| `version_help_errors/version_json_exact` | `gcloud version --format=json` | local | EXACT | 349.41 | 1.39 | **252.3x** |
-| `version_help_errors/projects_list_help_exact` | `gcloud projects list --help` | local | EXACT | 388.76 | 1.83 | **212.8x** |
-| `version_help_errors/projects_describe_help_exact` | `gcloud projects describe --help` | local | EXACT | 363.29 | 1.63 | **223.0x** |
-| `version_help_errors/projects_group_help_exact` | `gcloud projects --help` | local | EXACT | 427.47 | 1.82 | **234.7x** |
-| `version_help_errors/help_subcommand_projects_list_exact` | `gcloud help projects list` | local | EXACT | 394.62 | 1.77 | **222.9x** |
-| `version_help_errors/storage_buckets_list_help_exact` | `gcloud storage buckets list --help` | local | EXACT | 545.76 | 2.77 | **197.0x** |
-| `version_help_errors/bare_gcloud_exit_2` | `gcloud ` | local | EXACT | 676.45 | 1.47 | **459.5x** |
-| `version_help_errors/invalid_top_level_command_exit_2` | `gcloud not-a-real-command` | local | EXACT | 716.16 | 2.14 | **335.0x** |
-| `version_help_errors/projects_describe_missing_arg_exit_2_exact` | `gcloud projects describe` | local | EXACT | 310.65 | 1.49 | **208.2x** |
-| `version_help_errors/projects_missing_subcmd_exit_2_exact` | `gcloud projects` | local | EXACT | 414.47 | 2.03 | **204.0x** |
-| `version_help_errors/config_missing_subcmd_exit_2_exact` | `gcloud config` | local | EXACT | 391.32 | 1.72 | **227.2x** |
-| `version_help_errors/projects_invalid_subcmd_exit_2_exact` | `gcloud projects not-a-real-subcmd` | local | EXACT | 455.57 | 1.64 | **278.0x** |
-| `version_help_errors/empty_list_stderr_storage_buckets` | `gcloud storage buckets list --project=empty-storage-proj` | EXACT (1 req) | EXACT | 556.27 | 4.75 | **117.1x** |
-| `version_help_errors/empty_list_stderr_config_configurations_filtered` | `gcloud config configurations list --filter=name=nonexistent-xyz` | local | EXACT | 361.96 | 1.68 | **216.1x** |
-| `deep_parity_extensions/compute_regions_list_quota_table` | `gcloud compute regions list` | EXACT (1 req) | EXACT | 633.03 | 5.03 | **125.9x** |
-| `deep_parity_extensions/iam_roles_describe_long_yaml_wrap` | `gcloud iam roles describe roles/editor` | EXACT (1 req) | EXACT | 411.92 | 6.40 | **64.3x** |
-| `deep_parity_extensions/config_list_all_core_section` | `gcloud config list --all core/` | local | EXACT | 374.96 | 1.48 | **253.7x** |
-| `deep_parity_extensions/config_list_all_core_json` | `gcloud config list --all core/ --format=json` | local | EXACT | 373.24 | 1.48 | **251.9x** |
-| `deep_parity_extensions/config_list_all_compute_section` | `gcloud config list --all compute/` | local | EXACT | 389.48 | 1.56 | **249.3x** |
-| `deep_parity_extensions/config_list_all_missing_slash_exit_1` | `gcloud config list --all core` | local | EXACT | 345.45 | 1.59 | **217.5x** |
-| `deep_parity_extensions/config_set_unknown_prop_exit_1` | `gcloud config set core/nonexistent_prop foo` | local | EXACT | 393.85 | 1.64 | **240.2x** |
-| `deep_parity_extensions/config_unset_unknown_prop_exit_1` | `gcloud config unset core/nonexistent_prop` | local | EXACT | 339.71 | 1.69 | **201.3x** |
-| `deep_parity_extensions/config_set_missing_args_exit_2` | `gcloud config set` | local | EXACT | 362.32 | 1.36 | **266.0x** |
-| `deep_parity_extensions/config_unset_missing_args_exit_2` | `gcloud config unset` | local | EXACT | 306.89 | 1.48 | **207.8x** |
-| `deep_parity_extensions/config_get_missing_args_exit_2` | `gcloud config get` | local | EXACT | 311.88 | 1.30 | **239.2x** |
-| `deep_parity_extensions/config_configurations_describe_missing_exit_1` | `gcloud config configurations describe nonexistent_cfg` | local | EXACT | 323.97 | 1.43 | **226.9x** |
-| `deep_parity_extensions/topic_formats_exact` | `gcloud topic formats` | local | EXACT | 483.96 | 1.86 | **260.2x** |
-| `deep_parity_extensions/topic_filters_exact` | `gcloud topic filters` | local | EXACT | 492.47 | 1.95 | **252.3x** |
-| `deep_parity_extensions/short_help_projects_list` | `gcloud projects list -h` | local | EXACT | 314.50 | 1.55 | **203.0x** |
-| `deep_parity_extensions/short_help_projects_group` | `gcloud projects -h` | local | EXACT | 397.25 | 1.65 | **241.5x** |
-| `deep_parity_extensions/short_help_projects_describe` | `gcloud projects describe -h` | local | EXACT | 328.98 | 2.20 | **149.5x** |
-| `deep_parity_extensions/short_help_config_set` | `gcloud config set -h` | local | EXACT | 364.30 | 2.09 | **174.6x** |
-| `deep_parity_extensions/projects_list_regex_filter` | `gcloud projects list --filter=projectId~^demo- --format=value(projectId)` | EXACT (1 req) | EXACT | 402.21 | 4.87 | **82.7x** |
-| `deep_parity_extensions/projects_list_no_user_output_enabled` | `gcloud projects list --no-user-output-enabled` | EXACT (1 req) | EXACT | 388.85 | 5.05 | **77.0x** |
-| `deep_parity_extensions/config_list_no_user_output_enabled` | `gcloud config list --no-user-output-enabled` | local | EXACT | 365.01 | 1.82 | **200.8x** |
-| `deep_parity_extensions/projects_list_text_projected_exact` | `gcloud projects list --format=text(projectId,name)` | EXACT (1 req) | EXACT | 418.16 | 5.88 | **71.1x** |
-| `deep_parity_extensions/projects_list_flattened_projected_exact` | `gcloud projects list --format=flattened(projectId,name)` | EXACT (1 req) | EXACT | 435.75 | 4.86 | **89.6x** |
-| `deep_parity_extensions/info_basic_version_value` | `gcloud info --format=value(basic.version)` | local | EXACT | 372.25 | 1.59 | **233.7x** |
-| `deep_parity_extensions/info_config_active_name_value` | `gcloud info --format=value(config.active_config_name)` | local | EXACT | 372.73 | 1.90 | **196.0x** |
-| `deep_parity_extensions/info_config_universe_domain_value` | `gcloud info --format=value(config.universe_domain)` | local | EXACT | 376.89 | 1.59 | **237.5x** |
-| `adversarial_and_emulator_parity/unknown_short_flag_exit_2` | `gcloud projects list -z` | local | EXACT | 328.98 | 1.29 | **255.4x** |
-| `adversarial_and_emulator_parity/invalid_verbosity_exit_2` | `gcloud projects list --verbosity=bogus` | local | EXACT | 322.70 | 1.42 | **226.9x** |
-| `adversarial_and_emulator_parity/limit_on_non_list_exit_2` | `gcloud projects describe demo-proj --limit=1` | local | EXACT | 326.80 | 1.42 | **229.8x** |
-| `adversarial_and_emulator_parity/invalid_filter_unbalanced_paren_exit_1` | `gcloud projects list --filter=(projectId=demo-proj` | local | EXACT | 342.67 | 1.46 | **235.4x** |
-| `adversarial_and_emulator_parity/invalid_format_unknown_exit_1` | `gcloud projects list --format=bogusformat()` | local | EXACT | 367.90 | 1.43 | **256.7x** |
-| `adversarial_and_emulator_parity/filter_spaced_operator_exact` | `gcloud services list --filter=config.name = compute.googleapis.com --format=value(config.name)` | EXACT (1 req) | EXACT | 411.25 | 5.27 | **78.0x** |
-| `adversarial_and_emulator_parity/filter_wildcard_colon_exact` | `gcloud services list --filter=config.name:comp* --format=value(config.name)` | EXACT (1 req) | EXACT | 408.22 | 5.24 | **77.9x** |
-| `adversarial_and_emulator_parity/filter_regex_escape_digits_exact` | `gcloud projects list --filter=projectNumber ~ "^123\d+" --format=value(projectId)` | EXACT (1 req) | EXACT | 411.94 | 5.82 | **70.8x** |
-| `adversarial_and_emulator_parity/filter_in_list_syntax_exact` | `gcloud services list --filter=config.name=(compute.googleapis.com, iam.googleapis.com) --format=value(config.name)` | EXACT (1 req) | EXACT | 404.36 | 6.02 | **67.2x** |
-| `adversarial_and_emulator_parity/filter_negative_literal_after_op_exact` | `gcloud services list --filter=config.name = compute.googleapis.com AND config.name != -compute --format=value(config.name)` | EXACT (1 req) | EXACT | 395.39 | 4.50 | **87.8x** |
-| `adversarial_and_emulator_parity/format_json_projection_exact` | `gcloud projects list --limit=2 --format=json(projectId,name)` | EXACT (1 req) | EXACT | 425.37 | 4.39 | **96.9x** |
-| `adversarial_and_emulator_parity/format_yaml_projection_exact` | `gcloud projects list --limit=1 --format=yaml(projectId)` | EXACT (1 req) | EXACT | 415.59 | 6.29 | **66.0x** |
-| `adversarial_and_emulator_parity/format_boxed_table_with_title_exact` | `gcloud projects list --limit=2 --format=table[box,title='Projects'](projectId,name)` | EXACT (1 req) | EXACT | 429.83 | 4.84 | **88.7x** |
-| `adversarial_and_emulator_parity/format_quoted_bracket_in_title_exact` | `gcloud projects list --limit=1 --format=table[title='a]b'](projectId)` | EXACT (1 req) | EXACT | 397.71 | 5.65 | **70.4x** |
-| `adversarial_and_emulator_parity/config_list_single_property_exact` | `gcloud config list core/project` | local | EXACT | 383.66 | 1.53 | **250.6x** |
-| `adversarial_and_emulator_parity/config_list_unset_single_property_exact` | `gcloud config list core/project` | local | EXACT | 373.75 | 1.82 | **205.8x** |
-| `adversarial_and_emulator_parity/config_list_unqualified_property_exact` | `gcloud config list project` | local | EXACT | 385.64 | 1.62 | **237.6x** |
-| `adversarial_and_emulator_parity/config_list_no_all_exact` | `gcloud config list --no-all` | local | EXACT | 391.81 | 1.48 | **264.7x** |
-| `adversarial_and_emulator_parity/config_list_no_quiet_exit_2` | `gcloud config list --no-quiet` | local | EXACT | 334.82 | 1.54 | **216.9x** |
-| `adversarial_and_emulator_parity/config_set_invalid_bool_exit_1` | `gcloud config set core/disable_usage_reporting notabool` | local | EXACT | 424.48 | 1.51 | **280.7x** |
-| `adversarial_and_emulator_parity/config_configurations_delete_missing_arg_exit_2` | `gcloud config configurations delete` | local | EXACT | 325.05 | 1.57 | **206.9x** |
-| `adversarial_and_emulator_parity/spanner_instances_list_default_table_exact` | `gcloud spanner instances list` | EXACT (1 req) | EXACT | 416.35 | 4.93 | **84.5x** |
-| `adversarial_and_emulator_parity/spanner_databases_list_default_table_exact` | `gcloud spanner databases list --instance=prod-spanner` | EXACT (1 req) | EXACT | 425.11 | 5.17 | **82.2x** |
-| `adversarial_and_emulator_parity/beta_compute_zones_list_api_version_exact` | `gcloud beta compute zones list --limit=2 --format=json` | EXACT (1 req) | EXACT | 582.76 | 4.23 | **137.9x** |
-| `adversarial_and_emulator_parity/iam_roles_list_project_flag_exact` | `gcloud iam roles list --project=demo-proj --format=json` | EXACT (1 req) | EXACT | 398.76 | 5.15 | **77.5x** |
-| `adversarial_and_emulator_parity/storage_buckets_list_display_schema_json` | `gcloud storage buckets list --format=json` | EXACT (1 req) | EXACT | 545.88 | 4.78 | **114.2x** |
-| `adversarial_and_emulator_parity/storage_buckets_describe_display_schema_json` | `gcloud storage buckets describe gs://demo-bucket-1 --format=json` | EXACT (1 req) | EXACT | 571.75 | 5.44 | **105.0x** |
-| `round3_adversarial_parity/format_config_ini_exact` | `gcloud projects list --limit=1 --format=config(projectId,name)` | EXACT (1 req) | EXACT | 421.65 | 5.09 | **82.8x** |
-| `round3_adversarial_parity/format_value_terminator_exact` | `gcloud projects list --limit=2 --format=value[terminator=','](projectId)` | EXACT (1 req) | EXACT | 427.70 | 4.97 | **86.0x** |
-| `round3_adversarial_parity/format_table_no_pad_exact` | `gcloud projects list --limit=2 --format=table[no-pad](projectId,name)` | EXACT (1 req) | EXACT | 418.05 | 4.89 | **85.4x** |
-| `round3_adversarial_parity/format_table_space_before_proj_exact` | `gcloud projects list --limit=2 --format=table[no-heading] (projectId,name)` | EXACT (1 req) | EXACT | 420.37 | 4.80 | **87.6x** |
-| `round3_adversarial_parity/format_json_with_transform_exact` | `gcloud projects list --limit=1 --format=json(projectId.upper())` | EXACT (1 req) | EXACT | 410.35 | 4.78 | **85.9x** |
-| `round3_adversarial_parity/format_yesno_positional_exact` | `gcloud services list --limit=2 --format=value(config.name.yesno('Y','N'))` | EXACT (1 req) | EXACT | 417.57 | 4.30 | **97.1x** |
-| `round3_adversarial_parity/format_slice_string_chars_exact` | `gcloud projects list --limit=1 --format=value(projectId.slice(0:4))` | EXACT (1 req) | EXACT | 400.83 | 5.60 | **71.6x** |
-| `round3_adversarial_parity/format_slice_negative_index_exact` | `gcloud projects list --limit=1 --format=value(projectId.slice(-4:))` | EXACT (1 req) | EXACT | 410.32 | 4.43 | **92.6x** |
-| `round3_adversarial_parity/format_bare_table_empty_proj_exit_1` | `gcloud projects list --limit=1 --format=table` | local | EXACT | 381.61 | 1.25 | **304.1x** |
-| `round3_adversarial_parity/format_bare_csv_empty_proj_exit_1` | `gcloud projects list --limit=1 --format=csv` | local | EXACT | 363.09 | 1.43 | **253.7x** |
-| `round3_adversarial_parity/format_bare_value_empty_proj_exit_1` | `gcloud projects list --limit=1 --format=value` | local | EXACT | 366.69 | 1.49 | **246.6x** |
-| `round3_adversarial_parity/filter_mixed_and_or_unparenthesized_exit_1` | `gcloud services list --filter=config.name=a AND config.name=b OR config.name=c` | local | EXACT | 365.77 | 1.41 | **260.0x** |
-| `round3_adversarial_parity/filter_double_equals_exit_1` | `gcloud services list --filter=config.name==compute.googleapis.com` | local | EXACT | 349.30 | 1.45 | **240.4x** |
-| `round3_adversarial_parity/filter_not_equal_in_list_exit_1` | `gcloud services list --filter=config.name!=(compute.googleapis.com,iam.googleapis.com)` | local | EXACT | 359.47 | 1.40 | **256.0x** |
-| `round3_adversarial_parity/filter_invalid_regex_exit_1` | `gcloud services list --filter=config.name~[invalid` | local | EXACT | 355.64 | 1.53 | **233.1x** |
-| `round3_adversarial_parity/filter_equals_no_wildcard_glob_exact` | `gcloud services list --filter=config.name=comp* --format=value(config.name)` | EXACT (1 req) | EXACT | 415.69 | 4.83 | **86.0x** |
-| `round3_adversarial_parity/unknown_command_help_flag_exit_2` | `gcloud definitely-not-a-command --help` | local | EXACT | 700.97 | 1.58 | **443.9x** |
-| `round3_adversarial_parity/unknown_command_short_help_exit_2` | `gcloud definitely-not-a-command -h` | local | EXACT | 711.55 | 1.68 | **422.5x** |
-| `round3_adversarial_parity/unknown_topic_exit_2` | `gcloud topic definitely-not-a-topic` | local | EXACT | 407.01 | 1.84 | **221.2x** |
-| `round3_adversarial_parity/bare_beta_track_exit_2` | `gcloud beta` | local | EXACT | 657.90 | 1.60 | **411.2x** |
-| `round3_adversarial_parity/missing_flag_value_before_next_flag_exit_2` | `gcloud projects list --project --format=json` | local | EXACT | 323.13 | 1.08 | **299.8x** |
-| `round3_adversarial_parity/config_set_none_configuration_exit_1` | `gcloud config set core/project demo-proj --configuration=NONE` | local | EXACT | 390.65 | 1.45 | **270.2x** |
-| `round3_adversarial_parity/config_list_page_size_rejected_exit_2` | `gcloud config list --page-size=5` | local | EXACT | 321.86 | 1.48 | **217.2x** |
-| `round3_adversarial_parity/auth_list_uri_rejected_exit_2` | `gcloud auth list --uri` | local | EXACT | 309.26 | 1.35 | **228.7x** |
-| `round3_adversarial_parity/auth_list_filter_account_exact` | `gcloud auth list --filter-account=nonexistent@example.com --format=json` | local | EXACT | 360.24 | 1.45 | **249.3x** |
-| `round3_adversarial_parity/topic_configurations_bullets_exact` | `gcloud topic configurations` | local | EXACT | 924.77 | 2.35 | **394.4x** |
-| `round3_adversarial_parity/help_config_set_bullets_exact` | `gcloud help config set` | local | EXACT | 935.08 | 2.70 | **346.2x** |
-| `round3_adversarial_parity/projects_list_client_side_number_filter_exact` | `gcloud projects list --filter=projectNumber>200000000000 --format=value(projectId)` | EXACT (1 req) | EXACT | 408.33 | 4.87 | **83.8x** |
-| `round3_adversarial_parity/edge_cache_removed_location_flag_rejected_exit_2` | `gcloud edge-cache keysets list --location=us-central1 --format=json` | local | EXACT | 400.62 | 2.15 | **186.2x** |
-| `round3_adversarial_parity/edge_cache_keysets_list_global_wire_exact` | `gcloud edge-cache keysets list --format=json` | EXACT (1 req) | EXACT | 472.52 | 6.06 | **78.0x** |
-| `round3_adversarial_parity/pubsub_lite_operations_list_regional_and_project_num_wire_exact` | `gcloud pubsub lite-operations list --location=us-central1 --format=json` | EXACT (2 req) | EXACT | 435.78 | 9.14 | **47.7x** |
-| `round3_adversarial_parity/beyondcorp_operations_list_missing_location_exit_2` | `gcloud beyondcorp operations list --format=json` | local | EXACT | 343.17 | 2.35 | **146.2x** |
-| `round3_adversarial_parity/pam_entitlements_list_missing_location_exit_2` | `gcloud pam entitlements list --format=json` | local | EXACT | 354.65 | 2.10 | **169.2x** |
-| `round3_adversarial_parity/iam_sa_keys_list_managed_by_user_exact` | `gcloud iam service-accounts keys list --iam-account=runner@demo-proj.iam.gserviceaccount.com --managed-by=user --format=json` | EXACT (1 req) | EXACT | 389.23 | 5.67 | **68.6x** |
-| `round3_adversarial_parity/iam_sa_keys_delete_exact` | `gcloud iam service-accounts keys delete abcdef1234567890 --iam-account=runner@demo-proj.iam.gserviceaccount.com --quiet` | EXACT (1 req) | EXACT | 395.24 | 5.38 | **73.5x** |
-| `round3_adversarial_parity/projects_add_iam_policy_binding_with_condition_exact` | `gcloud projects add-iam-policy-binding demo-proj --member=serviceAccount:runner@demo-proj.iam.gserviceaccount.com --role=roles/logging.viewer --condition=expression=request.time < timestamp("2027-01-01T00:00:00Z"),title=parity-temp-cond --format=json` | EXACT (2 req) | EXACT | 471.95 | 8.00 | **59.0x** |
-| `round3_adversarial_parity/projects_add_iam_policy_binding_basic_role_condition_rejected_exact` | `gcloud projects add-iam-policy-binding demo-proj --member=serviceAccount:runner@demo-proj.iam.gserviceaccount.com --role=roles/viewer --condition=expression=request.time < timestamp("2027-01-01T00:00:00Z"),title=parity-temp-cond` | local | EXACT | 365.22 | 1.49 | **244.6x** |
-| `round3_adversarial_parity/projects_remove_iam_policy_binding_exact` | `gcloud projects remove-iam-policy-binding demo-proj --member=user:admin@example.com --role=roles/owner --format=json` | EXACT (2 req) | EXACT | 439.35 | 8.03 | **54.7x** |
-| `round3_adversarial_parity/format_unquoted_value_terminator_comma_exit_1` | `gcloud config list --format=value[terminator=,](core.project)` | local | EXACT | 358.85 | 1.74 | **206.4x** |
-| `round3_adversarial_parity/dataflow_jobs_list_no_region_warning_exact` | `gcloud dataflow jobs list --format=json` | EXACT (1 req) | EXACT | 424.96 | 4.88 | **87.0x** |
-| `round4_adversarial_parity/format_list_two_columns_multiline` | `gcloud config list --format=list(core.project,compute.region)` | local | EXACT | 371.78 | 1.46 | **253.9x** |
-| `round4_adversarial_parity/format_text_config_leaf_keys` | `gcloud config list --format=text(core.project,compute.region)` | local | EXACT | 379.02 | 1.49 | **255.1x** |
-| `round4_adversarial_parity/format_flattened_config_leaf_keys` | `gcloud config list --format=flattened(core.project,compute.region)` | local | EXACT | 359.39 | 1.56 | **229.6x** |
-| `round4_adversarial_parity/format_text_custom_label` | `gcloud config list --format=text(core.project:label=my_proj,compute.region)` | local | EXACT | 382.46 | 1.62 | **235.4x** |
-| `round4_adversarial_parity/format_object_python_repr` | `gcloud config list core/project --format=object` | local | EXACT | 351.83 | 1.74 | **201.7x** |
-| `round4_adversarial_parity/projection_firstof_chained_upper` | `gcloud config list --format=value(firstof(core.missing, compute.zone).upper())` | local | EXACT | 383.33 | 1.54 | **248.6x** |
-| `round4_adversarial_parity/config_list_bare_section_without_slash_exit_1` | `gcloud config list compute` | local | EXACT | 356.59 | 1.77 | **201.7x** |
-| `round4_adversarial_parity/info_basic_operating_system_json` | `gcloud info --format=json(basic.operating_system)` | local | EXACT | 379.16 | 1.68 | **225.3x** |
-| `round4_adversarial_parity/config_list_empty_format_uses_default` | `gcloud config list --format=` | local | EXACT | 368.16 | 1.60 | **230.4x** |
-| `round4_adversarial_parity/filter_grouped_leading_dash_not` | `gcloud projects list --filter=(-name~^Beta) --format=value(projectId)` | EXACT (1 req) | EXACT | 424.71 | 5.39 | **78.8x** |
-| `round4_adversarial_parity/format_disable_with_projection` | `gcloud config list --format=disable(core.project)` | local | EXACT | 374.51 | 1.56 | **239.3x** |
-| `round4_adversarial_parity/config_list_with_quiet_flag` | `gcloud config list --quiet` | local | EXACT | 393.91 | 1.47 | **267.8x** |
-| `round4_adversarial_parity/version_with_extra_flag_matches_python` | `gcloud --version --not-a-real-flag` | local | EXACT | 352.10 | 1.29 | **272.3x** |
-| `round4_adversarial_parity/bare_topic_exit_2` | `gcloud topic` | local | EXACT | 376.88 | 3.13 | **120.4x** |
-| `round4_adversarial_parity/projects_describe_positional_help` | `gcloud projects describe demo-proj --help` | local | EXACT | 393.90 | 2.10 | **187.4x** |
-| `round4_adversarial_parity/projects_list_repeated_sort_by_last_wins` | `gcloud projects list --sort-by=projectId --sort-by=~projectId --format=value(projectId)` | EXACT (1 req) | EXACT | 427.45 | 4.86 | **87.9x** |
-| `round4_adversarial_parity/filter_quoted_double_equals_valid` | `gcloud projects list --filter=name="a==b" --format=value(projectId)` | EXACT (1 req) | EXACT | 422.04 | 5.60 | **75.4x** |
-| `round4_adversarial_parity/filter_empty_parens_noop` | `gcloud projects list --filter=()` | EXACT (1 req) | EXACT | 411.77 | 5.00 | **82.4x** |
-| `round4_adversarial_parity/filter_dangling_or_exit_1` | `gcloud projects list --filter=projectId=demo-proj OR` | local | EXACT | 336.27 | 1.36 | **246.4x** |
+| `config/set_project` | `gcloud config set project demo-proj` | local | EXACT | 550.92 | 14.60 | **37.7x** |
+| `config/get_value_project` | `gcloud config get-value project` | local | EXACT | 500.31 | 2.32 | **215.5x** |
+| `config/get_project` | `gcloud config get core/project` | local | EXACT | 486.26 | 2.22 | **219.0x** |
+| `config/get_value_unset` | `gcloud config get-value compute/zone` | local | EXACT | 498.81 | 2.03 | **245.2x** |
+| `config/unset_project` | `gcloud config unset project` | local | EXACT | 477.74 | 3.49 | **136.9x** |
+| `config/list_properties` | `gcloud config list` | local | EXACT | 560.03 | 2.11 | **265.3x** |
+| `config/list_properties_json` | `gcloud config list --format=json` | local | EXACT | 534.95 | 2.10 | **254.4x** |
+| `config/configurations_list` | `gcloud config configurations list` | local | EXACT | 503.33 | 2.17 | **232.5x** |
+| `config/configurations_create` | `gcloud config configurations create staging` | local | EXACT | 519.99 | 2.39 | **217.6x** |
+| `config/configurations_create_no_activate` | `gcloud config configurations create staging --no-activate` | local | EXACT | 515.82 | 2.16 | **238.5x** |
+| `auth/print_access_token_from_file` | `gcloud auth print-access-token` | local | EXACT | 541.60 | 2.35 | **230.7x** |
+| `auth/auth_list_empty` | `gcloud auth list` | local | EXACT | 648.72 | 2.16 | **300.9x** |
+| `projects/list_default_table` | `gcloud projects list` | EXACT (1 req) | EXACT | 662.74 | 6.66 | **99.6x** |
+| `projects/list_json` | `gcloud projects list --format=json` | EXACT (1 req) | EXACT | 666.12 | 6.69 | **99.6x** |
+| `projects/list_value_projection` | `gcloud projects list --format=value(projectId,projectNumber)` | EXACT (1 req) | EXACT | 615.35 | 7.15 | **86.1x** |
+| `projects/list_filter` | `gcloud projects list --filter=projectId=demo-proj` | EXACT (1 req) | EXACT | 689.83 | 6.35 | **108.7x** |
+| `projects/list_sort_and_limit` | `gcloud projects list --sort-by=~projectId --limit=2` | EXACT (1 req) | EXACT | 609.07 | 6.26 | **97.2x** |
+| `projects/list_paginated` | `gcloud projects list --page-size=2` | EXACT (1 req) | EXACT | 631.22 | 6.90 | **91.5x** |
+| `projects/describe_project` | `gcloud projects describe demo-proj` | EXACT (1 req) | EXACT | 601.06 | 8.67 | **69.4x** |
+| `projects/describe_project_json` | `gcloud projects describe demo-proj --format=json` | EXACT (1 req) | EXACT | 605.97 | 6.79 | **89.2x** |
+| `projects/get_iam_policy` | `gcloud projects get-iam-policy demo-proj` | EXACT (1 req) | EXACT | 675.44 | 8.48 | **79.6x** |
+| `projects/organizations_list` | `gcloud organizations list` | EXACT (1 req) | EXACT | 632.14 | 6.66 | **95.0x** |
+| `projects/organizations_describe` | `gcloud organizations describe 111222333444` | EXACT (1 req) | EXACT | 591.94 | 8.56 | **69.1x** |
+| `projects/folders_list` | `gcloud resource-manager folders list --organization=111222333444` | EXACT (1 req) | EXACT | 617.28 | 6.53 | **94.6x** |
+| `projects/folders_describe` | `gcloud resource-manager folders describe 444555666` | EXACT (1 req) | EXACT | 578.76 | 8.43 | **68.7x** |
+| `compute/instances_list` | `gcloud compute instances list` | EXACT (1 req) | EXACT | 879.11 | 7.88 | **111.5x** |
+| `compute/instances_list_zonal` | `gcloud compute instances list --zones=us-central1-a` | EXACT (1 req) | EXACT | 841.26 | 6.36 | **132.2x** |
+| `compute/instances_describe` | `gcloud compute instances describe web-1 --zone=us-central1-a` | EXACT (1 req) | EXACT | 827.72 | 8.87 | **93.3x** |
+| `compute/zones_list` | `gcloud compute zones list` | EXACT (1 req) | EXACT | 857.62 | 6.71 | **127.8x** |
+| `compute/zones_describe` | `gcloud compute zones describe us-central1-a` | EXACT (1 req) | EXACT | 838.87 | 8.64 | **97.1x** |
+| `compute/regions_list` | `gcloud compute regions list` | EXACT (1 req) | EXACT | 908.74 | 7.00 | **129.8x** |
+| `compute/networks_list` | `gcloud compute networks list` | EXACT (1 req) | EXACT | 947.57 | 6.97 | **135.9x** |
+| `compute/networks_describe` | `gcloud compute networks describe default` | EXACT (1 req) | EXACT | 944.70 | 8.65 | **109.2x** |
+| `compute/firewall_rules_describe` | `gcloud compute firewall-rules describe default-allow-ssh` | EXACT (1 req) | EXACT | 884.74 | 8.98 | **98.5x** |
+| `compute/project_info_describe` | `gcloud compute project-info describe` | EXACT (1 req) | EXACT | 864.42 | 8.87 | **97.5x** |
+| `iam_services_billing/iam_sa_list` | `gcloud iam service-accounts list` | EXACT (1 req) | EXACT | 649.30 | 6.76 | **96.1x** |
+| `iam_services_billing/iam_sa_describe` | `gcloud iam service-accounts describe runner@demo-proj.iam.gserviceaccount.com` | EXACT (1 req) | EXACT | 596.83 | 8.79 | **67.9x** |
+| `iam_services_billing/iam_sa_keys_list` | `gcloud iam service-accounts keys list --iam-account=runner@demo-proj.iam.gserviceaccount.com` | EXACT (1 req) | EXACT | 639.51 | 7.24 | **88.3x** |
+| `iam_services_billing/iam_roles_describe` | `gcloud iam roles describe roles/viewer` | EXACT (1 req) | EXACT | 604.01 | 9.39 | **64.3x** |
+| `iam_services_billing/services_list` | `gcloud services list` | EXACT (1 req) | EXACT | 601.36 | 7.25 | **82.9x** |
+| `iam_services_billing/billing_accounts_list` | `gcloud billing accounts list` | EXACT (1 req) | EXACT | 643.57 | 7.12 | **90.3x** |
+| `iam_services_billing/billing_accounts_describe` | `gcloud billing accounts describe 012345-6789AB-CDEF01` | EXACT (1 req) | EXACT | 595.23 | 8.48 | **70.2x** |
+| `iam_services_billing/billing_projects_describe` | `gcloud billing projects describe demo-proj` | EXACT (1 req) | EXACT | 623.19 | 9.01 | **69.2x** |
+| `cloud_services/pubsub_topics_list` | `gcloud pubsub topics list` | EXACT (1 req) | EXACT | 633.50 | 8.46 | **74.9x** |
+| `cloud_services/pubsub_topics_describe` | `gcloud pubsub topics describe events` | EXACT (1 req) | EXACT | 630.28 | 8.98 | **70.2x** |
+| `cloud_services/pubsub_subscriptions_list` | `gcloud pubsub subscriptions list` | EXACT (1 req) | EXACT | 627.84 | 8.97 | **70.0x** |
+| `cloud_services/secrets_list` | `gcloud secrets list` | EXACT (1 req) | EXACT | 602.26 | 6.75 | **89.2x** |
+| `cloud_services/secrets_describe` | `gcloud secrets describe db-password` | EXACT (1 req) | EXACT | 624.99 | 8.62 | **72.5x** |
+| `cloud_services/secrets_versions_list` | `gcloud secrets versions list db-password` | EXACT (1 req) | EXACT | 600.22 | 7.16 | **83.8x** |
+| `cloud_services/secrets_versions_access` | `gcloud secrets versions access 1 --secret=db-password` | EXACT (1 req) | EXACT | 626.21 | 6.66 | **94.1x** |
+| `cloud_services/dns_zones_list` | `gcloud dns managed-zones list` | EXACT (1 req) | EXACT | 590.27 | 6.86 | **86.0x** |
+| `cloud_services/dns_zones_describe` | `gcloud dns managed-zones describe example-zone` | EXACT (1 req) | EXACT | 600.28 | 9.42 | **63.7x** |
+| `cloud_services/kms_keyrings_list` | `gcloud kms keyrings list --location=global` | EXACT (1 req) | EXACT | 601.05 | 7.06 | **85.1x** |
+| `cloud_services/kms_keys_list` | `gcloud kms keys list --location=global --keyring=prod-ring` | EXACT (1 req) | EXACT | 655.37 | 7.24 | **90.5x** |
+| `cloud_services/sql_instances_list` | `gcloud sql instances list` | EXACT (1 req) | EXACT | 628.71 | 6.97 | **90.2x** |
+| `cloud_services/sql_instances_describe` | `gcloud sql instances describe prod-pg` | EXACT (1 req) | EXACT | 651.31 | 8.91 | **73.1x** |
+| `cloud_services/sql_databases_list` | `gcloud sql databases list --instance=prod-pg` | EXACT (1 req) | EXACT | 605.15 | 6.60 | **91.7x** |
+| `cloud_services/artifacts_repos_list` | `gcloud artifacts repositories list --location=us-central1` | EXACT (1 req) | EXACT | 749.68 | 6.89 | **108.7x** |
+| `cloud_services/builds_list` | `gcloud builds list` | EXACT (1 req) | EXACT | 750.33 | 6.58 | **113.9x** |
+| `cloud_services/builds_describe` | `gcloud builds describe b-1001` | EXACT (1 req) | EXACT | 751.51 | 8.51 | **88.3x** |
+| `cloud_services/container_clusters_list` | `gcloud container clusters list` | EXACT (1 req) | EXACT | 815.56 | 6.70 | **121.8x** |
+| `cloud_services/container_clusters_describe` | `gcloud container clusters describe prod-cluster --region=us-central1` | EXACT (1 req) | EXACT | 825.50 | 8.54 | **96.7x** |
+| `cloud_services/logging_logs_list` | `gcloud logging logs list` | EXACT (1 req) | EXACT | 577.95 | 7.20 | **80.3x** |
+| `cloud_services/logging_sinks_list` | `gcloud logging sinks list` | EXACT (1 req) | EXACT | 649.96 | 7.05 | **92.2x** |
+| `mutations_formats_errors/format_csv` | `gcloud projects list --format=csv(projectId,name)` | EXACT (1 req) | EXACT | 625.21 | 6.40 | **97.7x** |
+| `mutations_formats_errors/format_yaml` | `gcloud projects list --format=yaml` | EXACT (1 req) | EXACT | 641.58 | 12.03 | **53.3x** |
+| `mutations_formats_errors/format_none` | `gcloud projects list --format=none` | EXACT (1 req) | EXACT | 611.83 | 6.75 | **90.7x** |
+| `mutations_formats_errors/compute_zones_uri` | `gcloud compute zones list --uri` | EXACT (1 req) | EXACT | 833.72 | 6.88 | **121.1x** |
+| `mutations_formats_errors/compute_instances_filter_running` | `gcloud compute instances list --filter=status=RUNNING` | EXACT (1 req) | EXACT | 867.03 | 6.96 | **124.6x** |
+| `mutations_formats_errors/compute_networks_json` | `gcloud compute networks list --format=json` | EXACT (1 req) | EXACT | 927.95 | 7.06 | **131.4x** |
+| `mutations_formats_errors/pubsub_topics_create` | `gcloud pubsub topics create new-topic` | EXACT (1 req) | EXACT | 722.81 | 9.04 | **80.0x** |
+| `mutations_formats_errors/pubsub_topics_delete` | `gcloud pubsub topics delete events` | EXACT (1 req) | EXACT | 641.00 | 6.84 | **93.7x** |
+| `mutations_formats_errors/pubsub_topics_publish` | `gcloud pubsub topics publish events --message=hello-rust` | EXACT (1 req) | EXACT | 654.03 | 8.93 | **73.2x** |
+| `mutations_formats_errors/iam_sa_create` | `gcloud iam service-accounts create ci-bot --display-name=CI Bot` | EXACT (1 req) | EXACT | 660.59 | 6.92 | **95.5x** |
+| `mutations_formats_errors/iam_sa_delete` | `gcloud iam service-accounts delete runner@demo-proj.iam.gserviceaccount.com --quiet` | EXACT (1 req) | EXACT | 580.13 | 7.00 | **82.9x** |
+| `mutations_formats_errors/projects_delete_quiet` | `gcloud projects delete beta-proj --quiet` | EXACT (1 req) | EXACT | 637.39 | 7.17 | **88.9x** |
+| `mutations_formats_errors/projects_undelete` | `gcloud projects undelete demo-proj` | EXACT (1 req) | EXACT | 649.87 | 6.72 | **96.7x** |
+| `mutations_formats_errors/error_404_project_not_found` | `gcloud projects describe does-not-exist-proj` | EXACT (1 req) | EXACT | 568.82 | 7.21 | **78.9x** |
+| `declarative_yaml/workflows_list_declarative` | `gcloud workflows list --location=us-central1 --format=json` | EXACT (1 req) | EXACT | 605.94 | 7.88 | **76.9x** |
+| `declarative_yaml/workflows_describe_declarative` | `gcloud workflows describe my-wf --location=us-central1 --format=json` | EXACT (1 req) | EXACT | 616.13 | 7.27 | **84.8x** |
+| `declarative_yaml/active_directory_domains_list_declarative` | `gcloud active-directory domains list --format=json` | EXACT (1 req) | EXACT | 622.27 | 7.85 | **79.3x** |
+| `data_services/spanner_instances_list` | `gcloud spanner instances list --format=json` | EXACT (1 req) | EXACT | 627.82 | 7.02 | **89.5x** |
+| `data_services/spanner_instances_describe` | `gcloud spanner instances describe prod-spanner` | EXACT (1 req) | EXACT | 639.45 | 9.18 | **69.6x** |
+| `data_services/spanner_databases_list` | `gcloud spanner databases list --instance=prod-spanner --format=json` | EXACT (1 req) | EXACT | 660.62 | 7.01 | **94.3x** |
+| `data_services/spanner_databases_describe` | `gcloud spanner databases describe orders --instance=prod-spanner` | EXACT (1 req) | EXACT | 627.71 | 8.59 | **73.0x** |
+| `data_services/bigtable_instances_list` | `gcloud bigtable instances list --format=json` | EXACT (1 req) | EXACT | 577.99 | 6.97 | **82.9x** |
+| `data_services/bigtable_instances_describe` | `gcloud bigtable instances describe bt-prod` | EXACT (1 req) | EXACT | 632.97 | 8.37 | **75.7x** |
+| `data_services/bigtable_clusters_list` | `gcloud bigtable clusters list --format=json` | EXACT (1 req) | EXACT | 590.45 | 6.67 | **88.6x** |
+| `data_services/firestore_databases_list` | `gcloud firestore databases list --format=json` | EXACT (1 req) | EXACT | 592.21 | 6.56 | **90.3x** |
+| `data_services/firestore_databases_describe` | `gcloud firestore databases describe --database=(default)` | EXACT (1 req) | EXACT | 584.90 | 8.67 | **67.5x** |
+| `data_services/alloydb_clusters_list` | `gcloud alloydb clusters list --region=us-central1 --format=json` | EXACT (1 req) | EXACT | 574.05 | 6.52 | **88.1x** |
+| `data_services/alloydb_clusters_describe` | `gcloud alloydb clusters describe alloy-1 --region=us-central1` | EXACT (1 req) | EXACT | 599.70 | 8.98 | **66.8x** |
+| `data_services/dataproc_clusters_list` | `gcloud dataproc clusters list --region=us-central1 --format=json` | EXACT (1 req) | EXACT | 656.99 | 6.31 | **104.1x** |
+| `data_services/dataproc_clusters_describe` | `gcloud dataproc clusters describe spark-1 --region=us-central1` | EXACT (1 req) | EXACT | 644.62 | 8.31 | **77.5x** |
+| `data_services/composer_environments_list` | `gcloud composer environments list --locations=us-central1 --format=json` | EXACT (1 req) | EXACT | 627.08 | 6.72 | **93.3x** |
+| `data_services/scheduler_jobs_list` | `gcloud scheduler jobs list --location=us-central1 --format=json` | EXACT (1 req) | EXACT | 669.03 | 7.00 | **95.6x** |
+| `data_services/scheduler_jobs_describe` | `gcloud scheduler jobs describe daily-backup --location=us-central1` | EXACT (1 req) | EXACT | 652.35 | 8.28 | **78.8x** |
+| `platform_ai_security/tasks_queues_list` | `gcloud tasks queues list --location=us-central1 --format=json` | EXACT (1 req) | EXACT | 614.53 | 7.15 | **86.0x** |
+| `platform_ai_security/tasks_queues_describe` | `gcloud tasks queues describe email-queue --location=us-central1` | EXACT (1 req) | EXACT | 611.99 | 8.41 | **72.8x** |
+| `platform_ai_security/monitoring_policies_list` | `gcloud monitoring policies list --format=json` | EXACT (1 req) | EXACT | 618.47 | 6.84 | **90.5x** |
+| `platform_ai_security/monitoring_channels_list_beta` | `gcloud beta monitoring channels list --format=json` | EXACT (1 req) | EXACT | 628.65 | 6.95 | **90.5x** |
+| `platform_ai_security/deploy_pipelines_list` | `gcloud deploy delivery-pipelines list --region=us-central1 --format=json` | EXACT (1 req) | EXACT | 654.45 | 6.92 | **94.6x** |
+| `platform_ai_security/eventarc_triggers_list` | `gcloud eventarc triggers list --location=us-central1 --format=json` | EXACT (1 req) | EXACT | 626.32 | 6.87 | **91.1x** |
+| `platform_ai_security/redis_instances_list` | `gcloud redis instances list --region=us-central1 --format=json` | EXACT (1 req) | EXACT | 643.15 | 6.98 | **92.1x** |
+| `platform_ai_security/redis_instances_describe` | `gcloud redis instances describe cache-1 --region=us-central1` | EXACT (1 req) | EXACT | 636.72 | 8.98 | **70.9x** |
+| `platform_ai_security/memcache_instances_list` | `gcloud memcache instances list --region=us-central1 --format=json` | EXACT (1 req) | EXACT | 602.74 | 6.93 | **87.0x** |
+| `platform_ai_security/filestore_instances_describe` | `gcloud filestore instances describe nfs-1 --zone=us-central1-a` | EXACT (1 req) | EXACT | 638.91 | 8.98 | **71.1x** |
+| `platform_ai_security/app_describe` | `gcloud app describe` | EXACT (1 req) | EXACT | 677.43 | 8.96 | **75.6x** |
+| `platform_ai_security/ai_custom_jobs_list` | `gcloud ai custom-jobs list --region=us-central1 --format=json` | EXACT (1 req) | EXACT | 709.97 | 6.73 | **105.5x** |
+| `platform_ai_security/ai_models_list` | `gcloud ai models list --region=us-central1 --format=json` | EXACT (1 req) | EXACT | 746.31 | 6.91 | **108.1x** |
+| `platform_ai_security/ai_endpoints_list` | `gcloud ai endpoints list --region=us-central1 --format=json` | EXACT (1 req) | EXACT | 769.92 | 7.43 | **103.7x** |
+| `platform_ai_security/org_policies_list` | `gcloud org-policies list --project=demo-proj --format=json` | EXACT (1 req) | EXACT | 587.54 | 7.46 | **78.8x** |
+| `platform_ai_security/privateca_pools_list` | `gcloud privateca pools list --location=us-central1 --format=json` | EXACT (1 req) | EXACT | 623.78 | 7.83 | **79.7x** |
+| `platform_ai_security/api_gateway_apis_list` | `gcloud api-gateway apis list --format=json` | EXACT (1 req) | EXACT | 646.10 | 7.17 | **90.1x** |
+| `storage_and_tracks/beta_projects_list` | `gcloud beta projects list` | EXACT (1 req) | EXACT | 641.71 | 7.47 | **85.9x** |
+| `storage_and_tracks/alpha_projects_describe` | `gcloud alpha projects describe demo-proj` | EXACT (1 req) | EXACT | 644.60 | 9.09 | **70.9x** |
+| `storage_and_tracks/beta_compute_zones_list` | `gcloud beta compute zones list` | EXACT (1 req) | EXACT | 902.87 | 6.82 | **132.4x** |
+| `storage_and_tracks/container_clusters_get_credentials` | `gcloud container clusters get-credentials prod-cluster --region=us-central1` | EXACT (1 req) | EXACT | 857.56 | 8.51 | **100.7x** |
+| `real_world_fidelity/iam_sa_list_proto3_json` | `gcloud iam service-accounts list --format=json` | EXACT (1 req) | EXACT | 593.63 | 6.90 | **86.1x** |
+| `real_world_fidelity/iam_sa_list_proto3_table` | `gcloud iam service-accounts list` | EXACT (1 req) | EXACT | 593.87 | 6.80 | **87.3x** |
+| `real_world_fidelity/logging_logs_list_json` | `gcloud logging logs list --format=json` | EXACT (1 req) | EXACT | 586.62 | 6.67 | **87.9x** |
+| `real_world_fidelity/org_policies_list_missing_scope` | `gcloud org-policies list --format=json` | local | EXACT | 448.84 | 1.94 | **231.5x** |
+| `real_world_fidelity/projects_describe_retry_429` | `gcloud projects describe flaky-429-proj --format=json` | EXACT (2 req) | EXACT | 1592.56 | 1007.80 | **1.6x** |
+| `real_world_fidelity/projects_describe_retry_503` | `gcloud projects describe flaky-503-proj --format=json` | EXACT (2 req) | EXACT | 2275.78 | 1007.26 | **2.3x** |
+| `real_world_fidelity/billing_project_describe_disabled` | `gcloud billing projects describe billing-disabled-proj --format=json` | EXACT (1 req) | EXACT | 586.69 | 6.63 | **88.5x** |
+| `real_world_fidelity/kms_keyrings_billing_disabled_400` | `gcloud kms keyrings list --project=billing-disabled-proj --location=global --format=json` | EXACT (1 req) | EXACT | 604.79 | 7.07 | **85.5x** |
+| `real_world_fidelity/alloydb_clusters_billing_disabled_403` | `gcloud alloydb clusters list --project=billing-disabled-proj --region=us-central1 --format=json` | EXACT (1 req) | EXACT | 622.15 | 6.87 | **90.5x** |
+| `pagination_auth_formats/services_list_paginated_2req_keepalive` | `gcloud services list --page-size=1 --format=json` | EXACT (2 req) | EXACT | 599.95 | 7.08 | **84.7x** |
+| `pagination_auth_formats/services_list_paginated_early_limit` | `gcloud services list --page-size=1 --limit=1 --format=json` | EXACT (1 req) | EXACT | 577.44 | 6.96 | **83.0x** |
+| `pagination_auth_formats/projects_list_paginated_all` | `gcloud projects list --page-size=2 --format=json` | EXACT (1 req) | EXACT | 612.46 | 5.93 | **103.2x** |
+| `pagination_auth_formats/projects_list_paginated_early_limit` | `gcloud projects list --page-size=2 --limit=2 --format=json` | EXACT (1 req) | EXACT | 630.48 | 6.74 | **93.5x** |
+| `pagination_auth_formats/pubsub_list_with_quota_project_header` | `gcloud pubsub topics list --format=json` | EXACT (1 req) | EXACT | 611.41 | 6.67 | **91.7x** |
+| `pagination_auth_formats/format_value_multi_col` | `gcloud projects list --format=value(projectId,name)` | EXACT (1 req) | EXACT | 585.79 | 6.78 | **86.4x** |
+| `pagination_auth_formats/format_csv_multi_col` | `gcloud projects list --format=csv(projectId,name)` | EXACT (1 req) | EXACT | 639.88 | 5.68 | **112.6x** |
+| `pagination_auth_formats/format_list_bullet` | `gcloud projects list --format=list(projectId)` | EXACT (1 req) | EXACT | 615.67 | 7.38 | **83.4x** |
+| `pagination_auth_formats/format_text_key_val` | `gcloud projects describe demo-proj --format=text(projectId,name)` | EXACT (1 req) | EXACT | 602.70 | 6.78 | **88.9x** |
+| `pagination_auth_formats/format_flattened` | `gcloud projects describe demo-proj --format=flattened(projectId,name)` | EXACT (1 req) | EXACT | 640.06 | 7.17 | **89.3x** |
+| `pagination_auth_formats/format_get_single` | `gcloud projects describe demo-proj --format=get(projectId)` | EXACT (1 req) | EXACT | 599.59 | 7.30 | **82.1x** |
+| `pagination_auth_formats/sort_by_reverse_project_id` | `gcloud projects list --sort-by=~projectId --format=value(projectId)` | EXACT (1 req) | EXACT | 624.05 | 5.85 | **106.7x** |
+| `pagination_auth_formats/filter_compound_or` | `gcloud projects list --filter=projectId=alpha-proj OR projectId=beta-proj --format=value(projectId)` | EXACT (1 req) | EXACT | 600.20 | 6.92 | **86.7x** |
+| `pagination_auth_formats/compute_instances_flatten_nics` | `gcloud compute instances list --flatten=networkInterfaces[] --format=value(name,networkInterfaces.networkIP)` | EXACT (1 req) | EXACT | 914.72 | 7.16 | **127.8x** |
+| `discrepancy_report_fixes/unrecognized_flag_rejected_exit_2` | `gcloud projects list --not-a-real-flag` | local | EXACT | 471.69 | 2.43 | **194.0x** |
+| `discrepancy_report_fixes/compute_routers_list_aggregated` | `gcloud compute routers list --format=json` | EXACT (1 req) | EXACT | 876.97 | 6.47 | **135.6x** |
+| `discrepancy_report_fixes/artifacts_repos_list_all_locations` | `gcloud artifacts repositories list --format=json` | EXACT (2 req) | EXACT | 730.75 | 12.26 | **59.6x** |
+| `discrepancy_report_fixes/storage_ls_empty_project_exits_1` | `gcloud storage ls --project=empty-storage-proj` | EXACT (1 req) | EXACT | 810.40 | 6.60 | **122.8x** |
+| `discrepancy_report_fixes/monitoring_channels_ga_rejected_exit_2` | `gcloud monitoring channels list --format=json` | local | EXACT | 446.61 | 2.02 | **221.3x** |
+| `discrepancy_report_fixes/config_get_value_unknown_prop_exit_1` | `gcloud config get-value core/nonexistent_prop` | local | EXACT | 481.94 | 2.37 | **203.6x** |
+| `discrepancy_report_fixes/projects_get_iam_policy_urlsafe_etag` | `gcloud projects get-iam-policy demo-proj --format=json` | EXACT (1 req) | EXACT | 639.03 | 6.55 | **97.5x** |
+| `discrepancy_report_fixes/artifacts_locations_list_projected_json` | `gcloud artifacts locations list --format=json` | EXACT (1 req) | EXACT | 700.01 | 6.33 | **110.6x** |
+| `discrepancy_report_fixes/compute_project_info_quota_floats` | `gcloud compute project-info describe --format=json` | EXACT (1 req) | EXACT | 879.86 | 7.09 | **124.1x** |
+| `discrepancy_report_fixes/format_table_unicode_box` | `gcloud compute zones list --format=table[box](name,status)` | EXACT (1 req) | EXACT | 921.76 | 6.87 | **134.2x** |
+| `discrepancy_report_fixes/format_flattened_bare_sorted_aligned` | `gcloud projects describe demo-proj --format=flattened` | EXACT (1 req) | EXACT | 632.72 | 6.78 | **93.4x** |
+| `version_help_errors/version_flag_exact` | `gcloud --version` | local | EXACT | 532.72 | 1.92 | **277.9x** |
+| `version_help_errors/version_cmd_exact` | `gcloud version` | local | EXACT | 528.10 | 1.89 | **279.6x** |
+| `version_help_errors/version_json_exact` | `gcloud version --format=json` | local | EXACT | 509.66 | 2.29 | **222.6x** |
+| `version_help_errors/projects_list_help_exact` | `gcloud projects list --help` | local | EXACT | 569.57 | 2.69 | **211.8x** |
+| `version_help_errors/projects_describe_help_exact` | `gcloud projects describe --help` | local | EXACT | 574.66 | 2.74 | **209.5x** |
+| `version_help_errors/projects_group_help_exact` | `gcloud projects --help` | local | EXACT | 652.61 | 2.63 | **248.0x** |
+| `version_help_errors/help_subcommand_projects_list_exact` | `gcloud help projects list` | local | EXACT | 593.22 | 2.44 | **242.9x** |
+| `version_help_errors/storage_buckets_list_help_exact` | `gcloud storage buckets list --help` | local | EXACT | 789.29 | 4.17 | **189.2x** |
+| `version_help_errors/bare_gcloud_exit_2` | `gcloud ` | local | EXACT | 952.52 | 1.99 | **477.9x** |
+| `version_help_errors/invalid_top_level_command_exit_2` | `gcloud not-a-real-command` | local | EXACT | 1034.60 | 2.33 | **444.4x** |
+| `version_help_errors/projects_describe_missing_arg_exit_2_exact` | `gcloud projects describe` | local | EXACT | 473.83 | 2.22 | **213.5x** |
+| `version_help_errors/projects_missing_subcmd_exit_2_exact` | `gcloud projects` | local | EXACT | 624.92 | 2.99 | **209.3x** |
+| `version_help_errors/config_missing_subcmd_exit_2_exact` | `gcloud config` | local | EXACT | 562.27 | 2.39 | **235.1x** |
+| `version_help_errors/projects_invalid_subcmd_exit_2_exact` | `gcloud projects not-a-real-subcmd` | local | EXACT | 671.02 | 2.62 | **255.8x** |
+| `version_help_errors/empty_list_stderr_storage_buckets` | `gcloud storage buckets list --project=empty-storage-proj` | EXACT (1 req) | EXACT | 804.34 | 6.68 | **120.4x** |
+| `version_help_errors/empty_list_stderr_config_configurations_filtered` | `gcloud config configurations list --filter=name=nonexistent-xyz` | local | EXACT | 515.05 | 2.30 | **223.6x** |
+| `deep_parity_extensions/compute_regions_list_quota_table` | `gcloud compute regions list` | EXACT (1 req) | EXACT | 874.45 | 6.85 | **127.6x** |
+| `deep_parity_extensions/iam_roles_describe_long_yaml_wrap` | `gcloud iam roles describe roles/editor` | EXACT (1 req) | EXACT | 581.45 | 8.33 | **69.8x** |
+| `deep_parity_extensions/config_list_all_core_section` | `gcloud config list --all core/` | local | EXACT | 550.97 | 2.67 | **206.7x** |
+| `deep_parity_extensions/config_list_all_core_json` | `gcloud config list --all core/ --format=json` | local | EXACT | 599.30 | 2.50 | **239.9x** |
+| `deep_parity_extensions/config_list_all_compute_section` | `gcloud config list --all compute/` | local | EXACT | 556.17 | 1.88 | **296.0x** |
+| `deep_parity_extensions/config_list_all_missing_slash_exit_1` | `gcloud config list --all core` | local | EXACT | 477.76 | 2.14 | **223.1x** |
+| `deep_parity_extensions/config_set_unknown_prop_exit_1` | `gcloud config set core/nonexistent_prop foo` | local | EXACT | 556.25 | 2.10 | **265.3x** |
+| `deep_parity_extensions/config_unset_unknown_prop_exit_1` | `gcloud config unset core/nonexistent_prop` | local | EXACT | 475.56 | 2.22 | **214.4x** |
+| `deep_parity_extensions/config_set_missing_args_exit_2` | `gcloud config set` | local | EXACT | 569.50 | 1.98 | **288.1x** |
+| `deep_parity_extensions/config_unset_missing_args_exit_2` | `gcloud config unset` | local | EXACT | 472.34 | 1.99 | **237.2x** |
+| `deep_parity_extensions/config_get_missing_args_exit_2` | `gcloud config get` | local | EXACT | 448.09 | 1.97 | **227.1x** |
+| `deep_parity_extensions/config_configurations_describe_missing_exit_1` | `gcloud config configurations describe nonexistent_cfg` | local | EXACT | 536.79 | 2.07 | **259.4x** |
+| `deep_parity_extensions/topic_formats_exact` | `gcloud topic formats` | local | EXACT | 678.11 | 2.29 | **296.5x** |
+| `deep_parity_extensions/topic_filters_exact` | `gcloud topic filters` | local | EXACT | 697.44 | 2.65 | **263.1x** |
+| `deep_parity_extensions/short_help_projects_list` | `gcloud projects list -h` | local | EXACT | 2788.53 | 12.38 | **225.2x** |
+| `deep_parity_extensions/short_help_projects_group` | `gcloud projects -h` | local | EXACT | 3977.13 | 12.17 | **326.8x** |
+| `deep_parity_extensions/short_help_projects_describe` | `gcloud projects describe -h` | local | EXACT | 3153.97 | 15.78 | **199.8x** |
+| `deep_parity_extensions/short_help_config_set` | `gcloud config set -h` | local | EXACT | 3746.04 | 19.85 | **188.7x** |
+| `deep_parity_extensions/projects_list_regex_filter` | `gcloud projects list --filter=projectId~^demo- --format=value(projectId)` | EXACT (1 req) | EXACT | 3973.27 | 35.60 | **111.6x** |
+| `deep_parity_extensions/projects_list_no_user_output_enabled` | `gcloud projects list --no-user-output-enabled` | EXACT (1 req) | EXACT | 3817.83 | 39.73 | **96.1x** |
+| `deep_parity_extensions/config_list_no_user_output_enabled` | `gcloud config list --no-user-output-enabled` | local | EXACT | 3671.75 | 13.41 | **273.7x** |
+| `deep_parity_extensions/projects_list_text_projected_exact` | `gcloud projects list --format=text(projectId,name)` | EXACT (1 req) | EXACT | 1919.10 | 6.30 | **304.4x** |
+| `deep_parity_extensions/projects_list_flattened_projected_exact` | `gcloud projects list --format=flattened(projectId,name)` | EXACT (1 req) | EXACT | 550.65 | 6.24 | **88.3x** |
+| `deep_parity_extensions/info_basic_version_value` | `gcloud info --format=value(basic.version)` | local | EXACT | 537.09 | 2.25 | **238.2x** |
+| `deep_parity_extensions/info_config_active_name_value` | `gcloud info --format=value(config.active_config_name)` | local | EXACT | 497.07 | 2.11 | **236.0x** |
+| `deep_parity_extensions/info_config_universe_domain_value` | `gcloud info --format=value(config.universe_domain)` | local | EXACT | 490.11 | 2.18 | **225.0x** |
+| `adversarial_and_emulator_parity/unknown_short_flag_exit_2` | `gcloud projects list -z` | local | EXACT | 423.20 | 1.90 | **223.3x** |
+| `adversarial_and_emulator_parity/invalid_verbosity_exit_2` | `gcloud projects list --verbosity=bogus` | local | EXACT | 423.59 | 2.07 | **204.5x** |
+| `adversarial_and_emulator_parity/limit_on_non_list_exit_2` | `gcloud projects describe demo-proj --limit=1` | local | EXACT | 430.80 | 1.97 | **219.2x** |
+| `adversarial_and_emulator_parity/invalid_filter_unbalanced_paren_exit_1` | `gcloud projects list --filter=(projectId=demo-proj` | local | EXACT | 452.13 | 2.13 | **212.7x** |
+| `adversarial_and_emulator_parity/invalid_format_unknown_exit_1` | `gcloud projects list --format=bogusformat()` | local | EXACT | 482.08 | 1.69 | **285.3x** |
+| `adversarial_and_emulator_parity/filter_spaced_operator_exact` | `gcloud services list --filter=config.name = compute.googleapis.com --format=value(config.name)` | EXACT (1 req) | EXACT | 555.92 | 6.31 | **88.1x** |
+| `adversarial_and_emulator_parity/filter_wildcard_colon_exact` | `gcloud services list --filter=config.name:comp* --format=value(config.name)` | EXACT (1 req) | EXACT | 532.76 | 6.65 | **80.2x** |
+| `adversarial_and_emulator_parity/filter_regex_escape_digits_exact` | `gcloud projects list --filter=projectNumber ~ "^123\d+" --format=value(projectId)` | EXACT (1 req) | EXACT | 574.01 | 7.55 | **76.0x** |
+| `adversarial_and_emulator_parity/filter_in_list_syntax_exact` | `gcloud services list --filter=config.name=(compute.googleapis.com, iam.googleapis.com) --format=value(config.name)` | EXACT (1 req) | EXACT | 548.38 | 6.62 | **82.8x** |
+| `adversarial_and_emulator_parity/filter_negative_literal_after_op_exact` | `gcloud services list --filter=config.name = compute.googleapis.com AND config.name != -compute --format=value(config.name)` | EXACT (1 req) | EXACT | 548.35 | 6.50 | **84.3x** |
+| `adversarial_and_emulator_parity/format_json_projection_exact` | `gcloud projects list --limit=2 --format=json(projectId,name)` | EXACT (1 req) | EXACT | 577.81 | 6.70 | **86.2x** |
+| `adversarial_and_emulator_parity/format_yaml_projection_exact` | `gcloud projects list --limit=1 --format=yaml(projectId)` | EXACT (1 req) | EXACT | 566.74 | 7.35 | **77.1x** |
+| `adversarial_and_emulator_parity/format_boxed_table_with_title_exact` | `gcloud projects list --limit=2 --format=table[box,title='Projects'](projectId,name)` | EXACT (1 req) | EXACT | 563.59 | 6.46 | **87.2x** |
+| `adversarial_and_emulator_parity/format_quoted_bracket_in_title_exact` | `gcloud projects list --limit=1 --format=table[title='a]b'](projectId)` | EXACT (1 req) | EXACT | 628.11 | 6.90 | **91.0x** |
+| `adversarial_and_emulator_parity/config_list_single_property_exact` | `gcloud config list core/project` | local | EXACT | 532.07 | 2.53 | **210.0x** |
+| `adversarial_and_emulator_parity/config_list_unset_single_property_exact` | `gcloud config list core/project` | local | EXACT | 529.09 | 2.49 | **212.1x** |
+| `adversarial_and_emulator_parity/config_list_unqualified_property_exact` | `gcloud config list project` | local | EXACT | 539.15 | 2.16 | **249.1x** |
+| `adversarial_and_emulator_parity/config_list_no_all_exact` | `gcloud config list --no-all` | local | EXACT | 527.93 | 2.13 | **248.3x** |
+| `adversarial_and_emulator_parity/config_list_no_quiet_exit_2` | `gcloud config list --no-quiet` | local | EXACT | 471.21 | 1.87 | **251.8x** |
+| `adversarial_and_emulator_parity/config_set_invalid_bool_exit_1` | `gcloud config set core/disable_usage_reporting notabool` | local | EXACT | 559.86 | 2.11 | **264.8x** |
+| `adversarial_and_emulator_parity/config_configurations_delete_missing_arg_exit_2` | `gcloud config configurations delete` | local | EXACT | 467.21 | 2.03 | **229.7x** |
+| `adversarial_and_emulator_parity/spanner_instances_list_default_table_exact` | `gcloud spanner instances list` | EXACT (1 req) | EXACT | 588.70 | 6.42 | **91.7x** |
+| `adversarial_and_emulator_parity/spanner_databases_list_default_table_exact` | `gcloud spanner databases list --instance=prod-spanner` | EXACT (1 req) | EXACT | 568.87 | 7.12 | **79.9x** |
+| `adversarial_and_emulator_parity/beta_compute_zones_list_api_version_exact` | `gcloud beta compute zones list --limit=2 --format=json` | EXACT (1 req) | EXACT | 840.38 | 6.43 | **130.8x** |
+| `adversarial_and_emulator_parity/iam_roles_list_project_flag_exact` | `gcloud iam roles list --project=demo-proj --format=json` | EXACT (1 req) | EXACT | 578.04 | 6.42 | **90.1x** |
+| `adversarial_and_emulator_parity/storage_buckets_list_display_schema_json` | `gcloud storage buckets list --format=json` | EXACT (1 req) | EXACT | 790.79 | 6.69 | **118.2x** |
+| `adversarial_and_emulator_parity/storage_buckets_describe_display_schema_json` | `gcloud storage buckets describe gs://demo-bucket-1 --format=json` | EXACT (1 req) | EXACT | 784.58 | 6.50 | **120.7x** |
+| `round3_adversarial_parity/format_config_ini_exact` | `gcloud projects list --limit=1 --format=config(projectId,name)` | EXACT (1 req) | EXACT | 594.25 | 5.45 | **109.1x** |
+| `round3_adversarial_parity/format_value_terminator_exact` | `gcloud projects list --limit=2 --format=value[terminator=','](projectId)` | EXACT (1 req) | EXACT | 584.85 | 6.79 | **86.2x** |
+| `round3_adversarial_parity/format_table_no_pad_exact` | `gcloud projects list --limit=2 --format=table[no-pad](projectId,name)` | EXACT (1 req) | EXACT | 571.66 | 6.67 | **85.7x** |
+| `round3_adversarial_parity/format_table_space_before_proj_exact` | `gcloud projects list --limit=2 --format=table[no-heading] (projectId,name)` | EXACT (1 req) | EXACT | 607.83 | 6.71 | **90.6x** |
+| `round3_adversarial_parity/format_json_with_transform_exact` | `gcloud projects list --limit=1 --format=json(projectId.upper())` | EXACT (1 req) | EXACT | 634.37 | 7.06 | **89.9x** |
+| `round3_adversarial_parity/format_yesno_positional_exact` | `gcloud services list --limit=2 --format=value(config.name.yesno('Y','N'))` | EXACT (1 req) | EXACT | 557.53 | 6.77 | **82.4x** |
+| `round3_adversarial_parity/format_slice_string_chars_exact` | `gcloud projects list --limit=1 --format=value(projectId.slice(0:4))` | EXACT (1 req) | EXACT | 636.00 | 6.84 | **93.0x** |
+| `round3_adversarial_parity/format_slice_negative_index_exact` | `gcloud projects list --limit=1 --format=value(projectId.slice(-4:))` | EXACT (1 req) | EXACT | 601.05 | 6.33 | **94.9x** |
+| `round3_adversarial_parity/format_bare_table_empty_proj_exit_1` | `gcloud projects list --limit=1 --format=table` | local | EXACT | 525.74 | 1.95 | **269.6x** |
+| `round3_adversarial_parity/format_bare_csv_empty_proj_exit_1` | `gcloud projects list --limit=1 --format=csv` | local | EXACT | 524.17 | 1.99 | **263.3x** |
+| `round3_adversarial_parity/format_bare_value_empty_proj_exit_1` | `gcloud projects list --limit=1 --format=value` | local | EXACT | 538.70 | 1.96 | **275.4x** |
+| `round3_adversarial_parity/filter_mixed_and_or_unparenthesized_exit_1` | `gcloud services list --filter=config.name=a AND config.name=b OR config.name=c` | local | EXACT | 523.29 | 2.08 | **252.2x** |
+| `round3_adversarial_parity/filter_double_equals_exit_1` | `gcloud services list --filter=config.name==compute.googleapis.com` | local | EXACT | 507.22 | 2.03 | **250.4x** |
+| `round3_adversarial_parity/filter_not_equal_in_list_exit_1` | `gcloud services list --filter=config.name!=(compute.googleapis.com,iam.googleapis.com)` | local | EXACT | 555.79 | 2.05 | **271.4x** |
+| `round3_adversarial_parity/filter_invalid_regex_exit_1` | `gcloud services list --filter=config.name~[invalid` | local | EXACT | 523.08 | 2.07 | **252.8x** |
+| `round3_adversarial_parity/filter_equals_no_wildcard_glob_exact` | `gcloud services list --filter=config.name=comp* --format=value(config.name)` | EXACT (1 req) | EXACT | 585.67 | 6.84 | **85.6x** |
+| `round3_adversarial_parity/unknown_command_help_flag_exit_2` | `gcloud definitely-not-a-command --help` | local | EXACT | 1035.31 | 2.17 | **478.0x** |
+| `round3_adversarial_parity/unknown_command_short_help_exit_2` | `gcloud definitely-not-a-command -h` | local | EXACT | 992.34 | 2.33 | **425.9x** |
+| `round3_adversarial_parity/unknown_topic_exit_2` | `gcloud topic definitely-not-a-topic` | local | EXACT | 596.95 | 2.58 | **231.3x** |
+| `round3_adversarial_parity/bare_beta_track_exit_2` | `gcloud beta` | local | EXACT | 958.32 | 2.14 | **448.4x** |
+| `round3_adversarial_parity/missing_flag_value_before_next_flag_exit_2` | `gcloud projects list --project --format=json` | local | EXACT | 493.30 | 1.50 | **328.2x** |
+| `round3_adversarial_parity/config_set_none_configuration_exit_1` | `gcloud config set core/project demo-proj --configuration=NONE` | local | EXACT | 548.31 | 2.27 | **242.1x** |
+| `round3_adversarial_parity/config_list_page_size_rejected_exit_2` | `gcloud config list --page-size=5` | local | EXACT | 448.74 | 1.92 | **233.6x** |
+| `round3_adversarial_parity/auth_list_uri_rejected_exit_2` | `gcloud auth list --uri` | local | EXACT | 431.06 | 1.83 | **235.4x** |
+| `round3_adversarial_parity/auth_list_filter_account_exact` | `gcloud auth list --filter-account=nonexistent@example.com --format=json` | local | EXACT | 483.38 | 2.06 | **235.1x** |
+| `round3_adversarial_parity/topic_configurations_bullets_exact` | `gcloud topic configurations` | local | EXACT | 1307.68 | 2.93 | **445.8x** |
+| `round3_adversarial_parity/help_config_set_bullets_exact` | `gcloud help config set` | local | EXACT | 1321.65 | 3.52 | **375.0x** |
+| `round3_adversarial_parity/projects_list_client_side_number_filter_exact` | `gcloud projects list --filter=projectNumber>200000000000 --format=value(projectId)` | EXACT (1 req) | EXACT | 626.27 | 6.99 | **89.6x** |
+| `round3_adversarial_parity/edge_cache_removed_location_flag_rejected_exit_2` | `gcloud edge-cache keysets list --location=us-central1 --format=json` | local | EXACT | 575.89 | 3.00 | **192.0x** |
+| `round3_adversarial_parity/edge_cache_keysets_list_global_wire_exact` | `gcloud edge-cache keysets list --format=json` | EXACT (1 req) | EXACT | 669.46 | 8.26 | **81.1x** |
+| `round3_adversarial_parity/pubsub_lite_operations_list_regional_and_project_num_wire_exact` | `gcloud pubsub lite-operations list --location=us-central1 --format=json` | EXACT (2 req) | EXACT | 642.38 | 12.06 | **53.3x** |
+| `round3_adversarial_parity/beyondcorp_operations_list_missing_location_exit_2` | `gcloud beyondcorp operations list --format=json` | local | EXACT | 502.63 | 2.75 | **183.0x** |
+| `round3_adversarial_parity/pam_entitlements_list_missing_location_exit_2` | `gcloud pam entitlements list --format=json` | local | EXACT | 528.07 | 3.03 | **174.2x** |
+| `round3_adversarial_parity/iam_sa_keys_list_managed_by_user_exact` | `gcloud iam service-accounts keys list --iam-account=runner@demo-proj.iam.gserviceaccount.com --managed-by=user --format=json` | EXACT (1 req) | EXACT | 621.16 | 7.00 | **88.8x** |
+| `round3_adversarial_parity/iam_sa_keys_delete_exact` | `gcloud iam service-accounts keys delete abcdef1234567890 --iam-account=runner@demo-proj.iam.gserviceaccount.com --quiet` | EXACT (1 req) | EXACT | 583.08 | 6.69 | **87.2x** |
+| `round3_adversarial_parity/projects_add_iam_policy_binding_with_condition_exact` | `gcloud projects add-iam-policy-binding demo-proj --member=serviceAccount:runner@demo-proj.iam.gserviceaccount.com --role=roles/logging.viewer --condition=expression=request.time < timestamp("2027-01-01T00:00:00Z"),title=parity-temp-cond --format=json` | EXACT (2 req) | EXACT | 734.15 | 11.86 | **61.9x** |
+| `round3_adversarial_parity/projects_add_iam_policy_binding_basic_role_condition_rejected_exact` | `gcloud projects add-iam-policy-binding demo-proj --member=serviceAccount:runner@demo-proj.iam.gserviceaccount.com --role=roles/viewer --condition=expression=request.time < timestamp("2027-01-01T00:00:00Z"),title=parity-temp-cond` | local | EXACT | 542.79 | 2.04 | **265.9x** |
+| `round3_adversarial_parity/projects_remove_iam_policy_binding_exact` | `gcloud projects remove-iam-policy-binding demo-proj --member=user:admin@example.com --role=roles/owner --format=json` | EXACT (2 req) | EXACT | 749.13 | 12.03 | **62.3x** |
+| `round3_adversarial_parity/format_unquoted_value_terminator_comma_exit_1` | `gcloud config list --format=value[terminator=,](core.project)` | local | EXACT | 569.17 | 1.82 | **312.2x** |
+| `round3_adversarial_parity/dataflow_jobs_list_no_region_warning_exact` | `gcloud dataflow jobs list --format=json` | EXACT (1 req) | EXACT | 596.95 | 6.58 | **90.7x** |
+| `round4_adversarial_parity/format_list_two_columns_multiline` | `gcloud config list --format=list(core.project,compute.region)` | local | EXACT | 548.16 | 2.25 | **243.3x** |
+| `round4_adversarial_parity/format_text_config_leaf_keys` | `gcloud config list --format=text(core.project,compute.region)` | local | EXACT | 588.21 | 2.18 | **269.8x** |
+| `round4_adversarial_parity/format_flattened_config_leaf_keys` | `gcloud config list --format=flattened(core.project,compute.region)` | local | EXACT | 556.80 | 2.23 | **250.2x** |
+| `round4_adversarial_parity/format_text_custom_label` | `gcloud config list --format=text(core.project:label=my_proj,compute.region)` | local | EXACT | 563.73 | 2.39 | **235.8x** |
+| `round4_adversarial_parity/format_object_python_repr` | `gcloud config list core/project --format=object` | local | EXACT | 519.56 | 2.27 | **228.9x** |
+| `round4_adversarial_parity/projection_firstof_chained_upper` | `gcloud config list --format=value(firstof(core.missing, compute.zone).upper())` | local | EXACT | 567.53 | 2.15 | **263.5x** |
+| `round4_adversarial_parity/config_list_bare_section_without_slash_exit_1` | `gcloud config list compute` | local | EXACT | 519.61 | 2.15 | **242.0x** |
+| `round4_adversarial_parity/info_basic_operating_system_json` | `gcloud info --format=json(basic.operating_system)` | local | EXACT | 557.60 | 2.21 | **252.4x** |
+| `round4_adversarial_parity/config_list_empty_format_uses_default` | `gcloud config list --format=` | local | EXACT | 559.30 | 2.16 | **258.7x** |
+| `round4_adversarial_parity/filter_grouped_leading_dash_not` | `gcloud projects list --filter=(-name~^Beta) --format=value(projectId)` | EXACT (1 req) | EXACT | 620.72 | 7.33 | **84.7x** |
+| `round4_adversarial_parity/format_disable_with_projection` | `gcloud config list --format=disable(core.project)` | local | EXACT | 532.88 | 2.02 | **263.7x** |
+| `round4_adversarial_parity/config_list_with_quiet_flag` | `gcloud config list --quiet` | local | EXACT | 550.74 | 2.03 | **270.8x** |
+| `round4_adversarial_parity/version_with_extra_flag_matches_python` | `gcloud --version --not-a-real-flag` | local | EXACT | 510.41 | 2.14 | **238.4x** |
+| `round4_adversarial_parity/bare_topic_exit_2` | `gcloud topic` | local | EXACT | 549.88 | 4.54 | **121.2x** |
+| `round4_adversarial_parity/projects_describe_positional_help` | `gcloud projects describe demo-proj --help` | local | EXACT | 550.95 | 2.68 | **205.3x** |
+| `round4_adversarial_parity/projects_list_repeated_sort_by_last_wins` | `gcloud projects list --sort-by=projectId --sort-by=~projectId --format=value(projectId)` | EXACT (1 req) | EXACT | 594.54 | 6.64 | **89.5x** |
+| `round4_adversarial_parity/filter_quoted_double_equals_valid` | `gcloud projects list --filter=name="a==b" --format=value(projectId)` | EXACT (1 req) | EXACT | 601.47 | 6.17 | **97.5x** |
+| `round4_adversarial_parity/filter_empty_parens_noop` | `gcloud projects list --filter=()` | EXACT (1 req) | EXACT | 603.96 | 7.01 | **86.2x** |
+| `round4_adversarial_parity/filter_dangling_or_exit_1` | `gcloud projects list --filter=projectId=demo-proj OR` | local | EXACT | 504.29 | 2.00 | **251.9x** |
+| `round5_adversarial_parity/config_set_core_http_timeout` | `gcloud config set core/http_timeout 120` | local | EXACT | 558.54 | 4.05 | **138.0x** |
+| `round5_adversarial_parity/config_list_unknown_section_exit_1` | `gcloud config list bogus/` | local | EXACT | 481.70 | 2.13 | **225.9x** |
+| `round5_adversarial_parity/beta_version_rejected_exit_2` | `gcloud beta --version` | local | EXACT | 470.72 | 1.71 | **275.6x** |
+| `round5_adversarial_parity/alpha_version_invalid_choice_exit_2` | `gcloud alpha version` | local | EXACT | 901.02 | 1.67 | **538.6x** |
+| `round5_adversarial_parity/project_short_flag_value_rejected_exit_2` | `gcloud --project -h version` | local | EXACT | 907.85 | 1.56 | **582.0x** |
+| `round5_adversarial_parity/format_slice_single_index` | `gcloud projects list --limit=1 --format=value(projectId.slice(1))` | EXACT (1 req) | EXACT | 618.42 | 7.37 | **83.9x** |
+| `round5_adversarial_parity/format_default_modifier_box` | `gcloud projects list --limit=1 --format=[box]` | EXACT (1 req) | EXACT | 591.06 | 7.02 | **84.2x** |
+| `round5_adversarial_parity/format_flattened_nested_object` | `gcloud config list --format=flattened(core)` | local | EXACT | 544.53 | 2.16 | **252.2x** |
+| `round5_adversarial_parity/format_config_export` | `gcloud config list --format=config[export]` | local | EXACT | 522.02 | 2.05 | **254.9x** |
+| `round5_adversarial_parity/version_empty_format_default` | `gcloud version --format=` | local | EXACT | 577.09 | 1.99 | **289.4x** |
+| `round5_adversarial_parity/filter_utf8_unquoted_non_ascii` | `gcloud config configurations list --filter=name=café --format=json` | local | EXACT | 541.20 | 2.34 | **230.9x** |
+| `round5_adversarial_parity/filter_adjacent_trailing_equals_term` | `gcloud config configurations list --filter=name!=foo= name=default --format=value(name)` | local | EXACT | 526.32 | 3.31 | **159.2x** |
+| `round5_adversarial_parity/filter_escaped_quote_double_equals` | `gcloud config configurations list --filter=name="a\"==b" --format=json` | local | EXACT | 545.36 | 2.46 | **222.1x** |
+| `round5_adversarial_parity/filter_lt_list_rejected_exit_1` | `gcloud projects list --filter=projectId<(1)` | local | EXACT | 483.60 | 2.02 | **239.0x** |
+| `round5_adversarial_parity/filter_empty_in_list_matches_zero` | `gcloud projects list --filter=projectId=() --format=json` | EXACT (1 req) | EXACT | 611.72 | 7.15 | **85.5x** |
+| `round5_adversarial_parity/firstof_method_chained` | `gcloud config list --format=value(core.firstof(missing, project))` | local | EXACT | 545.26 | 2.23 | **244.8x** |
+| `round5_adversarial_parity/meridian_ga_rejected_exit_2` | `gcloud meridian` | local | EXACT | 1014.64 | 2.52 | **402.5x** |
+| `round5_adversarial_parity/compute_machine_types_memory_gb` | `gcloud compute machine-types list --zones=us-central1-a` | EXACT (1 req) | EXACT | 846.43 | 6.96 | **121.7x** |

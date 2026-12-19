@@ -51,7 +51,7 @@ pub fn dispatch(
         ["routers", "list"] => Ok(Some(routers_list(ctx, args)?)),
         ["machine-types", "list"] => Ok(Some(machine_types_list(ctx, args)?)),
         ["project-info", "describe"] => Ok(Some(project_info_describe(ctx)?)),
-        ["operations", "list"] => Ok(Some(operations_list(ctx)?)),
+        ["operations", "list"] => Ok(Some(operations_list(ctx, args)?)),
         _ => Ok(None),
     }
 }
@@ -629,7 +629,7 @@ fn machine_types_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comm
     };
     let opts = make_display_options(
         ctx,
-        "table(name, zone.basename(), guestCpus:label=CPUS, memoryMb:label=MEMORY_GB)",
+        "table(name, zone.basename(), guestCpus:label=CPUS, memoryMb.size(units_in=MiB, units_out=GiB, precision=2):label=MEMORY_GB, deprecated.state:label=DEPRECATED)",
     );
     Ok(format_list_with_opts(ctx, items, &opts))
 }
@@ -650,19 +650,72 @@ fn project_info_describe(ctx: &RuntimeContext) -> Result<CommandOutput> {
     Ok(CommandOutput::ok(format_single(&val, &opts)))
 }
 
-fn operations_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
+fn split_csv_flags(args: &ParsedCmdArgs, plural: &str, singular: &str) -> Vec<String> {
+    args.flag(plural)
+        .or_else(|| args.flag(singular))
+        .map(|s| {
+            s.split(',')
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn operations_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
     let project = ctx.require_project()?;
     let (ver, hdrs) = compute_version_and_headers(ctx);
-    let items = api_list_paginated_with_headers(
-        ctx,
-        "compute",
-        COMPUTE_V1,
-        &format!("compute/{ver}/projects/{project}/global/operations"),
-        &[("alt", "json"), ("maxResults", "500")],
-        "items",
-        "pageToken",
-        hdrs.as_ref(),
-    )?;
+    let zones = split_csv_flags(args, "zones", "zone");
+    let regions = split_csv_flags(args, "regions", "region");
+    let items = if args.bool_flag("global") {
+        api_list_paginated_with_headers(
+            ctx,
+            "compute",
+            COMPUTE_V1,
+            &format!("compute/{ver}/projects/{project}/global/operations"),
+            &[("alt", "json"), ("maxResults", "500")],
+            "items",
+            "pageToken",
+            hdrs.as_ref(),
+        )?
+    } else if !zones.is_empty() {
+        let mut out = Vec::new();
+        for z in zones {
+            out.extend(api_list_paginated_with_headers(
+                ctx,
+                "compute",
+                COMPUTE_V1,
+                &format!("compute/{ver}/projects/{project}/zones/{z}/operations"),
+                &[("alt", "json"), ("maxResults", "500")],
+                "items",
+                "pageToken",
+                hdrs.as_ref(),
+            )?);
+        }
+        out
+    } else if !regions.is_empty() {
+        let mut out = Vec::new();
+        for r in regions {
+            out.extend(api_list_paginated_with_headers(
+                ctx,
+                "compute",
+                COMPUTE_V1,
+                &format!("compute/{ver}/projects/{project}/regions/{r}/operations"),
+                &[("alt", "json"), ("maxResults", "500")],
+                "items",
+                "pageToken",
+                hdrs.as_ref(),
+            )?);
+        }
+        out
+    } else {
+        api_list_aggregated_with_headers(
+            ctx,
+            &format!("compute/{ver}/projects/{project}/aggregated/operations"),
+            "operations",
+            hdrs.as_ref(),
+        )?
+    };
     let opts = make_display_options(
         ctx,
         "table(name, operationType:label=TYPE, targetLink.basename():label=TARGET, status, insertTime:label=TIMESTAMP)",

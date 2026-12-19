@@ -188,12 +188,21 @@ pub fn dispatch_container(
                 val.get("privateClusterConfig")
                     .and_then(|p| p.get("privateEndpoint"))
                     .and_then(|v| v.as_str())
-                    .or_else(|| val.get("endpoint").and_then(|v| v.as_str()))
-                    .unwrap_or("127.0.0.1")
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| GcloudError::CommandError {
+                        command: ctx.command_dot_path.clone(),
+                        message: format!(
+                            "Cluster [{name}] does not have a private endpoint for --internal-ip."
+                        ),
+                    })?
             } else {
                 val.get("endpoint")
                     .and_then(|v| v.as_str())
-                    .unwrap_or("127.0.0.1")
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| GcloudError::CommandError {
+                        command: ctx.command_dot_path.clone(),
+                        message: format!("Cluster [{name}] response missing endpoint."),
+                    })?
             };
             let ca = val
                 .get("masterAuth")
@@ -315,16 +324,24 @@ pub fn dispatch_container(
                     }
                 }
             }
-            let kube_yaml = serde_yaml_ng::to_string(&kube_doc).unwrap_or_default();
-            let tmp_kc = kubeconfig_path.with_extension(format!(
-                "tmp.{}.{}",
+            let kube_yaml =
+                serde_yaml_ng::to_string(&kube_doc).map_err(|e| GcloudError::CommandError {
+                    command: ctx.command_dot_path.clone(),
+                    message: format!("Failed to serialize kubeconfig YAML: {e}"),
+                })?;
+            let kc_file_name = kubeconfig_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("config");
+            let tmp_kc = kubeconfig_path.with_file_name(format!(
+                ".{kc_file_name}.tmp.{}.{}",
                 std::process::id(),
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_nanos())
                     .unwrap_or(0)
             ));
-            {
+            let write_res: Result<()> = (|| {
                 use std::io::Write;
                 #[cfg(unix)]
                 let mut f = {
@@ -342,8 +359,13 @@ pub fn dispatch_container(
                     .open(&tmp_kc)?;
                 f.write_all(kube_yaml.as_bytes())?;
                 f.sync_all()?;
+                std::fs::rename(&tmp_kc, &kubeconfig_path)?;
+                Ok(())
+            })();
+            if write_res.is_err() {
+                let _ = std::fs::remove_file(&tmp_kc);
             }
-            std::fs::rename(&tmp_kc, &kubeconfig_path)?;
+            write_res?;
             let stderr = if ctx.user_output_enabled() {
                 format!(
                     "Fetching cluster endpoint and auth data.\nkubeconfig entry generated for {name}.\n"
@@ -525,10 +547,14 @@ pub fn dispatch_pubsub(
                 let full = full_resource(&format!("projects/{project}/subscriptions"), sub_name);
                 let mut body = serde_json::Map::new();
                 body.insert("topic".into(), json!(full_topic));
-                if let Some(ack) = args
-                    .flag("ack-deadline")
-                    .and_then(|s| s.parse::<i64>().ok())
-                {
+                if let Some(raw_ack) = args.flag("ack-deadline") {
+                    let ack = raw_ack
+                        .parse::<i64>()
+                        .map_err(|_| GcloudError::InvalidArgument {
+                            command: ctx.command_dot_path.clone(),
+                            flag: "--ack-deadline".into(),
+                            message: format!("Invalid integer value: '{raw_ack}'."),
+                        })?;
                     body.insert("ackDeadlineSeconds".into(), json!(ack));
                 }
                 if let Some(ep) = args.flag("push-endpoint") {
@@ -620,14 +646,19 @@ pub fn dispatch_pubsub(
             let project = ctx.require_project()?;
             let sub_name = req_pos(ctx, args, "SUBSCRIPTION")?;
             let full = full_resource(&format!("projects/{project}/subscriptions"), sub_name);
-            let max_messages = ctx
-                .flags
-                .limit
-                .or_else(|| {
-                    args.flag("max-messages")
-                        .and_then(|s| s.parse::<usize>().ok())
-                })
-                .unwrap_or(1);
+            let max_messages = if let Some(lim) = ctx.flags.limit {
+                lim
+            } else if let Some(raw_mm) = args.flag("max-messages") {
+                raw_mm
+                    .parse::<usize>()
+                    .map_err(|_| GcloudError::InvalidArgument {
+                        command: ctx.command_dot_path.clone(),
+                        flag: "--max-messages".into(),
+                        message: format!("Invalid positive integer value: '{raw_mm}'."),
+                    })?
+            } else {
+                1
+            };
             let auto_ack = args.bool_flag("auto-ack");
             let val = api_mutate(
                 ctx,
@@ -732,7 +763,6 @@ pub fn dispatch_secrets(
             Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         ["versions", "access"] => {
-            let project = ctx.require_project()?;
             let ver = req_pos(ctx, args, "VERSION")?;
             let path = if ver.starts_with("projects/") {
                 format!("v1/{ver}:access")
@@ -747,15 +777,12 @@ pub fn dispatch_secrets(
                 let secret_path = if secret.starts_with("projects/") {
                     secret.to_string()
                 } else {
+                    let project = ctx.require_project()?;
                     format!("projects/{project}/secrets/{secret}")
                 };
                 format!("v1/{secret_path}/versions/{ver}:access")
             };
             let val = api_get(ctx, "secretmanager", SECRETS_V1, &path, &[("alt", "json")])?;
-            if ctx.flags.format.is_some() {
-                let opts = make_display_options(ctx, "yaml");
-                return Ok(Some(CommandOutput::ok(format_single(&val, &opts))));
-            }
             let b64 = val
                 .get("payload")
                 .and_then(|p| p.get("data"))
@@ -768,6 +795,65 @@ pub fn dispatch_secrets(
                     command: ctx.command_dot_path.clone(),
                     message: format!("Failed to base64-decode secret payload: {e}"),
                 })?;
+            if let Some(out_file) = args.flag("out-file") {
+                if out_file == "-" {
+                    return Ok(Some(CommandOutput::ok_bytes(decoded)));
+                }
+                let out_path = std::path::Path::new(out_file);
+                if out_path.is_dir() {
+                    return Err(GcloudError::CommandError {
+                        command: ctx.command_dot_path.clone(),
+                        message: format!("--out-file [{out_file}] is a directory."),
+                    });
+                }
+                let fname = out_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("secret");
+                let tmp_path = out_path.with_file_name(format!(
+                    ".{fname}.tmp.{}.{}",
+                    std::process::id(),
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0)
+                ));
+                let write_res: Result<()> = (|| {
+                    use std::io::Write;
+                    #[cfg(unix)]
+                    let mut f = {
+                        use std::os::unix::fs::OpenOptionsExt;
+                        std::fs::OpenOptions::new()
+                            .create_new(true)
+                            .write(true)
+                            .mode(0o600)
+                            .open(&tmp_path)?
+                    };
+                    #[cfg(not(unix))]
+                    let mut f = std::fs::OpenOptions::new()
+                        .create_new(true)
+                        .write(true)
+                        .open(&tmp_path)?;
+                    f.write_all(&decoded)?;
+                    f.sync_all()?;
+                    std::fs::rename(&tmp_path, out_path)?;
+                    Ok(())
+                })();
+                if write_res.is_err() {
+                    let _ = std::fs::remove_file(&tmp_path);
+                }
+                write_res?;
+                return Ok(Some(CommandOutput::ok(String::new())));
+            }
+            if ctx
+                .flags
+                .format
+                .as_deref()
+                .is_some_and(|f| !f.trim().is_empty())
+            {
+                let opts = make_display_options(ctx, "yaml");
+                return Ok(Some(CommandOutput::ok(format_single(&val, &opts))));
+            }
             Ok(Some(CommandOutput::ok_bytes(decoded)))
         }
         _ => Ok(None),
@@ -830,15 +916,28 @@ pub fn dispatch_logging(
                 filter_parts.push(format!("({user_filter})"));
             }
             if let Some(freshness) = args.flag("freshness") {
-                let secs =
-                    parse_duration_secs(freshness).ok_or_else(|| GcloudError::InvalidArgument {
+                let secs = parse_duration_secs(freshness)
+                    .filter(|&s| s >= 0)
+                    .ok_or_else(|| GcloudError::InvalidArgument {
                         command: ctx.command_dot_path.clone(),
                         flag: "--freshness".into(),
                         message: format!("Invalid duration: '{freshness}'."),
                     })?;
-                let since = (chrono::Utc::now() - chrono::Duration::seconds(secs))
-                    .format("%Y-%m-%dT%H:%M:%SZ")
-                    .to_string();
+                let delta = chrono::TimeDelta::try_seconds(secs).ok_or_else(|| {
+                    GcloudError::InvalidArgument {
+                        command: ctx.command_dot_path.clone(),
+                        flag: "--freshness".into(),
+                        message: format!("Duration out of range: '{freshness}'."),
+                    }
+                })?;
+                let since_dt = chrono::Utc::now()
+                    .checked_sub_signed(delta)
+                    .ok_or_else(|| GcloudError::InvalidArgument {
+                        command: ctx.command_dot_path.clone(),
+                        flag: "--freshness".into(),
+                        message: format!("Duration out of range: '{freshness}'."),
+                    })?;
+                let since = since_dt.format("%Y-%m-%dT%H:%M:%SZ").to_string();
                 filter_parts.push(format!("timestamp>=\"{since}\""));
             }
             let combined_filter = if filter_parts.len() == 1 && !user_filter.is_empty() {
@@ -1240,7 +1339,7 @@ pub fn dispatch_artifacts(
             };
             let opts = make_display_options(
                 ctx,
-                "table(name.basename():label=REPOSITORY, format, mode, description, name.segment(3):label=LOCATION, labels, firstof(kmsKeyName, 'Google-managed key'):label=ENCRYPTION, createTime.date():label=CREATE_TIME, updateTime:label=UPDATE_TIME, firstof(sizeBytes, '0'):label=SIZE (MB))",
+                "table(name.basename():label=REPOSITORY, format, mode, description, name.segment(3):label=LOCATION, labels, firstof(kmsKeyName, 'Google-managed key'):label=ENCRYPTION, createTime.date():label=CREATE_TIME, updateTime:label=UPDATE_TIME, sizeBytes.size(zero='0', precision=3, units_out=M):label='SIZE (MB)')",
             );
             let mut stdout = format_list(items, &opts);
             if ctx.flags.format.is_none() && !stdout.is_empty() {

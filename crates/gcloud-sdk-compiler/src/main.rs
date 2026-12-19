@@ -27,15 +27,18 @@ fn main() -> Result<()> {
                 match args[i].as_str() {
                     "--sdk-root" => {
                         i += 1;
-                        sdk_root = Some(PathBuf::from(&args[i]));
+                        let v = args.get(i).context("Missing value for --sdk-root")?;
+                        sdk_root = Some(PathBuf::from(v));
                     }
                     "--out" => {
                         i += 1;
-                        out_path = Some(PathBuf::from(&args[i]));
+                        let v = args.get(i).context("Missing value for --out")?;
+                        out_path = Some(PathBuf::from(v));
                     }
                     "--summary" => {
                         i += 1;
-                        summary_path = Some(PathBuf::from(&args[i]));
+                        let v = args.get(i).context("Missing value for --summary")?;
+                        summary_path = Some(PathBuf::from(v));
                     }
                     "--skip-help" => {
                         skip_help = true;
@@ -97,11 +100,13 @@ fn main() -> Result<()> {
                 match args[i].as_str() {
                     "--old" => {
                         i += 1;
-                        old_path = Some(PathBuf::from(&args[i]));
+                        let v = args.get(i).context("Missing value for --old")?;
+                        old_path = Some(PathBuf::from(v));
                     }
                     "--new" => {
                         i += 1;
-                        new_path = Some(PathBuf::from(&args[i]));
+                        let v = args.get(i).context("Missing value for --new")?;
+                        new_path = Some(PathBuf::from(v));
                     }
                     other => anyhow::bail!("Unknown flag: {other}"),
                 }
@@ -231,14 +236,16 @@ fn dedent_block(raw: &str) -> String {
     let min_indent = lines
         .iter()
         .filter(|l| !l.trim().is_empty())
-        .map(|l| l.len() - l.trim_start().len())
+        .map(|l| l.bytes().take_while(|b| *b == b' ' || *b == b'\t').count())
         .min()
         .unwrap_or(0);
     lines
         .into_iter()
         .map(|l| {
-            if l.len() >= min_indent {
-                l[min_indent..].trim_end()
+            let ws_prefix = l.bytes().take_while(|b| *b == b' ' || *b == b'\t').count();
+            let strip = min_indent.min(ws_prefix);
+            if l.is_char_boundary(strip) {
+                l[strip..].trim_end()
             } else {
                 l.trim()
             }
@@ -702,10 +709,11 @@ fn parse_surface(
         if parts.is_empty() {
             continue;
         }
-        // Strip leading alpha/beta directory if present
+        // Strip leading alpha/beta/preview directory if present
         let (forced_track, cmd_parts) = match parts[0].as_str() {
             "alpha" => (Some(ReleaseTrack::Alpha), &parts[1..]),
             "beta" => (Some(ReleaseTrack::Beta), &parts[1..]),
+            "preview" => (Some(ReleaseTrack::Preview), &parts[1..]),
             _ => (None, &parts[..]),
         };
         if cmd_parts.is_empty() {
@@ -1124,11 +1132,23 @@ fn extract_declarative(
                 }
             };
             if matches!(cmd_leaf, "update" | "edit" | "modify") {
-                push_if_missing(&mut params, "update-labels", &api_field, "str", true);
-                push_if_missing(&mut params, "remove-labels", "", "str", true);
-                push_if_missing(&mut params, "clear-labels", "", "bool", false);
+                push_if_missing(&mut params, "update-labels", &api_field, "dict", false);
+                push_if_missing(
+                    &mut params,
+                    "remove-labels",
+                    "__remove_labels__",
+                    "str",
+                    true,
+                );
+                push_if_missing(
+                    &mut params,
+                    "clear-labels",
+                    "__clear_labels__",
+                    "bool",
+                    false,
+                );
             } else {
-                push_if_missing(&mut params, "labels", &api_field, "str", true);
+                push_if_missing(&mut params, "labels", &api_field, "dict", false);
             }
         }
     }
@@ -1221,18 +1241,37 @@ fn collect_params(
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
         let action = pmap.get("action").and_then(|v| v.as_str()).unwrap_or("");
-        let repeated = pmap
-            .get("repeated")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false)
-            || action == "append";
+        let raw_type = pmap.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        let type_is_dict = raw_type.contains("ArgDict")
+            || api_field.ends_with(".additionalProperties")
+            || (pmap.get("type").and_then(|v| v.as_mapping()).is_some()
+                && pmap
+                    .get("type")
+                    .and_then(|v| v.as_mapping())
+                    .and_then(|m| m.get("arg_dict"))
+                    .is_some());
+        let type_is_list = raw_type.contains("ArgList")
+            || (pmap.get("type").and_then(|v| v.as_mapping()).is_some()
+                && pmap
+                    .get("type")
+                    .and_then(|v| v.as_mapping())
+                    .and_then(|m| m.get("arg_list"))
+                    .is_some());
+        let repeated = !type_is_dict
+            && (pmap
+                .get("repeated")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+                || action == "append"
+                || type_is_list);
         let param_type = if matches!(action, "store_true" | "store_false" | "store_true_false") {
             "bool".to_string()
+        } else if type_is_dict {
+            "dict".to_string()
+        } else if !raw_type.is_empty() {
+            raw_type.to_string()
         } else {
-            pmap.get("type")
-                .and_then(|v| v.as_str())
-                .unwrap_or("str")
-                .to_string()
+            "str".to_string()
         };
         let default_value = pmap.get("default").and_then(|v| {
             v.as_str()
@@ -1431,11 +1470,30 @@ fn parse_static_completion_cli_tree(sdk_root: &Path, reg: &mut SdkRegistry) {
     collect_ga_leaves("", &root_val, &mut ga_commands);
 
     if !ga_commands.is_empty() {
+        let mut ga_group_prefixes: BTreeSet<String> = BTreeSet::new();
+        ga_group_prefixes.insert(String::new());
+        for cmd_path in &ga_commands {
+            let parts: Vec<&str> = cmd_path.split(' ').collect();
+            for len in 1..parts.len() {
+                ga_group_prefixes.insert(parts[..len].join(" "));
+            }
+        }
         for (cmd_path, entry) in &mut reg.commands {
             if !ga_commands.contains(cmd_path) && entry.release_tracks.contains(&ReleaseTrack::Ga) {
                 entry.release_tracks.retain(|t| *t != ReleaseTrack::Ga);
                 if entry.release_tracks.is_empty() {
                     entry.release_tracks.push(ReleaseTrack::Alpha);
+                }
+            }
+        }
+        for (grp_path, group) in &mut reg.groups {
+            if !grp_path.is_empty()
+                && !ga_group_prefixes.contains(grp_path)
+                && group.release_tracks.contains(&ReleaseTrack::Ga)
+            {
+                group.release_tracks.retain(|t| *t != ReleaseTrack::Ga);
+                if group.release_tracks.is_empty() {
+                    group.release_tracks.push(ReleaseTrack::Alpha);
                 }
             }
         }
@@ -1533,10 +1591,12 @@ fn compile_help_archive(
                     if i >= chunks.len() {
                         break;
                     }
+                    let chunk_dir = tmp_dir.join(format!("chunk-{i:04}"));
+                    let _ = fs::create_dir_all(&chunk_dir);
                     let _ = std::process::Command::new(gcloud_bin)
                         .arg("meta")
                         .arg("generate-help-docs")
-                        .arg(format!("--help-text-dir={}", tmp_dir.display()))
+                        .arg(format!("--help-text-dir={}", chunk_dir.display()))
                         .args(&chunks[i])
                         .stdout(std::process::Stdio::null())
                         .stderr(std::process::Stdio::null())
@@ -1546,32 +1606,42 @@ fn compile_help_archive(
         }
     });
 
-    // 4. Walk generated help text directory and load pages + harvest exact upstream briefs
-    for entry in WalkDir::new(&tmp_dir).into_iter().filter_map(|e| e.ok()) {
-        if !entry.file_type().is_file() {
+    // 4. Walk generated help text chunk directories in deterministic order and load pages + harvest exact upstream briefs
+    for i in 0..chunks.len() {
+        let chunk_dir = tmp_dir.join(format!("chunk-{i:04}"));
+        if !chunk_dir.exists() {
             continue;
         }
-        let Ok(rel) = entry.path().strip_prefix(&tmp_dir) else {
-            continue;
-        };
-        let parts: Vec<String> = rel
-            .components()
-            .map(|c| c.as_os_str().to_string_lossy().to_string())
-            .collect();
-        if parts.is_empty() {
-            continue;
-        }
-        let is_group = parts.last().map(|s| s.as_str()) == Some("GROUP");
-        let key = if is_group {
-            parts[..parts.len() - 1].join(" ")
-        } else {
-            parts.join(" ")
-        };
-        if let Ok(content) = fs::read_to_string(entry.path()) {
-            if is_group {
-                harvest_briefs_from_group_help(&key, &content, reg);
+        for entry in WalkDir::new(&chunk_dir)
+            .sort_by_file_name()
+            .into_iter()
+            .filter_map(|e| e.ok())
+        {
+            if !entry.file_type().is_file() {
+                continue;
             }
-            pages.insert(key, content);
+            let Ok(rel) = entry.path().strip_prefix(&chunk_dir) else {
+                continue;
+            };
+            let parts: Vec<String> = rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().to_string())
+                .collect();
+            if parts.is_empty() {
+                continue;
+            }
+            let is_group = parts.last().map(|s| s.as_str()) == Some("GROUP");
+            let key = if is_group {
+                parts[..parts.len() - 1].join(" ")
+            } else {
+                parts.join(" ")
+            };
+            if let Ok(content) = fs::read_to_string(entry.path()) {
+                if is_group {
+                    harvest_briefs_from_group_help(&key, &content, reg);
+                }
+                pages.insert(key, content);
+            }
         }
     }
 
@@ -1768,11 +1838,14 @@ fn synthesize_python_command(
                 .collect();
             let mut matched_segs = 0;
             for seg in &middle {
-                if coll_segs
+                if coll_segs.iter().any(|cs| cs == seg) {
+                    score += 90;
+                    matched_segs += 1;
+                } else if coll_segs
                     .iter()
-                    .any(|cs| cs == seg || cs.ends_with(seg) || seg.ends_with(cs.as_str()))
+                    .any(|cs| cs.ends_with(seg) || seg.ends_with(cs.as_str()))
                 {
-                    score += 60;
+                    score += 40;
                     matched_segs += 1;
                 }
             }
@@ -1780,13 +1853,13 @@ fn synthesize_python_command(
                 // Penalize completely unrelated collections when subresource was specified
                 score -= 80;
             }
-            // Prefer last collection segment matching last middle token
-            if let (Some(last_mid), Some(last_coll)) = (middle.last(), coll_segs.last())
-                && (last_coll == last_mid
-                    || last_coll.ends_with(last_mid)
-                    || last_mid.ends_with(last_coll.as_str()))
-            {
-                score += 120;
+            // Prefer exact last collection segment matching last middle token over suffix/prefix match
+            if let (Some(last_mid), Some(last_coll)) = (middle.last(), coll_segs.last()) {
+                if last_coll == last_mid {
+                    score += 200;
+                } else if last_coll.ends_with(last_mid) || last_mid.ends_with(last_coll.as_str()) {
+                    score += 80;
+                }
             }
             // Prefer shorter/canonical paths (e.g. projects.locations.* over deeply nested)
             score -= coll_segs.len() as i32 * 2;

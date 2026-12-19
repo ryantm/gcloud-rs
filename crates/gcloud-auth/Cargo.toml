@@ -17,3 +17,4 @@ sha2.workspace = true
 chrono.workspace = true
 percent-encoding.workspace = true
 indexmap.workspace = true
+url.workspace = true

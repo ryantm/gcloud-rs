@@ -253,6 +253,18 @@ fn execute_parsed(
     meta: ParseMeta,
 ) -> gcloud_core::Result<CommandOutput> {
     if global_flags.version && cmd_tokens.is_empty() {
+        if track != ReleaseTrack::Ga {
+            let root_dot = match track {
+                ReleaseTrack::Ga => "gcloud",
+                ReleaseTrack::Beta => "gcloud.beta",
+                ReleaseTrack::Alpha => "gcloud.alpha",
+                ReleaseTrack::Preview => "gcloud.preview",
+            };
+            return Err(GcloudError::UnrecognizedArguments {
+                command: root_dot.to_string(),
+                args: "--version (did you mean '--verbosity'?)".into(),
+            });
+        }
         validate_global_flags("gcloud.version", None, &global_flags, &meta)?;
         let ctx = RuntimeContext::new(global_flags, "gcloud.version".into());
         return gcloud_commands::meta::cmd_version(&ctx);
@@ -390,6 +402,7 @@ fn execute_parsed(
         full_args.positionals = pos;
 
         let ctx = RuntimeContext::new(global_flags.clone(), effective_dot.clone());
+        ctx.config.validate_active_config()?;
         validate_global_flags(
             &effective_dot,
             token_refs.get(native_len - 1).copied(),
@@ -398,9 +411,38 @@ fn execute_parsed(
         )?;
         validate_native_flags(&effective_dot, &token_refs[..native_len], &full_args)?;
         validate_native_arity(&effective_dot, &token_refs[..native_len], &full_args)?;
-        if let Some(out) = dispatch_native(&ctx, &token_refs[..native_len], &full_args)? {
-            return Ok(out);
+        match dispatch_native(&ctx, &token_refs[..native_len], &full_args) {
+            Ok(Some(out)) => return Ok(out),
+            Ok(None) => {}
+            Err(GcloudError::AuthError(msg)) => {
+                return Err(GcloudError::CommandError {
+                    command: effective_dot,
+                    message: msg,
+                });
+            }
+            Err(e) => return Err(e),
         }
+    }
+
+    // GA-only SDK meta commands do not exist under alpha/beta/preview (must reject before registry lookup)
+    if track != ReleaseTrack::Ga
+        && matches!(
+            token_refs.first().copied(),
+            Some("version" | "info" | "components" | "topic")
+        )
+    {
+        let track_prefix = match track {
+            ReleaseTrack::Ga => "gcloud",
+            ReleaseTrack::Beta => "gcloud.beta",
+            ReleaseTrack::Alpha => "gcloud.alpha",
+            ReleaseTrack::Preview => "gcloud.preview",
+        };
+        let alt = format_alternate_tracks(&cmd_tokens, &[ReleaseTrack::Ga]);
+        return Err(GcloudError::InvalidChoice {
+            command: track_prefix.to_string(),
+            choice: token_refs[0].to_string(),
+            detail: alt,
+        });
     }
 
     // Fallback: load compiled SDK registry (all 7,919 commands, 3,373 declarative YAML, 210 APIs)
@@ -410,7 +452,7 @@ fn execute_parsed(
     for split in (1..=token_refs.len()).rev() {
         let candidate = token_refs[..split].join(" ");
         if let Some(entry) = reg.get_command(&candidate)
-            && (entry.release_tracks.contains(&track) || track != ReleaseTrack::Ga)
+            && entry.release_tracks.contains(&track)
         {
             if let Some(spec) = &entry.declarative {
                 let mut full_args = cmd_args.clone();
@@ -432,6 +474,7 @@ fn execute_parsed(
                     }
                 };
                 let ctx = RuntimeContext::new(global_flags.clone(), effective_dot.clone());
+                ctx.config.validate_active_config()?;
                 validate_global_flags(
                     &effective_dot,
                     token_refs.get(split - 1).copied(),
@@ -439,7 +482,14 @@ fn execute_parsed(
                     &meta,
                 )?;
                 validate_declarative_flags(&effective_dot, entry.kind, spec, reg, &full_args)?;
-                let stdout = execute_declarative(&ctx, reg, spec, &full_args)?;
+                let stdout =
+                    execute_declarative(&ctx, reg, spec, &full_args).map_err(|e| match e {
+                        GcloudError::AuthError(msg) => GcloudError::CommandError {
+                            command: effective_dot.clone(),
+                            message: msg,
+                        },
+                        other => other,
+                    })?;
                 let is_list = token_refs.get(split - 1).copied() == Some("list");
                 let stderr = if is_list
                     && stdout.is_empty()
@@ -465,13 +515,22 @@ fn execute_parsed(
 
     // Check if the tokens match a command group (print group help + exit 2 like Python gcloud)
     let full_key = token_refs.join(" ");
+    let track_prefix = match track {
+        ReleaseTrack::Ga => "gcloud",
+        ReleaseTrack::Beta => "gcloud.beta",
+        ReleaseTrack::Alpha => "gcloud.alpha",
+        ReleaseTrack::Preview => "gcloud.preview",
+    };
     if let Some(group) = reg.get_group(&full_key) {
-        if track == ReleaseTrack::Ga && !group.release_tracks.contains(&ReleaseTrack::Ga) {
+        if !group.release_tracks.contains(&track) {
             let alt = format_alternate_tracks(&cmd_tokens, &group.release_tracks);
             let parent = if token_refs.len() > 1 {
-                format!("gcloud.{}", token_refs[..token_refs.len() - 1].join("."))
+                format!(
+                    "{track_prefix}.{}",
+                    token_refs[..token_refs.len() - 1].join(".")
+                )
             } else {
-                "gcloud".to_string()
+                track_prefix.to_string()
             };
             let leaf = token_refs.last().copied().unwrap_or("");
             return Err(GcloudError::InvalidChoice {
@@ -488,17 +547,29 @@ fn execute_parsed(
         });
     }
 
-    // Check if this command exists in another release track (alpha/beta/preview)
+    // Check if this command exists in another release track (ga/alpha/beta/preview)
+    if track != ReleaseTrack::Ga
+        && matches!(
+            token_refs.first().copied(),
+            Some("version" | "info" | "components" | "topic")
+        )
+    {
+        let alt = format_alternate_tracks(&cmd_tokens, &[ReleaseTrack::Ga]);
+        return Err(GcloudError::InvalidChoice {
+            command: track_prefix.to_string(),
+            choice: token_refs[0].to_string(),
+            detail: alt,
+        });
+    }
     for split in (1..=token_refs.len()).rev() {
         let candidate = token_refs[..split].join(" ");
         if let Some(entry) = reg.get_command(&candidate)
-            && track == ReleaseTrack::Ga
-            && !entry.release_tracks.contains(&ReleaseTrack::Ga)
+            && !entry.release_tracks.contains(&track)
         {
             let parent = if split > 1 {
-                format!("gcloud.{}", token_refs[..split - 1].join("."))
+                format!("{track_prefix}.{}", token_refs[..split - 1].join("."))
             } else {
-                "gcloud".to_string()
+                track_prefix.to_string()
             };
             let leaf = token_refs[split - 1];
             let alt = format_alternate_tracks(&cmd_tokens[..split], &entry.release_tracks);
@@ -570,14 +641,19 @@ fn match_native_prefix(tokens: &[&str], track: ReleaseTrack) -> Option<(usize, S
         &["components", "remove"],
         &["components", "update"],
         &["emulators", "pubsub", "env-init"],
+        &["emulators", "pubsub", "env-unset"],
         &["emulators", "pubsub", "start"],
         &["emulators", "firestore", "env-init"],
+        &["emulators", "firestore", "env-unset"],
         &["emulators", "firestore", "start"],
         &["emulators", "datastore", "env-init"],
+        &["emulators", "datastore", "env-unset"],
         &["emulators", "datastore", "start"],
         &["emulators", "bigtable", "env-init"],
+        &["emulators", "bigtable", "env-unset"],
         &["emulators", "bigtable", "start"],
         &["emulators", "spanner", "env-init"],
+        &["emulators", "spanner", "env-unset"],
         &["emulators", "spanner", "start"],
         &["projects", "list"],
         &["projects", "describe"],
@@ -745,6 +821,12 @@ fn match_native_prefix(tokens: &[&str], track: ReleaseTrack) -> Option<(usize, S
 
     for pat in NATIVE_PATHS {
         if tokens.len() >= pat.len() && &tokens[..pat.len()] == *pat {
+            // GA-only SDK meta commands do not exist under alpha/beta/preview
+            if track != ReleaseTrack::Ga
+                && matches!(pat[0], "version" | "info" | "components" | "topic")
+            {
+                return None;
+            }
             let dot = match track {
                 ReleaseTrack::Ga => format!("gcloud.{}", pat.join(".")),
                 ReleaseTrack::Beta => format!("gcloud.beta.{}", pat.join(".")),
@@ -777,7 +859,7 @@ fn validate_native_flags(
         ["auth", "revoke"] => &["all"],
         ["components", "list"] => &["only-local-state", "show-platform", "show-versions"],
         ["components", "install-links"] => &["dir"],
-        ["emulators", _, "env-init" | "start"] => &["host-port", "data-dir"],
+        ["emulators", _, "env-init" | "env-unset" | "start"] => &["host-port", "data-dir"],
         ["projects", "create"] => &["name", "organization", "folder", "labels", "set-as-default"],
         ["projects", "add-iam-policy-binding"] => {
             &["member", "role", "condition", "condition-from-file"]
@@ -800,9 +882,12 @@ fn validate_native_flags(
         ["compute", "machine-types", "list"] => &["zones", "zone", "regexp"],
         [
             "compute",
-            "zones" | "regions" | "networks" | "firewall-rules" | "operations",
+            "zones" | "regions" | "networks" | "firewall-rules",
             "list",
         ] => &["regexp"],
+        ["compute", "operations", "list"] => {
+            &["zones", "zone", "regions", "region", "global", "regexp"]
+        }
         ["storage", "buckets", "create"] => &[
             "location",
             "default-storage-class",
@@ -861,7 +946,7 @@ fn validate_native_flags(
             "max-messages",
             "return-immediately",
         ],
-        ["secrets", "versions", "access"] => &["secret"],
+        ["secrets", "versions", "access"] => &["secret", "out-file"],
         ["logging", "read"] => &[
             "order",
             "freshness",
@@ -1083,15 +1168,46 @@ fn expand_flags_files_depth(raw: &[String], depth: usize) -> gcloud_core::Result
             None
         };
         if let Some(p) = fpath {
-            let content = std::fs::read_to_string(&p).map_err(|_| GcloudError::CommandError {
-                command: "gcloud".into(),
-                message: format!("--flags-file [{p}] not found."),
-            })?;
+            let content = if p == "-" {
+                use std::io::Read;
+                let mut buf = String::new();
+                std::io::stdin().read_to_string(&mut buf).map_err(|e| {
+                    GcloudError::CommandError {
+                        command: "gcloud".into(),
+                        message: format!("Failed to read --flags-file from stdin: {e}"),
+                    }
+                })?;
+                buf
+            } else {
+                std::fs::read_to_string(&p).map_err(|_| GcloudError::CommandError {
+                    command: "gcloud".into(),
+                    message: format!("--flags-file [{p}] not found."),
+                })?
+            };
             let doc: serde_yaml_ng::Value =
                 serde_yaml_ng::from_str(&content).map_err(|e| GcloudError::CommandError {
                     command: "gcloud".into(),
                     message: format!("Failed to parse YAML: {e}"),
                 })?;
+            fn format_yaml_scalar(v: &serde_yaml_ng::Value) -> Option<String> {
+                v.as_str()
+                    .map(|s| s.to_string())
+                    .or_else(|| v.as_i64().map(|n| n.to_string()))
+                    .or_else(|| v.as_u64().map(|n| n.to_string()))
+                    .or_else(|| v.as_f64().map(|f| f.to_string()))
+                    .or_else(|| v.as_bool().map(|b| b.to_string()))
+            }
+            fn join_with_safe_delim(items: &[String]) -> String {
+                if !items.iter().any(|s| s.contains(',')) {
+                    return items.join(",");
+                }
+                for delim in [":", "|", ";", "@", "\x1f", "::", "||"] {
+                    if !items.iter().any(|s| s.contains(delim)) {
+                        return format!("^{delim}^{}", items.join(delim));
+                    }
+                }
+                items.join(",")
+            }
             fn push_yaml_kv(out: &mut Vec<String>, ks: &str, v: &serde_yaml_ng::Value) {
                 if v.is_null() {
                     // Canonical `--flag:` YAML null enables boolean flags per `gcloud topic flags-file`
@@ -1101,6 +1217,9 @@ fn expand_flags_files_depth(raw: &[String], depth: usize) -> gcloud_core::Result
                 } else if let Some(b) = v.as_bool() {
                     if b {
                         out.push(ks.to_string());
+                    } else if ks == "--quiet" {
+                        // Upstream Python gcloud accepts `--quiet: false` in flags-file as a no-op
+                        // (disabling quiet) even though `--no-quiet` is rejected on the CLI.
                     } else if let Some(rest) = ks.strip_prefix("--") {
                         if let Some(pos) = rest.strip_prefix("no-") {
                             out.push(format!("--{pos}"));
@@ -1110,6 +1229,8 @@ fn expand_flags_files_depth(raw: &[String], depth: usize) -> gcloud_core::Result
                     }
                 } else if let Some(n) = v.as_i64() {
                     out.push(format!("{ks}={n}"));
+                } else if let Some(u) = v.as_u64() {
+                    out.push(format!("{ks}={u}"));
                 } else if let Some(f) = v.as_f64() {
                     out.push(format!("{ks}={f}"));
                 } else if let Some(seq) = v.as_sequence() {
@@ -1121,32 +1242,21 @@ fn expand_flags_files_depth(raw: &[String], depth: usize) -> gcloud_core::Result
                         }
                         return;
                     }
-                    let joined: Vec<String> = seq
-                        .iter()
-                        .filter_map(|item| {
-                            item.as_str()
-                                .map(|s| s.to_string())
-                                .or_else(|| item.as_i64().map(|n| n.to_string()))
-                        })
-                        .collect();
+                    let joined: Vec<String> = seq.iter().filter_map(format_yaml_scalar).collect();
                     if !joined.is_empty() {
-                        out.push(format!("{ks}={}", joined.join(",")));
+                        out.push(format!("{ks}={}", join_with_safe_delim(&joined)));
                     }
                 } else if let Some(nested) = v.as_mapping() {
                     let pairs: Vec<String> = nested
                         .iter()
                         .filter_map(|(nk, nv)| {
                             let nks = nk.as_str()?;
-                            let nvs = nv
-                                .as_str()
-                                .map(|s| s.to_string())
-                                .or_else(|| nv.as_i64().map(|n| n.to_string()))
-                                .or_else(|| nv.as_bool().map(|b| b.to_string()))?;
+                            let nvs = format_yaml_scalar(nv)?;
                             Some(format!("{nks}={nvs}"))
                         })
                         .collect();
                     if !pairs.is_empty() {
-                        out.push(format!("{ks}={}", pairs.join(",")));
+                        out.push(format!("{ks}={}", join_with_safe_delim(&pairs)));
                     }
                 }
             }
@@ -1370,22 +1480,46 @@ fn parse_argv(
                     continue;
                 }
                 _ => {
-                    // Command-specific flag
+                    // Command-specific flag: use fast native tables first, then schema-driven registry lookup
                     let val = if let Some(v) = inline_val {
                         v
                     } else if is_known_bool_flag(name) {
                         "true".to_string()
-                    } else if i + 1 < args.len() && is_flag_value_token(&args[i + 1]) {
-                        i += 1;
-                        args[i].clone()
                     } else if is_known_value_flag(name) {
-                        return Err(GcloudError::InvalidArgument {
-                            command: "gcloud".into(),
-                            flag: format!("--{name}"),
-                            message: "expected one argument".into(),
-                        });
+                        if i + 1 < args.len() && is_flag_value_token(&args[i + 1]) {
+                            i += 1;
+                            args[i].clone()
+                        } else {
+                            return Err(GcloudError::InvalidArgument {
+                                command: "gcloud".into(),
+                                flag: format!("--{name}"),
+                                message: "expected one argument".into(),
+                            });
+                        }
                     } else {
-                        "true".to_string()
+                        match lookup_declarative_flag_is_bool(&cmd_tokens, name) {
+                            Some(true) => "true".to_string(),
+                            Some(false) => {
+                                if i + 1 < args.len() && is_flag_value_token(&args[i + 1]) {
+                                    i += 1;
+                                    args[i].clone()
+                                } else {
+                                    return Err(GcloudError::InvalidArgument {
+                                        command: "gcloud".into(),
+                                        flag: format!("--{name}"),
+                                        message: "expected one argument".into(),
+                                    });
+                                }
+                            }
+                            None => {
+                                if i + 1 < args.len() && is_flag_value_token(&args[i + 1]) {
+                                    i += 1;
+                                    args[i].clone()
+                                } else {
+                                    "true".to_string()
+                                }
+                            }
+                        }
                     };
                     cmd_args.push_flag(name.to_string(), val);
                     i += 1;
@@ -1481,6 +1615,54 @@ fn is_flag_value_token(tok: &str) -> bool {
     false
 }
 
+fn lookup_declarative_flag_is_bool(cmd_tokens: &[String], flag_name: &str) -> Option<bool> {
+    if cmd_tokens.is_empty() {
+        return None;
+    }
+    let reg = get_registry();
+    for split in (1..=cmd_tokens.len()).rev() {
+        let candidate = cmd_tokens[..split].join(" ");
+        if let Some(entry) = reg.get_command(&candidate)
+            && let Some(spec) = &entry.declarative
+        {
+            if flag_name == "async" || flag_name == "no-async" {
+                return Some(true);
+            }
+            if let Some(pos_name) = flag_name.strip_prefix("no-")
+                && spec
+                    .params
+                    .iter()
+                    .any(|p| p.arg_name == pos_name && p.param_type == "bool")
+            {
+                return Some(true);
+            }
+            if let Some(p) = spec.params.iter().find(|p| p.arg_name == flag_name) {
+                return Some(p.param_type == "bool");
+            }
+            // Resource attribute flags (e.g. --location, --address-group) always take a value
+            if let Some(ref rref) = spec.resource_ref
+                && let Some(rs) = reg.get_resource_spec(rref)
+                && rs
+                    .attributes
+                    .iter()
+                    .any(|a| a.attribute_name.replace('_', "-") == flag_name)
+            {
+                return Some(false);
+            }
+            if let Some(ref rs) = spec.resource_inline
+                && rs
+                    .attributes
+                    .iter()
+                    .any(|a| a.attribute_name.replace('_', "-") == flag_name)
+            {
+                return Some(false);
+            }
+            return None;
+        }
+    }
+    None
+}
+
 fn take_flag_val(
     name: &str,
     inline: Option<String>,
@@ -1490,7 +1672,7 @@ fn take_flag_val(
     if let Some(v) = inline {
         return Ok(v);
     }
-    if *i + 1 < args.len() && !args[*i + 1].starts_with("--") {
+    if *i + 1 < args.len() && is_flag_value_token(&args[*i + 1]) {
         *i += 1;
         return Ok(args[*i].clone());
     }
@@ -1519,6 +1701,7 @@ fn is_known_value_flag(name: &str) -> bool {
             | "topic"
             | "topic-project"
             | "secret"
+            | "out-file"
             | "database"
             | "iam-account"
             | "managed-by"
@@ -1620,18 +1803,20 @@ fn is_known_bool_flag(name: &str) -> bool {
 fn format_alternate_tracks(tokens: &[String], tracks: &[ReleaseTrack]) -> String {
     let mut lines = Vec::new();
     for t in [
+        ReleaseTrack::Ga,
         ReleaseTrack::Alpha,
         ReleaseTrack::Beta,
         ReleaseTrack::Preview,
     ] {
         if tracks.contains(&t) {
-            let tname = match t {
-                ReleaseTrack::Alpha => "alpha",
-                ReleaseTrack::Beta => "beta",
-                ReleaseTrack::Preview => "preview",
-                ReleaseTrack::Ga => continue,
-            };
-            lines.push(format!("  gcloud {tname} {}", tokens.join(" ")));
+            match t {
+                ReleaseTrack::Ga => lines.push(format!("  gcloud {}", tokens.join(" "))),
+                ReleaseTrack::Alpha => lines.push(format!("  gcloud alpha {}", tokens.join(" "))),
+                ReleaseTrack::Beta => lines.push(format!("  gcloud beta {}", tokens.join(" "))),
+                ReleaseTrack::Preview => {
+                    lines.push(format!("  gcloud preview {}", tokens.join(" ")))
+                }
+            }
         }
     }
     if lines.is_empty() {
