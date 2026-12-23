@@ -64,12 +64,16 @@ const MAX_HEADER_COUNT: usize = 1024;
 const MAX_HTTP_BODY_BYTES: usize = 512 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 5;
 
+pub type TokenRefresher =
+    Arc<dyn Fn(&RuntimeContext, &HttpClient) -> Result<Option<String>> + Send + Sync>;
+
 pub struct HttpClient {
     tls_config: Arc<ClientConfig>,
     gcloud_proxy: Option<ProxyConfig>,
     log_http: bool,
     timeout: Duration,
     tls_pool: Mutex<HashMap<(String, u16), StreamOwned<ClientConnection, TcpStream>>>,
+    token_refresher: Mutex<Option<TokenRefresher>>,
 }
 
 impl HttpClient {
@@ -119,7 +123,14 @@ impl HttpClient {
             log_http,
             timeout: Duration::from_secs_f64(timeout_secs),
             tls_pool: Mutex::new(HashMap::new()),
+            token_refresher: Mutex::new(None),
         })
+    }
+
+    pub fn set_token_refresher(&self, refresher: TokenRefresher) {
+        if let Ok(mut guard) = self.token_refresher.lock() {
+            *guard = Some(refresher);
+        }
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
@@ -514,6 +525,10 @@ impl HttpClient {
                 upsert_header_ci(&mut headers, k.clone(), v.clone());
             }
         }
+        let has_auth_token = access_token.is_some_and(|t| !t.is_empty());
+        let creds_disabled = ctx
+            .config
+            .get_bool("auth", "disable_credentials", &ctx.flags);
         if let Some(tok) = access_token
             && !tok.is_empty()
         {
@@ -525,6 +540,8 @@ impl HttpClient {
         }
         let mut quota_fallback = false;
         if enable_resource_quota
+            && has_auth_token
+            && !creds_disabled
             && let Some(qp) =
                 ctx.config
                     .get_explicit_property("billing", "quota_project", &ctx.flags)
@@ -563,17 +580,35 @@ impl HttpClient {
         };
 
         // Match Python gcloud/apitools automatic exponential backoff retry on transient
-        // HTTP 429 (Quota/Rate Limit) and idempotent 5xx responses without duplicating non-idempotent writes.
+        // HTTP 429 (Quota/Rate Limit) and idempotent 5xx responses without duplicating non-idempotent writes,
+        // plus single HTTP 401 token-refresh retry (MAX_REFRESH_ATTEMPTS = 1).
         let max_retries: u32 = 5;
         let is_idempotent = matches!(method, "GET" | "HEAD" | "PUT" | "DELETE" | "OPTIONS");
         let mut attempt: u32 = 0;
+        let mut refreshed_on_401 = false;
         loop {
             let resp = if follow_redirects {
                 self.execute(&req)?
             } else {
                 self.execute_no_redirects(&req)?
             };
-            if quota_fallback && resp.status == 403 && resp.text().contains("USER_PROJECT_DENIED") {
+            if resp.status == 401 && enable_resource_quota && has_auth_token && !refreshed_on_401 {
+                let refresher = self.token_refresher.lock().ok().and_then(|g| g.clone());
+                if let Some(f) = refresher {
+                    refreshed_on_401 = true;
+                    if let Ok(Some(new_tok)) = f(ctx, self)
+                        && !new_tok.is_empty()
+                    {
+                        upsert_header_ci(
+                            &mut req.headers,
+                            "authorization".to_string(),
+                            format!("Bearer {new_tok}"),
+                        );
+                        continue;
+                    }
+                }
+            }
+            if quota_fallback && resp.status == 403 && is_user_project_denied_error(&resp) {
                 quota_fallback = false;
                 req.headers
                     .retain(|k, _| !k.eq_ignore_ascii_case("x-goog-user-project"));
@@ -630,7 +665,9 @@ impl HttpClient {
             s.set_write_timeout(Some(self.timeout))?;
             // RFC 9110: plaintext HTTP proxy requests use normalized absolute-form target (no userinfo/fragment)
             let mut hdrs = req.headers.clone();
-            if proxy.username.is_some() || proxy.password.is_some() {
+            if proxy.username.as_deref().is_some_and(|s| !s.is_empty())
+                || proxy.password.as_deref().is_some_and(|s| !s.is_empty())
+            {
                 let u = proxy.username.as_deref().unwrap_or("");
                 let p = proxy.password.as_deref().unwrap_or("");
                 let b64 = base64_encode(format!("{u}:{p}").as_bytes());
@@ -726,7 +763,9 @@ impl HttpClient {
             // Exact Python urllib3 CONNECT framing
             let mut connect_req =
                 format!("CONNECT {host_raw}:{port} HTTP/1.1\r\nHost: {host_raw}:{port}\r\n");
-            if proxy.username.is_some() || proxy.password.is_some() {
+            if proxy.username.as_deref().is_some_and(|s| !s.is_empty())
+                || proxy.password.as_deref().is_some_and(|s| !s.is_empty())
+            {
                 use std::fmt::Write as _;
                 let u = proxy.username.as_deref().unwrap_or("");
                 let p = proxy.password.as_deref().unwrap_or("");
@@ -1659,8 +1698,14 @@ fn resolve_gcloud_proxy_config(ctx: &RuntimeContext) -> Result<Option<ProxyConfi
             scheme: "http".to_string(),
             host: clean_addr.to_string(),
             port,
-            username: ctx.config.get_property("proxy", "username", &ctx.flags),
-            password: ctx.config.get_property("proxy", "password", &ctx.flags),
+            username: ctx
+                .config
+                .get_property("proxy", "username", &ctx.flags)
+                .filter(|s| !s.is_empty()),
+            password: ctx
+                .config
+                .get_property("proxy", "password", &ctx.flags)
+                .filter(|s| !s.is_empty()),
             from_gcloud_config: true,
         }));
     }
@@ -1774,9 +1819,66 @@ fn is_user_account_active(ctx: &RuntimeContext) -> bool {
         .get_explicit_property("core", "account", &ctx.flags)
         && !acct.trim().is_empty()
     {
-        return !acct.trim().ends_with(".gserviceaccount.com");
+        let acct_trim = acct.trim();
+        let db_path = ctx.config.config_dir.join("credentials.db");
+        if db_path.exists()
+            && let Ok(conn) = rusqlite::Connection::open_with_flags(
+                &db_path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+        {
+            let universe = ctx.universe_domain();
+            let db_key = if acct_trim.contains('#') || universe == "googleapis.com" {
+                acct_trim.to_string()
+            } else {
+                format!("{acct_trim}#{universe}")
+            };
+            if let Ok(mut stmt) =
+                conn.prepare("SELECT value FROM credentials WHERE account_id = ?1")
+                && let Ok(mut rows) = stmt.query(rusqlite::params![db_key])
+                && let Ok(Some(row)) = rows.next()
+            {
+                let raw = row.get::<_, String>(0).ok().or_else(|| {
+                    row.get::<_, Vec<u8>>(0)
+                        .ok()
+                        .map(|b| String::from_utf8_lossy(&b).into_owned())
+                });
+                if let Some(raw_json) = raw
+                    && let Ok(val) = serde_json::from_str::<Value>(&raw_json)
+                {
+                    return matches!(
+                        val.get("type").and_then(|v| v.as_str()).unwrap_or(""),
+                        "authorized_user" | ""
+                    );
+                }
+            }
+        }
+        return !acct_trim.ends_with(".gserviceaccount.com");
     }
     false
+}
+
+/// Exact match for upstream `google.auth.transport._http_client` / `requests.py`:
+/// only trigger `CURRENT_PROJECT_WITH_FALLBACK` when HTTP 403 contains a structured
+/// `google.rpc.ErrorInfo` detail with `reason == "USER_PROJECT_DENIED"` and `domain == "googleapis.com"`.
+fn is_user_project_denied_error(resp: &HttpResponse) -> bool {
+    let Ok(val) = resp.json() else {
+        return false;
+    };
+    let Some(details) = val
+        .get("error")
+        .and_then(|e| e.get("details"))
+        .and_then(|d| d.as_array())
+    else {
+        return false;
+    };
+    details.iter().any(|item| {
+        item.get("@type").and_then(|v| v.as_str())
+            == Some("type.googleapis.com/google.rpc.ErrorInfo")
+            && item.get("reason").and_then(|v| v.as_str()) == Some("USER_PROJECT_DENIED")
+            && item.get("domain").and_then(|v| v.as_str()) == Some("googleapis.com")
+    })
 }
 
 fn ip_in_cidr(ip: std::net::IpAddr, cidr: &str) -> bool {

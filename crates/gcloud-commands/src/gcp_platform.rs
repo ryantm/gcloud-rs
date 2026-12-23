@@ -44,12 +44,16 @@ pub fn dispatch_tasks(
             Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         ["queues", "describe"] => {
-            let q = req_pos(ctx, args, "QUEUE")?;
-            let loc = req_flag(ctx, args, "location")?;
-            crate::validate_resource_id(loc, "location")?;
-            crate::validate_resource_id(q, "QUEUE")?;
-            let project = ctx.require_project()?;
-            gcloud_http::validate_path_segment(&project, "project")?;
+            let q_raw = req_pos(ctx, args, "QUEUE")?;
+            let (project, loc, q) = crate::parse_regional_resource(
+                ctx,
+                args,
+                q_raw,
+                "queues",
+                "locations",
+                "--location",
+                None,
+            )?;
             let val = api_get(
                 ctx,
                 "cloudtasks",
@@ -149,18 +153,25 @@ pub fn dispatch_deploy(
     sub: &[&str],
     args: &ParsedCmdArgs,
 ) -> Result<Option<CommandOutput>> {
+    let require_deploy_region = || -> Result<String> {
+        let r = args
+            .flag("region")
+            .map(|s| s.to_string())
+            .or_else(|| ctx.config.get_property("deploy", "region", &ctx.flags))
+            .ok_or_else(|| GcloudError::CommandError {
+                command: ctx.command_dot_path.clone(),
+                message: "The required property [region] is not currently set. Specify `--region` or set `deploy/region`.".into(),
+            })?;
+        if r != "-" {
+            crate::validate_resource_id(&r, "region")?;
+        }
+        Ok(r)
+    };
     match sub {
         ["delivery-pipelines", "list"] => {
+            let region = require_deploy_region()?;
             let project = ctx.require_project()?;
-            let region = args
-                .flag("region")
-                .map(|s| s.to_string())
-                .or_else(|| ctx.config.get_property("deploy", "region", &ctx.flags))
-                .unwrap_or_else(|| "-".to_string());
             gcloud_http::validate_path_segment(&project, "project")?;
-            if region != "-" {
-                crate::validate_resource_id(&region, "region")?;
-            }
             let items = api_list_paginated(
                 ctx,
                 "clouddeploy",
@@ -174,16 +185,9 @@ pub fn dispatch_deploy(
             Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         ["targets", "list"] => {
+            let region = require_deploy_region()?;
             let project = ctx.require_project()?;
-            let region = args
-                .flag("region")
-                .map(|s| s.to_string())
-                .or_else(|| ctx.config.get_property("deploy", "region", &ctx.flags))
-                .unwrap_or_else(|| "-".to_string());
             gcloud_http::validate_path_segment(&project, "project")?;
-            if region != "-" {
-                crate::validate_resource_id(&region, "region")?;
-            }
             let items = api_list_paginated(
                 ctx,
                 "clouddeploy",
@@ -266,16 +270,19 @@ pub fn dispatch_redis(
 ) -> Result<Option<CommandOutput>> {
     match sub {
         ["instances", "list"] => {
-            let project = ctx.require_project()?;
             let region = args
                 .flag("region")
                 .map(|s| s.to_string())
                 .or_else(|| ctx.config.get_property("redis", "region", &ctx.flags))
-                .unwrap_or_else(|| "-".to_string());
-            gcloud_http::validate_path_segment(&project, "project")?;
+                .ok_or_else(|| GcloudError::CommandError {
+                    command: ctx.command_dot_path.clone(),
+                    message: "The required property [region] is not currently set. Specify `--region` or set `redis/region`.".into(),
+                })?;
             if region != "-" {
                 crate::validate_resource_id(&region, "region")?;
             }
+            let project = ctx.require_project()?;
+            gcloud_http::validate_path_segment(&project, "project")?;
             let items = api_list_paginated(
                 ctx,
                 "redis",
@@ -292,20 +299,16 @@ pub fn dispatch_redis(
             Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         ["instances", "describe"] => {
-            let name = req_pos(ctx, args, "INSTANCE")?;
-            let region = args
-                .flag("region")
-                .map(|s| s.to_string())
-                .or_else(|| ctx.config.get_property("redis", "region", &ctx.flags))
-                .ok_or_else(|| GcloudError::InvalidArgument {
-                    command: ctx.command_dot_path.clone(),
-                    flag: "--region".into(),
-                    message: "Must be specified.".into(),
-                })?;
-            crate::validate_resource_id(&region, "region")?;
-            crate::validate_resource_id(name, "INSTANCE")?;
-            let project = ctx.require_project()?;
-            gcloud_http::validate_path_segment(&project, "project")?;
+            let name_raw = req_pos(ctx, args, "INSTANCE")?;
+            let (project, region, name) = crate::parse_regional_resource(
+                ctx,
+                args,
+                name_raw,
+                "instances",
+                "locations",
+                "--region",
+                Some(("redis", "region")),
+            )?;
             let val = api_get(
                 ctx,
                 "redis",
@@ -327,12 +330,19 @@ pub fn dispatch_memcache(
 ) -> Result<Option<CommandOutput>> {
     match sub {
         ["instances", "list"] => {
-            let project = ctx.require_project()?;
-            let region = args.flag("region").unwrap_or("-");
-            gcloud_http::validate_path_segment(&project, "project")?;
+            let region = args
+                .flag("region")
+                .map(|s| s.to_string())
+                .or_else(|| ctx.config.get_property("memcache", "region", &ctx.flags))
+                .ok_or_else(|| GcloudError::CommandError {
+                    command: ctx.command_dot_path.clone(),
+                    message: "The required property [region] is not currently set. Specify `--region` or set `memcache/region`.".into(),
+                })?;
             if region != "-" {
-                crate::validate_resource_id(region, "region")?;
+                crate::validate_resource_id(&region, "region")?;
             }
+            let project = ctx.require_project()?;
+            gcloud_http::validate_path_segment(&project, "project")?;
             let items = api_list_paginated(
                 ctx,
                 "memcache",
@@ -386,24 +396,37 @@ pub fn dispatch_filestore(
             Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         ["instances", "describe"] => {
-            let name = req_pos(ctx, args, "INSTANCE")?;
-            let loc = args
-                .flag("zone")
-                .or_else(|| args.flag("location"))
-                .or_else(|| args.flag("region"))
-                .map(|s| s.to_string())
-                .or_else(|| ctx.config.get_property("filestore", "zone", &ctx.flags))
-                .or_else(|| ctx.config.get_property("filestore", "location", &ctx.flags))
-                .or_else(|| ctx.config.get_property("filestore", "region", &ctx.flags))
-                .ok_or_else(|| GcloudError::InvalidArgument {
-                    command: ctx.command_dot_path.clone(),
-                    flag: "--location / --zone / --region".into(),
-                    message: "Must be specified.".into(),
-                })?;
-            crate::validate_resource_id(&loc, "location")?;
-            crate::validate_resource_id(name, "INSTANCE")?;
-            let project = ctx.require_project()?;
-            gcloud_http::validate_path_segment(&project, "project")?;
+            let name_raw = req_pos(ctx, args, "INSTANCE")?;
+            let (project, loc, name) = if name_raw.starts_with("projects/") {
+                crate::parse_regional_resource(
+                    ctx,
+                    args,
+                    name_raw,
+                    "instances",
+                    "locations",
+                    "--location",
+                    None,
+                )?
+            } else {
+                let loc = args
+                    .flag("zone")
+                    .or_else(|| args.flag("location"))
+                    .or_else(|| args.flag("region"))
+                    .map(|s| s.to_string())
+                    .or_else(|| ctx.config.get_property("filestore", "zone", &ctx.flags))
+                    .or_else(|| ctx.config.get_property("filestore", "location", &ctx.flags))
+                    .or_else(|| ctx.config.get_property("filestore", "region", &ctx.flags))
+                    .ok_or_else(|| GcloudError::InvalidArgument {
+                        command: ctx.command_dot_path.clone(),
+                        flag: "--location / --zone / --region".into(),
+                        message: "Must be specified.".into(),
+                    })?;
+                crate::validate_resource_id(&loc, "location")?;
+                crate::validate_resource_id(name_raw, "INSTANCE")?;
+                let project = ctx.require_project()?;
+                gcloud_http::validate_path_segment(&project, "project")?;
+                (project, loc, name_raw.to_string())
+            };
             let val = api_get(
                 ctx,
                 "file",
@@ -493,7 +516,10 @@ pub fn dispatch_ai(
         .flag("region")
         .map(|s| s.to_string())
         .or_else(|| ctx.config.get_property("ai", "region", &ctx.flags))
-        .unwrap_or_else(|| "us-central1".to_string());
+        .ok_or_else(|| GcloudError::CommandError {
+            command: ctx.command_dot_path.clone(),
+            message: "The required property [region] is not currently set. Specify `--region` or set `ai/region`.".into(),
+        })?;
     let regional_base = if region == "global" {
         AIPLATFORM_V1.to_string()
     } else {
@@ -682,7 +708,7 @@ For detailed information on this command and its flags, run:
                 "policies",
                 "pageToken",
             )?;
-            let items: Vec<serde_json::Value> = raw_items
+            let mut items: Vec<serde_json::Value> = raw_items
                 .into_iter()
                 .map(|p| {
                     let cname = p
@@ -724,7 +750,43 @@ For detailed information on this command and its flags, run:
                     })
                 })
                 .collect();
-            let opts = make_display_options(ctx, "table(constraint:label=CONSTRAINT)");
+            if args.bool_flag("show-unset") {
+                let existing: std::collections::HashSet<String> = items
+                    .iter()
+                    .filter_map(|it| it.get("constraint").and_then(|v| v.as_str()))
+                    .map(str::to_string)
+                    .collect();
+                let constraints = api_list_paginated(
+                    ctx,
+                    "orgpolicy",
+                    ORGPOLICY_V2,
+                    &format!("v2/{parent}/constraints"),
+                    &[("alt", "json")],
+                    "constraints",
+                    "pageToken",
+                )?;
+                for c in constraints {
+                    let cname = c
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or("");
+                    if !cname.is_empty() && !existing.contains(cname) {
+                        items.push(serde_json::json!({
+                            "booleanPolicy": "-",
+                            "constraint": cname,
+                            "etag": "",
+                            "listPolicy": "-"
+                        }));
+                    }
+                }
+            }
+            let opts = make_display_options(
+                ctx,
+                "table(constraint:label=CONSTRAINT, listPolicy:label=LIST_POLICY, booleanPolicy:label=BOOLEAN_POLICY, etag:label=ETAG)",
+            );
             Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         ("privateca", ["pools", "list"]) => {

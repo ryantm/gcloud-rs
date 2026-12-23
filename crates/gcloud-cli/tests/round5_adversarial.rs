@@ -370,13 +370,13 @@ fn test_config_ini_injection_bool_y_and_plugins_round5() {
         "core/user_output_enabled=y must keep user output enabled"
     );
 
-    // 3. auth revoke --all <account> must reject mutually exclusive args (exit 2)
+    // 3. auth revoke --all <unknown_account> rejects unknown account with exit 1 (matching upstream gcloud)
     let out4 = Command::new(gcloud_bin())
         .args(["auth", "revoke", "--all", "a@b.com"])
         .env("CLOUDSDK_CONFIG", tmp.path())
         .output()
         .unwrap();
-    assert_eq!(out4.status.code(), Some(2));
+    assert_eq!(out4.status.code(), Some(1));
 
     // 4. docker-credential-gcr configure-docker --registries=... must write the requested registry
     let docker_dir = tmp.path().join("docker");

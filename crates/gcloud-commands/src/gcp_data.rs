@@ -244,11 +244,6 @@ pub fn dispatch_spanner(
             };
             body.insert("createStatement".into(), json!(create_stmt));
             let mut ddls = Vec::new();
-            for raw_ddl in args.flag_values("ddl") {
-                for stmt in split_sql_ddl_statements(&raw_ddl, is_postgres) {
-                    ddls.push(stmt);
-                }
-            }
             if let Some(ddl_file) = args.flag("ddl-file") {
                 let raw =
                     std::fs::read_to_string(ddl_file).map_err(|e| GcloudError::CommandError {
@@ -257,6 +252,12 @@ pub fn dispatch_spanner(
                     })?;
                 for stmt in split_sql_ddl_statements(&raw, is_postgres) {
                     ddls.push(stmt);
+                }
+            } else {
+                for raw_ddl in args.flag_values("ddl") {
+                    for stmt in split_sql_ddl_statements(&raw_ddl, is_postgres) {
+                        ddls.push(stmt);
+                    }
                 }
             }
             if !ddls.is_empty() {
@@ -565,12 +566,16 @@ pub fn dispatch_alloydb(
             Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         ["clusters", "describe"] => {
-            let cluster = req_pos(ctx, args, "CLUSTER")?;
-            let region = req_flag(ctx, args, "region")?;
-            crate::validate_resource_id(region, "region")?;
-            crate::validate_resource_id(cluster, "CLUSTER")?;
-            let project = ctx.require_project()?;
-            gcloud_http::validate_path_segment(&project, "project")?;
+            let cluster_raw = req_pos(ctx, args, "CLUSTER")?;
+            let (project, region, cluster) = crate::parse_regional_resource(
+                ctx,
+                args,
+                cluster_raw,
+                "clusters",
+                "locations",
+                "--region",
+                None,
+            )?;
             let val = api_get(
                 ctx,
                 "alloydb",
@@ -613,16 +618,23 @@ pub fn dispatch_dataproc(
     sub: &[&str],
     args: &ParsedCmdArgs,
 ) -> Result<Option<CommandOutput>> {
+    let require_dataproc_region = || -> Result<String> {
+        let r = args
+            .flag("region")
+            .map(|s| s.to_string())
+            .or_else(|| ctx.config.get_property("dataproc", "region", &ctx.flags))
+            .ok_or_else(|| GcloudError::CommandError {
+                command: ctx.command_dot_path.clone(),
+                message: "The required property [region] is not currently set. Specify `--region` or set `dataproc/region`.".into(),
+            })?;
+        crate::validate_resource_id(&r, "region")?;
+        Ok(r)
+    };
     match sub {
         ["clusters", "list"] => {
+            let region = require_dataproc_region()?;
             let project = ctx.require_project()?;
-            let region = args
-                .flag("region")
-                .map(|s| s.to_string())
-                .or_else(|| ctx.config.get_property("dataproc", "region", &ctx.flags))
-                .unwrap_or_else(|| "global".to_string());
             gcloud_http::validate_path_segment(&project, "project")?;
-            crate::validate_resource_id(&region, "region")?;
             let items = api_list_paginated(
                 ctx,
                 "dataproc",
@@ -639,16 +651,24 @@ pub fn dispatch_dataproc(
             Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         ["clusters", "describe"] => {
-            let cluster = req_pos(ctx, args, "CLUSTER")?;
-            let region = args
-                .flag("region")
-                .map(|s| s.to_string())
-                .or_else(|| ctx.config.get_property("dataproc", "region", &ctx.flags))
-                .unwrap_or_else(|| "global".to_string());
-            crate::validate_resource_id(&region, "region")?;
-            crate::validate_resource_id(cluster, "CLUSTER")?;
-            let project = ctx.require_project()?;
-            gcloud_http::validate_path_segment(&project, "project")?;
+            let cluster_raw = req_pos(ctx, args, "CLUSTER")?;
+            let (project, region, cluster) = if cluster_raw.starts_with("projects/") {
+                crate::parse_regional_resource(
+                    ctx,
+                    args,
+                    cluster_raw,
+                    "clusters",
+                    "regions",
+                    "--region",
+                    Some(("dataproc", "region")),
+                )?
+            } else {
+                let region = require_dataproc_region()?;
+                crate::validate_resource_id(cluster_raw, "CLUSTER")?;
+                let project = ctx.require_project()?;
+                gcloud_http::validate_path_segment(&project, "project")?;
+                (project, region, cluster_raw.to_string())
+            };
             let val = api_get(
                 ctx,
                 "dataproc",
@@ -660,14 +680,9 @@ pub fn dispatch_dataproc(
             Ok(Some(CommandOutput::ok(format_single(&val, &opts))))
         }
         ["jobs", "list"] => {
+            let region = require_dataproc_region()?;
             let project = ctx.require_project()?;
-            let region = args
-                .flag("region")
-                .map(|s| s.to_string())
-                .or_else(|| ctx.config.get_property("dataproc", "region", &ctx.flags))
-                .unwrap_or_else(|| "global".to_string());
             gcloud_http::validate_path_segment(&project, "project")?;
-            crate::validate_resource_id(&region, "region")?;
             let mut q = vec![("alt", "json"), ("pageSize", "100")];
             if let Some(cluster) = args.flag("cluster") {
                 q.push(("clusterName", cluster));
@@ -762,10 +777,12 @@ pub fn dispatch_dataflow(
             crate::validate_resource_id(job, "JOB_ID")?;
             let project = ctx.require_project()?;
             gcloud_http::validate_path_segment(&project, "project")?;
-            let mut q = vec![("alt", "json")];
-            if args.bool_flag("full") {
-                q.push(("view", "JOB_VIEW_ALL"));
-            }
+            let view = if sub[1] == "show" || args.bool_flag("full") {
+                "JOB_VIEW_ALL"
+            } else {
+                "JOB_VIEW_SUMMARY"
+            };
+            let q = vec![("alt", "json"), ("view", view)];
             let val = api_get(
                 ctx,
                 "dataflow",
@@ -825,20 +842,16 @@ pub fn dispatch_composer(
             Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         ["environments", "describe"] => {
-            let env = req_pos(ctx, args, "ENVIRONMENT")?;
-            let loc = args
-                .flag("location")
-                .map(|s| s.to_string())
-                .or_else(|| ctx.config.get_property("composer", "location", &ctx.flags))
-                .ok_or_else(|| GcloudError::InvalidArgument {
-                    command: ctx.command_dot_path.clone(),
-                    flag: "--location".into(),
-                    message: "Must be specified.".into(),
-                })?;
-            crate::validate_resource_id(&loc, "location")?;
-            crate::validate_resource_id(env, "ENVIRONMENT")?;
-            let project = ctx.require_project()?;
-            gcloud_http::validate_path_segment(&project, "project")?;
+            let env_raw = req_pos(ctx, args, "ENVIRONMENT")?;
+            let (project, loc, env) = crate::parse_regional_resource(
+                ctx,
+                args,
+                env_raw,
+                "environments",
+                "locations",
+                "--location",
+                Some(("composer", "location")),
+            )?;
             let val = api_get(
                 ctx,
                 "composer",
@@ -881,12 +894,16 @@ pub fn dispatch_scheduler(
             Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         ["jobs", "describe"] => {
-            let job = req_pos(ctx, args, "JOB")?;
-            let loc = req_flag(ctx, args, "location")?;
-            crate::validate_resource_id(loc, "location")?;
-            crate::validate_resource_id(job, "JOB")?;
-            let project = ctx.require_project()?;
-            gcloud_http::validate_path_segment(&project, "project")?;
+            let job_raw = req_pos(ctx, args, "JOB")?;
+            let (project, loc, job) = crate::parse_regional_resource(
+                ctx,
+                args,
+                job_raw,
+                "jobs",
+                "locations",
+                "--location",
+                None,
+            )?;
             let val = api_get(
                 ctx,
                 "cloudscheduler",
@@ -898,12 +915,16 @@ pub fn dispatch_scheduler(
             Ok(Some(CommandOutput::ok(format_single(&val, &opts))))
         }
         ["jobs", "pause"] | ["jobs", "resume"] => {
-            let job = req_pos(ctx, args, "JOB")?;
-            let loc = req_flag(ctx, args, "location")?;
-            crate::validate_resource_id(loc, "--location")?;
-            crate::validate_resource_id(job, "JOB")?;
-            let project = ctx.require_project()?;
-            gcloud_http::validate_path_segment(&project, "project")?;
+            let job_raw = req_pos(ctx, args, "JOB")?;
+            let (project, loc, job) = crate::parse_regional_resource(
+                ctx,
+                args,
+                job_raw,
+                "jobs",
+                "locations",
+                "--location",
+                None,
+            )?;
             let action = sub[1];
             let val = api_mutate(
                 ctx,

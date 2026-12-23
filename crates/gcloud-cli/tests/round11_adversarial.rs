@@ -20,12 +20,12 @@ fn round11_format_filter_and_local_regressions() {
         serde_json::json!({"k": "-1"}),
     ];
     let opts = gcloud_format::DisplayOptions {
-        format: Some("value(k)".into()),
+        format: Some("table[no-heading](k)".into()),
         sort_by: vec!["k".into()],
         ..Default::default()
     };
-    let sorted = gcloud_format::format_list(items, &opts);
-    let lines: Vec<&str> = sorted.lines().collect();
+    let sorted = gcloud_format::format_list(items.clone(), &opts);
+    let lines: Vec<&str> = sorted.lines().map(|l| l.trim()).collect();
     assert_eq!(lines[0], "-2");
     assert_eq!(lines[1], "-1.5");
     assert_eq!(lines[2], "-1");
@@ -35,6 +35,17 @@ fn round11_format_filter_and_local_regressions() {
             && matches!(lines[8], "9007199254740992" | "9007199254740992.0")
     );
     assert_eq!(lines[9], "9007199254740993");
+
+    // Non-table formats use Python str() lexicographic sort order
+    let lex_opts = gcloud_format::DisplayOptions {
+        format: Some("value(k)".into()),
+        sort_by: vec!["k".into()],
+        ..Default::default()
+    };
+    let lex_sorted = gcloud_format::format_list(items, &lex_opts);
+    let lex_lines: Vec<&str> = lex_sorted.lines().collect();
+    assert_eq!(lex_lines[0], "-0");
+    assert_eq!(lex_lines[1], "-1");
 
     // 2. insert_projected_path: nums[] no double-wrap, items[0].name and items[].name
     let rec = serde_json::json!({

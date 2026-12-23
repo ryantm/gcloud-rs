@@ -169,11 +169,17 @@ pub fn execute_declarative(
                 command: ctx.command_dot_path.clone(),
                 message: format!("Malformed collection '{effective_collection}'"),
             })?;
+    let is_non_decl_track =
+        !spec.declarative_tracks.is_empty() && !spec.declarative_tracks.contains(&active_track);
     let effective_api_version = spec
         .track_api_versions
         .get(&active_track)
         .map(|s| s.as_str())
-        .or(spec.api_version.as_deref());
+        .or(if is_non_decl_track {
+            None
+        } else {
+            spec.api_version.as_deref()
+        });
 
     let api = registry
         .get_api(api_name, effective_api_version)
@@ -196,7 +202,8 @@ pub fn execute_declarative(
             }
         })?;
 
-    // Resolve resource attributes (preferring per-track resource spec when present)
+    // Resolve resource attributes (preferring per-track resource spec when present;
+    // never inherit an ALPHA-only YAML resource spec onto a Python-backed BETA/GA track).
     let res_spec: Option<ResourceSpec> = spec
         .track_resource_inlines
         .get(&active_track)
@@ -206,11 +213,16 @@ pub fn execute_declarative(
                 .get(&active_track)
                 .and_then(|r| registry.get_resource_spec(r))
         })
-        .or_else(|| spec.resource_inline.clone())
         .or_else(|| {
-            spec.resource_ref
-                .as_ref()
-                .and_then(|r| registry.get_resource_spec(r))
+            if is_non_decl_track && (spec.is_list || spec.method == "list") {
+                None
+            } else {
+                spec.resource_inline.clone().or_else(|| {
+                    spec.resource_ref
+                        .as_ref()
+                        .and_then(|r| registry.get_resource_spec(r))
+                })
+            }
         });
 
     let mut path_vars: BTreeMap<String, String> = BTreeMap::new();
@@ -257,6 +269,10 @@ pub fn execute_declarative(
         path_vars.insert("location".into(), loc.to_string());
         path_vars.insert("locationsId".into(), loc.to_string());
     }
+    if args.bool_flag("global") {
+        path_vars.insert("location".into(), "global".to_string());
+        path_vars.insert("locationsId".into(), "global".to_string());
+    }
     // Map any --<flag> to both <flag> and <flag>sId / camelCaseId for synthesized Python commands
     for (k, vals) in &args.flags {
         if let Some(v) = vals.last() {
@@ -268,7 +284,7 @@ pub fn execute_declarative(
         }
     }
     // Only default location when the command explicitly removes `--location` (e.g. edge-cache)
-    // or for Filestore (`-` wildcard). Commands with required `--location` must fail with exit 2.
+    // or for Filestore (`-` wildcard), or on Python-backed list tracks of mixed multi-doc YAML.
     if spec.removed_flags.iter().any(|f| f == "location") {
         path_vars
             .entry("locationsId".into())
@@ -276,7 +292,9 @@ pub fn execute_declarative(
         path_vars
             .entry("location".into())
             .or_insert_with(|| "global".to_string());
-    } else if !res_has_loc_or_region && api_name == "file" {
+    } else if (!res_has_loc_or_region && api_name == "file")
+        || (is_non_decl_track && (spec.is_list || spec.method == "list"))
+    {
         path_vars
             .entry("locationsId".into())
             .or_insert_with(|| "-".to_string());
@@ -433,6 +451,27 @@ pub fn execute_declarative(
                 });
             }
         }
+        if let Some(rs) = &res_spec
+            && spec.resource_is_positional
+            && args.positionals.is_empty()
+        {
+            let leaf_attr = rs
+                .leaf_attribute
+                .as_deref()
+                .and_then(|la| rs.attributes.iter().find(|a| a.attribute_name == la))
+                .or_else(|| rs.attributes.last());
+            if let Some(leaf) = leaf_attr
+                && !path_vars.contains_key(&leaf.parameter_name)
+                && !path_vars.contains_key(&leaf.attribute_name)
+            {
+                let label = leaf.attribute_name.to_ascii_uppercase().replace('-', "_");
+                return Err(GcloudError::InvalidArgument {
+                    command: ctx.command_dot_path.clone(),
+                    flag: label,
+                    message: "Must be specified.".into(),
+                });
+            }
+        }
     }
 
     // Bind positional `arguments.params` (e.g. `filestore backups describe <BACKUP>`, `dataplex entries search <QUERY>`)
@@ -527,6 +566,22 @@ pub fn execute_declarative(
                     flags_desc.join(" | ")
                 ),
             });
+        }
+        if !grp.required_when_active.is_empty() && !active_branches.is_empty() {
+            let trigger = active_branches
+                .first()
+                .and_then(|b| b.iter().find(|f| flag_present(f)))
+                .map(|f| format!("--{f}"))
+                .unwrap_or_default();
+            for req_flag in &grp.required_when_active {
+                if !flag_present(req_flag) {
+                    return Err(GcloudError::InvalidArgument {
+                        command: ctx.command_dot_path.clone(),
+                        flag: trigger,
+                        message: format!("--{req_flag} must be specified."),
+                    });
+                }
+            }
         }
         if grp.required && active_branches.is_empty() {
             let all_flags: Vec<String> = grp
@@ -635,6 +690,132 @@ pub fn execute_declarative(
                     });
                 }
             }
+        }
+    }
+
+    // Pre-auth validation & parsing for structured/file/duration declarative param types:
+    // - `arg_json` (`R15-S2-14`)
+    // - `arg_object` (`R15-S2-14`)
+    // - `FileContents` / `YAMLFileContents` (`R15-S2-15`)
+    // - `Duration` / `ParseDuration` (`R15-S2-16`)
+    let mut precomputed_param_values: std::collections::HashMap<String, Value> =
+        std::collections::HashMap::new();
+    for param in &active_params {
+        let pos_vals = resolve_param_vals(param);
+        if pos_vals.is_empty() {
+            continue;
+        }
+        let flag_label = if param.is_positional {
+            param.arg_name.to_ascii_uppercase().replace('-', "_")
+        } else {
+            format!("--{}", param.arg_name)
+        };
+        let effective_vals: Vec<&str> = if param.append {
+            pos_vals.iter().map(|s| s.as_str()).collect()
+        } else {
+            pos_vals.last().map(|s| s.as_str()).into_iter().collect()
+        };
+        if is_file_contents_param(&param.param_type) {
+            let is_binary = param.param_type.contains("binary=True")
+                || param.param_type.contains("binary=true");
+            let is_yaml = param.param_type.contains("YAML") || param.param_type.contains("yaml");
+            let mut vals = Vec::new();
+            for raw_path in &effective_vals {
+                let bytes =
+                    read_file_or_stdin(raw_path).map_err(|e| GcloudError::InvalidArgument {
+                        command: ctx.command_dot_path.clone(),
+                        flag: flag_label.clone(),
+                        message: format!("Unable to read file [{raw_path}]: {e}"),
+                    })?;
+                let v = if is_binary {
+                    use base64::Engine;
+                    Value::String(base64::engine::general_purpose::STANDARD.encode(&bytes))
+                } else if is_yaml {
+                    let s = String::from_utf8_lossy(&bytes);
+                    serde_json::from_str::<Value>(&s)
+                        .or_else(|_| serde_yaml_ng::from_str::<Value>(&s))
+                        .map_err(|e| GcloudError::InvalidArgument {
+                            command: ctx.command_dot_path.clone(),
+                            flag: flag_label.clone(),
+                            message: format!("Failed to parse YAML/JSON file [{raw_path}]: {e}"),
+                        })?
+                } else {
+                    Value::String(String::from_utf8_lossy(&bytes).into_owned())
+                };
+                vals.push(v);
+            }
+            let out_v = if param.repeated {
+                Value::Array(vals)
+            } else {
+                vals.into_iter().next().unwrap_or(Value::Null)
+            };
+            precomputed_param_values.insert(param.arg_name.clone(), out_v);
+        } else if is_arg_json_param(&param.param_type) {
+            let mut vals = Vec::new();
+            for raw in &effective_vals {
+                let parsed: Value =
+                    serde_json::from_str(raw).map_err(|e| GcloudError::InvalidArgument {
+                        command: ctx.command_dot_path.clone(),
+                        flag: flag_label.clone(),
+                        message: format!("Invalid JSON value: {e}"),
+                    })?;
+                if !matches!(parsed, Value::Object(_) | Value::Array(_)) {
+                    return Err(GcloudError::InvalidArgument {
+                        command: ctx.command_dot_path.clone(),
+                        flag: flag_label,
+                        message: format!("Invalid JSON object/array value: '{raw}'"),
+                    });
+                }
+                vals.push(parsed);
+            }
+            let out_v = if param.repeated {
+                Value::Array(vals)
+            } else {
+                vals.into_iter().next().unwrap_or(Value::Null)
+            };
+            precomputed_param_values.insert(param.arg_name.clone(), out_v);
+        } else if is_arg_object_param(&param.param_type) {
+            let mut vals = Vec::new();
+            for raw in &effective_vals {
+                let parsed = parse_gcloud_arg_object(raw, param.repeated).map_err(|msg| {
+                    GcloudError::InvalidArgument {
+                        command: ctx.command_dot_path.clone(),
+                        flag: flag_label.clone(),
+                        message: msg,
+                    }
+                })?;
+                if param.repeated {
+                    match parsed {
+                        Value::Array(arr) => vals.extend(arr),
+                        other => vals.push(other),
+                    }
+                } else {
+                    vals.push(parsed);
+                }
+            }
+            let out_v = if param.repeated {
+                Value::Array(vals)
+            } else {
+                vals.into_iter().next().unwrap_or(Value::Null)
+            };
+            precomputed_param_values.insert(param.arg_name.clone(), out_v);
+        } else if is_duration_param(&param.param_type) {
+            let mut vals = Vec::new();
+            for raw in &effective_vals {
+                let secs = gcloud_core::parse_duration_seconds(raw, "s").map_err(|msg| {
+                    GcloudError::CommandError {
+                        command: ctx.command_dot_path.clone(),
+                        message: msg,
+                    }
+                })?;
+                vals.push(Value::String(format_protobuf_duration(secs)));
+            }
+            let out_v = if param.repeated {
+                Value::Array(vals)
+            } else {
+                vals.into_iter().next().unwrap_or(Value::Null)
+            };
+            precomputed_param_values.insert(param.arg_name.clone(), out_v);
         }
     }
 
@@ -884,13 +1065,23 @@ pub fn execute_declarative(
         );
     }
 
-    // Route static_fields to query_pairs when listed in method.query_params (so GET/LIST/DELETE don't drop them!)
-    for (k, v) in &spec.static_fields {
+    // Route active-track static_fields to query_pairs when listed in method.query_params (so GET/LIST/DELETE don't drop them!)
+    let active_static_fields = spec
+        .track_static_fields
+        .get(&active_track)
+        .unwrap_or(&spec.static_fields);
+    for (k, v) in active_static_fields {
         let parsed: Value = serde_json::from_str(v).unwrap_or_else(|_| Value::String(v.clone()));
         if method.query_params.iter().any(|q| q == k) {
             let s = match &parsed {
                 Value::String(st) => st.clone(),
-                Value::Bool(b) => b.to_string(),
+                Value::Bool(b) => {
+                    if *b {
+                        "True".to_string()
+                    } else {
+                        "False".to_string()
+                    }
+                }
                 other => other.to_string(),
             };
             query_pairs.push((k.clone(), s));
@@ -994,6 +1185,30 @@ pub fn execute_declarative(
                 continue;
             }
         }
+        if let Some(pre) = precomputed_param_values.get(&param.arg_name) {
+            if method.query_params.iter().any(|q| q == &param.api_field) {
+                match pre {
+                    Value::Array(arr) => {
+                        for item in arr {
+                            let s = match item {
+                                Value::String(st) => st.clone(),
+                                other => other.to_string(),
+                            };
+                            query_pairs.push((param.api_field.clone(), s));
+                        }
+                    }
+                    Value::String(st) => {
+                        query_pairs.push((param.api_field.clone(), st.clone()));
+                    }
+                    other => {
+                        query_pairs.push((param.api_field.clone(), other.to_string()));
+                    }
+                }
+            } else if !method.path_params.iter().any(|p| p == &param.api_field) {
+                insert_dotted_json(&mut body_root, &param.api_field, pre.clone());
+            }
+            continue;
+        }
         let is_dict_field = param.param_type == "dict"
             || param.api_field.ends_with(".additionalProperties")
             || matches!(param.arg_name.as_str(), "labels" | "update-labels");
@@ -1003,7 +1218,12 @@ pub fn execute_declarative(
                 .strip_suffix(".additionalProperties")
                 .unwrap_or(&param.api_field);
             let mut map_obj = Map::new();
-            for raw in &pos_vals {
+            let src_vals: Vec<&String> = if param.append {
+                pos_vals.iter().collect()
+            } else {
+                pos_vals.last().into_iter().collect()
+            };
+            for raw in src_vals {
                 for entry in split_gcloud_list_value(raw) {
                     if let Some((k, v)) = entry.split_once('=') {
                         map_obj.insert(k.trim().to_string(), Value::String(v.trim().to_string()));
@@ -1016,8 +1236,13 @@ pub fn execute_declarative(
             continue;
         }
         if param.repeated {
-            let expanded: Vec<String> = pos_vals
-                .iter()
+            let src_vals: Vec<&String> = if param.append {
+                pos_vals.iter().collect()
+            } else {
+                pos_vals.last().into_iter().collect()
+            };
+            let expanded: Vec<String> = src_vals
+                .into_iter()
                 .flat_map(|v| split_gcloud_list_value(v))
                 .filter(|s| !s.is_empty())
                 .collect();
@@ -1103,7 +1328,12 @@ pub fn execute_declarative(
             let vals = args.flag_values(&param.arg_name);
             if !vals.is_empty() {
                 let entry = map_patches.entry(target).or_default();
-                for raw in &vals {
+                let src: Vec<&String> = if param.append {
+                    vals.iter().collect()
+                } else {
+                    vals.last().into_iter().collect()
+                };
+                for raw in src {
                     for k in split_gcloud_list_value(raw) {
                         let kt = k.trim();
                         if !kt.is_empty() {
@@ -1116,7 +1346,12 @@ pub fn execute_declarative(
             let vals = args.flag_values(&param.arg_name);
             if !vals.is_empty() {
                 let entry = map_patches.entry(target).or_default();
-                for raw in &vals {
+                let src: Vec<&String> = if param.append {
+                    vals.iter().collect()
+                } else {
+                    vals.last().into_iter().collect()
+                };
+                for raw in src {
                     for pair in split_gcloud_list_value(raw) {
                         if let Some((k, v)) = pair.split_once('=') {
                             entry
@@ -1134,7 +1369,12 @@ pub fn execute_declarative(
             let vals = args.flag_values(&param.arg_name);
             if !target.is_empty() && !vals.is_empty() {
                 let entry = list_patches.entry(target).or_default();
-                for raw in &vals {
+                let src: Vec<&String> = if param.append {
+                    vals.iter().collect()
+                } else {
+                    vals.last().into_iter().collect()
+                };
+                for raw in src {
                     for v in split_gcloud_list_value(raw) {
                         let vt = v.trim();
                         if !vt.is_empty() {
@@ -1147,7 +1387,12 @@ pub fn execute_declarative(
             let vals = args.flag_values(&param.arg_name);
             if !target.is_empty() && !vals.is_empty() {
                 let entry = list_patches.entry(target).or_default();
-                for raw in &vals {
+                let src: Vec<&String> = if param.append {
+                    vals.iter().collect()
+                } else {
+                    vals.last().into_iter().collect()
+                };
+                for raw in src {
                     for v in split_gcloud_list_value(raw) {
                         let vt = v.trim();
                         if !vt.is_empty() {
@@ -1177,8 +1422,14 @@ pub fn execute_declarative(
                 .strip_suffix(".additionalProperties")
                 .unwrap_or(&param.api_field);
             if let Some(mp) = map_patches.get_mut(target) {
-                for raw in args.flag_values(&param.arg_name) {
-                    for pair in split_gcloud_list_value(&raw) {
+                let vals = args.flag_values(&param.arg_name);
+                let src: Vec<&String> = if param.append {
+                    vals.iter().collect()
+                } else {
+                    vals.last().into_iter().collect()
+                };
+                for raw in src {
+                    for pair in split_gcloud_list_value(raw) {
                         if let Some((k, v)) = pair.split_once('=') {
                             mp.update_pairs
                                 .push((k.trim().to_string(), v.trim().to_string()));
@@ -1799,7 +2050,9 @@ pub fn execute_declarative(
                         message: msg,
                     });
                 }
-                if let Some(res_obj) = json.get("response").cloned() {
+                if spec.async_extract_resource_result
+                    && let Some(res_obj) = json.get("response").cloned()
+                {
                     json = res_obj;
                 }
             } else if let Some(op_name) = raw_op_target {
@@ -1847,7 +2100,11 @@ pub fn execute_declarative(
                                 message: msg,
                             });
                         }
-                        json = pjson.get("response").cloned().unwrap_or(pjson);
+                        if spec.async_extract_resource_result {
+                            json = pjson.get("response").cloned().unwrap_or(pjson);
+                        } else {
+                            json = pjson;
+                        }
                         completed = true;
                         break;
                     }
@@ -2196,6 +2453,257 @@ fn apply_param(
     } else {
         insert_dotted_json(body_root, api_field, parse_typed_value(value, param_type));
     }
+}
+
+fn is_file_contents_param(param_type: &str) -> bool {
+    param_type.contains("FileContents")
+        || param_type.contains("file_contents")
+        || param_type == "file_type"
+}
+
+fn is_arg_json_param(param_type: &str) -> bool {
+    param_type.eq_ignore_ascii_case("arg_json")
+        || param_type.contains("ArgJson")
+        || param_type == "json"
+}
+
+fn is_arg_object_param(param_type: &str) -> bool {
+    param_type.eq_ignore_ascii_case("arg_object") || param_type.contains("ArgObject")
+}
+
+fn is_duration_param(param_type: &str) -> bool {
+    param_type.contains("ParseDuration")
+        || param_type.contains(":Duration")
+        || param_type.eq_ignore_ascii_case("duration")
+}
+
+fn read_file_or_stdin(path: &str) -> std::io::Result<Vec<u8>> {
+    if path == "-" {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        std::io::stdin().read_to_end(&mut buf)?;
+        Ok(buf)
+    } else {
+        std::fs::read(path)
+    }
+}
+
+fn format_protobuf_duration(secs: f64) -> String {
+    if secs.fract() == 0.0 {
+        format!("{}s", secs as i64)
+    } else {
+        let s = format!("{secs:.9}");
+        let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+        format!("{trimmed}s")
+    }
+}
+
+/// Recursive parser for gcloud `arg_object` values:
+/// accepts JSON objects/arrays OR gcloud `key=val,nested={a=1,b=[x,y]}` syntax.
+fn parse_gcloud_arg_object(raw: &str, repeated: bool) -> std::result::Result<Value, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(if repeated {
+            Value::Array(Vec::new())
+        } else {
+            Value::Object(Map::new())
+        });
+    }
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+            return Ok(v);
+        }
+        // Try gcloud brace syntax `{k=v,...}` or `[{k=v},...]`
+        let parsed = parse_gcloud_obj_expr(trimmed)?;
+        return Ok(parsed);
+    }
+    // Check if the top-level value contains `=` (object kv pairs)
+    let parts = split_top_level(trimmed, ',');
+    let mut obj = Map::new();
+    for part in parts {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        let Some(eq_idx) = find_top_level_char(p, '=') else {
+            return Err(format!("Invalid object value '{raw}': expected key=value."));
+        };
+        let k = p[..eq_idx].trim();
+        let v_str = p[eq_idx + 1..].trim();
+        if k.is_empty() {
+            return Err(format!("Invalid object value '{raw}': empty key."));
+        }
+        let v = parse_gcloud_obj_expr(v_str)?;
+        obj.insert(k.to_string(), v);
+    }
+    if obj.is_empty() {
+        return Err(format!("Invalid object value '{raw}'."));
+    }
+    let val = Value::Object(obj);
+    if repeated {
+        Ok(Value::Array(vec![val]))
+    } else {
+        Ok(val)
+    }
+}
+
+fn parse_gcloud_obj_expr(raw: &str) -> std::result::Result<Value, String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Ok(Value::String(String::new()));
+    }
+    if s.starts_with('{') {
+        if !s.ends_with('}') {
+            return Err(format!("Unclosed '{{' in '{s}'."));
+        }
+        if let Ok(v) = serde_json::from_str::<Value>(s) {
+            return Ok(v);
+        }
+        let inner = s[1..s.len() - 1].trim();
+        let mut obj = Map::new();
+        if !inner.is_empty() {
+            for part in split_top_level(inner, ',') {
+                let p = part.trim();
+                if p.is_empty() {
+                    continue;
+                }
+                let Some(eq_idx) = find_top_level_char(p, '=') else {
+                    return Err(format!("Invalid object entry '{p}': expected key=value."));
+                };
+                let k = p[..eq_idx].trim();
+                let v = parse_gcloud_obj_expr(p[eq_idx + 1..].trim())?;
+                obj.insert(k.to_string(), v);
+            }
+        }
+        return Ok(Value::Object(obj));
+    }
+    if s.starts_with('[') {
+        if !s.ends_with(']') {
+            return Err(format!("Unclosed '[' in '{s}'."));
+        }
+        if let Ok(v) = serde_json::from_str::<Value>(s) {
+            return Ok(v);
+        }
+        let inner = s[1..s.len() - 1].trim();
+        let mut arr = Vec::new();
+        if !inner.is_empty() {
+            for part in split_top_level(inner, ',') {
+                let p = part.trim();
+                if !p.is_empty() {
+                    arr.push(parse_gcloud_obj_expr(p)?);
+                }
+            }
+        }
+        return Ok(Value::Array(arr));
+    }
+    if (s.starts_with('"') && s.ends_with('"') && s.len() >= 2)
+        || (s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2)
+    {
+        return Ok(Value::String(s[1..s.len() - 1].to_string()));
+    }
+    match s {
+        "true" | "True" => Ok(Value::Bool(true)),
+        "false" | "False" => Ok(Value::Bool(false)),
+        "null" | "None" => Ok(Value::Null),
+        _ => {
+            if let Ok(n) = s.parse::<i64>() {
+                Ok(Value::Number(n.into()))
+            } else if let Ok(f) = s.parse::<f64>()
+                && f.is_finite()
+                && let Some(num) = serde_json::Number::from_f64(f)
+            {
+                Ok(Value::Number(num))
+            } else {
+                Ok(Value::String(s.to_string()))
+            }
+        }
+    }
+}
+
+fn split_top_level(s: &str, delim: char) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut depth_brace = 0usize;
+    let mut depth_brack = 0usize;
+    let mut quote: Option<char> = None;
+    let mut escape = false;
+    for ch in s.chars() {
+        if escape {
+            cur.push(ch);
+            escape = false;
+            continue;
+        }
+        if let Some(q) = quote {
+            cur.push(ch);
+            if ch == '\\' && q == '"' {
+                escape = true;
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => {
+                quote = Some(ch);
+                cur.push(ch);
+            }
+            '{' => {
+                depth_brace += 1;
+                cur.push(ch);
+            }
+            '}' => {
+                depth_brace = depth_brace.saturating_sub(1);
+                cur.push(ch);
+            }
+            '[' => {
+                depth_brack += 1;
+                cur.push(ch);
+            }
+            ']' => {
+                depth_brack = depth_brack.saturating_sub(1);
+                cur.push(ch);
+            }
+            c if c == delim && depth_brace == 0 && depth_brack == 0 => {
+                out.push(std::mem::take(&mut cur));
+            }
+            _ => cur.push(ch),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn find_top_level_char(s: &str, target: char) -> Option<usize> {
+    let mut depth_brace = 0usize;
+    let mut depth_brack = 0usize;
+    let mut quote: Option<char> = None;
+    let mut escape = false;
+    for (idx, ch) in s.char_indices() {
+        if escape {
+            escape = false;
+            continue;
+        }
+        if let Some(q) = quote {
+            if ch == '\\' && q == '"' {
+                escape = true;
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            '{' => depth_brace += 1,
+            '}' => depth_brace = depth_brace.saturating_sub(1),
+            '[' => depth_brack += 1,
+            ']' => depth_brack = depth_brack.saturating_sub(1),
+            c if c == target && depth_brace == 0 && depth_brack == 0 => return Some(idx),
+            _ => {}
+        }
+    }
+    None
 }
 
 fn parse_typed_value(s: &str, param_type: &str) -> Value {

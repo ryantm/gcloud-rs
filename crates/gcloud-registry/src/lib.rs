@@ -116,6 +116,10 @@ pub struct ArgumentGroupConstraint {
     pub branches: Vec<Vec<String>>,
     #[serde(default)]
     pub release_tracks: Vec<ReleaseTrack>,
+    /// For non-mutex groups containing `required: true` child params/subgroups:
+    /// whenever ANY branch in this group is active, every flag in `required_when_active` must be set.
+    #[serde(default)]
+    pub required_when_active: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -194,6 +198,12 @@ pub struct DeclarativeCommandSpec {
     pub method: String,
     /// JSON-serialized static field values (stored as strings for fast zero-any bincode decoding)
     pub static_fields: BTreeMap<String, String>,
+    #[serde(default)]
+    pub track_static_fields: BTreeMap<ReleaseTrack, BTreeMap<String, String>>,
+    /// Release tracks actually backed by non-`is_python_command` declarative YAML docs.
+    /// Empty means all `CommandEntry::release_tracks` are declarative.
+    #[serde(default)]
+    pub declarative_tracks: Vec<ReleaseTrack>,
     pub resource_ref: Option<String>,
     pub resource_inline: Option<ResourceSpec>,
     pub resource_is_positional: bool,
@@ -201,6 +211,8 @@ pub struct DeclarativeCommandSpec {
     pub output_format: Option<String>,
     pub response_id_field: Option<String>,
     pub async_collection: Option<String>,
+    #[serde(default = "default_true")]
+    pub async_extract_resource_result: bool,
     #[serde(default)]
     pub removed_flags: Vec<String>,
     #[serde(default)]
@@ -215,12 +227,20 @@ pub struct DeclarativeCommandSpec {
     pub groups: Vec<ArgumentGroupConstraint>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeclarativeParam {
     pub arg_name: String,
     pub api_field: String,
     pub required: bool,
     pub repeated: bool,
+    /// True only when the upstream parameter uses `action: append` (multiple occurrences accumulate).
+    /// Standard `ArgList`/`ArgDict` flags use `action: store` (last-wins across repeated flags).
+    #[serde(default)]
+    pub append: bool,
     pub param_type: String,
     pub default_value: Option<String>,
     pub help_text: String,

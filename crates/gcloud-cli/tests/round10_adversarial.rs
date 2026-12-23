@@ -296,11 +296,11 @@ fn test_compiler_declarative_cli_and_security_round10() {
         "positional param must set is_positional=true"
     );
 
-    // 2. Unknown long flag before command does not swallow command token
+    // 2. Unknown long flag before command is rejected at the root parser (matching upstream gcloud)
     let (rc, _, err) = run_cli(&["--bogus", "projects", "list"], cfg);
     assert_eq!(rc, 2);
     assert!(
-        err.contains("gcloud.projects.list") && err.contains("--bogus"),
+        err.contains("(gcloud)") && err.contains("--bogus"),
         "unexpected error: {err}"
     );
 

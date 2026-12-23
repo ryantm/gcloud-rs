@@ -86,10 +86,24 @@ pub fn validate_filter(expr: &str) -> Result<(), String> {
                     Token::Word(prev)
                         if is_valid_bare_op(prev) || ends_with_dangling_operator(prev)
                 );
-            if in_list_depth == 0 && !in_rhs_value_pos && has_malformed_operator(w) {
+            let is_spaced_op_rhs = !prev_was_value_pos
+                && i > 0
+                && matches!(
+                    &raw_tokens[i - 1],
+                    Token::Word(prev)
+                        if !is_valid_bare_op(prev)
+                            && !has_completed_operator(prev)
+                            && !ends_with_dangling_operator(prev)
+                )
+                && starts_with_valid_op_and_rhs(w);
+            if in_list_depth == 0
+                && !in_rhs_value_pos
+                && !is_spaced_op_rhs
+                && has_malformed_operator(w)
+            {
                 return Err(format!("Malformed operator in filter [{trimmed}]."));
             }
-            prev_was_value_pos = in_rhs_value_pos;
+            prev_was_value_pos = in_rhs_value_pos || is_spaced_op_rhs;
             // Only `=` and `:` allow list operands `(...)`; `!=`, `<`, `<=`, `>`, `>=`, `~`, `!~` before `(` are invalid
             let is_bad_op_before_list = i + 1 < raw_tokens.len()
                 && raw_tokens[i + 1] == Token::LParen
@@ -591,6 +605,19 @@ fn merge_spaced_operators(tokens: Vec<Token>) -> Vec<Token> {
             i += 3;
             continue;
         }
+        // Also handle `name =default`, `count >=5`, `key.fn() =val` (whitespace before op, none after)
+        if i + 1 < tokens.len()
+            && let Token::Word(lhs) = &tokens[i]
+            && !is_bare_op(lhs)
+            && !has_completed_operator(lhs)
+            && !ends_with_dangling_operator(lhs)
+            && let Token::Word(op_rhs) = &tokens[i + 1]
+            && starts_with_valid_op_and_rhs(op_rhs)
+        {
+            out.push(Token::Word(format!("{lhs}{op_rhs}")));
+            i += 2;
+            continue;
+        }
         // Also handle `name= default` (only when `lhs` has a dangling operator, NOT `id!=foo=`)
         if i + 1 < tokens.len()
             && let Token::Word(lhs) = &tokens[i]
@@ -610,6 +637,22 @@ fn merge_spaced_operators(tokens: Vec<Token>) -> Vec<Token> {
         i += 1;
     }
     out
+}
+
+/// True when `tok` starts with a valid binary comparison operator immediately followed by a
+/// non-empty RHS (e.g. `=val`, `!=val`, `:val`, `~^foo`, `>=5`), excluding malformed double ops (`==`, `<<`, `>>`, `<>`, `::`, `~~`).
+fn starts_with_valid_op_and_rhs(tok: &str) -> bool {
+    for bad in ["==", "<<", ">>", "<>", "~~", "::", "!==", "<==", ">=="] {
+        if tok.starts_with(bad) {
+            return false;
+        }
+    }
+    for op in ["!=", "<=", ">=", "!~", "=", ":", "~", "<", ">"] {
+        if let Some(rest) = tok.strip_prefix(op) {
+            return !rest.is_empty();
+        }
+    }
+    false
 }
 
 #[derive(Debug, Clone, PartialEq)]

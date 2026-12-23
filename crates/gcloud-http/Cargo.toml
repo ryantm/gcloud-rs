@@ -16,3 +16,4 @@ flate2.workspace = true
 url.workspace = true
 percent-encoding.workspace = true
 indexmap.workspace = true
+rusqlite.workspace = true

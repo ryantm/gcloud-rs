@@ -687,3 +687,128 @@ pub fn api_mutate(
     }
     resp.json()
 }
+
+/// Shared strict `KEY=VALUE` dict flag parser supporting `^DELIM^` custom delimiters.
+/// Rejects entries missing `=` or with an empty key pre-HTTP with exit code 2 (`InvalidArgument`).
+pub fn parse_dict_flag(
+    ctx: &RuntimeContext,
+    flag_name: &str,
+    raw: &str,
+) -> Result<Vec<(String, String)>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (delim, body) = if let Some(rest) = trimmed.strip_prefix('^')
+        && let Some(end) = rest.find('^')
+        && end > 0
+    {
+        (&rest[..end], &rest[end + 1..])
+    } else {
+        (",", trimmed)
+    };
+    let mut pairs = Vec::new();
+    for entry in body.split(delim) {
+        if entry.is_empty() {
+            continue;
+        }
+        let Some((k, v)) = entry.split_once('=') else {
+            return Err(gcloud_core::GcloudError::InvalidArgument {
+                command: ctx.command_dot_path.clone(),
+                flag: flag_name.to_string(),
+                message: format!("Bad syntax for dict arg: [{entry}]. Expected key=value."),
+            });
+        };
+        let key = k.trim();
+        if key.is_empty() {
+            return Err(gcloud_core::GcloudError::InvalidArgument {
+                command: ctx.command_dot_path.clone(),
+                flag: flag_name.to_string(),
+                message: format!("Bad syntax for dict arg: [{entry}]. Empty key."),
+            });
+        }
+        pairs.push((key.to_string(), v.trim().to_string()));
+    }
+    Ok(pairs)
+}
+
+/// Shared gcloud datetime parser supporting RFC3339, `YYYY-MM-DD`, and signed ISO-8601
+/// relative durations (`-P1D`, `P1D`, `-PT2H`, etc.) relative to `Utc::now()`.
+pub fn parse_gcloud_datetime(
+    ctx: &RuntimeContext,
+    flag_name: &str,
+    raw: &str,
+) -> Result<chrono::DateTime<chrono::Utc>> {
+    let s = raw.trim();
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
+        return Ok(dt.with_timezone(&chrono::Utc));
+    }
+    if let Ok(d) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d") {
+        return Ok(d.and_hms_opt(0, 0, 0).unwrap().and_utc());
+    }
+    let upper = s.to_ascii_uppercase();
+    if (upper.starts_with('P') || upper.starts_with("-P") || upper.starts_with("+P"))
+        && let Ok(secs) = gcloud_core::parse_duration_seconds(s, "s")
+    {
+        let millis = (secs * 1000.0).round() as i64;
+        return Ok(chrono::Utc::now() + chrono::Duration::milliseconds(millis));
+    }
+    Err(gcloud_core::GcloudError::InvalidArgument {
+        command: ctx.command_dot_path.clone(),
+        flag: flag_name.to_string(),
+        message: format!(
+            "Invalid datetime '{raw}'. Expected ISO-8601 / RFC3339, YYYY-MM-DD, or relative ISO-8601 duration."
+        ),
+    })
+}
+
+/// Shared regional resource parser supporting both full resource paths
+/// (`projects/{project}/{loc_seg}/{loc}/{collection}/{id}`) and short IDs with
+/// `--location`/`--region` or config property fallback.
+pub fn parse_regional_resource(
+    ctx: &RuntimeContext,
+    args: &gcloud_declarative::ParsedCmdArgs,
+    raw_id: &str,
+    collection: &str,
+    loc_segment: &str,
+    loc_flag: &str,
+    loc_prop: Option<(&str, &str)>,
+) -> Result<(String, String, String)> {
+    let trimmed = raw_id.trim().trim_start_matches('/');
+    let parts: Vec<&str> = trimmed.split('/').collect();
+    if parts.len() == 6
+        && parts[0] == "projects"
+        && (parts[2] == loc_segment || parts[2] == "locations" || parts[2] == "regions")
+        && parts[4] == collection
+    {
+        let proj = parts[1];
+        let loc = parts[3];
+        let id = parts[5];
+        gcloud_http::validate_path_segment(proj, "project")?;
+        validate_resource_id(loc, loc_flag)?;
+        validate_resource_id(id, "resource")?;
+        return Ok((proj.to_string(), loc.to_string(), id.to_string()));
+    }
+    validate_resource_id(raw_id, "resource")?;
+    let flag_key = loc_flag.trim_start_matches("--");
+    let loc = args
+        .flag(flag_key)
+        .map(|s| s.to_string())
+        .or_else(|| {
+            if flag_key == "location" {
+                args.flag("region").map(|s| s.to_string())
+            } else {
+                None
+            }
+        })
+        .or_else(|| loc_prop.and_then(|(sec, prop)| ctx.config.get_property(sec, prop, &ctx.flags)))
+        .ok_or_else(|| gcloud_core::GcloudError::InvalidArgument {
+            command: ctx.command_dot_path.clone(),
+            flag: loc_flag.to_string(),
+            message: "Must be specified.".into(),
+        })?;
+    validate_resource_id(&loc, loc_flag)?;
+    let project = ctx.require_project()?;
+    gcloud_http::validate_path_segment(&project, "project")?;
+    Ok((project, loc, raw_id.to_string()))
+}

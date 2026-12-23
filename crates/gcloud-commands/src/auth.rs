@@ -28,6 +28,7 @@ fn cmd_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput>
     if let Some(filter_acc) = args.flag("filter-account") {
         accounts.retain(|a| a.account == filter_acc);
     }
+    let has_universe = accounts.iter().any(|a| a.universe_domain.is_some());
     let items: Vec<serde_json::Value> = accounts
         .into_iter()
         .map(|a| {
@@ -40,10 +41,12 @@ fn cmd_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput>
             serde_json::Value::Object(m)
         })
         .collect();
-    let opts = make_display_options(
-        ctx,
-        "table[title='Credentialed Accounts'](status.yesno(yes='*', no=''):label=ACTIVE, account:label=ACCOUNT)",
-    );
+    let default_fmt = if has_universe {
+        "table[title='Credentialed Accounts'](status.yesno(yes='*', no=''):label=ACTIVE, account:label=ACCOUNT, universe_domain:label=UNIVERSE_DOMAIN)"
+    } else {
+        "table[title='Credentialed Accounts'](status.yesno(yes='*', no=''):label=ACTIVE, account:label=ACCOUNT)"
+    };
+    let opts = make_display_options(ctx, default_fmt);
     let stdout = format_list(items, &opts);
     let stderr = if ctx.flags.format.is_none() && ctx.user_output_enabled() {
         if stdout.is_empty() {
@@ -62,29 +65,31 @@ fn cmd_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput>
 fn parse_token_lifetime_and_scopes(
     ctx: &RuntimeContext,
     args: &ParsedCmdArgs,
+    require_cli_impersonation_for_lifetime: bool,
 ) -> Result<(Option<u64>, Option<Vec<String>>)> {
     let lifetime_secs: Option<u64> = if let Some(lt) = args.flag("lifetime") {
-        let has_imp = ctx
-            .config
-            .get_explicit_property("auth", "impersonate_service_account", &ctx.flags)
-            .is_some_and(|s| !s.is_empty());
-        if !has_imp {
-            return Err(GcloudError::InvalidArgument {
-                command: ctx.command_dot_path.clone(),
-                flag: "--lifetime".into(),
-                message: "Lifetime flag can only be used when impersonating a service account."
-                    .into(),
-            });
+        if require_cli_impersonation_for_lifetime {
+            let has_cli_imp = ctx
+                .flags
+                .impersonate_service_account
+                .as_deref()
+                .is_some_and(|s| !s.is_empty());
+            if !has_cli_imp {
+                return Err(GcloudError::CommandError {
+                    command: ctx.command_dot_path.clone(),
+                    message: "Invalid value for [--lifetime]: Lifetime can only be specified when using --impersonate-service-account."
+                        .into(),
+                });
+            }
         }
         let parsed_secs = parse_duration_secs(lt.trim());
         match parsed_secs {
             Some(secs) if (1..=43_200).contains(&secs) => Some(secs),
             _ => {
-                return Err(GcloudError::InvalidArgument {
+                return Err(GcloudError::CommandError {
                     command: ctx.command_dot_path.clone(),
-                    flag: "--lifetime".into(),
                     message: format!(
-                        "Invalid lifetime duration [{lt}]: must be between 1s and 43200s (12h)."
+                        "Invalid value for [--lifetime]: Invalid lifetime duration [{lt}]: must be between 1s and 43200s (12h)."
                     ),
                 });
             }
@@ -104,10 +109,10 @@ fn parse_token_lifetime_and_scopes(
                 .filter(|s| !s.is_empty())
                 .collect();
             if list.is_empty() {
-                return Err(GcloudError::InvalidArgument {
+                return Err(GcloudError::CommandError {
                     command: ctx.command_dot_path.clone(),
-                    flag: "--scopes".into(),
-                    message: "Must specify at least one valid scope.".into(),
+                    message: "Invalid value for [--scopes]: Must specify at least one valid scope."
+                        .into(),
                 });
             }
             Some(list)
@@ -117,7 +122,7 @@ fn parse_token_lifetime_and_scopes(
 }
 
 fn cmd_print_access_token(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
-    let (lifetime_secs, custom_scopes) = parse_token_lifetime_and_scopes(ctx, args)?;
+    let (lifetime_secs, custom_scopes) = parse_token_lifetime_and_scopes(ctx, args, true)?;
     let mut effective_flags = ctx.flags.clone();
     if let Some(pos_account) = args.positionals.first() {
         effective_flags.account = Some(pos_account.clone());
@@ -145,7 +150,9 @@ fn cmd_print_access_token(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<
 }
 
 fn cmd_adc_print_token(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
-    let (lifetime_secs, custom_scopes) = parse_token_lifetime_and_scopes(ctx, args)?;
+    // Upstream `application-default print-access-token` loads ADC first so
+    // `impersonated_service_account` ADC JSON files can honor `--lifetime` without CLI impersonation.
+    let (lifetime_secs, custom_scopes) = parse_token_lifetime_and_scopes(ctx, args, false)?;
     let http = HttpClient::from_context(ctx)?;
     let (tok, _) = AuthManager::get_adc_access_token_with_options(
         ctx,
@@ -197,13 +204,6 @@ fn cmd_activate_sa(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Command
 
 fn cmd_revoke(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
     let all = args.bool_flag("all");
-    if all && !args.positionals.is_empty() {
-        return Err(GcloudError::InvalidArgument {
-            command: ctx.command_dot_path.clone(),
-            flag: "--all".into(),
-            message: "At most one of --all | ACCOUNTS may be specified.".into(),
-        });
-    }
     if !args.positionals.is_empty() {
         let known: std::collections::HashSet<String> = AuthManager::list_accounts(ctx)?
             .into_iter()

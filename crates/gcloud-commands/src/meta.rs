@@ -212,29 +212,47 @@ pub fn cmd_info(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
         .filter(|s| !s.is_empty());
     let cfg_dir_str = ctx.config.config_dir.display().to_string();
 
+    let anon_word = |w: &str| -> String {
+        let chars: Vec<char> = w.chars().collect();
+        if chars.len() <= 2 {
+            "..".to_string()
+        } else {
+            format!("{}..{}", chars[0], chars[chars.len() - 1])
+        }
+    };
+    let anon_account = |acct: &str| -> String {
+        if let Some((local, domain)) = acct.split_once('@') {
+            format!("{}@{}", anon_word(local), anon_word(domain))
+        } else {
+            anon_word(acct)
+        }
+    };
+    let anon_acct_val = raw_account.as_deref().map(anon_account);
+    let anon_proj_val = raw_project.as_deref().map(anon_word);
+
     let scrub_str = |s: &str| -> String {
         if !anonymize {
             return s.to_string();
         }
         let mut out = s.to_string();
-        if let Some(ref acct) = raw_account
+        if let (Some(acct), Some(masked)) = (raw_account.as_deref(), anon_acct_val.as_deref())
             && !acct.is_empty()
         {
-            out = out.replace(acct.as_str(), "<account>");
+            out = out.replace(acct, masked);
         }
-        if let Some(ref proj) = raw_project
+        if let (Some(proj), Some(masked)) = (raw_project.as_deref(), anon_proj_val.as_deref())
             && !proj.is_empty()
         {
-            out = out.replace(proj.as_str(), "<project>");
+            out = out.replace(proj, masked);
         }
         if !cfg_dir_str.is_empty() {
-            out = out.replace(&cfg_dir_str, "<config_dir>");
+            out = out.replace(&cfg_dir_str, "${CLOUDSDK_CONFIG}");
         }
         if let Some(ref h) = home_dir {
-            out = out.replace(h.as_str(), "<home>");
+            out = out.replace(h.as_str(), "${HOME}");
         }
         if let Some(ref u) = user_name {
-            out = out.replace(u.as_str(), "<user>");
+            out = out.replace(u.as_str(), "${USER}");
         }
         out
     };
@@ -251,11 +269,9 @@ pub fn cmd_info(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
                     .iter()
                     .map(|(k, v)| {
                         let sv = match (sec.as_str(), k.as_str()) {
-                            ("core", "account") => "<account>".to_string(),
-                            ("core", "project") => "<project>".to_string(),
-                            ("proxy", "password") | ("proxy", "username") => {
-                                "<redacted>".to_string()
-                            }
+                            ("core", "account") => anon_account(v),
+                            ("core", "project") => anon_word(v),
+                            ("proxy", "password") | ("proxy", "username") => anon_word(v),
                             _ => scrub_str(v),
                         };
                         (k.clone(), sv)
@@ -307,7 +323,7 @@ pub fn cmd_info(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
                 "version": ctx.sdk_version,
             },
             "config": {
-                "account": if anonymize && raw_account.is_some() { Some("<account>".to_string()) } else { raw_account.clone() },
+                "account": if anonymize { anon_acct_val.clone() } else { raw_account.clone() },
                 "active_config_name": ctx.config.active_config_name,
                 "paths": {
                     "active_config_path": scrub_opt(active_cfg_path.as_deref()),
@@ -315,7 +331,7 @@ pub fn cmd_info(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
                     "installation_properties_path": scrub_opt(inst_props_path.as_deref()),
                     "sdk_root": scrub_opt(sdk_root_str.as_deref()),
                 },
-                "project": if anonymize && raw_project.is_some() { Some("<project>".to_string()) } else { raw_project.clone() },
+                "project": if anonymize { anon_proj_val.clone() } else { raw_project.clone() },
                 "properties": display_props,
                 "universe_domain": universe_domain,
             },
@@ -374,13 +390,13 @@ pub fn cmd_info(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
     } else {
         stdout.push('\n');
     }
-    let display_account = if anonymize && raw_account.is_some() {
-        "<account>"
+    let display_account = if anonymize {
+        anon_acct_val.as_deref().unwrap_or("None")
     } else {
         raw_account.as_deref().unwrap_or("None")
     };
-    let display_project = if anonymize && raw_project.is_some() {
-        "<project>"
+    let display_project = if anonymize {
+        anon_proj_val.as_deref().unwrap_or("None")
     } else {
         raw_project.as_deref().unwrap_or("None")
     };

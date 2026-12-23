@@ -145,7 +145,25 @@ fn compile_compute_regexp(
     Ok(Some(re))
 }
 
-fn apply_compute_regexp(re: Option<&regex::Regex>, items: &mut Vec<Value>) {
+fn apply_compute_list_filters(
+    ctx: &RuntimeContext,
+    args: &ParsedCmdArgs,
+    re: Option<&regex::Regex>,
+    items: &mut Vec<Value>,
+) -> String {
+    let mut stderr = String::new();
+    if !args.positionals.is_empty() {
+        if ctx.user_output_enabled() {
+            stderr.push_str(
+                "WARNING: Filtering by positional NAME arguments is deprecated. Please use `--filter=\"name=( ... )\"` instead.\n",
+            );
+        }
+        items.retain(|item| {
+            item.get("name")
+                .and_then(|v| v.as_str())
+                .is_some_and(|n| args.positionals.iter().any(|p| p == n))
+        });
+    }
     if let Some(re) = re {
         items.retain(|item| {
             item.get("name")
@@ -153,6 +171,53 @@ fn apply_compute_regexp(re: Option<&regex::Regex>, items: &mut Vec<Value>) {
                 .is_some_and(|n| re.is_match(n))
         });
     }
+    stderr
+}
+
+fn parse_nonempty_csv_flag(
+    ctx: &RuntimeContext,
+    args: &ParsedCmdArgs,
+    plural: &str,
+    singular: &str,
+) -> Result<Option<Vec<String>>> {
+    let (flag_label, raw_opt) = if let Some(v) = args.flag(plural) {
+        (format!("--{plural}"), Some(v))
+    } else if let Some(v) = args.flag(singular) {
+        (format!("--{singular}"), Some(v))
+    } else {
+        (format!("--{plural}"), None)
+    };
+    let Some(raw) = raw_opt else {
+        return Ok(None);
+    };
+    let vals: Vec<String> = raw
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if vals.is_empty() {
+        return Err(GcloudError::InvalidArgument {
+            command: ctx.command_dot_path.clone(),
+            flag: flag_label,
+            message: "not enough args".into(),
+        });
+    }
+    Ok(Some(vals))
+}
+
+fn format_compute_list(
+    ctx: &RuntimeContext,
+    args: &ParsedCmdArgs,
+    re: Option<&regex::Regex>,
+    mut items: Vec<Value>,
+    opts: &gcloud_format::DisplayOptions,
+) -> CommandOutput {
+    let warn = apply_compute_list_filters(ctx, args, re, &mut items);
+    let mut out = format_list_with_opts(ctx, items, opts);
+    if !warn.is_empty() {
+        out.stderr = format!("{warn}{}", out.stderr);
+    }
+    out
 }
 
 fn compute_list_page(
@@ -188,20 +253,18 @@ fn compute_list_page(
 
 fn instances_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
     let re = compile_compute_regexp(ctx, args)?;
+    let zones_opt = parse_nonempty_csv_flag(ctx, args, "zones", "zone")?;
+    let fetch_all = re.is_some() || !args.positionals.is_empty();
     let project = ctx.require_project()?;
     gcloud_http::validate_path_segment(&project, "project")?;
     let (ver, hdrs) = compute_version_and_headers(ctx);
-    let mut items = if let Some(zones) = args.flag("zones").or_else(|| args.flag("zone")) {
+    let items = if let Some(zones) = zones_opt {
         let mut out = Vec::new();
-        for z in zones.split(',') {
-            let z = z.trim();
-            if z.is_empty() {
-                continue;
-            }
-            crate::validate_resource_id(z, "zone")?;
+        for z in zones {
+            crate::validate_resource_id(&z, "zone")?;
             let part = compute_list_page(
                 ctx,
-                re.is_some(),
+                fetch_all,
                 &format!("compute/{ver}/projects/{project}/zones/{z}/instances"),
                 hdrs.as_ref(),
             )?;
@@ -216,13 +279,12 @@ fn instances_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandO
             hdrs.as_ref(),
         )?
     };
-    apply_compute_regexp(re.as_ref(), &mut items);
 
     let opts = make_display_options(
         ctx,
         "table(name, zone.basename(), machineType.basename(), scheduling.preemptible.yesno(yes=true, no=''):label=PREEMPTIBLE, networkInterfaces[0].networkIP:label=INTERNAL_IP, networkInterfaces[0].accessConfigs[0].natIP:label=EXTERNAL_IP, status)",
     );
-    Ok(format_list_with_opts(ctx, items, &opts))
+    Ok(format_compute_list(ctx, args, re.as_ref(), items, &opts))
 }
 
 fn instances_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
@@ -329,35 +391,35 @@ fn instances_delete(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comman
 
 fn zones_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
     let re = compile_compute_regexp(ctx, args)?;
+    let fetch_all = re.is_some() || !args.positionals.is_empty();
     let project = ctx.require_project()?;
     gcloud_http::validate_path_segment(&project, "project")?;
     let (ver, hdrs) = compute_version_and_headers(ctx);
-    let mut items = compute_list_page(
+    let items = compute_list_page(
         ctx,
-        re.is_some(),
+        fetch_all,
         &format!("compute/{ver}/projects/{project}/zones"),
         hdrs.as_ref(),
     )?;
-    apply_compute_regexp(re.as_ref(), &mut items);
     let opts = make_display_options(
         ctx,
         "table(name, region.basename(), status, maintenanceWindows.nextWindowTime:label=NEXT_MAINTENANCE, deprecated.deleted:label=TURNDOWN_DATE)",
     );
-    Ok(format_list_with_opts(ctx, items, &opts))
+    Ok(format_compute_list(ctx, args, re.as_ref(), items, &opts))
 }
 
 fn regions_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
     let re = compile_compute_regexp(ctx, args)?;
+    let fetch_all = re.is_some() || !args.positionals.is_empty();
     let project = ctx.require_project()?;
     gcloud_http::validate_path_segment(&project, "project")?;
     let (ver, hdrs) = compute_version_and_headers(ctx);
     let mut items = compute_list_page(
         ctx,
-        re.is_some(),
+        fetch_all,
         &format!("compute/{ver}/projects/{project}/regions"),
         hdrs.as_ref(),
     )?;
-    apply_compute_regexp(re.as_ref(), &mut items);
     for item in &mut items {
         normalize_compute_quotas_to_float(item);
     }
@@ -365,7 +427,7 @@ fn regions_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
         ctx,
         "table(name, quotas.metric.CPUS.quota():optional:label=CPUS, quotas.metric.DISKS_TOTAL_GB.quota():optional:label=DISKS_GB, quotas.metric.IN_USE_ADDRESSES.quota():optional:label=ADDRESSES, quotas.metric.STATIC_ADDRESSES.quota():optional:label=RESERVED_ADDRESSES, status:label=STATUS, deprecated.deleted:label=TURNDOWN_DATE)",
     );
-    Ok(format_list_with_opts(ctx, items, &opts))
+    Ok(format_compute_list(ctx, args, re.as_ref(), items, &opts))
 }
 
 fn normalize_compute_quotas_to_float(val: &mut Value) {
@@ -386,20 +448,18 @@ fn normalize_compute_quotas_to_float(val: &mut Value) {
 
 fn routers_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
     let re = compile_compute_regexp(ctx, args)?;
+    let regions_opt = parse_nonempty_csv_flag(ctx, args, "regions", "region")?;
+    let fetch_all = re.is_some() || !args.positionals.is_empty();
     let project = ctx.require_project()?;
     gcloud_http::validate_path_segment(&project, "project")?;
     let (ver, hdrs) = compute_version_and_headers(ctx);
-    let mut items = if let Some(region) = args.flag("region").or_else(|| args.flag("regions")) {
+    let items = if let Some(regions) = regions_opt {
         let mut out = Vec::new();
-        for r in region
-            .split(',')
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-        {
-            crate::validate_resource_id(r, "region")?;
+        for r in regions {
+            crate::validate_resource_id(&r, "region")?;
             out.extend(compute_list_page(
                 ctx,
-                re.is_some(),
+                fetch_all,
                 &format!("compute/{ver}/projects/{project}/regions/{r}/routers"),
                 hdrs.as_ref(),
             )?);
@@ -413,9 +473,8 @@ fn routers_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
             hdrs.as_ref(),
         )?
     };
-    apply_compute_regexp(re.as_ref(), &mut items);
     let opts = make_display_options(ctx, "table(name, region.basename(), network.basename())");
-    Ok(format_list_with_opts(ctx, items, &opts))
+    Ok(format_compute_list(ctx, args, re.as_ref(), items, &opts))
 }
 
 fn disks_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
@@ -426,7 +485,20 @@ fn disks_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandO
             ("--region", args.flag("region").is_some()),
         ],
     )?;
-    if let Some(region) = args.flag("region") {
+    // Resolve scope: explicit --region / --zone first, then compute/zone, then compute/region
+    let resolved_region = if let Some(r) = args.flag("region") {
+        Some(r.to_string())
+    } else if args.flag("zone").is_some()
+        || ctx
+            .config
+            .get_property("compute", "zone", &ctx.flags)
+            .is_some()
+    {
+        None
+    } else {
+        ctx.config.get_property("compute", "region", &ctx.flags)
+    };
+    if let Some(region) = resolved_region {
         let name = args
             .positionals
             .first()
@@ -435,7 +507,7 @@ fn disks_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandO
                 flag: "NAME".into(),
                 message: "Must be specified.".into(),
             })?;
-        crate::validate_resource_id(region, "region")?;
+        crate::validate_resource_id(&region, "region")?;
         crate::validate_resource_id(name, "NAME")?;
         let project = ctx.require_project()?;
         let (ver, hdrs) = compute_version_and_headers(ctx);
@@ -469,32 +541,31 @@ fn disks_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
         ],
     )?;
     let re = compile_compute_regexp(ctx, args)?;
+    let zones_opt = parse_nonempty_csv_flag(ctx, args, "zones", "zone")?;
+    let regions_opt = parse_nonempty_csv_flag(ctx, args, "regions", "region")?;
+    let fetch_all = re.is_some() || !args.positionals.is_empty();
     let project = ctx.require_project()?;
     gcloud_http::validate_path_segment(&project, "project")?;
     let (ver, hdrs) = compute_version_and_headers(ctx);
-    let mut items = if let Some(zones) = args.flag("zones").or_else(|| args.flag("zone")) {
+    let items = if let Some(zones) = zones_opt {
         let mut out = Vec::new();
-        for z in zones.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
-            crate::validate_resource_id(z, "zone")?;
+        for z in zones {
+            crate::validate_resource_id(&z, "zone")?;
             out.extend(compute_list_page(
                 ctx,
-                re.is_some(),
+                fetch_all,
                 &format!("compute/{ver}/projects/{project}/zones/{z}/disks"),
                 hdrs.as_ref(),
             )?);
         }
         out
-    } else if let Some(regions) = args.flag("regions").or_else(|| args.flag("region")) {
+    } else if let Some(regions) = regions_opt {
         let mut out = Vec::new();
-        for r in regions
-            .split(',')
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-        {
-            crate::validate_resource_id(r, "region")?;
+        for r in regions {
+            crate::validate_resource_id(&r, "region")?;
             out.extend(compute_list_page(
                 ctx,
-                re.is_some(),
+                fetch_all,
                 &format!("compute/{ver}/projects/{project}/regions/{r}/disks"),
                 hdrs.as_ref(),
             )?);
@@ -508,26 +579,25 @@ fn disks_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
             hdrs.as_ref(),
         )?
     };
-    apply_compute_regexp(re.as_ref(), &mut items);
     let opts = make_display_options(
         ctx,
         "table(name, firstof(zone, region).basename():label=LOCATION, sizeGb:label=SIZE_GB, type.basename(), status)",
     );
-    Ok(format_list_with_opts(ctx, items, &opts))
+    Ok(format_compute_list(ctx, args, re.as_ref(), items, &opts))
 }
 
 fn networks_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
     let re = compile_compute_regexp(ctx, args)?;
+    let fetch_all = re.is_some() || !args.positionals.is_empty();
     let project = ctx.require_project()?;
     gcloud_http::validate_path_segment(&project, "project")?;
     let (ver, hdrs) = compute_version_and_headers(ctx);
     let mut items = compute_list_page(
         ctx,
-        re.is_some(),
+        fetch_all,
         &format!("compute/{ver}/projects/{project}/global/networks"),
         hdrs.as_ref(),
     )?;
-    apply_compute_regexp(re.as_ref(), &mut items);
     for item in &mut items {
         if let Some(obj) = item.as_object_mut() {
             let subnet_mode = if obj
@@ -554,7 +624,7 @@ fn networks_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOu
         ctx,
         "table(name, autoCreateSubnetworks.yesno(yes=AUTO, no=CUSTOM):label=SUBNET_MODE, routingConfig.routingMode:label=BGP_ROUTING_MODE, IPv4Range:label=IPV4_RANGE, gatewayIPv4:label=GATEWAY_IPV4, internalIpv6Range:label=INTERNAL_IPV6_RANGE)",
     );
-    Ok(format_list_with_opts(ctx, items, &opts))
+    Ok(format_compute_list(ctx, args, re.as_ref(), items, &opts))
 }
 
 fn networks_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
@@ -604,18 +674,16 @@ fn networks_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comma
 
 fn subnets_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
     let re = compile_compute_regexp(ctx, args)?;
+    let regions_opt = parse_nonempty_csv_flag(ctx, args, "regions", "region")?;
     let project = ctx.require_project()?;
     gcloud_http::validate_path_segment(&project, "project")?;
     let (ver, hdrs) = compute_version_and_headers(ctx);
-    let has_client_filter = args.flag("network").is_some() || re.is_some();
-    let mut items = if let Some(regions) = args.flag("regions").or_else(|| args.flag("region")) {
+    let has_client_filter =
+        args.flag("network").is_some() || re.is_some() || !args.positionals.is_empty();
+    let mut items = if let Some(regions) = regions_opt {
         let mut out = Vec::new();
-        for r in regions
-            .split(',')
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-        {
-            crate::validate_resource_id(r, "region")?;
+        for r in regions {
+            crate::validate_resource_id(&r, "region")?;
             let path = format!("compute/{ver}/projects/{project}/regions/{r}/subnetworks");
             out.extend(compute_list_page(
                 ctx,
@@ -648,31 +716,30 @@ fn subnets_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
                 })
         });
     }
-    apply_compute_regexp(re.as_ref(), &mut items);
     let opts = make_display_options(
         ctx,
         "table(name, region.basename(), network.basename(), ipCidrRange:label=RANGE, stackType:label=STACK_TYPE)",
     );
-    Ok(format_list_with_opts(ctx, items, &opts))
+    Ok(format_compute_list(ctx, args, re.as_ref(), items, &opts))
 }
 
 fn firewalls_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
     let re = compile_compute_regexp(ctx, args)?;
+    let fetch_all = re.is_some() || !args.positionals.is_empty();
     let project = ctx.require_project()?;
     gcloud_http::validate_path_segment(&project, "project")?;
     let (ver, hdrs) = compute_version_and_headers(ctx);
-    let mut items = compute_list_page(
+    let items = compute_list_page(
         ctx,
-        re.is_some(),
+        fetch_all,
         &format!("compute/{ver}/projects/{project}/global/firewalls"),
         hdrs.as_ref(),
     )?;
-    apply_compute_regexp(re.as_ref(), &mut items);
     let opts = make_display_options(
         ctx,
         "table(name, network.basename(), direction, priority, sourceRanges.list():label=SRC_RANGES, disabled)",
     );
-    Ok(format_list_with_opts(ctx, items, &opts))
+    Ok(format_compute_list(ctx, args, re.as_ref(), items, &opts))
 }
 
 fn addresses_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
@@ -687,27 +754,25 @@ fn addresses_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandO
         ],
     )?;
     let re = compile_compute_regexp(ctx, args)?;
+    let regions_opt = parse_nonempty_csv_flag(ctx, args, "regions", "region")?;
+    let fetch_all = re.is_some() || !args.positionals.is_empty();
     let project = ctx.require_project()?;
     gcloud_http::validate_path_segment(&project, "project")?;
     let (ver, hdrs) = compute_version_and_headers(ctx);
-    let mut items = if args.bool_flag("global") {
+    let items = if args.bool_flag("global") {
         compute_list_page(
             ctx,
-            re.is_some(),
+            fetch_all,
             &format!("compute/{ver}/projects/{project}/global/addresses"),
             hdrs.as_ref(),
         )?
-    } else if let Some(regions) = args.flag("regions").or_else(|| args.flag("region")) {
+    } else if let Some(regions) = regions_opt {
         let mut out = Vec::new();
-        for r in regions
-            .split(',')
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-        {
-            crate::validate_resource_id(r, "region")?;
+        for r in regions {
+            crate::validate_resource_id(&r, "region")?;
             out.extend(compute_list_page(
                 ctx,
-                re.is_some(),
+                fetch_all,
                 &format!("compute/{ver}/projects/{project}/regions/{r}/addresses"),
                 hdrs.as_ref(),
             )?);
@@ -721,23 +786,24 @@ fn addresses_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandO
             hdrs.as_ref(),
         )?
     };
-    apply_compute_regexp(re.as_ref(), &mut items);
     let opts = make_display_options(ctx, "table(name, address, region.basename(), status)");
-    Ok(format_list_with_opts(ctx, items, &opts))
+    Ok(format_compute_list(ctx, args, re.as_ref(), items, &opts))
 }
 
 fn machine_types_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
     let re = compile_compute_regexp(ctx, args)?;
+    let zones_opt = parse_nonempty_csv_flag(ctx, args, "zones", "zone")?;
+    let fetch_all = re.is_some() || !args.positionals.is_empty();
     let project = ctx.require_project()?;
     gcloud_http::validate_path_segment(&project, "project")?;
     let (ver, hdrs) = compute_version_and_headers(ctx);
-    let mut items = if let Some(zones) = args.flag("zones").or_else(|| args.flag("zone")) {
+    let items = if let Some(zones) = zones_opt {
         let mut out = Vec::new();
-        for z in zones.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
-            crate::validate_resource_id(z, "zone")?;
+        for z in zones {
+            crate::validate_resource_id(&z, "zone")?;
             out.extend(compute_list_page(
                 ctx,
-                re.is_some(),
+                fetch_all,
                 &format!("compute/{ver}/projects/{project}/zones/{z}/machineTypes"),
                 hdrs.as_ref(),
             )?);
@@ -751,12 +817,11 @@ fn machine_types_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comm
             hdrs.as_ref(),
         )?
     };
-    apply_compute_regexp(re.as_ref(), &mut items);
     let opts = make_display_options(
         ctx,
         "table(name, zone.basename(), guestCpus:label=CPUS, memoryMb.size(units_in=MiB, units_out=GiB, precision=2):label=MEMORY_GB, deprecated.state:label=DEPRECATED)",
     );
-    Ok(format_list_with_opts(ctx, items, &opts))
+    Ok(format_compute_list(ctx, args, re.as_ref(), items, &opts))
 }
 
 fn project_info_describe(ctx: &RuntimeContext) -> Result<CommandOutput> {
@@ -776,59 +841,48 @@ fn project_info_describe(ctx: &RuntimeContext) -> Result<CommandOutput> {
     Ok(CommandOutput::ok(format_single(&val, &opts)))
 }
 
-fn split_csv_flags(args: &ParsedCmdArgs, plural: &str, singular: &str) -> Vec<String> {
-    args.flag(plural)
-        .or_else(|| args.flag(singular))
-        .map(|s| {
-            s.split(',')
-                .map(|t| t.trim().to_string())
-                .filter(|t| !t.is_empty())
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
 fn operations_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
-    let zones = split_csv_flags(args, "zones", "zone");
-    let regions = split_csv_flags(args, "regions", "region");
+    let zones_opt = parse_nonempty_csv_flag(ctx, args, "zones", "zone")?;
+    let regions_opt = parse_nonempty_csv_flag(ctx, args, "regions", "region")?;
     crate::reject_mutex_flags(
         ctx,
         &[
             ("--global", args.bool_flag("global")),
-            ("--zones", !zones.is_empty()),
-            ("--regions", !regions.is_empty()),
+            ("--zones", zones_opt.is_some()),
+            ("--regions", regions_opt.is_some()),
         ],
     )?;
     let re = compile_compute_regexp(ctx, args)?;
+    let fetch_all = re.is_some() || !args.positionals.is_empty();
     let project = ctx.require_project()?;
     gcloud_http::validate_path_segment(&project, "project")?;
     let (ver, hdrs) = compute_version_and_headers(ctx);
-    let mut items = if args.bool_flag("global") {
+    let items = if args.bool_flag("global") {
         compute_list_page(
             ctx,
-            re.is_some(),
+            fetch_all,
             &format!("compute/{ver}/projects/{project}/global/operations"),
             hdrs.as_ref(),
         )?
-    } else if !zones.is_empty() {
+    } else if let Some(zones) = zones_opt {
         let mut out = Vec::new();
         for z in zones {
             crate::validate_resource_id(&z, "zone")?;
             out.extend(compute_list_page(
                 ctx,
-                re.is_some(),
+                fetch_all,
                 &format!("compute/{ver}/projects/{project}/zones/{z}/operations"),
                 hdrs.as_ref(),
             )?);
         }
         out
-    } else if !regions.is_empty() {
+    } else if let Some(regions) = regions_opt {
         let mut out = Vec::new();
         for r in regions {
             crate::validate_resource_id(&r, "region")?;
             out.extend(compute_list_page(
                 ctx,
-                re.is_some(),
+                fetch_all,
                 &format!("compute/{ver}/projects/{project}/regions/{r}/operations"),
                 hdrs.as_ref(),
             )?);
@@ -842,12 +896,11 @@ fn operations_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Command
             hdrs.as_ref(),
         )?
     };
-    apply_compute_regexp(re.as_ref(), &mut items);
     let opts = make_display_options(
         ctx,
         "table(name, operationType:label=TYPE, targetLink.basename():label=TARGET, status, insertTime:label=TIMESTAMP)",
     );
-    Ok(format_list_with_opts(ctx, items, &opts))
+    Ok(format_compute_list(ctx, args, re.as_ref(), items, &opts))
 }
 
 fn simple_get(ctx: &RuntimeContext, args: &ParsedCmdArgs, resource: &str) -> Result<CommandOutput> {

@@ -11,6 +11,7 @@ pub fn run_bq(args: &[String]) -> i32 {
     let mut project: Option<String> = None;
     let mut format: Option<String> = None;
     let mut api_override: Option<String> = None;
+    let mut global_location: Option<String> = None;
     let mut sub_args: Vec<String> = Vec::new();
 
     const SUBCMD_VALUE_FLAGS: &[&str] = &[
@@ -75,6 +76,54 @@ pub fn run_bq(args: &[String]) -> i32 {
         } else if a == "--api" && i + 1 < args.len() {
             i += 1;
             api_override = Some(args[i].clone());
+        } else if !seen_sub && let Some(loc) = a.strip_prefix("--location=") {
+            global_location = Some(loc.to_string());
+        } else if !seen_sub && a == "--location" && i + 1 < args.len() {
+            i += 1;
+            global_location = Some(args[i].clone());
+        } else if !seen_sub
+            && matches!(
+                a.as_str(),
+                "-q" | "--quiet"
+                    | "--noquiet"
+                    | "--headless"
+                    | "--noheadless"
+                    | "--synchronous_mode"
+                    | "--nosynchronous_mode"
+                    | "--debug_mode"
+                    | "--nodebug_mode"
+                    | "--enable_gdrive"
+                    | "--noenable_gdrive"
+                    | "--use_gce_service_account"
+            )
+        {
+            // Global absl boolean flags accepted before subcommand
+        } else if !seen_sub
+            && (a.starts_with("--quiet=")
+                || a.starts_with("--headless=")
+                || a.starts_with("--synchronous_mode=")
+                || a.starts_with("--debug_mode="))
+        {
+            let (_, val) = a.split_once('=').unwrap();
+            if let Err(e) = parse_bq_bool_str(a, val) {
+                eprintln!("{e}");
+                return 1;
+            }
+        } else if !seen_sub
+            && (a.starts_with("--apilog=")
+                || a.starts_with("--api_version=")
+                || a.starts_with("--credential_file=")
+                || a.starts_with("--bigqueryrc="))
+        {
+            // Global string flags accepted before subcommand
+        } else if !seen_sub
+            && matches!(
+                a.as_str(),
+                "--apilog" | "--api_version" | "--credential_file" | "--bigqueryrc"
+            )
+            && i + 1 < args.len()
+        {
+            i += 1;
         } else if a == "--version" && sub_args.is_empty() {
             println!("This is BigQuery CLI 2.1.42");
             return 0;
@@ -85,6 +134,28 @@ pub fn run_bq(args: &[String]) -> i32 {
             sub_args.push(a.clone());
         }
         i += 1;
+    }
+
+    if let Some(ref fmt) = format {
+        let lower = fmt.trim().to_ascii_lowercase();
+        if !matches!(
+            lower.as_str(),
+            "none" | "json" | "prettyjson" | "csv" | "sparse" | "pretty"
+        ) {
+            eprintln!(
+                "FATAL Flags parsing error: flag --format={fmt}: value should be one of <none|json|prettyjson|csv|sparse|pretty>"
+            );
+            return 1;
+        }
+    }
+    if let Some(ref loc) = global_location
+        && !sub_args.is_empty()
+        && !sub_args
+            .iter()
+            .any(|s| s == "--location" || s.starts_with("--location="))
+    {
+        // Forward global --location to the subcommand args (after subcommand name)
+        sub_args.insert(1, format!("--location={loc}"));
     }
 
     let flags = GlobalFlags {
@@ -102,7 +173,8 @@ pub fn run_bq(args: &[String]) -> i32 {
         }
         Err(e) => {
             eprintln!("{e}");
-            e.exit_code()
+            // Upstream `bq` (`absl.flags` / `appcommands`) always exits 1 on errors (never 2).
+            if e.exit_code() == 0 { 0 } else { 1 }
         }
     }
 }
@@ -286,7 +358,7 @@ fn validate_bq_subcmd_flags(
                 i += 1;
                 continue;
             }
-            if bool_flags.contains(&flag_name) {
+            if bool_flags.contains(&flag_name) && !flag_name.starts_with("--no") {
                 let _ = parse_bq_bool_str(a, val)?;
                 i += 1;
                 continue;
@@ -491,15 +563,69 @@ fn execute_bq(
                 &['j', 'a', 'p', 'd'],
             )?;
             let max_results = bq_flag_val(args, &["-n", "--max_results"], &ls_value_flags);
+            if let Some(mr) = max_results
+                && mr.trim().parse::<usize>().is_err()
+            {
+                return Err(gcloud_core::GcloudError::Message(format!(
+                    "FATAL Flags parsing error: flag --max_results={mr}: invalid literal for int() with base 10: '{mr}'"
+                )));
+            }
             let filter_val = bq_flag_val(args, &["--filter"], &ls_value_flags);
             let list_jobs =
                 bq_bool_flag(args, &["-j", "--jobs"], &ls_value_flags)?.unwrap_or(false);
             let list_all =
                 bq_bool_flag(args, &["-a", "--all"], &ls_value_flags)?.unwrap_or(false);
-            let proj = ctx.require_project()?;
+            let list_projects =
+                bq_bool_flag(args, &["-p", "--projects"], &ls_value_flags)?.unwrap_or(false);
             let http = HttpClient::from_context(ctx)?;
             let tok = AuthManager::get_access_token(ctx, &http)?;
             let base = resolve_bq_base(ctx, api_override);
+
+            if list_projects {
+                let mut items = Vec::new();
+                let mut page_token: Option<String> = None;
+                let mut seen_tokens: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
+                for _page in 0..10_000usize {
+                    let mut q = vec![("alt", "json")];
+                    if let Some(mr) = max_results {
+                        q.push(("maxResults", mr));
+                    }
+                    if let Some(ref pt) = page_token {
+                        q.push(("pageToken", pt.as_str()));
+                    }
+                    let qs = build_query_string(&q);
+                    let url = format!("{base}bigquery/v2/projects?{qs}");
+                    let resp = http.api_request(ctx, "GET", &url, Some(&tok), None, None)?;
+                    if !resp.is_success() {
+                        return Err(format_api_error("bq.ls", &resp));
+                    }
+                    let val = resp.json()?;
+                    if let Some(arr) = val.get("projects").and_then(|v| v.as_array()) {
+                        items.extend(arr.iter().cloned());
+                    }
+                    if let Some(mr) = max_results.and_then(|s| s.parse::<usize>().ok())
+                        && items.len() >= mr
+                    {
+                        items.truncate(mr);
+                        break;
+                    }
+                    match val.get("nextPageToken").and_then(|v| v.as_str()) {
+                        Some(pt) if !pt.is_empty() && seen_tokens.insert(pt.to_string()) => {
+                            page_token = Some(pt.to_string());
+                        }
+                        _ => break,
+                    }
+                }
+                let opts = bq_display_options(
+                    ctx,
+                    "table(id:label=projectId, friendlyName)",
+                    "id:label=projectId,friendlyName",
+                    "table(id:label=projectId, friendlyName)",
+                );
+                return Ok(format_list(items, &opts));
+            }
+            let proj = ctx.require_project()?;
 
             let pos = bq_positionals(args, &ls_value_flags);
             let (target_proj, target_ds) = if list_jobs {
@@ -725,11 +851,23 @@ fn execute_bq(
                 let enc_ds = encode_bq_seg(clean, "bq.show", "DATASET")?;
                 format!("{base}bigquery/v2/projects/{enc_proj}/datasets/{enc_ds}?alt=json")
             };
+            let want_schema =
+                bq_bool_flag(args, &["--schema"], &show_value_flags)?.unwrap_or(false);
             let resp = http.api_request(ctx, "GET", &url, Some(&tok), None, None)?;
             if !resp.is_success() {
                 return Err(format_api_error("bq.show", &resp));
             }
             let val = resp.json()?;
+            if want_schema {
+                let fields = val
+                    .pointer("/schema/fields")
+                    .cloned()
+                    .unwrap_or_else(|| json!([]));
+                return Ok(format!(
+                    "{}\n",
+                    serde_json::to_string_pretty(&fields).unwrap_or_else(|_| "[]".into())
+                ));
+            }
             let opts = bq_display_options(ctx, "json", "", "json");
             Ok(format_single(&val, &opts))
         }
@@ -1085,69 +1223,36 @@ fn execute_bq(
             }
         }
         "rm" => {
-            let proj = ctx.require_project()?;
-            let mut recursive = false;
-            let mut want_table = false;
-            let mut want_dataset = false;
-            for a in args.iter().skip(1).take_while(|a| a.as_str() != "--") {
-                match a.as_str() {
-                    "-r" | "--recursive" | "--recursive=true" => recursive = true,
-                    "--recursive=false" | "--norecursive" => recursive = false,
-                    "-t" | "--table" | "--table=true" => want_table = true,
-                    "--table=false" | "--notable" => want_table = false,
-                    "-d" | "--dataset" | "--dataset=true" => want_dataset = true,
-                    "--dataset=false" | "--nodataset" => want_dataset = false,
-                    "-f" | "--force" | "--force=true" | "--force=false" | "--noforce" => {}
-                    s if s.starts_with('-')
-                        && !s.starts_with("--")
-                        && !s.contains('=')
-                        && s.len() > 2 =>
-                    {
-                        for ch in s[1..].chars() {
-                            match ch {
-                                'r' => recursive = true,
-                                'f' => {}
-                                't' => want_table = true,
-                                'd' => want_dataset = true,
-                                other => {
-                                    return Err(gcloud_core::GcloudError::InvalidArgument {
-                                        command: "bq.rm".into(),
-                                        flag: format!("-{other}"),
-                                        message: format!(
-                                            "Unsupported or unrecognized flag '-{other}' in bq rm."
-                                        ),
-                                    });
-                                }
-                            }
-                        }
-                    }
-                    s if s.starts_with('-') => {
-                        return Err(gcloud_core::GcloudError::InvalidArgument {
-                            command: "bq.rm".into(),
-                            flag: s.to_string(),
-                            message: format!(
-                                "Unsupported or unrecognized flag '{s}' in bq rm."
-                            ),
-                        });
-                    }
-                    _ => {}
-                }
-            }
+            let rm_value_flags: [&str; 2] = ["--project_id", "--location"];
+            let rm_bool_flags = [
+                "-r",
+                "--recursive",
+                "-f",
+                "--force",
+                "-t",
+                "--table",
+                "-d",
+                "--dataset",
+            ];
+            validate_bq_subcmd_flags(args, &rm_value_flags, &rm_bool_flags, &['r', 'f', 't', 'd'])?;
+            let recursive = bq_bool_flag(args, &["-r", "--recursive"], &rm_value_flags)?
+                .unwrap_or(false);
+            let want_table =
+                bq_bool_flag(args, &["-t", "--table"], &rm_value_flags)?.unwrap_or(false);
+            let want_dataset =
+                bq_bool_flag(args, &["-d", "--dataset"], &rm_value_flags)?.unwrap_or(false);
             if want_table && want_dataset {
-                return Err(gcloud_core::GcloudError::InvalidArgument {
-                    command: "bq.rm".into(),
-                    flag: "--table / --dataset".into(),
-                    message: "Cannot specify both --table (-t) and --dataset (-d).".into(),
-                });
+                return Err(gcloud_core::GcloudError::Message(
+                    "Cannot specify both --table (-t) and --dataset (-d).".into(),
+                ));
             }
-            let pos = bq_positionals(args, &[]);
+            let pos = bq_positionals(args, &rm_value_flags);
             if pos.is_empty() {
-                return Err(gcloud_core::GcloudError::InvalidArgument {
-                    command: "bq.rm".into(),
-                    flag: "DATASET_OR_TABLE".into(),
-                    message: "Must specify a dataset or table to remove.".into(),
-                });
+                return Err(gcloud_core::GcloudError::Message(
+                    "Must specify a dataset or table to remove.".into(),
+                ));
             }
+            let proj = ctx.require_project()?;
             let http = HttpClient::from_context(ctx)?;
             let tok = AuthManager::get_access_token(ctx, &http)?;
             let base = resolve_bq_base(ctx, api_override);
@@ -1220,56 +1325,12 @@ fn execute_bq(
                 "--project_id",
                 "--format",
             ];
-            let query_bool_flags = [
-                "--use_legacy_sql",
-                "--nouse_legacy_sql",
-                "--dry_run",
-                "--nodry_run",
-            ];
-            // Reject unrecognized flags before `--` so typos never get concatenated into SQL!
-            let mut qi = 1;
-            while qi < args.len() {
-                let a = args[qi].as_str();
-                if a == "--" {
-                    break;
-                }
-                if query_value_flags.contains(&a) {
-                    if qi + 1 >= args.len() {
-                        return Err(gcloud_core::GcloudError::InvalidArgument {
-                            command: "bq.query".into(),
-                            flag: a.to_string(),
-                            message: format!("Flag '{a}' requires a value."),
-                        });
-                    }
-                    qi += 2;
-                    continue;
-                }
-                if let Some((flag_name, val)) = a.split_once('=') {
-                    if query_value_flags.contains(&flag_name) {
-                        qi += 1;
-                        continue;
-                    }
-                    if query_bool_flags.contains(&flag_name) {
-                        let _ = parse_bq_bool_str(a, val)?;
-                        qi += 1;
-                        continue;
-                    }
-                }
-                if query_bool_flags.contains(&a) {
-                    qi += 1;
-                    continue;
-                }
-                if a.starts_with('-') {
-                    return Err(gcloud_core::GcloudError::Message(format!(
-                        "FATAL Flags parsing error: Unknown command line flag '{a}'"
-                    )));
-                }
-                qi += 1;
-            }
+            let query_bool_flags = ["--use_legacy_sql", "--dry_run"];
+            validate_bq_subcmd_flags(args, &query_value_flags, &query_bool_flags, &[])?;
             let dry_run =
                 bq_bool_flag(args, &["--dry_run"], &query_value_flags)?.unwrap_or(false);
-            let use_legacy_sql =
-                bq_bool_flag(args, &["--use_legacy_sql"], &query_value_flags)?.unwrap_or(false);
+            let use_legacy_sql_opt =
+                bq_bool_flag(args, &["--use_legacy_sql"], &query_value_flags)?;
             let proj = ctx.require_project()?;
             let enc_proj = encode_bq_seg(&proj, "bq.query", "PROJECT_ID")?;
             let pos = bq_positionals(args, &query_value_flags);
@@ -1390,7 +1451,9 @@ fn execute_bq(
                 let _ = encode_bq_seg(dtbl, "bq.query", "TABLE")?;
                 let mut qcfg = serde_json::Map::new();
                 qcfg.insert("query".into(), json!(sql));
-                qcfg.insert("useLegacySql".into(), json!(use_legacy_sql));
+                if let Some(uls) = use_legacy_sql_opt {
+                    qcfg.insert("useLegacySql".into(), json!(uls));
+                }
                 qcfg.insert(
                     "destinationTable".into(),
                     json!({"projectId": dp, "datasetId": dds, "tableId": dtbl}),
@@ -1420,7 +1483,9 @@ fn execute_bq(
             } else {
                 let mut body_map = serde_json::Map::new();
                 body_map.insert("query".into(), json!(sql));
-                body_map.insert("useLegacySql".into(), json!(use_legacy_sql));
+                if let Some(uls) = use_legacy_sql_opt {
+                    body_map.insert("useLegacySql".into(), json!(uls));
+                }
                 if dry_run {
                     body_map.insert("dryRun".into(), json!(true));
                 }
@@ -1589,7 +1654,30 @@ fn execute_bq(
                         .collect()
                 })
                 .unwrap_or_default();
+            let col_types: Vec<String> = val
+                .pointer("/schema/fields")
+                .and_then(|f| f.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .map(|c| {
+                            c.get("type")
+                                .and_then(|t| t.as_str())
+                                .unwrap_or("STRING")
+                                .to_ascii_uppercase()
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
             let csv_cols = col_names.join(",");
+            let explicit_fmt = ctx
+                .flags
+                .format
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty());
+            if matches!(explicit_fmt.as_deref(), None | Some("pretty")) {
+                return Ok(render_bq_pretty_table(&col_names, &col_types, &rows));
+            }
             let table_spec = if col_names.is_empty() {
                 "table".to_string()
             } else {
@@ -1602,6 +1690,98 @@ fn execute_bq(
             "Unknown bq command: {other}"
         ))),
     }
+}
+
+fn render_bq_pretty_table(col_names: &[String], col_types: &[String], rows: &[Value]) -> String {
+    if col_names.is_empty() {
+        return String::new();
+    }
+    let cell_str = |v: Option<&Value>| -> String {
+        match v {
+            None | Some(Value::Null) => "NULL".to_string(),
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Bool(b)) => b.to_string(),
+            Some(Value::Number(n)) => n.to_string(),
+            Some(other) => other.to_string(),
+        }
+    };
+    let mut widths: Vec<usize> = col_names.iter().map(|c| c.chars().count()).collect();
+    let mut formatted_rows: Vec<Vec<String>> = Vec::with_capacity(rows.len());
+    for row in rows {
+        let mut rcells = Vec::with_capacity(col_names.len());
+        for (i, col) in col_names.iter().enumerate() {
+            let s = cell_str(row.get(col));
+            for line in s.lines() {
+                widths[i] = widths[i].max(line.chars().count());
+            }
+            rcells.push(s);
+        }
+        formatted_rows.push(rcells);
+    }
+    let mut hrule = String::from("+");
+    for w in &widths {
+        for _ in 0..(w + 2) {
+            hrule.push('-');
+        }
+        hrule.push('+');
+    }
+    let pad_center = |s: &str, w: usize| -> String {
+        let len = s.chars().count();
+        let rem = w.saturating_sub(len);
+        let left = rem / 2;
+        let right = rem - left;
+        format!(" {}{}{} ", " ".repeat(left), s, " ".repeat(right))
+    };
+    let pad_cell = |s: &str, w: usize, right_align: bool| -> String {
+        let len = s.chars().count();
+        let rem = w.saturating_sub(len);
+        if right_align {
+            format!(" {}{} ", " ".repeat(rem), s)
+        } else {
+            format!(" {}{} ", s, " ".repeat(rem))
+        }
+    };
+    let mut out = String::new();
+    out.push_str(&hrule);
+    out.push('\n');
+    out.push('|');
+    for (i, col) in col_names.iter().enumerate() {
+        out.push_str(&pad_center(col, widths[i]));
+        out.push('|');
+    }
+    out.push('\n');
+    out.push_str(&hrule);
+    out.push('\n');
+    for rcells in &formatted_rows {
+        let lines_per_col: Vec<Vec<&str>> = rcells
+            .iter()
+            .map(|c| {
+                let ls: Vec<&str> = c.lines().collect();
+                if ls.is_empty() { vec![""] } else { ls }
+            })
+            .collect();
+        let row_h = lines_per_col.iter().map(|ls| ls.len()).max().unwrap_or(1);
+        for li in 0..row_h {
+            out.push('|');
+            for (i, ls) in lines_per_col.iter().enumerate() {
+                let text = ls.get(li).copied().unwrap_or("");
+                let is_num = col_types.get(i).is_some_and(|t| {
+                    matches!(
+                        t.as_str(),
+                        "INTEGER" | "INT64" | "FLOAT" | "FLOAT64" | "NUMERIC" | "BIGNUMERIC"
+                    )
+                });
+                out.push_str(&pad_cell(text, widths[i], is_num));
+                out.push('|');
+            }
+            out.push('\n');
+        }
+    }
+    if !formatted_rows.is_empty() {
+        out.push_str(&hrule);
+        out.push('\n');
+    }
+    out
 }
 
 fn parse_bq_rows(val: &Value) -> Vec<Value> {

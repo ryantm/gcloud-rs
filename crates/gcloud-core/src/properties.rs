@@ -1,3 +1,4 @@
+use crate::upstream_properties::PropertyValidator;
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone)]
@@ -10,6 +11,7 @@ pub struct PropertyDef {
     pub is_nonneg_int: bool,
     pub is_pos_int: bool,
     pub choices: &'static [&'static str],
+    pub validator: Option<PropertyValidator>,
     pub description: &'static str,
 }
 
@@ -39,6 +41,7 @@ impl PropertyRegistry {
                     is_nonneg_int: spec.is_nonneg_int,
                     is_pos_int: spec.is_pos_int,
                     choices: spec.choices,
+                    validator: spec.validator,
                     description: "",
                 },
             );

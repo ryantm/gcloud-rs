@@ -57,21 +57,17 @@ pub fn dispatch_run(
             Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         ["services", "describe"] => {
-            let name = req_pos(ctx, args, "SERVICE")?;
-            crate::validate_resource_id(name, "SERVICE")?;
-            let region = args
-                .flag("region")
-                .map(|s| s.to_string())
-                .or_else(|| ctx.config.get_property("run", "region", &ctx.flags))
-                .filter(|r| !r.is_empty() && r != "-")
-                .ok_or_else(|| GcloudError::InvalidArgument {
-                    command: ctx.command_dot_path.clone(),
-                    flag: "--region".into(),
-                    message: "Must be specified (or set `run/region` property).".into(),
-                })?;
+            let name_raw = req_pos(ctx, args, "SERVICE")?;
+            let (project, region, name) = crate::parse_regional_resource(
+                ctx,
+                args,
+                name_raw,
+                "services",
+                "locations",
+                "--region",
+                Some(("run", "region")),
+            )?;
             crate::validate_region_label(&ctx.command_dot_path, "--region", &region)?;
-            let project = ctx.require_project()?;
-            gcloud_http::validate_path_segment(&project, "project")?;
             let base = format!("https://{region}-run.googleapis.com/");
             let val = api_get(
                 ctx,
@@ -165,23 +161,36 @@ pub fn dispatch_container(
                     ("--location", args.flag("location").is_some()),
                 ],
             )?;
-            let name = req_pos(ctx, args, "NAME")?;
-            let loc = args
-                .flag("zone")
-                .or_else(|| args.flag("region"))
-                .or_else(|| args.flag("location"))
-                .map(|s| s.to_string())
-                .or_else(|| ctx.config.get_property("compute", "zone", &ctx.flags))
-                .or_else(|| ctx.config.get_property("compute", "region", &ctx.flags))
-                .ok_or_else(|| GcloudError::InvalidArgument {
-                    command: ctx.command_dot_path.clone(),
-                    flag: "--zone / --region / --location".into(),
-                    message: "One of (--zone | --region | --location) must be specified (or set compute/zone or compute/region).".into(),
-                })?;
-            crate::validate_resource_id(&loc, "location")?;
-            crate::validate_resource_id(name, "NAME")?;
-            let project = ctx.require_project()?;
-            gcloud_http::validate_path_segment(&project, "project")?;
+            let name_raw = req_pos(ctx, args, "NAME")?;
+            let (project, loc, name) = if name_raw.starts_with("projects/") {
+                crate::parse_regional_resource(
+                    ctx,
+                    args,
+                    name_raw,
+                    "clusters",
+                    "locations",
+                    "--location",
+                    None,
+                )?
+            } else {
+                let loc = args
+                    .flag("zone")
+                    .or_else(|| args.flag("region"))
+                    .or_else(|| args.flag("location"))
+                    .map(|s| s.to_string())
+                    .or_else(|| ctx.config.get_property("compute", "zone", &ctx.flags))
+                    .or_else(|| ctx.config.get_property("compute", "region", &ctx.flags))
+                    .ok_or_else(|| GcloudError::InvalidArgument {
+                        command: ctx.command_dot_path.clone(),
+                        flag: "--zone / --region / --location".into(),
+                        message: "One of (--zone | --region | --location) must be specified (or set compute/zone or compute/region).".into(),
+                    })?;
+                crate::validate_resource_id(&loc, "location")?;
+                crate::validate_resource_id(name_raw, "NAME")?;
+                let project = ctx.require_project()?;
+                gcloud_http::validate_path_segment(&project, "project")?;
+                (project, loc, name_raw.to_string())
+            };
             let val = api_get(
                 ctx,
                 "container",
@@ -513,16 +522,20 @@ pub fn dispatch_pubsub(
         }
         ["topics", "publish"] => {
             let topic = req_pos(ctx, args, "TOPIC")?;
-            let project = ctx.require_project()?;
-            let full = full_resource(ctx, &format!("projects/{project}/topics"), topic)?;
             let mut attrs = serde_json::Map::new();
             for raw_attr in args.flag_values("attribute") {
-                for pair in raw_attr.split(',') {
-                    if let Some((k, v)) = pair.split_once('=') {
-                        attrs.insert(k.trim().to_string(), json!(v.trim()));
-                    }
+                for (k, v) in crate::parse_dict_flag(ctx, "--attribute", &raw_attr)? {
+                    attrs.insert(k, json!(v));
                 }
             }
+            if args.flag("message").is_none() && attrs.is_empty() {
+                return Err(GcloudError::CommandError {
+                    command: ctx.command_dot_path.clone(),
+                    message: "You cannot send an empty message. You must specify either a MESSAGE, one or more ATTRIBUTE, or both.".into(),
+                });
+            }
+            let project = ctx.require_project()?;
+            let full = full_resource(ctx, &format!("projects/{project}/topics"), topic)?;
             let mut msg_obj = serde_json::Map::new();
             msg_obj.insert("attributes".into(), serde_json::Value::Object(attrs));
             if let Some(msg) = args.flag("message") {
@@ -619,6 +632,11 @@ pub fn dispatch_pubsub(
             } else {
                 None
             };
+            let parsed_labels = if let Some(raw_labels) = args.flag("labels") {
+                crate::parse_dict_flag(ctx, "--labels", raw_labels)?
+            } else {
+                Vec::new()
+            };
             let project = ctx.require_project()?;
             let topic_proj = args.flag("topic-project").unwrap_or(&project);
             let full_topic = full_resource(ctx, &format!("projects/{topic_proj}/topics"), topic)?;
@@ -651,16 +669,12 @@ pub fn dispatch_pubsub(
                         body.insert("expirationPolicy".into(), json!({}));
                     }
                 }
-                if let Some(raw_labels) = args.flag("labels") {
+                if !parsed_labels.is_empty() {
                     let mut lmap = serde_json::Map::new();
-                    for pair in raw_labels.split(',') {
-                        if let Some((k, v)) = pair.split_once('=') {
-                            lmap.insert(k.trim().to_string(), json!(v.trim()));
-                        }
+                    for (k, v) in &parsed_labels {
+                        lmap.insert(k.clone(), json!(v));
                     }
-                    if !lmap.is_empty() {
-                        body.insert("labels".into(), serde_json::Value::Object(lmap));
-                    }
+                    body.insert("labels".into(), serde_json::Value::Object(lmap));
                 }
                 let val = api_mutate(
                     ctx,
@@ -1122,7 +1136,7 @@ pub fn dispatch_logging(
                 .flags
                 .page_size
                 .or(if can_early_stop { limit } else { None })
-                .unwrap_or(50)
+                .unwrap_or(1000)
                 .clamp(1, 1000);
             const MAX_LIST_PAGES: usize = 10_000;
             let mut items: Vec<serde_json::Value> = Vec::new();
@@ -1247,7 +1261,8 @@ pub fn dispatch_dns(
             crate::validate_resource_id(zone, "zone")?;
             let project = ctx.require_project()?;
             gcloud_http::validate_path_segment(&project, "project")?;
-            let mut q = vec![("alt", "json")];
+            let max_res_str = ctx.flags.page_size.unwrap_or(100).to_string();
+            let mut q = vec![("alt", "json"), ("maxResults", max_res_str.as_str())];
             let norm_name = args.flag("name").map(|n| {
                 if n.ends_with('.') {
                     n.to_string()
@@ -1580,20 +1595,16 @@ pub fn dispatch_artifacts(
             Ok(Some(CommandOutput::with_stderr(stdout, final_stderr)))
         }
         ["repositories", "describe"] => {
-            let repo = req_pos(ctx, args, "REPOSITORY")?;
-            let loc = args
-                .flag("location")
-                .map(|s| s.to_string())
-                .or_else(|| ctx.config.get_property("artifacts", "location", &ctx.flags))
-                .ok_or_else(|| GcloudError::InvalidArgument {
-                    command: ctx.command_dot_path.clone(),
-                    flag: "--location".into(),
-                    message: "Must be specified.".into(),
-                })?;
-            crate::validate_resource_id(&loc, "location")?;
-            crate::validate_resource_id(repo, "REPOSITORY")?;
-            let project = ctx.require_project()?;
-            gcloud_http::validate_path_segment(&project, "project")?;
+            let repo_raw = req_pos(ctx, args, "REPOSITORY")?;
+            let (project, loc, repo) = crate::parse_regional_resource(
+                ctx,
+                args,
+                repo_raw,
+                "repositories",
+                "locations",
+                "--location",
+                Some(("artifacts", "location")),
+            )?;
             let val = api_get(
                 ctx,
                 "artifactregistry",
@@ -1643,16 +1654,29 @@ pub fn dispatch_builds(
             Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         ["describe"] => {
-            let id = req_pos(ctx, args, "BUILD")?;
-            let region = args
-                .flag("region")
-                .map(|s| s.to_string())
-                .or_else(|| ctx.config.get_property("builds", "region", &ctx.flags))
-                .unwrap_or_else(|| "global".to_string());
-            crate::validate_resource_id(&region, "region")?;
-            crate::validate_resource_id(id, "BUILD")?;
-            let project = ctx.require_project()?;
-            gcloud_http::validate_path_segment(&project, "project")?;
+            let id_raw = req_pos(ctx, args, "BUILD")?;
+            let (project, region, id) = if id_raw.starts_with("projects/") {
+                crate::parse_regional_resource(
+                    ctx,
+                    args,
+                    id_raw,
+                    "builds",
+                    "locations",
+                    "--region",
+                    Some(("builds", "region")),
+                )?
+            } else {
+                let region = args
+                    .flag("region")
+                    .map(|s| s.to_string())
+                    .or_else(|| ctx.config.get_property("builds", "region", &ctx.flags))
+                    .unwrap_or_else(|| "global".to_string());
+                crate::validate_resource_id(&region, "region")?;
+                crate::validate_resource_id(id_raw, "BUILD")?;
+                let project = ctx.require_project()?;
+                gcloud_http::validate_path_segment(&project, "project")?;
+                (project, region, id_raw.to_string())
+            };
             let val = api_get(
                 ctx,
                 "cloudbuild",
@@ -1716,16 +1740,29 @@ pub fn dispatch_functions(
             Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         ["describe"] => {
-            let name = req_pos(ctx, args, "NAME")?;
-            let loc = args
-                .flag("region")
-                .map(|s| s.to_string())
-                .or_else(|| ctx.config.get_property("functions", "region", &ctx.flags))
-                .unwrap_or_else(|| "us-central1".to_string());
-            crate::validate_resource_id(&loc, "region")?;
-            crate::validate_resource_id(name, "NAME")?;
-            let project = ctx.require_project()?;
-            gcloud_http::validate_path_segment(&project, "project")?;
+            let name_raw = req_pos(ctx, args, "NAME")?;
+            let (project, loc, name) = if name_raw.starts_with("projects/") {
+                crate::parse_regional_resource(
+                    ctx,
+                    args,
+                    name_raw,
+                    "functions",
+                    "locations",
+                    "--region",
+                    Some(("functions", "region")),
+                )?
+            } else {
+                let loc = args
+                    .flag("region")
+                    .map(|s| s.to_string())
+                    .or_else(|| ctx.config.get_property("functions", "region", &ctx.flags))
+                    .unwrap_or_else(|| "us-central1".to_string());
+                crate::validate_resource_id(&loc, "region")?;
+                crate::validate_resource_id(name_raw, "NAME")?;
+                let project = ctx.require_project()?;
+                gcloud_http::validate_path_segment(&project, "project")?;
+                (project, loc, name_raw.to_string())
+            };
             let val = api_get(
                 ctx,
                 "cloudfunctions",

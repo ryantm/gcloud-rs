@@ -346,11 +346,10 @@ fn projects_create(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Command
         body.insert("parent".into(), json!({"id": folder_id, "type": "folder"}));
     }
     if let Some(raw_labels) = args.flag("labels") {
+        let pairs = crate::parse_dict_flag(ctx, "--labels", raw_labels)?;
         let mut lmap = serde_json::Map::new();
-        for pair in raw_labels.split(',') {
-            if let Some((k, v)) = pair.split_once('=') {
-                lmap.insert(k.trim().to_string(), json!(v.trim()));
-            }
+        for (k, v) in pairs {
+            lmap.insert(k, json!(v));
         }
         if !lmap.is_empty() {
             body.insert("labels".into(), Value::Object(lmap));

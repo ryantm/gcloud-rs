@@ -92,12 +92,16 @@ fn cmd_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput>
         }
     }
 
-    let fmt_opt = ctx
+    let has_display_override = ctx
         .flags
         .format
         .as_deref()
         .map(|s| s.trim())
-        .filter(|s| !s.is_empty());
+        .is_some_and(|s| !s.is_empty())
+        || ctx.flags.filter.is_some()
+        || !ctx.flags.flatten.is_empty()
+        || !ctx.flags.sort_by.is_empty()
+        || ctx.flags.limit.is_some();
 
     let stderr = if ctx.user_output_enabled() && ctx.flags.format.is_none() {
         format!(
@@ -108,9 +112,12 @@ fn cmd_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput>
         String::new()
     };
 
-    if fmt_opt.is_some() {
+    if has_display_override {
         let mut root_map = serde_json::Map::new();
         for (sec, map) in &filtered {
+            if map.is_empty() && ctx.flags.format.is_none() {
+                continue;
+            }
             let mut sec_obj = serde_json::Map::new();
             for (k, v) in map {
                 sec_obj.insert(
@@ -302,7 +309,7 @@ fn cmd_set(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> 
                 ),
             });
         }
-        if !def.choices.is_empty() && !def.choices.contains(&val.as_str()) {
+        if !def.is_bool && !def.choices.is_empty() && !def.choices.contains(&val.as_str()) {
             return Err(GcloudError::CommandError {
                 command: ctx.command_dot_path.clone(),
                 message: format!(

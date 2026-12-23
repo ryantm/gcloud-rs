@@ -293,6 +293,15 @@ fn strip_gs_preserve_slash(raw: &str) -> (&str, Option<&str>) {
     }
 }
 
+fn parse_gs_url<'a>(sub: &str, raw: &'a str) -> gcloud_core::Result<(&'a str, Option<&'a str>)> {
+    if !raw.starts_with("gs://") {
+        return Err(gcloud_core::GcloudError::Message(format!(
+            "CommandException: \"{sub}\" command does not support \"file://\" URLs. Did you mean to use a gs:// URL?"
+        )));
+    }
+    Ok(strip_gs_preserve_slash(raw))
+}
+
 fn collect_positionals_skipping_flags<'a>(
     args: &'a [String],
     value_flags: &[&str],
@@ -439,6 +448,7 @@ fn execute_gsutil(
         }
         "ls" => {
             let mut proj_override: Option<&str> = None;
+            let mut ls_buckets_only = false;
             let mut idx = 1;
             while idx < args.len() {
                 if args[idx] == "--" {
@@ -462,6 +472,9 @@ fn execute_gsutil(
                 }
                 if args[idx].starts_with('-') && args[idx].len() > 1 {
                     for ch in args[idx][1..].chars() {
+                        if ch == 'b' {
+                            ls_buckets_only = true;
+                        }
                         if !matches!(ch, 'a' | 'b' | 'd' | 'e' | 'h' | 'l' | 'L' | 'r' | 'R') {
                             return Err(gcloud_core::GcloudError::Message(format!(
                                 "CommandException: Incorrect option(s) specified: '-{ch}' for ls command."
@@ -472,6 +485,17 @@ fn execute_gsutil(
                 idx += 1;
             }
             let targets = collect_positionals_skipping_flags(args, &["-p"]);
+            let mut parsed_ls_targets = Vec::with_capacity(targets.len());
+            for t in &targets {
+                let (b, pref) = parse_gs_url("ls", t)?;
+                let enc_b = encode_gs_bucket(b)?;
+                if ls_buckets_only && pref.is_some() {
+                    return Err(gcloud_core::GcloudError::Message(format!(
+                        "CommandException: ls -b request includes non-bucket URL: {t}"
+                    )));
+                }
+                parsed_ls_targets.push((*t, b, enc_b, pref));
+            }
             let proj_for_empty = if targets.is_empty() {
                 Some(match proj_override {
                     Some(p) => p.to_string(),
@@ -519,6 +543,24 @@ fn execute_gsutil(
                         _ => break,
                     }
                 }
+            } else if ls_buckets_only {
+                for (_t, b, enc_b, _pref) in parsed_ls_targets {
+                    let qs = build_query_string(&[("alt", "json"), ("projection", "noAcl")]);
+                    let url = format!(
+                        "{}?{qs}",
+                        join_gcs_url(&base, &format!("storage/v1/b/{enc_b}"))
+                    );
+                    let resp = http.api_request(ctx, "GET", &url, Some(&tok), None, None)?;
+                    if !resp.is_success() {
+                        return Err(format_api_error("gsutil.ls", &resp));
+                    }
+                    let val = resp.json()?;
+                    let name = val
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(b);
+                    out.push_str(&format!("gs://{name}/\n"));
+                }
             } else {
                 let pre_dash_ls: Vec<&String> = args
                     .iter()
@@ -537,9 +579,7 @@ fn execute_gsutil(
                         || (a.starts_with('-') && !a.starts_with("--") && a.contains('a'))
                 });
                 let mut unmatched_any = false;
-                for t in targets {
-                    let (b, pref) = strip_gs_preserve_slash(t);
-                    let enc_b = encode_gs_bucket(b)?;
+                for (_t, b, enc_b, pref) in parsed_ls_targets {
                     let is_wild = pref.is_some_and(|p| p.contains('*') || p.contains('?'));
                     let has_multi_wild = pref.is_some_and(|p| {
                         p.contains("**")
@@ -789,7 +829,7 @@ fn execute_gsutil(
             }
             let mut parsed_targets = Vec::with_capacity(targets.len());
             for t in &targets {
-                let (b, obj) = strip_gs_preserve_slash(t);
+                let (b, obj) = parse_gs_url("cat", t)?;
                 let enc_b = encode_gs_bucket(b)?;
                 let o_raw = obj.filter(|o| !o.is_empty() && !o.ends_with('/')).ok_or_else(|| {
                     gcloud_core::GcloudError::Message(format!(
@@ -829,8 +869,58 @@ fn execute_gsutil(
             Ok(out)
         }
         "cp" => {
-            // Note: `-c`, `-I`, `-Z` are boolean flags in gsutil cp; only `-a`, `-L`, `-s`, `-z` take a value
-            let pos = collect_positionals_skipping_flags(args, &["-a", "-L", "-s", "-z"]);
+            // Upstream CP_SUB_ARGS = 'a:AcDeIL:MNnpPrRs:tUvz:Zj:J'
+            let cp_val_flags = ["-a", "-L", "-s", "-z", "-j"];
+            let mut ci = 1;
+            while ci < args.len() {
+                let a = args[ci].as_str();
+                if a == "--" {
+                    break;
+                }
+                if cp_val_flags.contains(&a) {
+                    if ci + 1 >= args.len() {
+                        return Err(gcloud_core::GcloudError::Message(format!(
+                            "CommandException: Option '{a}' requires an argument."
+                        )));
+                    }
+                    ci += 2;
+                    continue;
+                }
+                if a.starts_with("--") {
+                    return Err(gcloud_core::GcloudError::Message(format!(
+                        "CommandException: Incorrect option(s) specified: '{a}' for cp command."
+                    )));
+                }
+                if a.starts_with('-') && a.len() > 1 {
+                    let chars: Vec<char> = a[1..].chars().collect();
+                    for (k, ch) in chars.iter().enumerate() {
+                        if matches!(ch, 'a' | 'L' | 's' | 'z' | 'j') {
+                            if k + 1 < chars.len() {
+                                // Attached option value (e.g. `-sNEARLINE`)
+                                break;
+                            }
+                            if ci + 1 >= args.len() {
+                                return Err(gcloud_core::GcloudError::Message(format!(
+                                    "CommandException: Option '-{ch}' requires an argument."
+                                )));
+                            }
+                            ci += 1;
+                            break;
+                        }
+                        if !matches!(
+                            ch,
+                            'A' | 'c' | 'D' | 'e' | 'I' | 'M' | 'N' | 'n' | 'p' | 'P' | 'r'
+                                | 'R' | 't' | 'U' | 'v' | 'Z' | 'J'
+                        ) {
+                            return Err(gcloud_core::GcloudError::Message(format!(
+                                "CommandException: Incorrect option(s) specified: '-{ch}' for cp command."
+                            )));
+                        }
+                    }
+                }
+                ci += 1;
+            }
+            let pos = collect_positionals_skipping_flags(args, &cp_val_flags);
             if pos.len() < 2 {
                 return Err(gcloud_core::GcloudError::Message(
                     "Usage: gsutil cp <src>... <dst>".into(),
@@ -1060,38 +1150,65 @@ fn execute_gsutil(
             Ok(stdout_bytes)
         }
         "du" => {
+            // Upstream du supported_sub_args = '0ace:hsX:'
             let mut exclude_res: Vec<regex::Regex> = Vec::new();
             let mut di = 1;
             while di < args.len() {
-                if args[di] == "--" {
+                let a = args[di].as_str();
+                if a == "--" {
                     break;
                 }
-                if args[di] == "-e" && di + 1 < args.len() {
-                    let re = regex::Regex::new(&args[di + 1]).map_err(|e| {
-                        gcloud_core::GcloudError::Message(format!(
-                            "CommandException: Invalid -e exclude regex '{}': {e}",
-                            args[di + 1]
-                        ))
-                    })?;
-                    exclude_res.push(re);
+                if a == "-e" || a == "-X" {
+                    if di + 1 >= args.len() {
+                        return Err(gcloud_core::GcloudError::Message(format!(
+                            "CommandException: Option '{a}' requires an argument."
+                        )));
+                    }
+                    if a == "-e" {
+                        let re = regex::Regex::new(&args[di + 1]).map_err(|e| {
+                            gcloud_core::GcloudError::Message(format!(
+                                "CommandException: Invalid -e exclude regex '{}': {e}",
+                                args[di + 1]
+                            ))
+                        })?;
+                        exclude_res.push(re);
+                    }
                     di += 2;
                     continue;
                 }
+                if a.starts_with("--") {
+                    return Err(gcloud_core::GcloudError::Message(format!(
+                        "CommandException: Incorrect option(s) specified: '{a}' for du command."
+                    )));
+                }
+                if a.starts_with('-') && a.len() > 1 {
+                    for ch in a[1..].chars() {
+                        if !matches!(ch, '0' | 'a' | 'c' | 'h' | 's') {
+                            return Err(gcloud_core::GcloudError::Message(format!(
+                                "CommandException: Incorrect option(s) specified: '-{ch}' for du command."
+                            )));
+                        }
+                    }
+                }
                 di += 1;
             }
-            let targets = collect_positionals_skipping_flags(args, &["-e"]);
+            let targets = collect_positionals_skipping_flags(args, &["-e", "-X"]);
             if targets.is_empty() {
                 return Err(gcloud_core::GcloudError::Message(
                     "CommandException: The du command requires at least one URL.".into(),
                 ));
             }
+            let mut parsed_du_targets = Vec::with_capacity(targets.len());
+            for t in &targets {
+                let (b, pref) = parse_gs_url("du", t)?;
+                let enc_b = encode_gs_bucket(b)?;
+                parsed_du_targets.push((b, enc_b, pref));
+            }
             let http = HttpClient::from_context(ctx)?;
             let tok = AuthManager::get_access_token(ctx, &http)?;
             let base = resolve_storage_base(ctx);
             let mut out = String::new();
-            for t in targets {
-                let (b, pref) = strip_gs_preserve_slash(t);
-                let enc_b = encode_gs_bucket(b)?;
+            for (b, enc_b, pref) in parsed_du_targets {
                 let is_wild = pref.is_some_and(|p| p.contains('*') || p.contains('?'));
                 let api_prefix = pref.map(|p| {
                     let b1 = p.split('*').next().unwrap_or(p);
@@ -1175,42 +1292,39 @@ fn execute_gsutil(
                     break;
                 }
                 match args[idx].as_str() {
-                    "-p" if idx + 1 < args.len() => {
-                        proj_override = Some(args[idx + 1].as_str());
-                        idx += 2;
-                    }
-                    "-l" if idx + 1 < args.len() => {
-                        loc_override = Some(args[idx + 1].as_str());
-                        idx += 2;
-                    }
-                    "-c" if idx + 1 < args.len() => {
-                        class_override = Some(args[idx + 1].as_str());
-                        idx += 2;
-                    }
-                    "-b" if idx + 1 < args.len() => {
-                        let v = args[idx + 1].as_str();
-                        ubla_override = match v.to_ascii_lowercase().as_str() {
-                            "on" | "true" | "1" => Some(true),
-                            "off" | "false" | "0" => Some(false),
-                            _ => {
-                                return Err(gcloud_core::GcloudError::Message(format!(
-                                    "CommandException: Invalid value '{v}' for -b (expected 'on' or 'off')."
-                                )));
+                    opt @ ("-p" | "-l" | "-c" | "-s" | "-k" | "-b" | "--pap" | "--rpo"
+                    | "--retention" | "--placement") => {
+                        if idx + 1 >= args.len() {
+                            return Err(gcloud_core::GcloudError::Message(format!(
+                                "CommandException: Option '{opt}' requires an argument."
+                            )));
+                        }
+                        let val = args[idx + 1].as_str();
+                        match opt {
+                            "-p" => proj_override = Some(val),
+                            "-l" => loc_override = Some(val),
+                            "-c" | "-s" => class_override = Some(val),
+                            "-b" => {
+                                ubla_override = match val.to_ascii_lowercase().as_str() {
+                                    "on" | "true" | "1" => Some(true),
+                                    "off" | "false" | "0" => Some(false),
+                                    _ => {
+                                        return Err(gcloud_core::GcloudError::Message(format!(
+                                            "CommandException: Invalid value '{val}' for -b (expected 'on' or 'off')."
+                                        )));
+                                    }
+                                };
                             }
-                        };
+                            "--pap" => pap_override = Some(val),
+                            "--rpo" => rpo_override = Some(val),
+                            "--retention" => retention_override = Some(val),
+                            "-k" | "--placement" => {}
+                            _ => {}
+                        }
                         idx += 2;
                     }
-                    "--pap" if idx + 1 < args.len() => {
-                        pap_override = Some(args[idx + 1].as_str());
-                        idx += 2;
-                    }
-                    "--rpo" if idx + 1 < args.len() => {
-                        rpo_override = Some(args[idx + 1].as_str());
-                        idx += 2;
-                    }
-                    "--retention" if idx + 1 < args.len() => {
-                        retention_override = Some(args[idx + 1].as_str());
-                        idx += 2;
+                    "--autoclass" => {
+                        idx += 1;
                     }
                     s if s.starts_with("--pap=") => {
                         pap_override = s.strip_prefix("--pap=");
@@ -1224,12 +1338,31 @@ fn execute_gsutil(
                         retention_override = s.strip_prefix("--retention=");
                         idx += 1;
                     }
+                    s if s.starts_with("--placement=") => {
+                        idx += 1;
+                    }
+                    s if s.starts_with('-') && s != "-" => {
+                        return Err(gcloud_core::GcloudError::Message(format!(
+                            "CommandException: Incorrect option(s) specified: '{s}' for mb command."
+                        )));
+                    }
                     _ => idx += 1,
                 }
             }
             let targets = collect_positionals_skipping_flags(
                 args,
-                &["-p", "-l", "-c", "-b", "--retention", "--pap", "--rpo"],
+                &[
+                    "-p",
+                    "-l",
+                    "-c",
+                    "-s",
+                    "-k",
+                    "-b",
+                    "--retention",
+                    "--pap",
+                    "--rpo",
+                    "--placement",
+                ],
             );
             if targets.is_empty() {
                 return Err(gcloud_core::GcloudError::Message(
@@ -1247,7 +1380,7 @@ fn execute_gsutil(
             };
             let mut validated_buckets = Vec::with_capacity(targets.len());
             for t in targets {
-                let (b, obj) = strip_gs_preserve_slash(t);
+                let (b, obj) = parse_gs_url("mb", t)?;
                 if obj.is_some() {
                     return Err(gcloud_core::GcloudError::Message(format!(
                         "CommandException: \"mb\" command requires a bucket URL (gs://bucket), got {t}."
@@ -1352,7 +1485,7 @@ fn execute_gsutil(
                 )));
             }
             for t in &targets {
-                let (b, obj) = strip_gs_preserve_slash(t);
+                let (b, obj) = parse_gs_url(sub, t)?;
                 let _ = encode_gs_bucket(b)?;
                 if sub == "rm" && obj.is_none() && !recursive {
                     return Err(gcloud_core::GcloudError::Message(format!(
@@ -1630,7 +1763,7 @@ fn execute_gsutil(
             }
             let mut parsed_targets = Vec::with_capacity(targets.len());
             for t in &targets {
-                let (b, obj) = strip_gs_preserve_slash(t);
+                let (b, obj) = parse_gs_url("stat", t)?;
                 let enc_b = encode_gs_bucket(b)?;
                 let o_raw = obj.filter(|o| !o.is_empty() && !o.ends_with('/')).ok_or_else(|| {
                     gcloud_core::GcloudError::Message(format!(

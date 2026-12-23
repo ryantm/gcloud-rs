@@ -169,8 +169,9 @@ fn test_crc32c_overflow_does_not_panic() {
     #[cfg(unix)]
     std::os::unix::fs::symlink(gcloud_bin(), &link).unwrap();
 
+    // i64::MAX does not overflow or panic
     let out = Command::new(&link)
-        .args(["-o", "1", "-l", "18446744073709551615"])
+        .args(["-o", "1", "-l", "9223372036854775807"])
         .arg(&f)
         .output()
         .unwrap();
@@ -180,6 +181,13 @@ fn test_crc32c_overflow_does_not_panic() {
         "gcloud-crc32c panicked or failed on large -l: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+    // Values exceeding Go flag.Int64 (> i64::MAX) return exit 2 parse error
+    let out_ovf = Command::new(&link)
+        .args(["-o", "1", "-l", "18446744073709551615"])
+        .arg(&f)
+        .output()
+        .unwrap();
+    assert_eq!(out_ovf.status.code(), Some(2));
 }
 
 #[test]

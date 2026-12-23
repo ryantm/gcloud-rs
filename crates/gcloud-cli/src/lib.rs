@@ -95,11 +95,15 @@ where
 #[derive(Debug, Default)]
 struct ParseMeta {
     unknown_short_flags: Vec<String>,
-    raw_limit: Option<String>,
-    raw_page_size: Option<String>,
+    raw_limits: Vec<String>,
+    raw_page_sizes: Vec<String>,
+    raw_verbosities: Vec<String>,
     uri_flag_seen: Option<&'static str>,
     raw_sort_by: Option<String>,
     version_before_cmd: bool,
+    /// `(cmd_tokens_len_when_seen, flag_name_without_dashes)` for non-global flags
+    /// so subcommand-specific flags placed before the leaf command are rejected with exit 2.
+    cmd_flag_positions: Vec<(usize, String)>,
 }
 
 fn execute_args(raw: &[String]) -> gcloud_core::Result<CommandOutput> {
@@ -169,7 +173,7 @@ fn validate_global_flags(
             args: "--version".to_string(),
         });
     }
-    if let Some(ref v) = global.verbosity {
+    for v in &meta.raw_verbosities {
         const VALID: &[&str] = &["critical", "debug", "error", "info", "none", "warning"];
         if !VALID.contains(&v.as_str()) {
             return Err(GcloudError::InvalidArgument {
@@ -193,15 +197,27 @@ fn validate_global_flags(
         false
     } else if let Some(nm) = native_meta {
         nm.list_flags != 0
+    } else if let Some(s) = spec {
+        if let Some(ct) = s.command_type.as_deref() {
+            ct == "LIST"
+        } else {
+            s.is_list
+                || cmd_leaf.is_some_and(|leaf| {
+                    leaf.starts_with("list")
+                        || matches!(
+                            leaf,
+                            "pull" | "search" | "search-all-resources" | "search-all-iam-policies"
+                        )
+                })
+        }
     } else {
-        spec.is_some_and(|s| s.is_list)
-            || cmd_leaf.is_some_and(|leaf| {
-                leaf.starts_with("list")
-                    || matches!(
-                        leaf,
-                        "pull" | "search" | "search-all-resources" | "search-all-iam-policies"
-                    )
-            })
+        cmd_leaf.is_some_and(|leaf| {
+            leaf.starts_with("list")
+                || matches!(
+                    leaf,
+                    "pull" | "search" | "search-all-resources" | "search-all-iam-policies"
+                )
+        })
     };
     let is_get_iam_policy = spec
         .and_then(|s| s.command_type.as_deref())
@@ -222,6 +238,8 @@ fn validate_global_flags(
     };
     let allows_uri = if let Some(nm) = native_meta {
         (nm.list_flags & native_cli_meta::LF_URI) != 0
+    } else if let Some(s) = spec {
+        is_list_like && s.response_id_field.is_some()
     } else {
         is_list_like
     };
@@ -239,7 +257,7 @@ fn validate_global_flags(
     } else {
         is_list_like || is_get_iam_policy
     };
-    if let Some(ref raw_lim) = meta.raw_limit {
+    for raw_lim in &meta.raw_limits {
         let custom_limit = spec_has_flag("limit");
         if !allows_limit && !custom_limit {
             return Err(GcloudError::UnrecognizedArguments {
@@ -256,7 +274,7 @@ fn validate_global_flags(
                         message: format!("Value must be an integer; received: {raw_lim}"),
                     });
                 }
-                Ok(n) if n < 1 => {
+                Ok(n) if n < 1 && allows_limit => {
                     return Err(GcloudError::InvalidArgument {
                         command: dot_path.to_string(),
                         flag: "--limit".to_string(),
@@ -267,7 +285,7 @@ fn validate_global_flags(
             }
         }
     }
-    if let Some(ref raw_ps) = meta.raw_page_size {
+    for raw_ps in &meta.raw_page_sizes {
         let custom_ps = spec_has_flag("page-size");
         if !allows_page_size && !custom_ps {
             return Err(GcloudError::UnrecognizedArguments {
@@ -284,7 +302,7 @@ fn validate_global_flags(
                         message: format!("Value must be an integer; received: {raw_ps}"),
                     });
                 }
-                Ok(n) if n < 1 => {
+                Ok(n) if n < 1 && allows_page_size => {
                     return Err(GcloudError::InvalidArgument {
                         command: dot_path.to_string(),
                         flag: "--page-size".to_string(),
@@ -564,6 +582,7 @@ fn execute_parsed(
 
         let ctx = RuntimeContext::new(global_flags.clone(), effective_dot.clone());
         ctx.config.validate_active_config()?;
+        reject_misplaced_flags(track, &token_refs, native_len, &meta)?;
         validate_global_flags(
             &effective_dot,
             token_refs.get(native_len - 1).copied(),
@@ -637,6 +656,7 @@ fn execute_parsed(
                 };
                 let ctx = RuntimeContext::new(global_flags.clone(), effective_dot.clone());
                 ctx.config.validate_active_config()?;
+                reject_misplaced_flags(track, &token_refs, split, &meta)?;
                 validate_global_flags(
                     &effective_dot,
                     token_refs.get(split - 1).copied(),
@@ -1294,16 +1314,9 @@ fn expand_flags_files_depth(raw: &[String], depth: usize) -> gcloud_core::Result
     }
     let mut out = Vec::with_capacity(raw.len());
     let mut i = 0;
-    let mut after_double_dash = false;
     while i < raw.len() {
         let tok = &raw[i];
-        if after_double_dash {
-            out.push(tok.clone());
-            i += 1;
-            continue;
-        }
         if tok == "--" {
-            after_double_dash = true;
             out.push(tok.clone());
             i += 1;
             continue;
@@ -1403,7 +1416,9 @@ fn expand_flags_files_depth(raw: &[String], depth: usize) -> gcloud_core::Result
                         return;
                     }
                     let joined: Vec<String> = seq.iter().filter_map(format_yaml_scalar).collect();
-                    if !joined.is_empty() {
+                    if joined.is_empty() {
+                        out.push(format!("{ks}="));
+                    } else {
                         out.push(format!("{ks}={}", join_with_safe_delim(&joined)));
                     }
                 } else if let Some(nested) = v.as_mapping() {
@@ -1415,7 +1430,9 @@ fn expand_flags_files_depth(raw: &[String], depth: usize) -> gcloud_core::Result
                             Some(format!("{nks}={nvs}"))
                         })
                         .collect();
-                    if !pairs.is_empty() {
+                    if pairs.is_empty() {
+                        out.push(format!("{ks}="));
+                    } else {
                         out.push(format!("{ks}={}", join_with_safe_delim(&pairs)));
                     }
                 }
@@ -1637,6 +1654,8 @@ fn parse_argv(
             if !uri_is_value_param {
                 global.uri = true;
                 meta.uri_flag_seen = Some("--uri");
+                meta.cmd_flag_positions
+                    .push((cmd_tokens.len(), "uri".to_string()));
                 i += 1;
                 continue;
             }
@@ -1644,6 +1663,8 @@ fn parse_argv(
         if tok == "--no-uri" {
             global.uri = false;
             meta.uri_flag_seen = Some("--no-uri");
+            meta.cmd_flag_positions
+                .push((cmd_tokens.len(), "no-uri".to_string()));
             i += 1;
             continue;
         }
@@ -1720,6 +1741,8 @@ fn parse_argv(
                 }
                 "filter" => {
                     let v = take_flag_val(name, inline_val, args, &mut i)?;
+                    meta.cmd_flag_positions
+                        .push((cmd_tokens.len(), "filter".to_string()));
                     global.filter = Some(v);
                     i += 1;
                     continue;
@@ -1734,6 +1757,8 @@ fn parse_argv(
                 }
                 "sort-by" => {
                     let v = take_flag_val(name, inline_val, args, &mut i)?;
+                    meta.cmd_flag_positions
+                        .push((cmd_tokens.len(), "sort-by".to_string()));
                     meta.raw_sort_by = Some(v.clone());
                     global.sort_by = split_gcloud_list(&v);
                     i += 1;
@@ -1741,20 +1766,25 @@ fn parse_argv(
                 }
                 "limit" => {
                     let v = take_flag_val(name, inline_val, args, &mut i)?;
-                    meta.raw_limit = Some(v.clone());
+                    meta.cmd_flag_positions
+                        .push((cmd_tokens.len(), "limit".to_string()));
+                    meta.raw_limits.push(v.clone());
                     global.limit = v.parse().ok();
                     i += 1;
                     continue;
                 }
                 "page-size" => {
                     let v = take_flag_val(name, inline_val, args, &mut i)?;
-                    meta.raw_page_size = Some(v.clone());
+                    meta.cmd_flag_positions
+                        .push((cmd_tokens.len(), "page-size".to_string()));
+                    meta.raw_page_sizes.push(v.clone());
                     global.page_size = v.parse().ok();
                     i += 1;
                     continue;
                 }
                 "verbosity" => {
                     let v = take_flag_val(name, inline_val, args, &mut i)?;
+                    meta.raw_verbosities.push(v.clone());
                     global.verbosity = Some(v);
                     i += 1;
                     continue;
@@ -1865,6 +1895,8 @@ fn parse_argv(
                             "true".to_string()
                         }
                     };
+                    meta.cmd_flag_positions
+                        .push((cmd_tokens.len(), name.to_string()));
                     cmd_args.push_flag(name.to_string(), val);
                     i += 1;
                     continue;
@@ -1876,13 +1908,7 @@ fn parse_argv(
         // combined short-flag clusters like `-la`, `-rL`, `-ra`, `-rc` with exit 2).
         // Match Python `argparse._negative_number_matcher` (`^-\d+$|^-\d*\.\d+$`):
         // negative numeric literals like `-5` or `-1.5` are positional arguments, not short flags.
-        let is_neg_number = tok.strip_prefix('-').is_some_and(|rest| {
-            !rest.is_empty()
-                && rest.bytes().any(|b| b.is_ascii_digit())
-                && rest.bytes().filter(|&b| b == b'.').count() <= 1
-                && rest.bytes().all(|b| b.is_ascii_digit() || b == b'.')
-                && !rest.ends_with('.')
-        });
+        let is_neg_number = is_argparse_negative_number(tok);
         if tok.starts_with('-') && tok.len() >= 2 && !tok.starts_with("--") && !is_neg_number {
             let effective_tokens = if cmd_tokens.is_empty() {
                 &prescanned
@@ -1977,21 +2003,146 @@ fn parse_argv(
     Ok((global, track, cmd_tokens, cmd_args, meta))
 }
 
+fn is_argparse_negative_number(tok: &str) -> bool {
+    tok.strip_prefix('-').is_some_and(|rest| {
+        !rest.is_empty()
+            && rest.bytes().any(|b| b.is_ascii_digit())
+            && rest.bytes().filter(|&b| b == b'.').count() <= 1
+            && rest.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+            && !rest.ends_with('.')
+    })
+}
+
 fn is_flag_value_token(tok: &str) -> bool {
     if !tok.starts_with('-') || tok == "-" {
         return true;
     }
-    // Allow negative numeric literals like `-5` or `-1.5` as values
-    if let Some(rest) = tok.strip_prefix('-')
-        && !rest.is_empty()
-        && rest
-            .as_bytes()
-            .first()
-            .is_some_and(|b| b.is_ascii_digit() || *b == b'.')
-    {
-        return true;
+    is_argparse_negative_number(tok)
+}
+
+/// Exact table of Calliope group-level flags across SDK 594.0.0 so flags placed on their
+/// owning ancestor group remain valid while subcommand flags placed before the leaf are rejected.
+const GROUP_LEVEL_FLAGS: &[(&str, &[&str])] = &[
+    ("container clusters", &["location", "region", "zone"]),
+    ("container clusters config", &["location", "region", "zone"]),
+    ("container node-pools", &["location", "region", "zone"]),
+    (
+        "container node-pools config",
+        &["location", "region", "zone"],
+    ),
+    ("container operations", &["location", "region", "zone"]),
+    (
+        "dataproc batches submit",
+        &[
+            "async",
+            "batch",
+            "container-image",
+            "history-server-cluster",
+            "kms-key",
+            "labels",
+            "metastore-service",
+            "network",
+            "properties",
+            "region",
+            "request-id",
+            "resource-manager-tag",
+            "service-account",
+            "staging-bucket",
+            "subnet",
+            "tags",
+            "ttl",
+            "user-workload-authentication-type",
+        ],
+    ),
+    ("dataproc jobs submit", &["async", "bucket", "region"]),
+    (
+        "dataproc sessions create",
+        &[
+            "async",
+            "container-image",
+            "history-server-cluster",
+            "kernel",
+            "kms-key",
+            "labels",
+            "max-idle",
+            "metastore-service",
+            "network",
+            "property",
+            "request-id",
+            "resource-manager-tag",
+            "service-account",
+            "session_template",
+            "staging-bucket",
+            "subnet",
+            "tags",
+            "ttl",
+            "user-workload-authentication-type",
+        ],
+    ),
+    ("deployment-manager resources", &["deployment"]),
+    ("dns record-sets transaction", &["transaction-file"]),
+    ("emulators datastore", &["data-dir"]),
+    ("emulators pubsub", &["data-dir"]),
+    ("run domain-mappings", &["region"]),
+    ("run instances", &["region"]),
+    ("run instances dev", &["region"]),
+    ("run instances logs", &["region"]),
+    ("run jobs", &["region"]),
+    ("run jobs executions", &["region"]),
+    ("run jobs executions logs", &["region"]),
+    ("run jobs executions tasks", &["region"]),
+    ("run jobs logs", &["region"]),
+    ("run multi-region-services", &["region"]),
+    ("run revisions", &["region"]),
+    ("run revisions logs", &["region"]),
+    ("run services", &["region"]),
+    ("run services logs", &["region"]),
+    ("run worker-pools logs", &["region"]),
+];
+
+fn is_group_level_flag(prefix: &str, flag_name: &str) -> bool {
+    let norm = flag_name.strip_prefix("no-").unwrap_or(flag_name);
+    GROUP_LEVEL_FLAGS
+        .iter()
+        .find(|(g, _)| *g == prefix)
+        .is_some_and(|(_, flags)| flags.contains(&flag_name) || flags.contains(&norm))
+}
+
+fn reject_misplaced_flags(
+    track: ReleaseTrack,
+    token_refs: &[&str],
+    cmd_len: usize,
+    meta: &ParseMeta,
+) -> gcloud_core::Result<()> {
+    for (pos, flag_name) in &meta.cmd_flag_positions {
+        if *pos < cmd_len {
+            let prefix = token_refs[..*pos].join(" ");
+            if !prefix.is_empty() && is_group_level_flag(&prefix, flag_name) {
+                continue;
+            }
+            let group_dot = if prefix.is_empty() {
+                match track {
+                    ReleaseTrack::Ga => "gcloud".to_string(),
+                    ReleaseTrack::Beta => "gcloud.beta".to_string(),
+                    ReleaseTrack::Alpha => "gcloud.alpha".to_string(),
+                    ReleaseTrack::Preview => "gcloud.preview".to_string(),
+                }
+            } else {
+                let dotted = token_refs[..*pos].join(".");
+                match track {
+                    ReleaseTrack::Ga => format!("gcloud.{dotted}"),
+                    ReleaseTrack::Beta => format!("gcloud.beta.{dotted}"),
+                    ReleaseTrack::Alpha => format!("gcloud.alpha.{dotted}"),
+                    ReleaseTrack::Preview => format!("gcloud.preview.{dotted}"),
+                }
+            };
+            return Err(GcloudError::UnrecognizedArguments {
+                command: group_dot,
+                args: format!("--{flag_name}"),
+            });
+        }
     }
-    false
+    Ok(())
 }
 
 fn lookup_native_flag_is_bool(
@@ -2970,18 +3121,197 @@ fn render_short_help(cmd_tokens: &[String], track: ReleaseTrack) -> CommandOutpu
             .or_else(|| syn_text.trim().strip_prefix(&ga_cmd))
             .unwrap_or(&syn_text)
             .trim();
-        for tok in syn_rest.split_whitespace() {
-            let clean = tok.trim_matches(|c| c == '[' || c == ']' || c == '(' || c == ')');
-            if clean == "GCLOUD_WIDE_FLAG" || clean == "..." || clean.is_empty() {
-                continue;
+        // Bracket/paren-depth-aware SYNOPSIS parser:
+        // 1. Harvest all `--flag` names anywhere in SYNOPSIS (trimming trailing `,` from short aliases).
+        // 2. Keep ONLY leading positional / required flag segments (depth 0 tokens, plus top-level
+        //    optional positional blocks like `[NAME ...]` or `[PATH ...]` that don't start with `-`).
+        let mut cur_bracket = String::new();
+        let mut hit_opt_flag_section = false;
+        let bytes = syn_rest.as_bytes();
+        let mut idx = 0;
+        while idx < bytes.len() {
+            while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+                idx += 1;
             }
-            if let Some(flag_body) = clean.strip_prefix("--") {
-                let flag_name = flag_body.split('=').next().unwrap_or(flag_body);
-                if !flag_name.is_empty() {
-                    opt_flags.insert(format!("--{flag_name}"));
+            if idx >= bytes.len() {
+                break;
+            }
+            if bytes[idx] == b'[' {
+                // Capture balanced [...] block
+                let start = idx;
+                let mut depth: usize = 1;
+                idx += 1;
+                while idx < bytes.len() && depth > 0 {
+                    if bytes[idx] == b'[' {
+                        depth += 1;
+                    } else if bytes[idx] == b']' {
+                        depth -= 1;
+                    }
+                    idx += 1;
                 }
-            } else if !tok.starts_with('[') && !tok.starts_with('-') {
-                req_tokens.push(tok.to_string());
+                let block = syn_rest[start..idx].trim();
+                // Extract any `--flag` tokens inside this optional block
+                for tok in block.split_whitespace() {
+                    let clean =
+                        tok.trim_matches(|c| matches!(c, '[' | ']' | '(' | ')' | ',' | ':'));
+                    if let Some(flag_body) = clean.strip_prefix("--") {
+                        let flag_name = flag_body
+                            .split('=')
+                            .next()
+                            .unwrap_or(flag_body)
+                            .trim_end_matches(',');
+                        if !flag_name.is_empty()
+                            && flag_name
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                        {
+                            opt_flags.insert(format!("--{flag_name}"));
+                        }
+                    }
+                }
+                let inner = block.trim_start_matches('[').trim_end_matches(']').trim();
+                if inner == "GCLOUD_WIDE_FLAG ..." || inner == "GCLOUD_WIDE_FLAG" {
+                    hit_opt_flag_section = true;
+                } else if !hit_opt_flag_section
+                    && !inner.contains("--")
+                    && !inner.starts_with('-')
+                    && !inner.is_empty()
+                    && !inner.contains('=')
+                {
+                    // Optional positional like `[NAME ...]` or `[PATH ...]`
+                    cur_bracket.clear();
+                    cur_bracket.push_str(block);
+                    req_tokens.push(cur_bracket.clone());
+                } else {
+                    hit_opt_flag_section = true;
+                }
+            } else {
+                // Top-level (required) token or parenthesized required group `(...)`
+                let start = idx;
+                if bytes[idx] == b'(' {
+                    let mut pdepth = 1usize;
+                    idx += 1;
+                    while idx < bytes.len() && pdepth > 0 {
+                        if bytes[idx] == b'(' {
+                            pdepth += 1;
+                        } else if bytes[idx] == b')' {
+                            pdepth -= 1;
+                        }
+                        idx += 1;
+                    }
+                } else {
+                    while idx < bytes.len()
+                        && !bytes[idx].is_ascii_whitespace()
+                        && bytes[idx] != b'['
+                    {
+                        idx += 1;
+                    }
+                }
+                let tok = syn_rest[start..idx].trim();
+                if tok.is_empty() || tok == "|" || tok == ":" || tok == "GCLOUD_WIDE_FLAG" {
+                    continue;
+                }
+                if tok.contains("--") {
+                    for sub in tok.split_whitespace() {
+                        let clean =
+                            sub.trim_matches(|c| matches!(c, '[' | ']' | '(' | ')' | ',' | ':'));
+                        if let Some(flag_body) = clean.strip_prefix("--") {
+                            let flag_name = flag_body
+                                .split('=')
+                                .next()
+                                .unwrap_or(flag_body)
+                                .trim_end_matches(',');
+                            if !flag_name.is_empty()
+                                && flag_name
+                                    .bytes()
+                                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                            {
+                                opt_flags.insert(format!("--{flag_name}"));
+                            }
+                        }
+                    }
+                    if !hit_opt_flag_section && !tok.contains('(') {
+                        req_tokens.push(tok.trim_end_matches(',').to_string());
+                    }
+                } else if !hit_opt_flag_section {
+                    req_tokens.push(tok.to_string());
+                }
+            }
+        }
+    }
+    // Merge track-specific flags from `native_cli_meta` or compiled `DeclarativeCommandSpec`
+    // so non-GA tracks (e.g. `beta ai endpoints list -h`, `alpha resource-manager liens list -h`,
+    // `beta emulators pubsub start -h`) include all track-available flags and list flags.
+    let track_bit = track_to_bit(track);
+    if let Some(nm) = native_cli_meta::lookup_native_meta(&token_refs_short) {
+        for f in nm.flags {
+            if (f.tracks & track_bit) != 0 {
+                opt_flags.insert(format!("--{}", f.name));
+            }
+        }
+        if (nm.list_flags & native_cli_meta::LF_FILTER) != 0 {
+            opt_flags.insert("--filter".to_string());
+        }
+        if (nm.list_flags & native_cli_meta::LF_LIMIT) != 0 {
+            opt_flags.insert("--limit".to_string());
+        }
+        if (nm.list_flags & native_cli_meta::LF_PAGE_SIZE) != 0 {
+            opt_flags.insert("--page-size".to_string());
+        }
+        if (nm.list_flags & native_cli_meta::LF_SORT_BY) != 0 {
+            opt_flags.insert("--sort-by".to_string());
+        }
+        if (nm.list_flags & native_cli_meta::LF_URI) != 0 {
+            opt_flags.insert("--uri".to_string());
+        }
+    } else if let Some(entry) = reg.get_command(&key)
+        && let Some(ref spec) = entry.declarative
+    {
+        for p in &spec.params {
+            if !p.is_positional
+                && (p.release_tracks.is_empty() || p.release_tracks.contains(&track))
+            {
+                opt_flags.insert(format!("--{}", p.arg_name.replace('_', "-")));
+            }
+        }
+        if let Some(rs) = spec
+            .track_resource_inlines
+            .get(&track)
+            .cloned()
+            .or_else(|| {
+                spec.track_resource_refs
+                    .get(&track)
+                    .and_then(|r| reg.get_resource_spec(r))
+            })
+            .or_else(|| spec.resource_inline.clone())
+            .or_else(|| {
+                spec.resource_ref
+                    .as_ref()
+                    .and_then(|r| reg.get_resource_spec(r))
+            })
+        {
+            for (idx, attr) in rs.attributes.iter().enumerate() {
+                let is_leaf = rs
+                    .leaf_attribute
+                    .as_deref()
+                    .map(|l| l == attr.attribute_name)
+                    .unwrap_or(idx + 1 == rs.attributes.len());
+                if is_leaf && spec.resource_is_positional {
+                    continue;
+                }
+                let fname = attr.attribute_name.replace('_', "-");
+                if fname != "project" && !spec.removed_flags.contains(&fname) {
+                    opt_flags.insert(format!("--{fname}"));
+                }
+            }
+        }
+        if spec.is_list && !spec.disable_paging_flags {
+            opt_flags.insert("--filter".to_string());
+            opt_flags.insert("--limit".to_string());
+            opt_flags.insert("--page-size".to_string());
+            opt_flags.insert("--sort-by".to_string());
+            if spec.response_id_field.is_some() {
+                opt_flags.insert("--uri".to_string());
             }
         }
     }

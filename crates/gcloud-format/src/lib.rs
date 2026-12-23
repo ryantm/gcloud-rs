@@ -101,6 +101,7 @@ fn validate_format_depth(fmt: &str, depth: usize) -> Result<(), String> {
             | "config"
             | "multi"
             | "object"
+            | "diff"
             | ""
     ) {
         return Err(format!("Name expected [{trimmed}]."));
@@ -351,14 +352,20 @@ pub fn format_list(mut items: Vec<Value>, opts: &DisplayOptions) -> String {
         for stage_key in stages {
             let mut next = Vec::new();
             for item in items {
-                if let Some(Value::Array(arr)) = projection::lookup_single(&item, &stage_key) {
-                    for elem in arr {
-                        let mut cloned = item.clone();
-                        set_nested(&mut cloned, &stage_key, elem);
-                        next.push(cloned);
+                match projection::lookup_single(&item, &stage_key) {
+                    Some(Value::Array(arr)) => {
+                        for elem in arr {
+                            let mut cloned = item.clone();
+                            set_nested(&mut cloned, &stage_key, elem);
+                            next.push(cloned);
+                        }
                     }
-                } else {
-                    next.push(item);
+                    Some(other) => {
+                        next.push(other);
+                    }
+                    None => {
+                        next.push(Value::Null);
+                    }
                 }
             }
             items = next;
@@ -371,6 +378,16 @@ pub fn format_list(mut items: Vec<Value>, opts: &DisplayOptions) -> String {
     }
 
     // 3. Sort
+    // Match upstream `calliope/display.py:216-227` (`str(val)` lexicographic ordering with `Null -> "None"`
+    // on non-table formats; keep numeric-first `_Numify` sort inside `render_table`).
+    let raw_fmt_preview = opts
+        .format
+        .as_deref()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(opts.default_format.as_str());
+    let eff_fmt_preview = resolve_effective_format(raw_fmt_preview, &opts.default_format);
+    let is_table_fmt = eff_fmt_preview.starts_with("table");
     let explicit_sort = !opts.sort_by.is_empty();
     if explicit_sort {
         items.sort_by(|a, b| {
@@ -380,13 +397,27 @@ pub fn format_list(mut items: Vec<Value>, opts: &DisplayOptions) -> String {
                 } else {
                     (false, key.as_str())
                 };
-                let va = projection::lookup_single(a, field)
-                    .map(|v| projection::scalar_to_string(&v))
-                    .unwrap_or_default();
-                let vb = projection::lookup_single(b, field)
-                    .map(|v| projection::scalar_to_string(&v))
-                    .unwrap_or_default();
-                let ord = compare_gcloud_sort_values(&va, &vb);
+                let opt_a = projection::lookup_single(a, field);
+                let opt_b = projection::lookup_single(b, field);
+                let ord = if is_table_fmt {
+                    let va = opt_a
+                        .map(|v| projection::scalar_to_string(&v))
+                        .unwrap_or_default();
+                    let vb = opt_b
+                        .map(|v| projection::scalar_to_string(&v))
+                        .unwrap_or_default();
+                    compare_gcloud_sort_values(&va, &vb)
+                } else {
+                    let va = match opt_a {
+                        Some(Value::Null) | None => "None".to_string(),
+                        Some(v) => projection::scalar_to_string(&v),
+                    };
+                    let vb = match opt_b {
+                        Some(Value::Null) | None => "None".to_string(),
+                        Some(v) => projection::scalar_to_string(&v),
+                    };
+                    va.cmp(&vb)
+                };
                 let ord = if desc { ord.reverse() } else { ord };
                 if ord != std::cmp::Ordering::Equal {
                     return ord;
@@ -485,6 +516,37 @@ pub fn format_single(item: &Value, opts: &DisplayOptions) -> String {
     if !opts.flatten.is_empty() {
         return format_list(vec![item.clone()], opts);
     }
+    if opts.filter.is_some() || !opts.sort_by.is_empty() || opts.limit.is_some() {
+        let mut items = vec![item.clone()];
+        if let Some(ref f) = opts.filter {
+            items.retain(|it| filter::matches_filter(it, f));
+        }
+        if let Some(limit) = opts.limit {
+            items.truncate(limit);
+        }
+        if items.is_empty() {
+            return String::new();
+        }
+        let sorted = sort_json_keys(&items[0]);
+        let raw_fmt = opts
+            .format
+            .as_deref()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(opts.default_format.as_str());
+        let fmt_owned = resolve_effective_format(raw_fmt, &opts.default_format);
+        let fmt = fmt_owned.as_str();
+        if fmt == "json" {
+            return format!(
+                "{}\n",
+                serde_json::to_string_pretty(&sorted).unwrap_or_default()
+            );
+        }
+        if fmt == "yaml" || fmt == "default" || fmt.is_empty() {
+            return format_yaml_single(&sorted);
+        }
+        return render_items(&[sorted], fmt, false, !opts.sort_by.is_empty());
+    }
     let sorted = sort_json_keys(item);
     let raw_fmt = opts
         .format
@@ -578,12 +640,13 @@ fn render_items_depth(
     let (kind, attrs, inner) = parse_format_expr(fmt);
     match kind.as_str() {
         "none" | "disable" => String::new(),
-        "table" => render_table(items, &attrs, &inner, explicit_sort),
+        "table" => render_table(items, &attrs, &inner, explicit_sort, depth),
         "value" => render_value(items, &attrs, &inner),
         "csv" => render_csv(items, &attrs, &inner),
         "list" => render_bullet_list(items, &attrs, &inner),
         "get" => render_value(items, &attrs, &inner),
         "object" => render_python_object(items, is_list),
+        "diff" => render_diff(items, &attrs, &inner, depth),
         "config" => {
             if inner.is_empty() {
                 render_config(items, &attrs)
@@ -1017,7 +1080,7 @@ fn render_multi(
                 out.push_str(sep);
             }
             if let Some(val) = projection::lookup_single(item, key)
-                && !val.is_null()
+                && !is_python_falsy(&val)
             {
                 let rendered = if let Value::Array(arr) = val {
                     render_items_depth(&arr, sub_fmt, true, false, depth + 1)
@@ -1347,13 +1410,22 @@ fn render_flattened_projected(
                 Value::Object(_) | Value::Array(_) => {
                     collect_flattened_triples(&val, &c.key, &mut triples);
                 }
-                _ => {
-                    if !val.is_null() {
-                        let v = projection::scalar_to_string(&val);
-                        let display_key = c.label.to_ascii_lowercase();
-                        let sort_key = camel_to_snake_key(&c.key);
-                        triples.push((sort_key, display_key, v));
+                Value::Null => {
+                    // Omit missing/undefined keys (matching upstream resource_projector + flattened_printer),
+                    // while emitting explicit JSON null values as `None`.
+                    if c.transforms.is_empty() && projection::lookup_single(item, &c.key).is_none()
+                    {
+                        continue;
                     }
+                    let display_key = c.label.to_ascii_lowercase();
+                    let sort_key = camel_to_snake_key(&c.key);
+                    triples.push((sort_key, display_key, "None".to_string()));
+                }
+                _ => {
+                    let v = projection::scalar_to_string(&val);
+                    let display_key = c.label.to_ascii_lowercase();
+                    let sort_key = camel_to_snake_key(&c.key);
+                    triples.push((sort_key, display_key, v));
                 }
             }
         }
@@ -1482,14 +1554,144 @@ fn find_matching_bracket(s: &str) -> Option<usize> {
     None
 }
 
-fn render_table(items: &[Value], attrs: &[String], inner: &str, explicit_sort: bool) -> String {
+fn is_python_falsy(val: &Value) -> bool {
+    match val {
+        Value::Null => true,
+        Value::Bool(b) => !*b,
+        Value::Number(n) => n.as_f64().is_none_or(|x| x == 0.0),
+        Value::String(s) => s.is_empty(),
+        Value::Array(a) => a.is_empty(),
+        Value::Object(m) => m.is_empty(),
+    }
+}
+
+fn py_center_pads(width: usize, text_len: usize) -> (usize, usize) {
+    let pad = width.saturating_sub(text_len);
+    let left = if !pad.is_multiple_of(2) && text_len.is_multiple_of(2) {
+        pad / 2 + 1
+    } else {
+        pad / 2
+    };
+    (left, pad - left)
+}
+
+fn render_diff(items: &[Value], attrs: &[String], inner: &str, depth: usize) -> String {
+    if depth >= MAX_FORMAT_DEPTH {
+        return String::new();
+    }
+    let cols = projection::parse_columns(inner);
+    if cols.len() < 2 {
+        return String::new();
+    }
+    let sub_fmt = extract_attr_value(attrs, "format").unwrap_or_else(|| "flattened".to_string());
+    let mut title = extract_attr_value(attrs, "title");
+    let mut out = String::new();
+    for item in items {
+        if let Some(t) = title.take() {
+            out.push_str(&t);
+            out.push('\n');
+        }
+        let v_old = projection::eval_column_value(item, &cols[0]);
+        let v_new = projection::eval_column_value(item, &cols[1]);
+        let render_one = |v: &Value| -> String {
+            if (sub_fmt == "flattened" || sub_fmt == "text")
+                && !matches!(v, Value::Object(_) | Value::Array(_))
+            {
+                let s = if v.is_null() {
+                    "None".to_string()
+                } else {
+                    projection::scalar_to_string(v)
+                };
+                format!(": {s}\n")
+            } else {
+                render_items_depth(std::slice::from_ref(v), &sub_fmt, false, false, depth + 1)
+            }
+        };
+        let old_text = render_one(&v_old);
+        let new_text = render_one(&v_new);
+        let old_lines: Vec<&str> = old_text.split('\n').collect();
+        let new_lines: Vec<&str> = new_text.split('\n').collect();
+        if old_lines == new_lines {
+            continue;
+        }
+        // Emit Python `difflib.unified_diff(old_lines, new_lines)` format (where header lines
+        // have trailing `\n` and `self._out.Print(line)` appends `\n`).
+        out.push_str("--- \n\n+++ \n\n");
+        let old_len = old_lines.len();
+        let new_len = new_lines.len();
+        out.push_str(&format!("@@ -1,{old_len} +1,{new_len} @@\n\n"));
+        // Compute simple LCS-based diff lines
+        let mut lcs = vec![vec![0usize; new_len + 1]; old_len + 1];
+        for i in (0..old_len).rev() {
+            for j in (0..new_len).rev() {
+                if old_lines[i] == new_lines[j] {
+                    lcs[i][j] = lcs[i + 1][j + 1] + 1;
+                } else {
+                    lcs[i][j] = lcs[i + 1][j].max(lcs[i][j + 1]);
+                }
+            }
+        }
+        let mut i = 0;
+        let mut j = 0;
+        while i < old_len && j < new_len {
+            if old_lines[i] == new_lines[j] {
+                out.push(' ');
+                out.push_str(old_lines[i]);
+                out.push('\n');
+                i += 1;
+                j += 1;
+            } else if lcs[i + 1][j] >= lcs[i][j + 1] {
+                out.push('-');
+                out.push_str(old_lines[i]);
+                out.push('\n');
+                i += 1;
+            } else {
+                out.push('+');
+                out.push_str(new_lines[j]);
+                out.push('\n');
+                j += 1;
+            }
+        }
+        while i < old_len {
+            out.push('-');
+            out.push_str(old_lines[i]);
+            out.push('\n');
+            i += 1;
+        }
+        while j < new_len {
+            out.push('+');
+            out.push_str(new_lines[j]);
+            out.push('\n');
+            j += 1;
+        }
+    }
+    out
+}
+
+fn render_table(
+    items: &[Value],
+    attrs: &[String],
+    inner: &str,
+    explicit_sort: bool,
+    depth: usize,
+) -> String {
     if items.is_empty() {
         return String::new();
     }
-    let mut cols = projection::parse_columns(inner);
-    if cols.is_empty() {
+    let all_cols = projection::parse_columns(inner);
+    if all_cols.is_empty() {
         return String::new();
     }
+    let subformat_cols: Vec<(usize, projection::ColumnSpec)> = all_cols
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.subformat.is_some())
+        .map(|(i, c)| (i, c.clone()))
+        .collect();
+    let mut cols: Vec<projection::ColumnSpec> = all_cols
+        .into_iter()
+        .filter(|c| c.subformat.is_none())
+        .collect();
     let no_heading = attrs
         .iter()
         .rev()
@@ -1499,15 +1701,25 @@ fn render_table(items: &[Value], attrs: &[String], inner: &str, explicit_sort: b
             _ => None,
         })
         .unwrap_or(false);
-    let boxed = attrs
+    let all_box = attrs
         .iter()
         .rev()
         .find_map(|a| match a.as_str() {
-            "box" => Some(true),
-            "no-box" => Some(false),
+            "all-box" => Some(true),
+            "no-all-box" => Some(false),
             _ => None,
         })
         .unwrap_or(false);
+    let boxed = all_box
+        || attrs
+            .iter()
+            .rev()
+            .find_map(|a| match a.as_str() {
+                "box" => Some(true),
+                "no-box" => Some(false),
+                _ => None,
+            })
+            .unwrap_or(false);
     let pad = attrs
         .iter()
         .rev()
@@ -1527,29 +1739,30 @@ fn render_table(items: &[Value], attrs: &[String], inner: &str, explicit_sort: b
         })
         .flatten();
 
-    let mut rows: Vec<Vec<String>> = Vec::with_capacity(items.len());
-    for item in items {
-        rows.push(
+    let mut rows: Vec<(usize, Vec<String>)> = Vec::with_capacity(items.len());
+    for (idx, item) in items.iter().enumerate() {
+        rows.push((
+            idx,
             cols.iter()
                 .map(|c| projection::eval_column(item, c))
                 .collect(),
-        );
+        ));
     }
 
     // Drop `:optional` columns that are completely empty across all rows (matches Python gcloud)
     let keep_indices: Vec<usize> = cols
         .iter()
         .enumerate()
-        .filter(|(i, c)| !c.optional || rows.iter().any(|r| !r[*i].is_empty()))
+        .filter(|(i, c)| !c.optional || rows.iter().any(|(_, r)| !r[*i].is_empty()))
         .map(|(i, _)| i)
         .collect();
     if keep_indices.len() < cols.len() {
         cols = keep_indices.iter().map(|&i| cols[i].clone()).collect();
-        for row in &mut rows {
+        for (_, row) in &mut rows {
             *row = keep_indices.iter().map(|&i| row[i].clone()).collect();
         }
     }
-    if cols.is_empty() {
+    if cols.is_empty() && subformat_cols.is_empty() {
         return String::new();
     }
 
@@ -1570,7 +1783,7 @@ fn render_table(items: &[Value], attrs: &[String], inner: &str, explicit_sort: b
             .collect();
         sort_cols.sort_by_key(|x| x.0);
         if !sort_cols.is_empty() {
-            rows.sort_by(|a, b| {
+            rows.sort_by(|(_, a), (_, b)| {
                 for &(_, idx, rev) in &sort_cols {
                     let ord = compare_gcloud_sort_values(&a[idx], &b[idx]);
                     let ord = if rev { ord.reverse() } else { ord };
@@ -1582,6 +1795,29 @@ fn render_table(items: &[Value], attrs: &[String], inner: &str, explicit_sort: b
             });
         }
     }
+
+    let render_row_subformats = |item: &Value, out: &mut String| {
+        for (_, sc) in &subformat_cols {
+            if let Some(ref sf) = sc.subformat {
+                let val = projection::eval_column_value(item, sc);
+                if is_python_falsy(&val) {
+                    continue;
+                }
+                let rendered = if let Value::Array(arr) = val {
+                    render_items_depth(&arr, sf, true, false, depth + 1)
+                } else {
+                    render_items_depth(&[val], sf, false, false, depth + 1)
+                };
+                for line in rendered.split('\n') {
+                    if !line.is_empty() {
+                        out.push_str("    ");
+                        out.push_str(line);
+                        out.push('\n');
+                    }
+                }
+            }
+        }
+    };
 
     // Use Unicode char counts (and max line width for multi-line cells) consistently stripping `\r`
     let split_cell_lines = |s: &str| -> Vec<String> {
@@ -1599,7 +1835,7 @@ fn render_table(items: &[Value], attrs: &[String], inner: &str, explicit_sort: b
         .iter()
         .map(|c| if no_heading { 0 } else { char_width(&c.label) })
         .collect();
-    for row in &rows {
+    for (_, row) in &rows {
         for (i, cell) in row.iter().enumerate() {
             let cw = char_width(cell);
             if cw > widths[i] {
@@ -1612,13 +1848,13 @@ fn render_table(items: &[Value], attrs: &[String], inner: &str, explicit_sort: b
 
     if boxed {
         if let Some(ref t) = title {
-            let cur_inner: usize =
-                widths.iter().map(|w| w + 2).sum::<usize>() + widths.len().saturating_sub(1);
-            let min_inner = t.chars().count() + 2;
-            if min_inner > cur_inner
-                && let Some(last_w) = widths.last_mut()
-            {
-                *last_w += min_inner - cur_inner;
+            let sum_w: usize = widths.iter().sum();
+            let tw = t.chars().count();
+            if sum_w < tw && !widths.is_empty() {
+                let extra = tw.div_ceil(widths.len());
+                for w in &mut widths {
+                    *w += extra;
+                }
             }
         }
         let inner_total_w =
@@ -1665,9 +1901,7 @@ fn render_table(items: &[Value], attrs: &[String], inner: &str, explicit_sort: b
             let box_inner = inner_total_w.max(max_t_w + 2);
             out.push_str(&format!("┌{}┐\n", "─".repeat(box_inner)));
             for tl in title_lines {
-                let pad_total = box_inner.saturating_sub(tl.chars().count());
-                let pad_left = pad_total / 2;
-                let pad_right = pad_total - pad_left;
+                let (pad_left, pad_right) = py_center_pads(box_inner, tl.chars().count());
                 out.push_str(&format!(
                     "│{}{}{}│\n",
                     " ".repeat(pad_left),
@@ -1688,9 +1922,7 @@ fn render_table(items: &[Value], attrs: &[String], inner: &str, explicit_sort: b
                 for (i, hl) in hdr_lines.iter().enumerate() {
                     let seg = hl.get(line_idx).map(|s| s.as_str()).unwrap_or("");
                     let w = widths[i];
-                    let pad_total = w.saturating_sub(seg.chars().count());
-                    let pad_left = pad_total.div_ceil(2);
-                    let pad_right = pad_total - pad_left;
+                    let (pad_left, pad_right) = py_center_pads(w, seg.chars().count());
                     out.push_str(&format!(
                         " {}{}{} │",
                         " ".repeat(pad_left),
@@ -1702,7 +1934,10 @@ fn render_table(items: &[Value], attrs: &[String], inner: &str, explicit_sort: b
             }
             out.push_str(&mid);
         }
-        for row in &rows {
+        for (row_pos, (orig_idx, row)) in rows.iter().enumerate() {
+            if all_box && row_pos > 0 {
+                out.push_str(&mid);
+            }
             let split_cells: Vec<Vec<String>> = row.iter().map(|c| split_cell_lines(c)).collect();
             let max_lines = split_cells.iter().map(|v| v.len()).max().unwrap_or(1);
             for line_idx in 0..max_lines {
@@ -1713,8 +1948,7 @@ fn render_table(items: &[Value], attrs: &[String], inner: &str, explicit_sort: b
                     let seg_w = seg.chars().count();
                     let pad_total = w.saturating_sub(seg_w);
                     if cols[i].align_center {
-                        let pl = pad_total / 2;
-                        let pr = pad_total - pl;
+                        let (pl, pr) = py_center_pads(w, seg_w);
                         out.push_str(&format!(" {}{}{} │", " ".repeat(pl), seg, " ".repeat(pr)));
                     } else if cols[i].align_right {
                         out.push_str(&format!(" {}{} │", " ".repeat(pad_total), seg));
@@ -1724,8 +1958,14 @@ fn render_table(items: &[Value], attrs: &[String], inner: &str, explicit_sort: b
                 }
                 out.push('\n');
             }
+            if !subformat_cols.is_empty() {
+                out.push_str(&bot);
+                render_row_subformats(&items[*orig_idx], &mut out);
+            }
         }
-        out.push_str(&bot);
+        if subformat_cols.is_empty() {
+            out.push_str(&bot);
+        }
         return out;
     }
 
@@ -1735,7 +1975,7 @@ fn render_table(items: &[Value], attrs: &[String], inner: &str, explicit_sort: b
             .copied()
             .fold(0usize, usize::saturating_add)
             .saturating_add(widths.len().saturating_sub(1).saturating_mul(pad));
-        let t_pad = table_width.saturating_sub(t.chars().count()) / 2;
+        let (t_pad, _) = py_center_pads(table_width, t.chars().count());
         if t_pad > 0 {
             out.push_str(&" ".repeat(t_pad));
         }
@@ -1743,7 +1983,7 @@ fn render_table(items: &[Value], attrs: &[String], inner: &str, explicit_sort: b
         out.push('\n');
     }
 
-    if !no_heading {
+    if !no_heading && !cols.is_empty() {
         let hdr_lines: Vec<Vec<String>> = cols.iter().map(|c| split_cell_lines(&c.label)).collect();
         let max_hdr = hdr_lines.iter().map(|v| v.len()).max().unwrap_or(1);
         for line_idx in 0..max_hdr {
@@ -1756,17 +1996,22 @@ fn render_table(items: &[Value], attrs: &[String], inner: &str, explicit_sort: b
             out.push('\n');
         }
     }
-    for row in &rows {
-        let split_cells: Vec<Vec<String>> = row.iter().map(|c| split_cell_lines(c)).collect();
-        let max_lines = split_cells.iter().map(|v| v.len()).max().unwrap_or(1);
-        for line_idx in 0..max_lines {
-            let line_row: Vec<String> = split_cells
-                .iter()
-                .map(|cl| cl.get(line_idx).cloned().unwrap_or_default())
-                .collect();
-            let line = format_plain_row(&line_row, &widths, &cols, pad);
-            out.push_str(line.trim_end());
-            out.push('\n');
+    for (orig_idx, row) in &rows {
+        if !cols.is_empty() {
+            let split_cells: Vec<Vec<String>> = row.iter().map(|c| split_cell_lines(c)).collect();
+            let max_lines = split_cells.iter().map(|v| v.len()).max().unwrap_or(1);
+            for line_idx in 0..max_lines {
+                let line_row: Vec<String> = split_cells
+                    .iter()
+                    .map(|cl| cl.get(line_idx).cloned().unwrap_or_default())
+                    .collect();
+                let line = format_plain_row(&line_row, &widths, &cols, pad);
+                out.push_str(line.trim_end());
+                out.push('\n');
+            }
+        }
+        if !subformat_cols.is_empty() {
+            render_row_subformats(&items[*orig_idx], &mut out);
         }
     }
     out
@@ -1789,8 +2034,7 @@ fn format_plain_row(
         if i + 1 == cells.len() && !cols[i].align_right && !cols[i].align_center {
             line.push_str(cell);
         } else if cols[i].align_center {
-            let pl = pad_total / 2;
-            let pr = pad_total - pl;
+            let (pl, pr) = py_center_pads(widths[i], cw);
             line.push_str(&" ".repeat(pl));
             line.push_str(cell);
             line.push_str(&" ".repeat(pr));

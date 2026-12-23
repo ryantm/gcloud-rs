@@ -1,6 +1,21 @@
 // Auto-generated from Google Cloud SDK 594.0.0 `googlecloudsdk.core.properties.VALUES`.
 // Complete visible + hidden property definitions, defaults, validators, choices, and multi-word sections.
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PropertyValidator {
+    AccessContextManagerOrganization,
+    AccessPolicy,
+    BuildTimeout,
+    EndpointOverride,
+    ExistingAbsoluteFilepath,
+    HumanReadableByteAmount,
+    Integer,
+    PositiveInteger,
+    Project,
+    StorageGrpcEndpointOverride,
+    UserAgentHeaderValue,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct UpstreamPropSpec {
     pub section: &'static str,
@@ -11,6 +26,7 @@ pub struct UpstreamPropSpec {
     pub is_pos_int: bool,
     pub default: Option<&'static str>,
     pub choices: &'static [&'static str],
+    pub validator: Option<PropertyValidator>,
 }
 
 pub const UPSTREAM_MULTI_SECTIONS: &[&str] = &[
@@ -44,6 +60,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::AccessContextManagerOrganization),
     },
     UpstreamPropSpec {
         section: "access_context_manager",
@@ -54,6 +71,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::AccessPolicy),
     },
     UpstreamPropSpec {
         section: "accessibility",
@@ -63,7 +81,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("False"),
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "ai",
@@ -74,6 +93,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "ai_platform",
@@ -84,6 +104,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "api_client_overrides",
@@ -94,6 +115,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "api_client_overrides",
@@ -104,6 +126,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "api_client_overrides",
@@ -114,6 +137,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "api_client_overrides",
@@ -124,6 +148,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "api_client_overrides",
@@ -134,6 +159,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "api_client_overrides",
@@ -144,6 +170,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "api_client_overrides",
@@ -154,6 +181,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "api_client_overrides",
@@ -164,6 +192,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "api_client_overrides",
@@ -174,6 +203,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "api_client_overrides",
@@ -184,6 +214,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "api_client_overrides",
@@ -194,6 +225,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "api_client_overrides",
@@ -204,6 +236,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "api_client_overrides",
@@ -214,6 +247,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "api_client_overrides",
@@ -224,6 +258,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "api_client_overrides",
@@ -234,6 +269,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "api_client_overrides",
@@ -244,6 +280,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "api_client_overrides",
@@ -254,6 +291,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -264,6 +302,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -274,6 +313,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -284,6 +324,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -294,6 +335,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -304,6 +346,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -314,6 +357,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -324,6 +368,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -334,6 +379,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -344,6 +390,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -354,6 +401,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -364,6 +412,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -374,6 +423,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -384,6 +434,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -394,6 +445,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -404,6 +456,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -414,6 +467,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -424,6 +478,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -434,6 +489,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -444,6 +500,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -454,6 +511,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -464,6 +522,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -474,6 +533,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -484,6 +544,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -494,6 +555,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -504,6 +566,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -514,6 +577,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -524,6 +588,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -534,6 +599,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -544,6 +610,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -554,6 +621,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -564,6 +632,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -574,6 +643,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -584,6 +654,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -594,6 +665,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -604,6 +676,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -614,6 +687,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -624,6 +698,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -634,6 +709,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -644,6 +720,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -654,6 +731,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -664,6 +742,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -674,6 +753,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -684,6 +764,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -694,6 +775,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -704,6 +786,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -714,6 +797,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -724,6 +808,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -734,6 +819,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -744,6 +830,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -754,6 +841,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -764,6 +852,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -774,6 +863,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -784,6 +874,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -794,6 +885,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -804,6 +896,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -814,6 +907,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -824,6 +918,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -834,6 +929,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -844,6 +940,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -854,6 +951,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -864,6 +962,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -874,6 +973,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -884,6 +984,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -894,6 +995,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -904,6 +1006,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -914,6 +1017,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -924,6 +1028,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -934,6 +1039,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -944,6 +1050,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -954,6 +1061,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -964,6 +1072,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -974,6 +1083,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -984,6 +1094,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -994,6 +1105,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1004,6 +1116,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1014,6 +1127,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1024,6 +1138,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1034,6 +1149,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1044,6 +1160,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1054,6 +1171,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1064,6 +1182,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1074,6 +1193,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1084,6 +1204,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1094,6 +1215,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1104,6 +1226,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1114,6 +1237,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1124,6 +1248,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1134,6 +1259,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1144,6 +1270,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1154,6 +1281,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1164,6 +1292,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1174,6 +1303,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1184,6 +1314,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1194,6 +1325,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1204,6 +1336,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1214,6 +1347,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1224,6 +1358,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1234,6 +1369,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1244,6 +1380,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1254,6 +1391,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1264,6 +1402,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1274,6 +1413,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1284,6 +1424,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1294,6 +1435,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1304,6 +1446,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1314,6 +1457,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1324,6 +1468,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1334,6 +1479,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1344,6 +1490,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1354,6 +1501,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1364,6 +1512,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1374,6 +1523,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1384,6 +1534,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1394,6 +1545,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1404,6 +1556,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1414,6 +1567,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1424,6 +1578,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1434,6 +1589,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1444,6 +1600,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1454,6 +1611,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1464,6 +1622,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1474,6 +1633,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1484,6 +1644,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1494,6 +1655,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1504,6 +1666,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1514,6 +1677,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1524,6 +1688,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1534,6 +1699,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1544,6 +1710,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1554,6 +1721,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1564,6 +1732,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1574,6 +1743,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1584,6 +1754,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1594,6 +1765,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1604,6 +1776,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1614,6 +1787,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1624,6 +1798,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1634,6 +1809,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1644,6 +1820,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1654,6 +1831,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1664,6 +1842,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1674,6 +1853,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1684,6 +1864,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1694,6 +1875,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1704,6 +1886,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1714,6 +1897,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1724,6 +1908,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1734,6 +1919,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1744,6 +1930,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1754,6 +1941,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1764,6 +1952,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1774,6 +1963,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1784,6 +1974,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1794,6 +1985,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1804,6 +1996,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1814,6 +2007,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1824,6 +2018,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1834,6 +2029,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1844,6 +2040,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1854,6 +2051,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1864,6 +2062,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1874,6 +2073,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1884,6 +2084,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1894,6 +2095,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1904,6 +2106,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1914,6 +2117,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1924,6 +2128,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1934,6 +2139,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1944,6 +2150,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1954,6 +2161,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1964,6 +2172,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1974,6 +2183,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1984,6 +2194,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -1994,6 +2205,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -2004,6 +2216,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -2014,6 +2227,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -2024,6 +2238,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -2034,6 +2249,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -2044,6 +2260,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::StorageGrpcEndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -2054,6 +2271,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -2064,6 +2282,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -2074,6 +2293,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -2084,6 +2304,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -2094,6 +2315,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -2104,6 +2326,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -2114,6 +2337,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -2124,6 +2348,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -2134,6 +2359,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -2144,6 +2370,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -2154,6 +2381,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -2164,6 +2392,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -2174,6 +2403,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -2184,6 +2414,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -2194,6 +2425,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -2204,6 +2436,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -2214,6 +2447,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -2224,6 +2458,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -2234,6 +2469,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -2244,6 +2480,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -2254,6 +2491,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "api_endpoint_overrides",
@@ -2264,6 +2502,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::EndpointOverride),
     },
     UpstreamPropSpec {
         section: "app",
@@ -2274,6 +2513,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::BuildTimeout),
     },
     UpstreamPropSpec {
         section: "app",
@@ -2284,6 +2524,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: Some("gcr.io/cloud-builders/docker"),
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "app",
@@ -2294,6 +2535,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "app",
@@ -2303,7 +2545,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("True"),
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "app",
@@ -2314,6 +2557,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: Some("gs://runtime-builders/"),
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "app",
@@ -2324,6 +2568,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "app",
@@ -2333,7 +2578,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("True"),
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "app",
@@ -2343,7 +2589,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: None,
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "app",
@@ -2353,7 +2600,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("True"),
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "app",
@@ -2363,7 +2611,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: None,
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "app",
@@ -2374,6 +2623,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "artifacts",
@@ -2383,7 +2633,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("False"),
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "artifacts",
@@ -2394,6 +2645,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: Some("pkg.dev"),
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "artifacts",
@@ -2404,6 +2656,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: Some("gcr.io"),
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "artifacts",
@@ -2414,6 +2667,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "artifacts",
@@ -2424,6 +2678,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: Some("1000"),
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "artifacts",
@@ -2434,6 +2689,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: Some(""),
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "artifacts",
@@ -2444,6 +2700,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "auth",
@@ -2454,6 +2711,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "auth",
@@ -2464,6 +2722,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: Some("https://accounts.google.com/o/oauth2/auth"),
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "auth",
@@ -2474,6 +2733,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "auth",
@@ -2484,6 +2744,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "auth",
@@ -2494,6 +2755,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: Some("32555940559.apps.googleusercontent.com"),
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "auth",
@@ -2504,6 +2766,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: Some("ZmssLNjJy2998hD4CTg2ejr2"),
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "auth",
@@ -2514,6 +2777,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "auth",
@@ -2523,7 +2787,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("False"),
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "auth",
@@ -2533,7 +2798,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("False"),
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "auth",
@@ -2543,7 +2809,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: None,
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "auth",
@@ -2553,7 +2820,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("False"),
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "auth",
@@ -2563,7 +2831,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("False"),
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "auth",
@@ -2574,6 +2843,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "auth",
@@ -2584,6 +2854,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "auth",
@@ -2594,6 +2865,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: Some("https://oauth2.mtls.googleapis.com/token"),
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "auth",
@@ -2603,7 +2875,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("False"),
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "auth",
@@ -2613,7 +2886,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("False"),
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "auth",
@@ -2624,6 +2898,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: Some("https://oauth2.googleapis.com/token"),
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "auth",
@@ -2634,6 +2909,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "batch",
@@ -2644,6 +2920,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "billing",
@@ -2654,6 +2931,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: Some("CURRENT_PROJECT"),
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "binauthz",
@@ -2664,6 +2942,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "builds",
@@ -2673,7 +2952,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("True"),
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "builds",
@@ -2684,6 +2964,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: Some("6"),
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "builds",
@@ -2694,6 +2975,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: Some("gcr.io/kaniko-project/executor:latest"),
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "builds",
@@ -2704,6 +2986,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "builds",
@@ -2714,6 +2997,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::BuildTimeout),
     },
     UpstreamPropSpec {
         section: "builds",
@@ -2723,7 +3007,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("False"),
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "code",
@@ -2734,6 +3019,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: Some("90s"),
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "code",
@@ -2744,6 +3030,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "code",
@@ -2754,6 +3041,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "colab",
@@ -2764,6 +3052,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "component_manager",
@@ -2774,6 +3063,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "component_manager",
@@ -2783,7 +3073,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: None,
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "component_manager",
@@ -2793,7 +3084,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: None,
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "component_manager",
@@ -2804,6 +3096,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "component_manager",
@@ -2814,6 +3107,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: Some("https://dl.google.com/dl/cloudsdk/channels/rapid/components-2.json"),
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "component_manager",
@@ -2824,6 +3118,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "composer",
@@ -2834,6 +3129,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "compute",
@@ -2843,7 +3139,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("True"),
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "compute",
@@ -2853,7 +3150,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("False"),
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "compute",
@@ -2863,7 +3161,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("False"),
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "compute",
@@ -2874,6 +3173,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: Some("3"),
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "compute",
@@ -2884,6 +3184,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: Some("20"),
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "compute",
@@ -2893,7 +3194,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("False"),
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "compute",
@@ -2904,6 +3206,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "compute",
@@ -2914,6 +3217,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "compute",
@@ -2923,7 +3227,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("False"),
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "compute",
@@ -2934,6 +3239,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "config_delivery",
@@ -2944,6 +3250,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "container",
@@ -2953,7 +3260,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("True"),
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "container",
@@ -2964,6 +3272,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::BuildTimeout),
     },
     UpstreamPropSpec {
         section: "container",
@@ -2974,6 +3283,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "container",
@@ -2983,7 +3293,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("False"),
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "container",
@@ -2993,7 +3304,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("False"),
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "container_attached",
@@ -3004,6 +3316,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "container_aws",
@@ -3014,6 +3327,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "container_azure",
@@ -3024,6 +3338,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "container_bare_metal",
@@ -3034,6 +3349,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "container_vmware",
@@ -3044,6 +3360,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "context_aware",
@@ -3053,7 +3370,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("False"),
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "context_aware",
@@ -3064,6 +3382,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::ExistingAbsoluteFilepath),
     },
     UpstreamPropSpec {
         section: "context_aware",
@@ -3074,6 +3393,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::ExistingAbsoluteFilepath),
     },
     UpstreamPropSpec {
         section: "context_aware",
@@ -3083,7 +3403,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("False"),
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "context_aware",
@@ -3093,7 +3414,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("True"),
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "context_aware",
@@ -3103,7 +3425,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("False"),
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "core",
@@ -3114,6 +3437,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "core",
@@ -3124,6 +3448,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "core",
@@ -3134,6 +3459,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &["readonly"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "core",
@@ -3143,7 +3469,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("True"),
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "core",
@@ -3153,7 +3480,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("off"),
-        choices: &["normal", "off", "testing"],
+        choices: &["off", "normal", "testing"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "core",
@@ -3164,6 +3492,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: Some("python"),
         choices: &["declarative", "python"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "core",
@@ -3173,7 +3502,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("standard"),
-        choices: &["detailed", "standard"],
+        choices: &["standard", "detailed"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "core",
@@ -3184,6 +3514,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "core",
@@ -3194,6 +3525,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::ExistingAbsoluteFilepath),
     },
     UpstreamPropSpec {
         section: "core",
@@ -3214,6 +3546,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
             "object",
             "text",
         ],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "core",
@@ -3223,7 +3556,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: None,
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "core",
@@ -3233,7 +3567,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: None,
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "core",
@@ -3243,7 +3578,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: None,
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "core",
@@ -3253,7 +3589,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: None,
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "core",
@@ -3263,7 +3600,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("False"),
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "core",
@@ -3273,7 +3611,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: None,
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "core",
@@ -3283,7 +3622,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: None,
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "core",
@@ -3293,7 +3633,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("False"),
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "core",
@@ -3303,7 +3644,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("False"),
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "core",
@@ -3324,6 +3666,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
             "object",
             "text",
         ],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "core",
@@ -3334,6 +3677,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "core",
@@ -3344,6 +3688,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: Some("NORMAL"),
         choices: &["NORMAL", "OFF", "TESTING"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "core",
@@ -3354,6 +3699,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: Some("none"),
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "core",
@@ -3363,7 +3709,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("False"),
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "core",
@@ -3373,7 +3720,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("True"),
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "core",
@@ -3383,7 +3731,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("False"),
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "core",
@@ -3393,7 +3742,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("False"),
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "core",
@@ -3404,6 +3754,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: Some("30"),
         choices: &[],
+        validator: Some(PropertyValidator::Integer),
     },
     UpstreamPropSpec {
         section: "core",
@@ -3414,6 +3765,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: Some("True"),
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "core",
@@ -3423,7 +3775,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("True"),
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "core",
@@ -3433,7 +3786,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: None,
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "core",
@@ -3443,7 +3797,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: None,
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "core",
@@ -3453,7 +3808,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: None,
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "core",
@@ -3464,6 +3820,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::Project),
     },
     UpstreamPropSpec {
         section: "core",
@@ -3474,6 +3831,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "core",
@@ -3484,6 +3842,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "core",
@@ -3494,6 +3853,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: Some("flags"),
         choices: &["flags", "gri"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "core",
@@ -3503,7 +3863,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("True"),
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "core",
@@ -3513,7 +3874,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("never"),
-        choices: &["always", "log", "never", "terminal"],
+        choices: &["always", "log", "terminal", "never"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "core",
@@ -3524,6 +3886,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "core",
@@ -3534,6 +3897,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: Some("googleapis.com"),
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "core",
@@ -3543,7 +3907,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("False"),
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "core",
@@ -3553,7 +3918,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("True"),
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "core",
@@ -3564,6 +3930,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "dataflow",
@@ -3573,7 +3940,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("False"),
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "dataflow",
@@ -3583,7 +3951,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("False"),
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "dataflow",
@@ -3593,7 +3962,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("False"),
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "datafusion",
@@ -3604,6 +3974,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "datapipelines",
@@ -3613,7 +3984,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("False"),
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "datapipelines",
@@ -3623,7 +3995,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("False"),
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "dataplex",
@@ -3634,6 +4007,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "dataplex",
@@ -3644,6 +4018,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "dataplex",
@@ -3654,6 +4029,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "dataplex",
@@ -3664,6 +4040,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "dataproc",
@@ -3674,6 +4051,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "dataproc",
@@ -3684,6 +4062,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "declarative",
@@ -3694,6 +4073,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: Some("kcc"),
         choices: &["dcl", "kcc"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "declarative",
@@ -3704,6 +4084,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: Some("krm"),
         choices: &["krm", "terraform"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "deploy",
@@ -3714,6 +4095,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "deploy",
@@ -3724,6 +4106,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "deployment_manager",
@@ -3733,7 +4116,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("False"),
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "devshell",
@@ -3744,6 +4128,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: Some("gcr.io/dev_con/cloud-dev-common:prod"),
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "devshell",
@@ -3754,6 +4139,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: Some("gcr.io/google_appengine/faux-metadata:latest"),
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "diagnostics",
@@ -3764,6 +4150,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "edge_container",
@@ -3774,6 +4161,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "emulator",
@@ -3784,6 +4172,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: Some("localhost:8086"),
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "emulator",
@@ -3794,6 +4183,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "emulator",
@@ -3804,6 +4194,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: Some("localhost:8081"),
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "emulator",
@@ -3814,6 +4205,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "emulator",
@@ -3824,6 +4216,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: Some("localhost:8085"),
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "eventarc",
@@ -3834,6 +4227,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "filestore",
@@ -3844,6 +4238,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "filestore",
@@ -3854,6 +4249,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "filestore",
@@ -3864,6 +4260,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "functions",
@@ -3873,7 +4270,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("False"),
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "functions",
@@ -3884,6 +4282,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: Some("us-central1"),
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "functions",
@@ -3893,7 +4292,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("False"),
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "gcloudignore",
@@ -3903,7 +4303,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("True"),
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "gkebackup",
@@ -3914,6 +4315,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: Some("-"),
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "gkebackup",
@@ -3924,6 +4326,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: Some("-"),
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "gkebackup",
@@ -3934,6 +4337,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: Some("-"),
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "gkebackup",
@@ -3944,6 +4348,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: Some("-"),
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "gkebackup",
@@ -3954,6 +4359,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: Some("-"),
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "gkehub",
@@ -3964,6 +4370,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: Some("global"),
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "grpc",
@@ -3973,7 +4380,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("False"),
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "grpc",
@@ -3984,6 +4392,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: Some("0"),
         choices: &[],
+        validator: Some(PropertyValidator::Integer),
     },
     UpstreamPropSpec {
         section: "grpc",
@@ -3994,6 +4403,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: true,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::PositiveInteger),
     },
     UpstreamPropSpec {
         section: "healthcare",
@@ -4004,6 +4414,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "healthcare",
@@ -4014,6 +4425,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: Some("us-central1"),
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "infra-manager",
@@ -4024,6 +4436,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "interactive",
@@ -4033,7 +4446,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("True"),
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "interactive",
@@ -4043,7 +4457,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("False"),
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "interactive",
@@ -4054,6 +4469,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: Some("4"),
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "interactive",
@@ -4064,6 +4480,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: Some(""),
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "interactive",
@@ -4073,7 +4490,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("False"),
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "interactive",
@@ -4084,6 +4502,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: Some("False"),
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "interactive",
@@ -4094,6 +4513,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: Some("10"),
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "interactive",
@@ -4103,7 +4523,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("False"),
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "interactive",
@@ -4113,7 +4534,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("False"),
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "interactive",
@@ -4124,6 +4546,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: Some("True"),
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "interactive",
@@ -4133,7 +4556,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("False"),
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "interactive",
@@ -4143,7 +4567,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("False"),
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "interactive",
@@ -4154,6 +4579,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: Some("$ "),
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "interactive",
@@ -4163,7 +4589,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("True"),
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "interactive",
@@ -4173,7 +4600,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("False"),
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "kuberun",
@@ -4184,6 +4612,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "kuberun",
@@ -4194,6 +4623,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "kuberun",
@@ -4204,6 +4634,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "kuberun",
@@ -4213,7 +4644,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: None,
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "kuberun",
@@ -4224,6 +4656,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "kuberun",
@@ -4234,6 +4667,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "kuberun",
@@ -4243,7 +4677,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: None,
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "looker",
@@ -4254,6 +4689,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "lustre",
@@ -4264,6 +4700,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "media_asset",
@@ -4274,6 +4711,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: Some("us-central1"),
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "memcache",
@@ -4284,6 +4722,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "metastore",
@@ -4294,6 +4733,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "metastore",
@@ -4304,6 +4744,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &["developer", "enterprise"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "metrics",
@@ -4314,6 +4755,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "metrics",
@@ -4324,6 +4766,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "metrics",
@@ -4334,6 +4777,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::UserAgentHeaderValue),
     },
     UpstreamPropSpec {
         section: "metrics",
@@ -4344,6 +4788,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "metrics",
@@ -4354,6 +4799,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::UserAgentHeaderValue),
     },
     UpstreamPropSpec {
         section: "ml_engine",
@@ -4364,6 +4810,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "ml_engine",
@@ -4374,6 +4821,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "ml_engine",
@@ -4384,6 +4832,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: Some("60"),
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "mps",
@@ -4394,6 +4843,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "netapp",
@@ -4404,6 +4854,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "notebooks",
@@ -4414,6 +4865,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "privateca",
@@ -4424,6 +4876,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "proxy",
@@ -4434,6 +4887,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "proxy",
@@ -4444,6 +4898,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "proxy",
@@ -4454,6 +4909,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "proxy",
@@ -4464,6 +4920,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: Some("True"),
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "proxy",
@@ -4474,6 +4931,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &["http", "http_no_tunnel", "socks4", "socks5"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "proxy",
@@ -4484,6 +4942,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "pubsub",
@@ -4493,7 +4952,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("False"),
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "redis",
@@ -4504,6 +4964,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "regional",
@@ -4513,7 +4974,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: None,
-        choices: &["not-supported", "required", "supported"],
+        choices: &["supported", "required", "not-supported"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "regional",
@@ -4524,6 +4986,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &["global", "regional", "regional-preferred"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "resource_policy",
@@ -4534,6 +4997,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "run",
@@ -4544,6 +5008,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "run",
@@ -4554,6 +5019,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "run",
@@ -4564,6 +5030,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "run",
@@ -4573,7 +5040,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("managed"),
-        choices: &["gke", "kubernetes", "managed"],
+        choices: &["gke", "managed", "kubernetes"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "run",
@@ -4584,6 +5052,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "scc",
@@ -4594,6 +5063,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "scc",
@@ -4604,6 +5074,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "secrets",
@@ -4614,6 +5085,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "secrets",
@@ -4624,6 +5096,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &["automatic", "user-managed"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "servicehealth",
@@ -4634,6 +5107,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: Some("global"),
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "softwaredeliverytrust",
@@ -4644,6 +5118,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "spanner",
@@ -4654,6 +5129,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "ssh",
@@ -4663,7 +5139,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("True"),
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "ssh",
@@ -4673,7 +5150,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("True"),
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "storage",
@@ -4684,6 +5162,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "storage",
@@ -4693,7 +5172,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("True"),
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "storage",
@@ -4704,6 +5184,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: Some("1"),
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "storage",
@@ -4713,7 +5194,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("False"),
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "storage",
@@ -4724,6 +5206,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: Some("100Mi"),
         choices: &[],
+        validator: Some(PropertyValidator::HumanReadableByteAmount),
     },
     UpstreamPropSpec {
         section: "storage",
@@ -4733,7 +5216,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("if_fast_else_fail"),
-        choices: &["always", "if_fast_else_fail", "if_fast_else_skip", "never"],
+        choices: &["if_fast_else_fail", "if_fast_else_skip", "always", "never"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "storage",
@@ -4743,7 +5227,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("True"),
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "storage",
@@ -4753,7 +5238,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("True"),
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "storage",
@@ -4764,6 +5250,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: Some("100Mi"),
         choices: &[],
+        validator: Some(PropertyValidator::HumanReadableByteAmount),
     },
     UpstreamPropSpec {
         section: "storage",
@@ -4773,7 +5260,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("True"),
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "storage",
@@ -4784,6 +5272,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: Some("256Ki"),
         choices: &[],
+        validator: Some(PropertyValidator::HumanReadableByteAmount),
     },
     UpstreamPropSpec {
         section: "storage",
@@ -4793,7 +5282,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("True"),
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "storage",
@@ -4803,7 +5293,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("False"),
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "storage",
@@ -4813,7 +5304,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("True"),
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "storage",
@@ -4824,6 +5316,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: Some("2"),
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "storage",
@@ -4834,6 +5327,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "storage",
@@ -4844,6 +5338,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: Some("https://storage.googleapis.com"),
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "storage",
@@ -4854,6 +5349,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "storage",
@@ -4864,6 +5360,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: Some("v1"),
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "storage",
@@ -4874,6 +5371,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "storage",
@@ -4884,6 +5382,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: Some("23"),
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "storage",
@@ -4894,6 +5393,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: Some("32"),
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "storage",
@@ -4904,6 +5404,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: Some("8Mi"),
         choices: &[],
+        validator: Some(PropertyValidator::HumanReadableByteAmount),
     },
     UpstreamPropSpec {
         section: "storage",
@@ -4914,6 +5415,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: Some("8Mi"),
         choices: &[],
+        validator: Some(PropertyValidator::HumanReadableByteAmount),
     },
     UpstreamPropSpec {
         section: "storage",
@@ -4923,7 +5425,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: None,
-        choices: &["fork", "forkserver", "spawn"],
+        choices: &["fork", "spawn", "forkserver"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "storage",
@@ -4933,7 +5436,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("True"),
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "storage",
@@ -4946,6 +5450,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
             "/gcloud/tmp/parallel_composite_uploads/see_gcloud_storage_cp_help_for_details/",
         ),
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "storage",
@@ -4956,6 +5461,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: Some("50M"),
         choices: &[],
+        validator: Some(PropertyValidator::HumanReadableByteAmount),
     },
     UpstreamPropSpec {
         section: "storage",
@@ -4965,7 +5471,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: None,
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "storage",
@@ -4976,6 +5483,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: Some("150M"),
         choices: &[],
+        validator: Some(PropertyValidator::HumanReadableByteAmount),
     },
     UpstreamPropSpec {
         section: "storage",
@@ -4985,7 +5493,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("False"),
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "storage",
@@ -4995,7 +5504,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("json"),
-        choices: &["grpc_with_json_fallback", "json"],
+        choices: &["json", "grpc_with_json_fallback"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "storage",
@@ -5006,6 +5516,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "storage",
@@ -5016,6 +5527,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: Some("8Mi"),
         choices: &[],
+        validator: Some(PropertyValidator::HumanReadableByteAmount),
     },
     UpstreamPropSpec {
         section: "storage",
@@ -5026,6 +5538,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: Some("/home/ryantm/.config/gcloud/surface_data/storage/rsync_files"),
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "storage",
@@ -5036,6 +5549,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: Some("32000"),
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "storage",
@@ -5045,7 +5559,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: None,
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "storage",
@@ -5056,6 +5571,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "storage",
@@ -5066,6 +5582,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::HumanReadableByteAmount),
     },
     UpstreamPropSpec {
         section: "storage",
@@ -5076,6 +5593,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "storage",
@@ -5086,6 +5604,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: Some(PropertyValidator::HumanReadableByteAmount),
     },
     UpstreamPropSpec {
         section: "storage",
@@ -5095,7 +5614,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("True"),
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "storage",
@@ -5106,6 +5626,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: Some("/home/ryantm/.config/gcloud/surface_data/storage/symlink_placeholders"),
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "storage",
@@ -5116,6 +5637,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: true,
         default: Some("1"),
         choices: &[],
+        validator: Some(PropertyValidator::PositiveInteger),
     },
     UpstreamPropSpec {
         section: "storage",
@@ -5126,6 +5648,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "storage",
@@ -5136,6 +5659,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: Some("/home/ryantm/.config/gcloud/surface_data/storage/tracker_files"),
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "storage",
@@ -5146,6 +5670,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: Some("100Mi"),
         choices: &[],
+        validator: Some(PropertyValidator::HumanReadableByteAmount),
     },
     UpstreamPropSpec {
         section: "storage",
@@ -5155,7 +5680,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: None,
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "storage",
@@ -5165,7 +5691,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("False"),
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "storage",
@@ -5175,7 +5702,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("False"),
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "storage",
@@ -5185,7 +5713,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("True"),
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "storage",
@@ -5195,7 +5724,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("False"),
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "storage",
@@ -5205,7 +5735,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("True"),
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "storage",
@@ -5215,7 +5746,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("True"),
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "storage",
@@ -5225,7 +5757,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("False"),
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "storage",
@@ -5235,7 +5768,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("False"),
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "storage",
@@ -5245,7 +5779,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("True"),
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "storage",
@@ -5255,7 +5790,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("False"),
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "survey",
@@ -5265,7 +5801,8 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_nonneg_int: false,
         is_pos_int: false,
         default: Some("False"),
-        choices: &[],
+        choices: &["true", "false"],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "test",
@@ -5276,6 +5813,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "test",
@@ -5286,6 +5824,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "transcoder",
@@ -5296,6 +5835,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "transfer",
@@ -5306,6 +5846,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: Some("3000"),
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "vector_search",
@@ -5316,6 +5857,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "vmware",
@@ -5326,6 +5868,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: Some("c1-highmem-72-metal"),
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "vmware",
@@ -5336,6 +5879,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: Some("us-central1"),
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "web3",
@@ -5346,6 +5890,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: Some("us-central1"),
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "workflows",
@@ -5356,6 +5901,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: Some("us-central1"),
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "workstations",
@@ -5366,6 +5912,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "workstations",
@@ -5376,6 +5923,7 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
     UpstreamPropSpec {
         section: "workstations",
@@ -5386,5 +5934,6 @@ pub const UPSTREAM_ALL_PROPERTIES: &[UpstreamPropSpec] = &[
         is_pos_int: false,
         default: None,
         choices: &[],
+        validator: None,
     },
 ];

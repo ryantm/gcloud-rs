@@ -217,11 +217,21 @@ impl ConfigStore {
                 sections.entry(current_section.clone()).or_default();
                 continue;
             }
-            if let Some((k, v)) = line.split_once('=') {
-                sections
-                    .entry(current_section.clone())
-                    .or_default()
-                    .insert(k.trim().to_string(), v.trim().replace("%%", "%"));
+            let delim_pos = match (line.find('='), line.find(':')) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+            if let Some(pos) = delim_pos {
+                let k = line[..pos].trim().to_ascii_lowercase();
+                let v = line[pos + 1..].trim().replace("%%", "%");
+                if !k.is_empty() {
+                    sections
+                        .entry(current_section.clone())
+                        .or_default()
+                        .insert(k, v);
+                }
             }
         }
         sections
@@ -469,56 +479,20 @@ impl ConfigStore {
                 message: format!("Invalid property name [{section}/{name}]."),
             });
         }
-        if section == "core" && name == "project" {
-            if value.is_empty() {
-                return Err(GcloudError::CommandError {
-                    command: "gcloud.config.set".into(),
-                    message: "The project property is set to the empty string, which is invalid."
-                        .into(),
-                });
+        let prop_spec = crate::upstream_properties::UPSTREAM_ALL_PROPERTIES
+            .iter()
+            .find(|p| p.section == section && p.name == name);
+        if let Some(spec) = prop_spec {
+            if let Some(validator) = spec.validator {
+                Self::run_property_validator(validator, section, name, value)?;
             }
-            if !is_valid_project_id(value) {
-                return Err(GcloudError::CommandError {
-                    command: "gcloud.config.set".into(),
-                    message: format!(
-                        "Invalid value [{value}] for property [core/project]: Project IDs must be lowercase letters, digits, or hyphens (with optional domain prefix)."
-                    ),
-                });
-            }
-        }
-        if section == "api_endpoint_overrides" && !value.is_empty() {
-            let valid_scheme = value.starts_with("http://") || value.starts_with("https://");
-            if !valid_scheme || !value.ends_with('/') {
-                return Err(GcloudError::CommandError {
-                    command: "gcloud.config.set".into(),
-                    message: format!(
-                        "Invalid value [{value}] for property [{section}/{name}]: The endpoint override must be a valid URL starting with http:// or https:// and ending with a trailing slash ('/')."
-                    ),
-                });
-            }
-        }
-        if section == "core" && name == "custom_ca_certs_file" && !value.is_empty() {
-            let p = Path::new(value);
-            if !p.is_absolute() || !p.exists() {
-                return Err(GcloudError::CommandError {
-                    command: "gcloud.config.set".into(),
-                    message: format!(
-                        "Invalid value [{value}] for property [core/custom_ca_certs_file]: must be an existing absolute file path."
-                    ),
-                });
-            }
-        }
-        if section == "metrics"
-            && matches!(name, "environment" | "request_attribution")
-            && !value.is_empty()
-            && value.bytes().any(|b| b <= 0x20 || b == 0x7f)
-        {
-            return Err(GcloudError::CommandError {
-                command: "gcloud.config.set".into(),
-                message: format!(
-                    "Invalid value [{value}] for property [{section}/{name}]: must not contain whitespace or control characters."
-                ),
-            });
+        } else if section == "api_endpoint_overrides" {
+            Self::run_property_validator(
+                crate::upstream_properties::PropertyValidator::EndpointOverride,
+                section,
+                name,
+                value,
+            )?;
         }
         if section == "core" && name == "universe_domain" && !is_valid_universe_domain(value.trim())
         {
@@ -528,6 +502,122 @@ impl ConfigStore {
                     "Invalid value [{value}] for property [core/universe_domain]: must be a valid DNS hostname."
                 ),
             });
+        }
+        Ok(())
+    }
+
+    fn run_property_validator(
+        validator: crate::upstream_properties::PropertyValidator,
+        section: &str,
+        name: &str,
+        value: &str,
+    ) -> Result<()> {
+        use crate::upstream_properties::PropertyValidator as PV;
+        let err = |msg: String| GcloudError::CommandError {
+            command: "gcloud.config.set".into(),
+            message: msg,
+        };
+        match validator {
+            PV::Project => {
+                if value.is_empty() {
+                    return Err(err(
+                        "The project property is set to the empty string, which is invalid.".into(),
+                    ));
+                }
+                if !is_valid_project_id(value) {
+                    return Err(err(format!(
+                        "Invalid value [{value}] for property [core/project]: Project IDs must be lowercase letters, digits, or hyphens (with optional domain prefix)."
+                    )));
+                }
+            }
+            PV::EndpointOverride => {
+                if !is_valid_endpoint_override(value) {
+                    return Err(err(format!(
+                        "The endpoint_overrides property must be an absolute URI beginning with http:// or https:// and ending with a trailing '/'. [{value}] is not a valid endpoint override."
+                    )));
+                }
+            }
+            PV::StorageGrpcEndpointOverride => {
+                if !is_valid_storage_grpc_endpoint_override(value) {
+                    return Err(err(format!(
+                        "The endpoint_overrides property must be an absolute URI (http:// or https:// ending with '/'), a gRPC Target (dns:///, google-c2p:///), or a valid hostname:port. [{value}] is not a valid endpoint override."
+                    )));
+                }
+            }
+            PV::ExistingAbsoluteFilepath => {
+                let p = Path::new(value);
+                if !p.is_file() {
+                    return Err(err("The provided path must exist.".into()));
+                }
+                if !p.is_absolute() {
+                    return Err(err("The provided path must be absolute.".into()));
+                }
+            }
+            PV::UserAgentHeaderValue => {
+                if value.trim().is_empty() {
+                    return Err(err("Value cannot be empty or whitespace only.".into()));
+                }
+                if value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+                    return Err(err(
+                        "Value cannot contain newline or control characters.".into()
+                    ));
+                }
+                if !value.is_ascii() {
+                    return Err(err("Value must contain only ASCII characters.".into()));
+                }
+            }
+            PV::AccessPolicy => {
+                if value.is_empty() || !value.chars().all(|c| c.is_ascii_digit()) {
+                    return Err(err(
+                        "The access_context_manager.policy property must be set to the policy number, not a string.".into(),
+                    ));
+                }
+            }
+            PV::AccessContextManagerOrganization => {
+                if value.is_empty() || !value.chars().all(|c| c.is_ascii_digit()) {
+                    return Err(err(
+                        "The access_context_manager.organization property must be set to the organization ID number, not a string.".into(),
+                    ));
+                }
+            }
+            PV::BuildTimeout => {
+                if !is_valid_positive_duration(value) {
+                    return Err(err("Timeout must be a positive time duration.".into()));
+                }
+            }
+            PV::HumanReadableByteAmount => {
+                if !is_valid_human_readable_byte_amount(value) {
+                    return Err(err(format!(
+                        "Invalid value [{value}] for property [{section}/{name}]: expected a human-readable byte amount (e.g., 100MiB)."
+                    )));
+                }
+            }
+            PV::Integer => match value.trim().parse::<i64>() {
+                Ok(n) if n >= 0 => {}
+                Ok(_) => {
+                    return Err(err(format!(
+                        "The value [{value}] is not valid. Only integer values greater than or equal to 0 are allowed."
+                    )));
+                }
+                Err(_) => {
+                    return Err(err(format!(
+                        "The value [{value}] is not valid. Only integer values are allowed."
+                    )));
+                }
+            },
+            PV::PositiveInteger => match value.trim().parse::<i64>() {
+                Ok(n) if n > 0 => {}
+                Ok(_) => {
+                    return Err(err(format!(
+                        "The value [{value}] is not valid. Only positive integer values are allowed."
+                    )));
+                }
+                Err(_) => {
+                    return Err(err(format!(
+                        "The value [{value}] is not valid. Only integer values are allowed."
+                    )));
+                }
+            },
         }
         Ok(())
     }
@@ -1342,6 +1432,316 @@ impl RuntimeContext {
             os_release,
             req_attr
         )
+    }
+}
+
+fn is_valid_netloc_host(host: &str) -> bool {
+    if host.is_empty() {
+        return false;
+    }
+    // IPv6 literal (with or without brackets)
+    let stripped_v6 = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    if stripped_v6.contains(':')
+        && stripped_v6
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() || c == ':')
+        && stripped_v6.chars().any(|c| c.is_ascii_hexdigit())
+    {
+        return true;
+    }
+    // IPv4 address
+    let parts: Vec<&str> = host.split('.').collect();
+    if parts.len() == 4
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.len() <= 3 && p.chars().all(|c| c.is_ascii_digit()))
+    {
+        return true;
+    }
+    // Domain name or localhost: starts with alnum, length >= 2, chars in [A-Za-z0-9-.]
+    let bytes = host.as_bytes();
+    bytes.len() >= 2
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'.')
+}
+
+fn split_host_and_optional_port(authority: &str) -> Option<(&str, Option<&str>)> {
+    if authority.is_empty() {
+        return None;
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let close = rest.find(']')?;
+        let host = &authority[..=close + 1];
+        let after = &rest[close + 1..];
+        if after.is_empty() {
+            return Some((host, None));
+        }
+        let port = after.strip_prefix(':')?;
+        if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        return Some((host, Some(port)));
+    }
+    // If multiple colons, treat as bare IPv6 without port
+    let colon_count = authority.bytes().filter(|&b| b == b':').count();
+    if colon_count > 1 {
+        return Some((authority, None));
+    }
+    if let Some((h, p)) = authority.split_once(':') {
+        if p.is_empty() || !p.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        return Some((h, Some(p)));
+    }
+    Some((authority, None))
+}
+
+fn is_valid_endpoint_override(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    let rest = if lower.starts_with("https://") {
+        &value[8..]
+    } else if lower.starts_with("http://") {
+        &value[7..]
+    } else {
+        return false;
+    };
+    let Some(slash_idx) = rest.find(['/', '?']) else {
+        return false;
+    };
+    let authority = &rest[..slash_idx];
+    let tail = &rest[slash_idx..];
+    if !tail.ends_with('/') || tail.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let Some((host, _port)) = split_host_and_optional_port(authority) else {
+        return false;
+    };
+    is_valid_netloc_host(host)
+}
+
+fn is_valid_storage_grpc_endpoint_override(value: &str) -> bool {
+    if is_valid_endpoint_override(value) {
+        return true;
+    }
+    let lower = value.to_ascii_lowercase();
+    if let Some(rest) = lower
+        .strip_prefix("dns:///")
+        .or_else(|| lower.strip_prefix("google-c2p:///"))
+    {
+        let orig_rest = &value[value.len() - rest.len()..];
+        let (authority, tail) = match orig_rest.find(['/', '?']) {
+            Some(idx) => (&orig_rest[..idx], Some(&orig_rest[idx..])),
+            None => (orig_rest, None),
+        };
+        if let Some(t) = tail
+            && (!t.ends_with('/') || t.chars().any(char::is_whitespace))
+        {
+            return false;
+        }
+        if let Some((host, _)) = split_host_and_optional_port(authority) {
+            return is_valid_netloc_host(host);
+        }
+        return false;
+    }
+    // Pure gRPC: host:port
+    if let Some((host, Some(_port))) = split_host_and_optional_port(value) {
+        return is_valid_netloc_host(host);
+    }
+    false
+}
+
+/// Parse an upstream `times.ParseDuration` shorthand or ISO-8601 duration into signed seconds.
+/// Supports optional leading `+`/`-`, ISO-8601 (`P[nY][nM][nW][nD][T[nH][nM][nS]]`),
+/// and shorthand (`10`, `30s`, `2m`, `1h30m`, `500ms`, `1d`, etc.).
+pub fn parse_duration_seconds(raw: &str, default_suffix: &str) -> std::result::Result<f64, String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err("Duration cannot be empty.".into());
+    }
+    let (sign, body) = if let Some(rest) = s.strip_prefix('-') {
+        (-1.0f64, rest)
+    } else if let Some(rest) = s.strip_prefix('+') {
+        (1.0f64, rest)
+    } else {
+        (1.0f64, s)
+    };
+    if body.is_empty() {
+        return Err(format!("Invalid duration [{raw}]."));
+    }
+    let upper = body.to_ascii_uppercase();
+    if let Some(iso) = upper.strip_prefix('P') {
+        if iso.is_empty() || iso == "T" {
+            return Err(format!("Invalid ISO-8601 duration [{raw}]."));
+        }
+        let mut total = 0.0f64;
+        let mut in_time = false;
+        let mut num_buf = String::new();
+        let mut any_unit = false;
+        for ch in iso.chars() {
+            if ch == 'T' {
+                if in_time || !num_buf.is_empty() {
+                    return Err(format!("Invalid ISO-8601 duration [{raw}]."));
+                }
+                in_time = true;
+                continue;
+            }
+            if ch.is_ascii_digit() || ch == '.' {
+                num_buf.push(ch);
+                continue;
+            }
+            if num_buf.is_empty() {
+                return Err(format!(
+                    "Duration unit '{ch}' must be preceded by a number."
+                ));
+            }
+            let val: f64 = num_buf
+                .parse()
+                .map_err(|_| format!("Invalid number '{num_buf}' in duration [{raw}]."))?;
+            num_buf.clear();
+            let mult = match (in_time, ch) {
+                (false, 'Y') => 365.0 * 86400.0,
+                (false, 'M') => 30.0 * 86400.0,
+                (false, 'W') => 7.0 * 86400.0,
+                (false, 'D') => 86400.0,
+                (true, 'H') => 3600.0,
+                (true, 'M') => 60.0,
+                (true, 'S') => 1.0,
+                _ => {
+                    return Err(format!("Unknown duration unit '{ch}' in [{raw}]."));
+                }
+            };
+            total += val * mult;
+            any_unit = true;
+        }
+        if !num_buf.is_empty() || !any_unit {
+            return Err(format!("Invalid ISO-8601 duration [{raw}]."));
+        }
+        return Ok(sign * total);
+    }
+
+    // Bare number -> use default_suffix
+    if body.chars().all(|c| c.is_ascii_digit() || c == '.') {
+        let val: f64 = body
+            .parse()
+            .map_err(|_| format!("Invalid duration [{raw}]."))?;
+        let mult = duration_unit_mult(default_suffix)
+            .ok_or_else(|| format!("Invalid default suffix [{default_suffix}]."))?;
+        return Ok(sign * val * mult);
+    }
+
+    // Shorthand like `2m`, `1h30m`, `500ms`, `1.5s`
+    let mut total = 0.0f64;
+    let mut chars = body.chars().peekable();
+    let mut any = false;
+    while let Some(&c) = chars.peek() {
+        if c.is_ascii_whitespace() {
+            chars.next();
+            continue;
+        }
+        let mut num_buf = String::new();
+        while let Some(&ch) = chars.peek() {
+            if ch.is_ascii_digit() || ch == '.' {
+                num_buf.push(ch);
+                chars.next();
+            } else {
+                break;
+            }
+        }
+        let mut unit_buf = String::new();
+        while let Some(&ch) = chars.peek() {
+            if ch.is_ascii_alphabetic() {
+                unit_buf.push(ch);
+                chars.next();
+            } else {
+                break;
+            }
+        }
+        if num_buf.is_empty() {
+            let bad = if unit_buf.is_empty() {
+                chars.next().map(|x| x.to_string()).unwrap_or_default()
+            } else {
+                unit_buf
+            };
+            return Err(format!(
+                "Duration unit '{bad}' must be preceded by a number."
+            ));
+        }
+        let val: f64 = num_buf
+            .parse()
+            .map_err(|_| format!("Invalid number '{num_buf}' in duration [{raw}]."))?;
+        let unit_str = if unit_buf.is_empty() {
+            default_suffix
+        } else {
+            unit_buf.as_str()
+        };
+        let mult = duration_unit_mult(unit_str)
+            .ok_or_else(|| format!("Unknown duration unit '{unit_str}' in [{raw}]."))?;
+        total += val * mult;
+        any = true;
+    }
+    if !any {
+        return Err(format!("Invalid duration [{raw}]."));
+    }
+    Ok(sign * total)
+}
+
+fn duration_unit_mult(unit: &str) -> Option<f64> {
+    match unit.to_ascii_lowercase().as_str() {
+        "ns" => Some(1e-9),
+        "us" => Some(1e-6),
+        "ms" => Some(1e-3),
+        "s" => Some(1.0),
+        "m" => Some(60.0),
+        "h" => Some(3600.0),
+        "d" => Some(86400.0),
+        "w" => Some(7.0 * 86400.0),
+        "y" => Some(365.0 * 86400.0),
+        _ => None,
+    }
+}
+
+fn is_valid_positive_duration(raw: &str) -> bool {
+    parse_duration_seconds(raw, "s").is_ok_and(|secs| secs > 0.0)
+}
+
+fn is_valid_human_readable_byte_amount(raw: &str) -> bool {
+    if raw.is_empty() {
+        return false;
+    }
+    let idx = raw.find(|c: char| !c.is_ascii_digit()).unwrap_or(raw.len());
+    if idx == 0 {
+        return false;
+    }
+    let suffix = &raw[idx..];
+    if suffix.is_empty() {
+        return true;
+    }
+    // Strip optional trailing 'B'/'b'
+    let prefix = if suffix.ends_with(['B', 'b']) {
+        &suffix[..suffix.len() - 1]
+    } else {
+        suffix
+    };
+    if prefix.is_empty() {
+        return true;
+    }
+    let bytes = prefix.as_bytes();
+    let unit_ok = matches!(
+        bytes[0].to_ascii_uppercase(),
+        b'K' | b'M' | b'G' | b'T' | b'P'
+    );
+    if !unit_ok {
+        return false;
+    }
+    match bytes.len() {
+        1 => true,
+        2 => matches!(bytes[1], b'i' | b'I'),
+        _ => false,
     }
 }
 

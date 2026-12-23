@@ -309,14 +309,14 @@ fn test_bq_mk_requires_dataset_and_gke_auth_rejects_invalid_bool() {
     let tok_path = tmp.path().join("tok.txt");
     std::fs::write(&tok_path, "ya29.test").unwrap();
 
-    // bq mk without dataset arg must fail with exit 2 (never create "dataset"!)
+    // bq mk without dataset arg must fail with exit 1 (upstream absl.flags/appcommands never creates "dataset"!)
     let bq_out = Command::new(gcloud_bin())
         .args(["--multicall", "bq", "--project_id=demo-proj", "mk"])
         .env("CLOUDSDK_CONFIG", tmp.path())
         .env("CLOUDSDK_AUTH_ACCESS_TOKEN_FILE", &tok_path)
         .output()
         .unwrap();
-    assert_eq!(bq_out.status.code(), Some(2));
+    assert_eq!(bq_out.status.code(), Some(1));
 
     // gke-gcloud-auth-plugin rejects invalid boolean
     let gke_out = Command::new(gcloud_bin())

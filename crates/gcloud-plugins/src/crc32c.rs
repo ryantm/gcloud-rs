@@ -43,28 +43,66 @@ pub fn crc32c_base64(hash: u32) -> String {
     base64::engine::general_purpose::STANDARD.encode(hash.to_be_bytes())
 }
 
+fn parse_go_int64(raw: &str) -> std::result::Result<i64, ()> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err(());
+    }
+    let (neg, rest) = if let Some(r) = s.strip_prefix('-') {
+        (true, r)
+    } else if let Some(r) = s.strip_prefix('+') {
+        (false, r)
+    } else {
+        (false, s)
+    };
+    let (radix, digits) =
+        if let Some(h) = rest.strip_prefix("0x").or_else(|| rest.strip_prefix("0X")) {
+            (16, h)
+        } else if let Some(o) = rest.strip_prefix("0o").or_else(|| rest.strip_prefix("0O")) {
+            (8, o)
+        } else if let Some(b) = rest.strip_prefix("0b").or_else(|| rest.strip_prefix("0B")) {
+            (2, b)
+        } else if rest.len() > 1 && rest.starts_with('0') {
+            (8, &rest[1..])
+        } else {
+            (10, rest)
+        };
+    if digits.is_empty() {
+        return Err(());
+    }
+    let mag = i64::from_str_radix(digits, radix).map_err(|_| ())?;
+    Ok(if neg { mag.saturating_neg() } else { mag })
+}
+
+fn parse_go_bool(raw: &str) -> std::result::Result<bool, ()> {
+    match raw {
+        "1" | "t" | "T" | "TRUE" | "true" | "True" => Ok(true),
+        "0" | "f" | "F" | "FALSE" | "false" | "False" => Ok(false),
+        _ => Err(()),
+    }
+}
+
 pub fn run_cli(args: &[String]) -> i32 {
     let mut encode_b64 = false;
     let mut offset: u64 = 0;
     let mut length: Option<u64> = None;
     let mut inline_data: Option<String> = None;
-    let mut file_path: Option<String> = None;
+    let mut positionals: Vec<String> = Vec::new();
 
+    // Go `flag` package stops parsing flags at the first non-flag positional argument (or `--`).
     let mut i = 0;
-    let mut after_double_dash = false;
     while i < args.len() {
-        if after_double_dash {
-            file_path = Some(args[i].clone());
-            i += 1;
-            continue;
+        let arg = args[i].as_str();
+        if arg == "--" {
+            positionals.extend(args[i + 1..].iter().cloned());
+            break;
         }
-        if args[i] == "--" {
-            after_double_dash = true;
-            i += 1;
-            continue;
+        if !arg.starts_with('-') || arg == "-" {
+            positionals.extend(args[i..].iter().cloned());
+            break;
         }
-        let norm_flag = args[i].strip_prefix("--").map(|rest| format!("-{rest}"));
-        let tok = norm_flag.as_deref().unwrap_or(args[i].as_str());
+        let norm_flag = arg.strip_prefix("--").map(|rest| format!("-{rest}"));
+        let tok = norm_flag.as_deref().unwrap_or(arg);
         match tok {
             "-h" | "-help" => {
                 println!(
@@ -75,10 +113,9 @@ pub fn run_cli(args: &[String]) -> i32 {
             "-e" => encode_b64 = true,
             other if other.starts_with("-e=") => {
                 let raw = &other[3..];
-                match raw.to_ascii_lowercase().as_str() {
-                    "true" | "t" | "1" => encode_b64 = true,
-                    "false" | "f" | "0" => encode_b64 = false,
-                    _ => {
+                match parse_go_bool(raw) {
+                    Ok(v) => encode_b64 = v,
+                    Err(_) => {
                         eprintln!("invalid boolean value {:?} for -e: parse error", raw);
                         return 2;
                     }
@@ -86,8 +123,8 @@ pub fn run_cli(args: &[String]) -> i32 {
             }
             "-o" if i + 1 < args.len() => {
                 i += 1;
-                match args[i].parse() {
-                    Ok(v) => offset = v,
+                match parse_go_int64(&args[i]) {
+                    Ok(v) => offset = v.max(0) as u64,
                     Err(_) => {
                         eprintln!("invalid value {:?} for flag -o: parse error", args[i]);
                         return 2;
@@ -96,8 +133,8 @@ pub fn run_cli(args: &[String]) -> i32 {
             }
             other if other.starts_with("-o=") => {
                 let raw = &other[3..];
-                match raw.parse() {
-                    Ok(v) => offset = v,
+                match parse_go_int64(raw) {
+                    Ok(v) => offset = v.max(0) as u64,
                     Err(_) => {
                         eprintln!("invalid value {:?} for flag -o: parse error", raw);
                         return 2;
@@ -106,9 +143,9 @@ pub fn run_cli(args: &[String]) -> i32 {
             }
             "-l" if i + 1 < args.len() => {
                 i += 1;
-                match args[i].parse::<u64>() {
-                    Ok(0) => length = None,
-                    Ok(v) => length = Some(v),
+                match parse_go_int64(&args[i]) {
+                    Ok(v) if v <= 0 => length = None,
+                    Ok(v) => length = Some(v as u64),
                     Err(_) => {
                         eprintln!("invalid value {:?} for flag -l: parse error", args[i]);
                         return 2;
@@ -117,9 +154,9 @@ pub fn run_cli(args: &[String]) -> i32 {
             }
             other if other.starts_with("-l=") => {
                 let raw = &other[3..];
-                match raw.parse::<u64>() {
-                    Ok(0) => length = None,
-                    Ok(v) => length = Some(v),
+                match parse_go_int64(raw) {
+                    Ok(v) if v <= 0 => length = None,
+                    Ok(v) => length = Some(v as u64),
                     Err(_) => {
                         eprintln!("invalid value {:?} for flag -l: parse error", raw);
                         return 2;
@@ -133,15 +170,21 @@ pub fn run_cli(args: &[String]) -> i32 {
             other if other.starts_with("-d=") => {
                 inline_data = Some(other[3..].to_string());
             }
-            other if !other.starts_with('-') => {
-                file_path = Some(other.to_string());
-            }
             _ => {
-                eprintln!("Unknown flag: {}", args[i]);
+                eprintln!("flag provided but not defined: {}", args[i]);
                 return 2;
             }
         }
         i += 1;
+    }
+
+    if (inline_data.is_some() && !positionals.is_empty())
+        || (inline_data.is_none() && positionals.len() != 1)
+    {
+        eprintln!(
+            "Invalid arguments.\nUsage: gcloud-crc32c [-l LENGTH] [-o OFFSET] [-e] (-d DATA | FILE_PATH)"
+        );
+        return 1;
     }
 
     let hash = if let Some(data) = inline_data {
@@ -155,8 +198,9 @@ pub fn run_cli(args: &[String]) -> i32 {
             })
             .unwrap_or(bytes.len());
         crc32c(&bytes[start..end])
-    } else if let Some(path) = file_path {
-        let mut f = match File::open(&path) {
+    } else {
+        let path = &positionals[0];
+        let mut f = match File::open(path) {
             Ok(f) => f,
             Err(e) => {
                 eprintln!("Failed to open {path}: {e}");
@@ -191,9 +235,6 @@ pub fn run_cli(args: &[String]) -> i32 {
             }
         }
         crc
-    } else {
-        eprintln!("Usage: gcloud-crc32c [-l LENGTH] [-o OFFSET] [-e] (-d DATA | FILE_PATH)");
-        return 2;
     };
 
     if encode_b64 {

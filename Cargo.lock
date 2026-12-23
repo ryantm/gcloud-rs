@@ -454,6 +454,7 @@ dependencies = [
 name = "gcloud-declarative"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "gcloud-auth",
  "gcloud-core",
  "gcloud-format",
@@ -490,6 +491,7 @@ dependencies = [
  "gcloud-core",
  "indexmap",
  "percent-encoding",
+ "rusqlite",
  "rustls",
  "rustls-pemfile",
  "serde",

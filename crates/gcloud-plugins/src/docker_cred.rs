@@ -13,7 +13,115 @@ pub const DEFAULT_GCR_REGISTRIES: &[&str] = &[
     "https://us.gcr.io",
 ];
 
-fn is_supported_gcp_registry(server: &str) -> bool {
+/// Exact `ALL_SUPPORTED_REGISTRIES` from Google Cloud SDK 594.0.0 `core/docker/constants.py`.
+const ALL_SUPPORTED_REGISTRIES: &[&str] = &[
+    "gcr.io",
+    "us.gcr.io",
+    "eu.gcr.io",
+    "asia.gcr.io",
+    "staging-k8s.gcr.io",
+    "marketplace.gcr.io",
+    "l.gcr.io",
+    "launcher.gcr.io",
+    "k8s.gcr.io",
+    "us-mirror.gcr.io",
+    "eu-mirror.gcr.io",
+    "asia-mirror.gcr.io",
+    "mirror.gcr.io",
+    "africa-south1-docker.pkg.dev",
+    "asia-docker.pkg.dev",
+    "asia-east1-docker.pkg.dev",
+    "asia-east2-docker.pkg.dev",
+    "asia-northeast1-docker.pkg.dev",
+    "asia-northeast2-docker.pkg.dev",
+    "asia-northeast3-docker.pkg.dev",
+    "asia-south1-docker.pkg.dev",
+    "asia-south2-docker.pkg.dev",
+    "asia-southeast1-docker.pkg.dev",
+    "asia-southeast2-docker.pkg.dev",
+    "asia-southeast3-docker.pkg.dev",
+    "australia-southeast1-docker.pkg.dev",
+    "australia-southeast2-docker.pkg.dev",
+    "docker.africa-south1.rep.pkg.dev",
+    "docker.asia-east1.rep.pkg.dev",
+    "docker.asia-east2.rep.pkg.dev",
+    "docker.asia-northeast1.rep.pkg.dev",
+    "docker.asia-northeast2.rep.pkg.dev",
+    "docker.asia-northeast3.rep.pkg.dev",
+    "docker.asia-south1.rep.pkg.dev",
+    "docker.asia-south2.rep.pkg.dev",
+    "docker.asia-southeast1.rep.pkg.dev",
+    "docker.asia-southeast2.rep.pkg.dev",
+    "docker.australia-southeast1.rep.pkg.dev",
+    "docker.australia-southeast2.rep.pkg.dev",
+    "docker.europe-central2.rep.pkg.dev",
+    "docker.europe-north1.rep.pkg.dev",
+    "docker.europe-southwest1.rep.pkg.dev",
+    "docker.europe-west1.rep.pkg.dev",
+    "docker.europe-west10.rep.pkg.dev",
+    "docker.europe-west12.rep.pkg.dev",
+    "docker.europe-west2.rep.pkg.dev",
+    "docker.europe-west3.rep.pkg.dev",
+    "docker.europe-west4.rep.pkg.dev",
+    "docker.europe-west6.rep.pkg.dev",
+    "docker.europe-west8.rep.pkg.dev",
+    "docker.europe-west9.rep.pkg.dev",
+    "docker.me-central1.rep.pkg.dev",
+    "docker.me-central2.rep.pkg.dev",
+    "docker.me-west1.rep.pkg.dev",
+    "docker.northamerica-northeast1.rep.pkg.dev",
+    "docker.northamerica-northeast2.rep.pkg.dev",
+    "docker.southamerica-east1.rep.pkg.dev",
+    "docker.southamerica-west1.rep.pkg.dev",
+    "docker.us-central1.rep.pkg.dev",
+    "docker.us-central2.rep.pkg.dev",
+    "docker.us-east1.rep.pkg.dev",
+    "docker.us-east4.rep.pkg.dev",
+    "docker.us-east5.rep.pkg.dev",
+    "docker.us-east7.rep.pkg.dev",
+    "docker.us-south1.rep.pkg.dev",
+    "docker.us-west1.rep.pkg.dev",
+    "docker.us-west2.rep.pkg.dev",
+    "docker.us-west3.rep.pkg.dev",
+    "docker.us-west4.rep.pkg.dev",
+    "europe-central2-docker.pkg.dev",
+    "europe-docker.pkg.dev",
+    "europe-north1-docker.pkg.dev",
+    "europe-north2-docker.pkg.dev",
+    "europe-southwest1-docker.pkg.dev",
+    "europe-west1-docker.pkg.dev",
+    "europe-west10-docker.pkg.dev",
+    "europe-west12-docker.pkg.dev",
+    "europe-west2-docker.pkg.dev",
+    "europe-west3-docker.pkg.dev",
+    "europe-west4-docker.pkg.dev",
+    "europe-west6-docker.pkg.dev",
+    "europe-west8-docker.pkg.dev",
+    "europe-west9-docker.pkg.dev",
+    "me-central1-docker.pkg.dev",
+    "me-central2-docker.pkg.dev",
+    "me-west1-docker.pkg.dev",
+    "northamerica-northeast1-docker.pkg.dev",
+    "northamerica-northeast2-docker.pkg.dev",
+    "northamerica-south1-docker.pkg.dev",
+    "southamerica-east1-docker.pkg.dev",
+    "southamerica-west1-docker.pkg.dev",
+    "us-central1-docker.pkg.dev",
+    "us-central2-docker.pkg.dev",
+    "us-docker.pkg.dev",
+    "us-east1-docker.pkg.dev",
+    "us-east4-docker.pkg.dev",
+    "us-east5-docker.pkg.dev",
+    "us-east7-docker.pkg.dev",
+    "us-south1-docker.pkg.dev",
+    "us-west1-docker.pkg.dev",
+    "us-west2-docker.pkg.dev",
+    "us-west3-docker.pkg.dev",
+    "us-west4-docker.pkg.dev",
+    "us-west8-docker.pkg.dev",
+];
+
+fn is_supported_gcp_registry(server: &str, allow_unrecognized: bool) -> bool {
     let trimmed = server.trim();
     if trimmed.is_empty() || trimmed.contains('\\') || trimmed.chars().any(char::is_whitespace) {
         return false;
@@ -38,11 +146,10 @@ fn is_supported_gcp_registry(server: &str) -> bool {
     let Some(host) = parsed.host_str().map(|h| h.to_ascii_lowercase()) else {
         return false;
     };
-    host == "gcr.io"
-        || host.ends_with(".gcr.io")
-        || host.ends_with("-docker.pkg.dev")
-        || host == "pkg.dev"
-        || host.ends_with(".pkg.dev")
+    if allow_unrecognized {
+        return true;
+    }
+    ALL_SUPPORTED_REGISTRIES.contains(&host.as_str())
 }
 
 pub fn run_docker_credential(args: &[String], is_gcr: bool) -> i32 {
@@ -54,44 +161,46 @@ pub fn run_docker_credential(args: &[String], is_gcr: bool) -> i32 {
     };
 
     match sub {
-        "version" => {
-            if is_gcr {
-                println!(
-                    "docker-credential-gcr (gcloud-rs {})",
-                    env!("CARGO_PKG_VERSION")
-                );
-            } else {
-                println!(
-                    "Google Cloud SDK {}",
-                    gcloud_core::config::DEFAULT_SDK_VERSION
-                );
-            }
+        "version" if is_gcr => {
+            println!(
+                "docker-credential-gcr (gcloud-rs {})",
+                env!("CARGO_PKG_VERSION")
+            );
             0
         }
         "get" => {
             let mut input = String::new();
             let _ = std::io::stdin().read_to_string(&mut input);
             let server = input.trim();
-            if !is_supported_gcp_registry(server) {
+            let ctx =
+                RuntimeContext::new(GlobalFlags::default(), "gcloud.auth.docker-helper".into());
+            let allow_unrecognized =
+                ctx.config
+                    .get_bool("artifacts", "allow_unrecognized_registry", &ctx.flags);
+            if !is_supported_gcp_registry(server, allow_unrecognized) {
                 eprintln!(
                     "ERROR: Registry [{server}] is not a supported Google Container/Artifact Registry."
                 );
                 return 1;
             }
-
-            let ctx =
-                RuntimeContext::new(GlobalFlags::default(), "gcloud.auth.docker-helper".into());
             let Ok(http) = HttpClient::from_context(&ctx) else {
                 eprintln!("Failed to initialize HTTP client");
                 return 1;
             };
             match AuthManager::get_access_token(&ctx, &http) {
                 Ok(tok) => {
-                    let out = json!({
-                        "Secret": tok,
-                        "ServerURL": server,
-                        "Username": username
-                    });
+                    let out = if is_gcr {
+                        json!({
+                            "Secret": tok,
+                            "ServerURL": server,
+                            "Username": username
+                        })
+                    } else {
+                        json!({
+                            "Secret": tok,
+                            "Username": username
+                        })
+                    };
                     println!("{}", serde_json::to_string_pretty(&out).unwrap());
                     0
                 }
@@ -113,7 +222,7 @@ pub fn run_docker_credential(args: &[String], is_gcr: bool) -> i32 {
             0
         }
         "store" | "erase" => 0,
-        "configure-docker" => {
+        "configure-docker" if is_gcr => {
             let mut regs: Vec<String> = Vec::new();
             let mut i = 1;
             while i < args.len() {
@@ -141,8 +250,7 @@ pub fn run_docker_credential(args: &[String], is_gcr: bool) -> i32 {
                     i += 1;
                 }
             }
-            let helper = if is_gcr { "gcr" } else { "gcloud" };
-            match configure_docker_config(&regs, helper) {
+            match configure_docker_config(&regs, "gcr") {
                 Ok(msg) => {
                     eprintln!("{msg}");
                     0
@@ -154,7 +262,7 @@ pub fn run_docker_credential(args: &[String], is_gcr: bool) -> i32 {
             }
         }
         "" => {
-            eprintln!("Usage: docker-credential-gcloud <get|store|erase|list|version>");
+            eprintln!("Usage: docker-credential-gcloud <get|store|erase|list>");
             2
         }
         _ => {
@@ -163,7 +271,7 @@ pub fn run_docker_credential(args: &[String], is_gcr: bool) -> i32 {
                 2
             } else {
                 // Upstream `lib/surface/auth/docker_helper.py:86-90`: exits 0 with empty output
-                // for unrecognized actions on `docker-credential-gcloud`.
+                // for unrecognized actions (`version`, `configure-docker`, etc.) on `docker-credential-gcloud`.
                 0
             }
         }

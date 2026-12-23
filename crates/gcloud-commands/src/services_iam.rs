@@ -234,20 +234,11 @@ fn sa_keys_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
         }
     }
     let created_before_cutoff = if let Some(cb_raw) = args.flag("created-before") {
-        let cutoff = chrono::DateTime::parse_from_rfc3339(cb_raw)
-            .map(|dt| dt.with_timezone(&chrono::Utc))
-            .or_else(|_| {
-                chrono::NaiveDate::parse_from_str(cb_raw, "%Y-%m-%d")
-                    .map(|d| d.and_hms_opt(0, 0, 0).unwrap().and_utc())
-            })
-            .map_err(|_| GcloudError::InvalidArgument {
-                command: ctx.command_dot_path.clone(),
-                flag: "--created-before".into(),
-                message: format!(
-                    "Invalid datetime '{cb_raw}'. Expected ISO-8601 / RFC3339 or YYYY-MM-DD."
-                ),
-            })?;
-        Some(cutoff)
+        Some(crate::parse_gcloud_datetime(
+            ctx,
+            "--created-before",
+            cb_raw,
+        )?)
     } else {
         None
     };
@@ -785,14 +776,27 @@ fn services_toggle(
             Some(&json!({"serviceIds": args.positionals})),
         )?;
         let val = poll_su_op(op)?;
-        let opts = make_display_options(ctx, "yaml");
-        return Ok(CommandOutput::ok(format_single(&val, &opts)));
+        if ctx.flags.format.is_some() {
+            let opts = make_display_options(ctx, "yaml");
+            return Ok(CommandOutput::ok(format_single(&val, &opts)));
+        }
+        let op_name = val.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        let stderr = if ctx.user_output_enabled() && !op_name.is_empty() {
+            format!("Operation \"{op_name}\" finished successfully.\n")
+        } else {
+            String::new()
+        };
+        return Ok(CommandOutput::with_stderr(String::new(), stderr));
     }
     let mut vals = Vec::new();
     for svc in &args.positionals {
         crate::validate_resource_id(svc, "SERVICE")?;
-        let req_body = if action == "disable" && args.bool_flag("force") {
-            json!({"disableDependentServices": true})
+        let req_body = if action == "disable" {
+            let force = args.bool_flag("force");
+            json!({
+                "checkIfServiceHasUsage": if force { "SKIP" } else { "CHECK" },
+                "disableDependentServices": force,
+            })
         } else {
             json!({})
         };
@@ -807,12 +811,24 @@ fn services_toggle(
         )?;
         vals.push(poll_su_op(op)?);
     }
-    let opts = make_display_options(ctx, "yaml");
-    if vals.len() == 1 {
-        Ok(CommandOutput::ok(format_single(&vals[0], &opts)))
-    } else {
-        Ok(format_list_with_opts(ctx, vals, &opts))
+    if ctx.flags.format.is_some() {
+        let opts = make_display_options(ctx, "yaml");
+        if vals.len() == 1 {
+            return Ok(CommandOutput::ok(format_single(&vals[0], &opts)));
+        }
+        return Ok(format_list_with_opts(ctx, vals, &opts));
     }
+    let mut stderr = String::new();
+    if ctx.user_output_enabled() {
+        for v in &vals {
+            if let Some(op_name) = v.get("name").and_then(|n| n.as_str())
+                && !op_name.is_empty()
+            {
+                stderr.push_str(&format!("Operation \"{op_name}\" finished successfully.\n"));
+            }
+        }
+    }
+    Ok(CommandOutput::with_stderr(String::new(), stderr))
 }
 
 fn billing_accounts_list(ctx: &RuntimeContext) -> Result<CommandOutput> {

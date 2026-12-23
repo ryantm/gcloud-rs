@@ -445,7 +445,7 @@ fn test_format_yaml_nested_seq_quoted_key_root_block_and_uri_empty_format() {
         "unset must apply once export is disabled: {out_unset}"
     );
 
-    // 7. Flattened projected with empty records does not emit bare --- and respects separator
+    // 7. Flattened projected omits missing keys while emitting explicit JSON null as None
     let flat_out = format_list(
         vec![json!({"other": 1}), json!({"name": "ok"})],
         &DisplayOptions {
@@ -455,6 +455,15 @@ fn test_format_yaml_nested_seq_quoted_key_root_block_and_uri_empty_format() {
         },
     );
     assert_eq!(flat_out, "---\nname=ok\n");
+    let flat_null = format_list(
+        vec![json!({"name": null}), json!({"name": "ok"})],
+        &DisplayOptions {
+            format: Some("flattened[separator='='](name)".into()),
+            default_format: "yaml".into(),
+            ..Default::default()
+        },
+    );
+    assert_eq!(flat_null, "---\nname=None\n---\nname=ok\n");
 
     // 8. Table multi-line header and title do not corrupt borders
     let tbl_out = format_list(

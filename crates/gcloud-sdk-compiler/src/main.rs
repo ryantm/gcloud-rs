@@ -1181,6 +1181,11 @@ fn parse_surface(
                             } else {
                                 (current, incoming)
                             };
+                            for dt in secondary.declarative_tracks {
+                                if !primary.declarative_tracks.contains(&dt) {
+                                    primary.declarative_tracks.push(dt);
+                                }
+                            }
                             for (t, ver) in secondary.track_api_versions {
                                 primary.track_api_versions.entry(t).or_insert(ver);
                             }
@@ -1195,6 +1200,12 @@ fn parse_surface(
                             }
                             for (t, acoll) in secondary.track_async_collections {
                                 primary.track_async_collections.entry(t).or_insert(acoll);
+                            }
+                            for (t, sf_map) in secondary.track_static_fields {
+                                primary.track_static_fields.entry(t).or_insert(sf_map);
+                            }
+                            if !secondary.async_extract_resource_result {
+                                primary.async_extract_resource_result = false;
                             }
                             for ac in secondary.alt_collections {
                                 if ac != primary.collection
@@ -1216,6 +1227,42 @@ fn parse_surface(
                         } else if should_replace_decl {
                             existing.declarative = declarative.clone();
                             existing.kind = CommandKind::DeclarativeYaml;
+                        } else if is_py && let Some(ref mut current) = existing.declarative {
+                            // Mixed multi-doc YAML: an earlier doc was declarative (e.g. ALPHA)
+                            // and this doc is `is_python_command: true` (e.g. BETA/GA).
+                            // Scope existing untagged YAML params/groups strictly to declarative_tracks
+                            // so ALPHA YAML specs never leak into BETA/GA Python tracks, while keeping
+                            // universal implicit IAM parameters (`policy-file`, `member`, `role`, `condition`, `all`).
+                            let decl_tracks = if current.declarative_tracks.is_empty() {
+                                prev_tracks.clone()
+                            } else {
+                                current.declarative_tracks.clone()
+                            };
+                            current.declarative_tracks = decl_tracks.clone();
+                            let is_iam_cmd = matches!(
+                                current.command_type.as_deref(),
+                                Some(
+                                    "SET_IAM_POLICY"
+                                        | "ADD_IAM_POLICY_BINDING"
+                                        | "REMOVE_IAM_POLICY_BINDING"
+                                )
+                            );
+                            for p in &mut current.params {
+                                let keep_all_tracks = p.api_field == "__policy_file__"
+                                    || (is_iam_cmd
+                                        && matches!(
+                                            p.arg_name.as_str(),
+                                            "member" | "role" | "condition" | "all"
+                                        ));
+                                if p.release_tracks.is_empty() && !keep_all_tracks {
+                                    p.release_tracks = decl_tracks.clone();
+                                }
+                            }
+                            for g in &mut current.groups {
+                                if g.release_tracks.is_empty() {
+                                    g.release_tracks = decl_tracks.clone();
+                                }
+                            }
                         }
                         if existing.brief.is_empty() && !brief.is_empty() {
                             existing.brief = brief.clone();
@@ -1276,6 +1323,34 @@ fn parse_surface(
                     {
                         existing.declarative = Some(d.clone());
                         existing.kind = CommandKind::SynthesizedPython;
+                    } else if let Some(ref mut existing_decl) = existing.declarative
+                        && !existing_decl.declarative_tracks.is_empty()
+                    {
+                        // Mixed multi-doc YAML (`ALPHA` YAML + `BETA`/`GA` `is_python_command: true`):
+                        // attach synthesized Python API version/collection/params ONLY to the
+                        // non-declarative tracks so GA/BETA never inherit ALPHA's v1alpha1 spec.
+                        let py_only_tracks: Vec<ReleaseTrack> = existing
+                            .release_tracks
+                            .iter()
+                            .copied()
+                            .filter(|t| !existing_decl.declarative_tracks.contains(t))
+                            .collect();
+                        if !py_only_tracks.is_empty() {
+                            if let Some(ref d) = py_decl {
+                                for &t in &py_only_tracks {
+                                    if let Some(ref v) = d.api_version {
+                                        existing_decl.track_api_versions.insert(t, v.clone());
+                                    }
+                                    existing_decl
+                                        .track_collections
+                                        .insert(t, d.collection.clone());
+                                }
+                            }
+                            for mut p in py_params.clone() {
+                                p.release_tracks = py_only_tracks.clone();
+                                push_or_merge_param(&mut existing_decl.params, p);
+                            }
+                        }
                     }
                     if existing.brief.is_empty() && !py_brief.is_empty() {
                         existing.brief = py_brief.clone();
@@ -1486,14 +1561,19 @@ fn extract_declarative(
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     let is_list = !disable_paging_flags
-        && (command_type.as_deref() == Some("LIST")
-            || method == "list"
-            || method == "aggregatedList"
-            || method == "search"
-            || method.starts_with("list")
-            || cmd_leaf == "list"
-            || cmd_leaf.starts_with("list-")
-            || cmd_leaf == "search");
+        && match command_type.as_deref() {
+            Some("LIST") => true,
+            Some(_) => false,
+            None => {
+                method == "list"
+                    || method == "aggregatedList"
+                    || method == "search"
+                    || method.starts_with("list")
+                    || cmd_leaf == "list"
+                    || cmd_leaf.starts_with("list-")
+                    || cmd_leaf == "search"
+            }
+        };
 
     let mut static_fields = BTreeMap::new();
     if let Some(sf) =
@@ -1505,6 +1585,42 @@ fn extract_declarative(
             {
                 static_fields.insert(ks.to_string(), js);
             }
+        }
+    }
+    let mut track_static_fields: BTreeMap<ReleaseTrack, BTreeMap<String, String>> = BTreeMap::new();
+    for &t in tracks {
+        let tk = match t {
+            ReleaseTrack::Ga => "GA",
+            ReleaseTrack::Beta => "BETA",
+            ReleaseTrack::Alpha => "ALPHA",
+            ReleaseTrack::Preview => "PREVIEW",
+        };
+        let mut t_sf = BTreeMap::new();
+        if let Some(top_sf) = req.get("static_fields").and_then(|v| v.as_mapping()) {
+            for (k, v) in top_sf {
+                if let (Some(ks), Ok(jv)) = (k.as_str(), serde_json::to_value(v))
+                    && let Ok(js) = serde_json::to_string(&jv)
+                {
+                    t_sf.insert(ks.to_string(), js);
+                }
+            }
+        }
+        if let Some(per_sf) = req
+            .get(tk)
+            .and_then(|v| v.as_mapping())
+            .and_then(|m| m.get("static_fields"))
+            .and_then(|v| v.as_mapping())
+        {
+            for (k, v) in per_sf {
+                if let (Some(ks), Ok(jv)) = (k.as_str(), serde_json::to_value(v))
+                    && let Ok(js) = serde_json::to_string(&jv)
+                {
+                    t_sf.insert(ks.to_string(), js);
+                }
+            }
+        }
+        if !t_sf.is_empty() {
+            track_static_fields.insert(t, t_sf);
         }
     }
 
@@ -1610,6 +1726,7 @@ fn extract_declarative(
                     }
                 }
             }
+            let mut aux_params: Vec<DeclarativeParam> = Vec::new();
             collect_params(
                 pseq,
                 yaml_refs,
@@ -1620,8 +1737,14 @@ fn extract_declarative(
                 0,
                 explicit_no_repeat,
                 &mut params,
+                &mut aux_params,
                 &mut groups,
             );
+            for ap in aux_params {
+                if !params.iter().any(|p| p.arg_name == ap.arg_name) {
+                    push_or_merge_param(&mut params, ap);
+                }
+            }
         }
         if let Some(labels_cfg) = args.get("labels").and_then(|v| v.as_mapping()) {
             let api_field = labels_cfg
@@ -1640,6 +1763,7 @@ fn extract_declarative(
                         api_field: field.to_string(),
                         required: false,
                         repeated,
+                        append: false,
                         param_type: ptype.to_string(),
                         default_value: None,
                         help_text: String::new(),
@@ -1684,6 +1808,7 @@ fn extract_declarative(
                     api_field: api_field.to_string(),
                     required,
                     repeated: false,
+                    append: false,
                     param_type: ptype.to_string(),
                     default_value: None,
                     help_text: String::new(),
@@ -1811,6 +1936,10 @@ fn extract_declarative(
         .map(|s| s.to_string());
 
     let async_map = map.get("async").and_then(|v| v.as_mapping());
+    let async_extract_resource_result = async_map
+        .and_then(|m| lookup_req_track_or_top(m, tracks, "extract_resource_result"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
     let async_collection = async_map
         .and_then(|m| lookup_req_track_or_top(m, tracks, "collection"))
         .and_then(|v| {
@@ -1892,6 +2021,8 @@ fn extract_declarative(
         track_async_collections,
         method,
         static_fields,
+        track_static_fields,
+        declarative_tracks: tracks.to_vec(),
         resource_ref,
         resource_inline,
         resource_is_positional,
@@ -1899,6 +2030,7 @@ fn extract_declarative(
         output_format,
         response_id_field,
         async_collection,
+        async_extract_resource_result,
         removed_flags,
         is_list,
         request_id_field: spec_request_id_field,
@@ -1956,9 +2088,10 @@ fn collect_params(
     depth: usize,
     explicit_no_repeat: &mut BTreeSet<(String, String)>,
     out: &mut Vec<DeclarativeParam>,
+    aux_params: &mut Vec<DeclarativeParam>,
     groups: &mut Vec<ArgumentGroupConstraint>,
 ) {
-    if depth > 6 {
+    if depth > 32 {
         return;
     }
     for item in seq {
@@ -1977,6 +2110,7 @@ fn collect_params(
                     depth + 1,
                     explicit_no_repeat,
                     out,
+                    aux_params,
                     groups,
                 );
             } else {
@@ -1990,6 +2124,7 @@ fn collect_params(
                     depth + 1,
                     explicit_no_repeat,
                     out,
+                    aux_params,
                     groups,
                 );
             }
@@ -2012,6 +2147,7 @@ fn collect_params(
                             depth + 1,
                             explicit_no_repeat,
                             out,
+                            aux_params,
                             groups,
                         );
                         continue;
@@ -2096,6 +2232,7 @@ fn collect_params(
                             api_field: format!("__clear_scalar__:{grp_api_field}"),
                             required: false,
                             repeated: false,
+                            append: false,
                             param_type: "bool".to_string(),
                             default_value: None,
                             help_text: String::new(),
@@ -2114,6 +2251,7 @@ fn collect_params(
                             api_field: grp_api_field,
                             required: false,
                             repeated: false,
+                            append: false,
                             param_type: "str".to_string(),
                             default_value: None,
                             help_text: String::new(),
@@ -2124,9 +2262,20 @@ fn collect_params(
                     );
                 }
             }
+            let mut required_when_active: Vec<String> = Vec::new();
             if let Some(nested) = group.get("params").and_then(|v| v.as_sequence()) {
                 for child in nested {
                     let child_start = out.len();
+                    let child_is_direct_required = child
+                        .as_mapping()
+                        .and_then(|cm| {
+                            if cm.get("group").is_some() {
+                                None
+                            } else {
+                                cm.get("required").and_then(|v| v.as_bool())
+                            }
+                        })
+                        .unwrap_or(false);
                     collect_params(
                         std::slice::from_ref(child),
                         yaml_refs,
@@ -2137,6 +2286,7 @@ fn collect_params(
                         depth + 1,
                         explicit_no_repeat,
                         out,
+                        aux_params,
                         groups,
                     );
                     let mut branch_flags: Vec<String> = Vec::new();
@@ -2153,17 +2303,27 @@ fn collect_params(
                     if branch_flags.is_empty() {
                         has_unmapped_or_pos = true;
                     } else {
+                        if !grp_mutex && child_is_direct_required {
+                            for bf in &branch_flags {
+                                if !required_when_active.contains(bf) {
+                                    required_when_active.push(bf.clone());
+                                }
+                            }
+                        }
                         branches.push(branch_flags);
                     }
                 }
             }
             let effective_required = grp_required && !in_group && !has_unmapped_or_pos;
-            if (effective_required || grp_mutex) && !branches.is_empty() {
+            if (effective_required || grp_mutex || !required_when_active.is_empty())
+                && !branches.is_empty()
+            {
                 let constraint = ArgumentGroupConstraint {
                     required: effective_required,
                     mutex: grp_mutex,
                     branches,
                     release_tracks: grp_tracks,
+                    required_when_active,
                 };
                 if !groups.contains(&constraint) {
                     groups.push(constraint);
@@ -2314,12 +2474,13 @@ fn collect_params(
                         .and_then(|v| v.as_mapping())
                         .and_then(|m| m.get("arg_list"))
                         .is_some());
+            let append = action == "append";
             let repeated = !type_is_dict
                 && (pmap
                     .get("repeated")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false)
-                    || action == "append"
+                    || append
                     || type_is_list);
             let default_yaml = pmap.get("default");
             let param_type = if matches!(action, "store_true" | "store_false" | "store_true_false")
@@ -2405,14 +2566,15 @@ fn collect_params(
                         if matches!(parent_flag.as_str(), "project" | "projects-id") {
                             continue;
                         }
-                        if !out.iter().any(|p| p.arg_name == parent_flag) {
+                        if !aux_params.iter().any(|p| p.arg_name == parent_flag) {
                             push_or_merge_param(
-                                out,
+                                aux_params,
                                 DeclarativeParam {
                                     arg_name: parent_flag,
                                     api_field: String::new(),
                                     required: false,
                                     repeated: false,
+                                    append: false,
                                     param_type: "str".to_string(),
                                     default_value: None,
                                     help_text: String::new(),
@@ -2447,6 +2609,7 @@ fn collect_params(
                         api_field: format!("__update_map__:{base_field}"),
                         required: false,
                         repeated: false,
+                        append: false,
                         param_type: "dict".to_string(),
                         default_value: None,
                         help_text: help_text.clone(),
@@ -2462,6 +2625,7 @@ fn collect_params(
                         api_field: format!("__remove_map__:{base_field}"),
                         required: false,
                         repeated: true,
+                        append: false,
                         param_type: "str".to_string(),
                         default_value: None,
                         help_text: String::new(),
@@ -2477,6 +2641,7 @@ fn collect_params(
                         api_field: format!("__clear_map__:{base_field}"),
                         required: false,
                         repeated: false,
+                        append: false,
                         param_type: "bool".to_string(),
                         default_value: None,
                         help_text: String::new(),
@@ -2493,6 +2658,7 @@ fn collect_params(
                         api_field: format!("__clear_list__:{api_field}"),
                         required: false,
                         repeated: false,
+                        append: false,
                         param_type: "bool".to_string(),
                         default_value: None,
                         help_text: String::new(),
@@ -2508,6 +2674,7 @@ fn collect_params(
                         api_field: format!("__add_list__:{api_field}"),
                         required: false,
                         repeated: true,
+                        append: false,
                         param_type: param_type.clone(),
                         default_value: None,
                         help_text: help_text.clone(),
@@ -2523,6 +2690,7 @@ fn collect_params(
                         api_field: format!("__remove_list__:{api_field}"),
                         required: false,
                         repeated: true,
+                        append: false,
                         param_type: param_type.clone(),
                         default_value: None,
                         help_text: String::new(),
@@ -2539,6 +2707,7 @@ fn collect_params(
                         api_field: format!("__clear_scalar__:{api_field}"),
                         required: false,
                         repeated: false,
+                        append: false,
                         param_type: "bool".to_string(),
                         default_value: None,
                         help_text: String::new(),
@@ -2555,6 +2724,7 @@ fn collect_params(
                     api_field,
                     required,
                     repeated,
+                    append,
                     param_type,
                     default_value,
                     help_text,
@@ -2994,12 +3164,138 @@ fn parse_static_completion_cli_tree(sdk_root: &Path, reg: &mut SdkRegistry) {
                         param_type: "string".to_string(),
                         required: false,
                         repeated: false,
+                        append: false,
                         is_positional: false,
                         default_value: None,
                         choices,
                         release_tracks: uncovered,
                         help_text: String::new(),
                     });
+                }
+            }
+        }
+    }
+
+    // Backfill non-declarative track flags on mixed multi-doc YAML commands (e.g. ALPHA YAML +
+    // BETA/GA `is_python_command: true`) directly from STATIC_COMPLETION_CLI_TREE so Python-backed
+    // tracks accept their exact upstream flags (e.g. `--global`, `--region`, `--async`, `--description`).
+    fn collect_tree_flags(
+        prefix: &str,
+        node: &serde_json::Value,
+        skip_root_tracks: bool,
+        track: ReleaseTrack,
+        out: &mut BTreeMap<(String, ReleaseTrack), Vec<(String, bool)>>,
+    ) {
+        let Some(cmds) = node.get("commands").and_then(|v| v.as_object()) else {
+            return;
+        };
+        for (name, child) in cmds {
+            if skip_root_tracks
+                && prefix.is_empty()
+                && matches!(name.as_str(), "alpha" | "beta" | "preview")
+            {
+                continue;
+            }
+            let path = if prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{prefix} {name}")
+            };
+            let has_children = child
+                .get("commands")
+                .and_then(|v| v.as_object())
+                .map(|m| !m.is_empty())
+                .unwrap_or(false);
+            if has_children {
+                collect_tree_flags(&path, child, skip_root_tracks, track, out);
+            } else if let Some(flags) = child.get("flags").and_then(|v| v.as_object()) {
+                let mut fvec = Vec::new();
+                for (fname, fval) in flags {
+                    let Some(stripped) = fname.strip_prefix("--") else {
+                        continue;
+                    };
+                    if matches!(
+                        stripped,
+                        "help"
+                            | "format"
+                            | "filter"
+                            | "limit"
+                            | "page-size"
+                            | "sort-by"
+                            | "uri"
+                            | "flatten"
+                            | "project"
+                            | "account"
+                            | "quiet"
+                            | "verbosity"
+                            | "configuration"
+                            | "impersonate-service-account"
+                            | "billing-project"
+                            | "log-http"
+                            | "user-output-enabled"
+                            | "access-token-file"
+                            | "flags-file"
+                            | "trace-token"
+                            | "universe-domain"
+                    ) {
+                        continue;
+                    }
+                    let is_bool = fval.as_str() == Some("bool");
+                    fvec.push((stripped.to_string(), is_bool));
+                }
+                if !fvec.is_empty() {
+                    out.insert((path, track), fvec);
+                }
+            }
+        }
+    }
+
+    let mut tree_flags: BTreeMap<(String, ReleaseTrack), Vec<(String, bool)>> = BTreeMap::new();
+    for &(track, root_key) in track_specs {
+        let sub_node = match root_key {
+            None => Some(&root_val),
+            Some(k) => root_val.get("commands").and_then(|c| c.get(k)),
+        };
+        if let Some(node) = sub_node {
+            collect_tree_flags("", node, root_key.is_none(), track, &mut tree_flags);
+        }
+    }
+    for (cmd_path, entry) in &mut reg.commands {
+        let Some(ref mut decl) = entry.declarative else {
+            continue;
+        };
+        if decl.declarative_tracks.is_empty() {
+            continue;
+        }
+        for &t in &entry.release_tracks {
+            if decl.declarative_tracks.contains(&t) {
+                continue;
+            }
+            if let Some(fvec) = tree_flags.get(&(cmd_path.clone(), t)) {
+                for (fname, is_bool) in fvec {
+                    let already = decl.params.iter().any(|p| {
+                        !p.is_positional
+                            && p.arg_name.replace('_', "-") == *fname
+                            && (p.release_tracks.is_empty() || p.release_tracks.contains(&t))
+                    });
+                    if !already {
+                        push_or_merge_param(
+                            &mut decl.params,
+                            DeclarativeParam {
+                                arg_name: fname.clone(),
+                                api_field: to_camel_case(fname),
+                                required: false,
+                                repeated: false,
+                                append: false,
+                                param_type: if *is_bool { "bool" } else { "str" }.to_string(),
+                                default_value: None,
+                                help_text: String::new(),
+                                choices: BTreeMap::new(),
+                                is_positional: false,
+                                release_tracks: vec![t],
+                            },
+                        );
+                    }
                 }
             }
         }
@@ -3265,6 +3561,7 @@ fn synthesize_python_command(
                 api_field: to_camel_case(&flag),
                 required: false,
                 repeated: false,
+                append: false,
                 param_type: "str".into(),
                 default_value: None,
                 help_text: String::new(),
@@ -3415,6 +3712,8 @@ fn synthesize_python_command(
             track_async_collections: BTreeMap::new(),
             method,
             static_fields: BTreeMap::new(),
+            track_static_fields: BTreeMap::new(),
+            declarative_tracks: Vec::new(),
             resource_ref: None,
             resource_inline: None,
             resource_is_positional: true,
@@ -3422,6 +3721,7 @@ fn synthesize_python_command(
             output_format: output_format.clone(),
             response_id_field: None,
             async_collection: None,
+            async_extract_resource_result: true,
             removed_flags: Vec::new(),
             is_list,
             request_id_field: None,
