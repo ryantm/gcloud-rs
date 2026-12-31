@@ -6,6 +6,7 @@ pub struct PropertyDef {
     pub section: &'static str,
     pub name: &'static str,
     pub is_hidden: bool,
+    pub is_internal: bool,
     pub default: Option<&'static str>,
     pub is_bool: bool,
     pub is_nonneg_int: bool,
@@ -13,6 +14,14 @@ pub struct PropertyDef {
     pub choices: &'static [&'static str],
     pub validator: Option<PropertyValidator>,
     pub description: &'static str,
+}
+
+/// Canonicalize upstream property section aliases (e.g. `inframanager` -> `infra-manager`).
+pub fn canonical_section(section: &str) -> &str {
+    match section {
+        "inframanager" => "infra-manager",
+        other => other,
+    }
 }
 
 #[derive(Debug)]
@@ -36,6 +45,7 @@ impl PropertyRegistry {
                     section: spec.section,
                     name: spec.name,
                     is_hidden: spec.is_hidden,
+                    is_internal: spec.is_internal,
                     default: spec.default,
                     is_bool: spec.is_bool,
                     is_nonneg_int: spec.is_nonneg_int,
@@ -50,26 +60,30 @@ impl PropertyRegistry {
     }
 
     pub fn get(&self, section: &str, name: &str) -> Option<&PropertyDef> {
-        self.defs.get(&(section.to_string(), name.to_string()))
+        let sec = canonical_section(section);
+        self.defs.get(&(sec.to_string(), name.to_string()))
     }
 
-    /// Iterate all visible (non-hidden) properties (matches `gcloud config list --all`).
+    /// Iterate all visible (non-hidden, non-internal) properties (matches `gcloud config list --all`).
     pub fn all(&self) -> impl Iterator<Item = &PropertyDef> {
-        self.defs.values().filter(|d| !d.is_hidden)
+        self.defs
+            .values()
+            .filter(|d| !d.is_hidden && !d.is_internal)
     }
 
     pub fn is_valid_section(&self, section: &str) -> bool {
-        self.defs.keys().any(|(s, _)| s == section)
+        let sec = canonical_section(section);
+        self.defs.keys().any(|(s, _)| s == sec)
     }
 
     pub fn is_valid_property(&self, section: &str, name: &str) -> bool {
-        self.defs
-            .contains_key(&(section.to_string(), name.to_string()))
+        let sec = canonical_section(section);
+        self.defs.contains_key(&(sec.to_string(), name.to_string()))
     }
 
     pub fn parse_property_name(raw: &str) -> (&str, &str) {
         if let Some((sec, prop)) = raw.split_once('/') {
-            (sec, prop)
+            (canonical_section(sec), prop)
         } else {
             ("core", raw)
         }

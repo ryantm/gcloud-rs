@@ -7,5 +7,5 @@ pub use config::{
     ConfigStore, ConfigurationInfo, GlobalFlags, RuntimeContext, parse_duration_seconds,
 };
 pub use error::{GcloudError, Result};
-pub use properties::{PropertyDef, PropertyRegistry};
+pub use properties::{PropertyDef, PropertyRegistry, canonical_section};
 pub use upstream_properties::{PropertyValidator, UPSTREAM_ALL_PROPERTIES};

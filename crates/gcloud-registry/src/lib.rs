@@ -210,9 +210,23 @@ pub struct DeclarativeCommandSpec {
     pub params: Vec<DeclarativeParam>,
     pub output_format: Option<String>,
     pub response_id_field: Option<String>,
+    #[serde(default)]
+    pub response_result_attribute: Option<String>,
     pub async_collection: Option<String>,
     #[serde(default = "default_true")]
     pub async_extract_resource_result: bool,
+    #[serde(default)]
+    pub iam_policy_version: Option<u8>,
+    #[serde(default)]
+    pub iam_get_policy_version_path: Option<String>,
+    #[serde(default)]
+    pub iam_set_policy_request_path: Option<String>,
+    #[serde(default)]
+    pub update_read_modify_update: bool,
+    #[serde(default)]
+    pub update_disable_auto_field_mask: bool,
+    #[serde(default)]
+    pub has_additional_arguments_hook: bool,
     #[serde(default)]
     pub removed_flags: Vec<String>,
     #[serde(default)]
@@ -247,6 +261,14 @@ pub struct DeclarativeParam {
     pub choices: BTreeMap<String, String>,
     #[serde(default)]
     pub is_positional: bool,
+    #[serde(default)]
+    pub hidden: bool,
+    #[serde(default)]
+    pub secondary_collection: Option<String>,
+    #[serde(default)]
+    pub secondary_resource_method_param: Option<String>,
+    #[serde(default)]
+    pub processor: Option<String>,
     #[serde(default)]
     pub release_tracks: Vec<ReleaseTrack>,
 }

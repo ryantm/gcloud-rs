@@ -104,6 +104,7 @@ struct ParseMeta {
     /// `(cmd_tokens_len_when_seen, flag_name_without_dashes)` for non-global flags
     /// so subcommand-specific flags placed before the leaf command are rejected with exit 2.
     cmd_flag_positions: Vec<(usize, String)>,
+    saw_double_dash: bool,
 }
 
 fn execute_args(raw: &[String]) -> gcloud_core::Result<CommandOutput> {
@@ -397,7 +398,11 @@ fn execute_parsed(
         return Ok(render_help(&cmd_tokens, track));
     }
     if cmd_tokens.is_empty() {
-        if !meta.unknown_short_flags.is_empty() || !cmd_args.flags.is_empty() {
+        if meta.saw_double_dash
+            || !meta.unknown_short_flags.is_empty()
+            || !cmd_args.flags.is_empty()
+            || !cmd_args.positionals.is_empty()
+        {
             let root_dot = match track {
                 ReleaseTrack::Ga => "gcloud",
                 ReleaseTrack::Beta => "gcloud.beta",
@@ -407,6 +412,11 @@ fn execute_parsed(
             let mut bad = meta.unknown_short_flags.clone();
             for k in cmd_args.flags.keys() {
                 bad.push(format!("--{k}"));
+            }
+            if meta.saw_double_dash && cmd_args.positionals.is_empty() {
+                bad.push("--".to_string());
+            } else {
+                bad.extend(cmd_args.positionals.iter().cloned());
             }
             return Err(GcloudError::UnrecognizedArguments {
                 command: root_dot.to_string(),
@@ -729,10 +739,19 @@ fn execute_parsed(
                 detail: alt,
             });
         }
-        if !meta.unknown_short_flags.is_empty() || !cmd_args.flags.is_empty() {
+        if meta.saw_double_dash
+            || !meta.unknown_short_flags.is_empty()
+            || !cmd_args.flags.is_empty()
+            || !cmd_args.positionals.is_empty()
+        {
             let mut bad = meta.unknown_short_flags.clone();
             for k in cmd_args.flags.keys() {
                 bad.push(format!("--{k}"));
+            }
+            if meta.saw_double_dash && cmd_args.positionals.is_empty() {
+                bad.push("--".to_string());
+            } else {
+                bad.extend(cmd_args.positionals.iter().cloned());
             }
             return Err(GcloudError::UnrecognizedArguments {
                 command: dot_path,
@@ -843,8 +862,12 @@ fn match_native_prefix(tokens: &[&str], track: ReleaseTrack) -> Option<(usize, S
         &["config", "set"],
         &["config", "unset"],
         &["auth", "application-default", "print-access-token"],
+        &["auth", "application-default", "revoke"],
+        &["auth", "application-default", "set-quota-project"],
         &["auth", "list"],
+        &["auth", "describe"],
         &["auth", "print-access-token"],
+        &["auth", "print-identity-token"],
         &["auth", "activate-service-account"],
         &["auth", "configure-docker"],
         &["auth", "revoke"],
@@ -862,6 +885,7 @@ fn match_native_prefix(tokens: &[&str], track: ReleaseTrack) -> Option<(usize, S
         &["emulators", "datastore", "start"],
         &["emulators", "bigtable", "env-init"],
         &["emulators", "bigtable", "start"],
+        &["emulators", "spanner", "env-init"],
         &["emulators", "spanner", "start"],
         &["projects", "list"],
         &["projects", "describe"],
@@ -1268,7 +1292,9 @@ fn validate_declarative_flags(
         allowed.remove(rf.as_str());
     }
 
-    if spec.async_collection.is_some() || spec.track_async_collections.contains_key(&track) {
+    if spec.command_type.as_deref() != Some("WAIT")
+        && (spec.async_collection.is_some() || spec.track_async_collections.contains_key(&track))
+    {
         allowed.insert("async".into());
         allowed.insert("no-async".into());
     }
@@ -1536,6 +1562,11 @@ fn prescan_cmd_tokens(args: &[String]) -> Vec<String> {
                                 | "verbosity"
                                 | "trace-token"
                                 | "flags-file"
+                                | "universe-domain"
+                                | "http-timeout"
+                                | "credential-file-override"
+                                | "authority-selector"
+                                | "authorization-token-file"
                         ) || is_known_value_flag(rest)
                     }
                 };
@@ -1548,7 +1579,25 @@ fn prescan_cmd_tokens(args: &[String]) -> Vec<String> {
             continue;
         }
         if tok.starts_with('-') && tok.len() >= 2 {
-            if tok == "-r" && out.len() >= 2 && out[0] == "storage" && out[1] == "cat" {
+            let takes_short_val = !tok.contains('=')
+                && ((tok == "-r" && out.len() >= 2 && out[0] == "storage" && out[1] == "cat")
+                    || (matches!(tok.as_str(), "-l" | "-c" | "-s" | "-k")
+                        && out.len() >= 3
+                        && out[0] == "storage"
+                        && out[1] == "buckets"
+                        && out[2] == "create")
+                    || (tok == "-e" && out.len() >= 2 && out[0] == "storage" && out[1] == "du")
+                    || (tok == "-x" && out.len() >= 2 && out[0] == "storage" && out[1] == "rsync")
+                    || (tok == "-s"
+                        && out.len() >= 3
+                        && out[0] == "storage"
+                        && out[1] == "objects"
+                        && out[2] == "update")
+                    || (matches!(tok.as_str(), "-s" | "-a" | "-z")
+                        && out.len() >= 2
+                        && out[0] == "storage"
+                        && matches!(out[1].as_str(), "cp" | "mv")));
+            if takes_short_val {
                 i += 2;
                 continue;
             }
@@ -1611,6 +1660,7 @@ fn parse_argv(
         }
         if tok == "--" {
             after_double_dash = true;
+            meta.saw_double_dash = true;
             i += 1;
             continue;
         }
@@ -1795,6 +1845,36 @@ fn parse_argv(
                     i += 1;
                     continue;
                 }
+                "universe-domain" => {
+                    let v = take_flag_val(name, inline_val, args, &mut i)?;
+                    global.universe_domain = Some(v);
+                    i += 1;
+                    continue;
+                }
+                "http-timeout" => {
+                    let v = take_flag_val(name, inline_val, args, &mut i)?;
+                    global.http_timeout = Some(v);
+                    i += 1;
+                    continue;
+                }
+                "credential-file-override" => {
+                    let v = take_flag_val(name, inline_val, args, &mut i)?;
+                    global.credential_file_override = Some(v);
+                    i += 1;
+                    continue;
+                }
+                "authority-selector" => {
+                    let v = take_flag_val(name, inline_val, args, &mut i)?;
+                    global.authority_selector = Some(v);
+                    i += 1;
+                    continue;
+                }
+                "authorization-token-file" => {
+                    let v = take_flag_val(name, inline_val, args, &mut i)?;
+                    global.authorization_token_file = Some(v);
+                    i += 1;
+                    continue;
+                }
                 "quiet"
                 | "log-http"
                 | "no-log-http"
@@ -1924,23 +2004,95 @@ fn parse_argv(
             let is_storage_cat = effective_tokens.len() >= 2
                 && effective_tokens[0] == "storage"
                 && effective_tokens[1] == "cat";
-            if is_storage_cat {
-                if tok == "-d" {
-                    cmd_args.push_flag("display-url".to_string(), "true".to_string());
-                    i += 1;
-                    continue;
-                }
+            let is_storage_buckets_create = effective_tokens.len() >= 3
+                && effective_tokens[0] == "storage"
+                && effective_tokens[1] == "buckets"
+                && effective_tokens[2] == "create";
+            let is_storage_du = effective_tokens.len() >= 2
+                && effective_tokens[0] == "storage"
+                && effective_tokens[1] == "du";
+            let is_storage_rsync = effective_tokens.len() >= 2
+                && effective_tokens[0] == "storage"
+                && effective_tokens[1] == "rsync";
+            let is_storage_objects_update = effective_tokens.len() >= 3
+                && effective_tokens[0] == "storage"
+                && effective_tokens[1] == "objects"
+                && effective_tokens[2] == "update";
+            let is_storage_cp_mv = effective_tokens.len() >= 2
+                && effective_tokens[0] == "storage"
+                && matches!(effective_tokens[1].as_str(), "cp" | "mv");
+            // Value-taking single-char short flags (`-x VAL` or `-x=VAL`)
+            let short_val_flag: Option<(&'static str, Option<&str>)> = if is_storage_cat {
                 if tok == "-r" {
-                    let v = take_flag_val("range", None, args, &mut i)?;
-                    cmd_args.push_flag("range".to_string(), v);
-                    i += 1;
-                    continue;
+                    Some(("range", None))
+                } else {
+                    tok.strip_prefix("-r=").map(|v| ("range", Some(v)))
                 }
-                if let Some(rest) = tok.strip_prefix("-r=") {
-                    cmd_args.push_flag("range".to_string(), rest.to_string());
-                    i += 1;
-                    continue;
+            } else if is_storage_buckets_create {
+                let (head, eq_val) = match tok.split_once('=') {
+                    Some((h, v)) => (h, Some(v)),
+                    None => (tok.as_str(), None),
+                };
+                match head {
+                    "-l" => Some(("location", eq_val)),
+                    "-c" | "-s" => Some(("default-storage-class", eq_val)),
+                    "-k" => Some(("default-encryption-key", eq_val)),
+                    _ => None,
                 }
+            } else if is_storage_du {
+                let (head, eq_val) = match tok.split_once('=') {
+                    Some((h, v)) => (h, Some(v)),
+                    None => (tok.as_str(), None),
+                };
+                match head {
+                    "-e" => Some(("exclude-name-pattern", eq_val)),
+                    _ => None,
+                }
+            } else if is_storage_rsync {
+                let (head, eq_val) = match tok.split_once('=') {
+                    Some((h, v)) => (h, Some(v)),
+                    None => (tok.as_str(), None),
+                };
+                match head {
+                    "-x" => Some(("exclude", eq_val)),
+                    _ => None,
+                }
+            } else if is_storage_objects_update {
+                let (head, eq_val) = match tok.split_once('=') {
+                    Some((h, v)) => (h, Some(v)),
+                    None => (tok.as_str(), None),
+                };
+                match head {
+                    "-s" => Some(("storage-class", eq_val)),
+                    _ => None,
+                }
+            } else if is_storage_cp_mv {
+                let (head, eq_val) = match tok.split_once('=') {
+                    Some((h, v)) => (h, Some(v)),
+                    None => (tok.as_str(), None),
+                };
+                match head {
+                    "-s" => Some(("storage-class", eq_val)),
+                    "-a" => Some(("predefined-acl", eq_val)),
+                    "-z" => Some(("gzip-in-flight", eq_val)),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if let Some((long_name, eq_val)) = short_val_flag {
+                let v = match eq_val {
+                    Some(v) => v.to_string(),
+                    None => take_flag_val(long_name, None, args, &mut i)?,
+                };
+                cmd_args.push_flag(long_name.to_string(), v);
+                i += 1;
+                continue;
+            }
+            if is_storage_cat && tok == "-d" {
+                cmd_args.push_flag("display-url".to_string(), "true".to_string());
+                i += 1;
+                continue;
             }
             let mapped = if tok.len() == 2 {
                 let ch = tok.as_bytes()[1] as char;
@@ -1962,6 +2114,44 @@ fn parse_argv(
                         'a' => Some("all-versions"),
                         'c' => Some("continue-on-error"),
                         'I' => Some("read-paths-from-stdin"),
+                        _ => None,
+                    }
+                } else if is_storage_buckets_create {
+                    match ch {
+                        'b' => Some("uniform-bucket-level-access"),
+                        _ => None,
+                    }
+                } else if is_storage_du {
+                    match ch {
+                        'a' => Some("all-versions"),
+                        's' => Some("summarize"),
+                        '0' => Some("zero-terminator"),
+                        'r' => Some("readable-sizes"),
+                        _ => None,
+                    }
+                } else if is_storage_rsync {
+                    match ch {
+                        'r' | 'R' => Some("recursive"),
+                        'd' => Some("delete-unmatched-destination-objects"),
+                        'c' => Some("checksums-only"),
+                        'n' => Some("dry-run"),
+                        'u' => Some("skip-if-dest-has-newer-mtime"),
+                        _ => None,
+                    }
+                } else if is_storage_objects_update {
+                    match ch {
+                        'r' | 'R' => Some("recursive"),
+                        'a' => Some("all-versions"),
+                        'I' => Some("read-paths-from-stdin"),
+                        _ => None,
+                    }
+                } else if is_storage_cp_mv {
+                    match ch {
+                        'r' | 'R' => Some("recursive"),
+                        'n' => Some("no-clobber"),
+                        'I' => Some("read-paths-from-stdin"),
+                        'c' => Some("continue-on-error"),
+                        'Z' => Some("gzip-in-flight-all"),
                         _ => None,
                     }
                 } else {
@@ -3269,6 +3459,7 @@ fn render_short_help(cmd_tokens: &[String], track: ReleaseTrack) -> CommandOutpu
     {
         for p in &spec.params {
             if !p.is_positional
+                && !p.hidden
                 && (p.release_tracks.is_empty() || p.release_tracks.contains(&track))
             {
                 opt_flags.insert(format!("--{}", p.arg_name.replace('_', "-")));

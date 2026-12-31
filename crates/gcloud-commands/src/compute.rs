@@ -86,18 +86,20 @@ fn api_list_aggregated_with_headers(
     ctx: &RuntimeContext,
     path: &str,
     field: &str,
+    include_all_scopes: bool,
     hdrs: Option<&IndexMap<String, String>>,
 ) -> Result<Vec<Value>> {
     const MAX_LIST_PAGES: usize = 10_000;
+    let max_results = ctx.flags.page_size.unwrap_or(500).min(500).to_string();
     let mut all = Vec::new();
     let mut page_token: Option<String> = None;
     let mut seen_tokens: std::collections::HashSet<String> = std::collections::HashSet::new();
     for _page in 0..MAX_LIST_PAGES {
-        let mut q = vec![
-            ("alt", "json"),
-            ("includeAllScopes", "True"),
-            ("maxResults", "500"),
-        ];
+        let mut q = vec![("alt", "json")];
+        if include_all_scopes {
+            q.push(("includeAllScopes", "True"));
+        }
+        q.push(("maxResults", max_results.as_str()));
         if let Some(ref pt) = page_token {
             q.push(("pageToken", pt.as_str()));
         }
@@ -226,13 +228,14 @@ fn compute_list_page(
     path: &str,
     hdrs: Option<&IndexMap<String, String>>,
 ) -> Result<Vec<Value>> {
+    let max_results = ctx.flags.page_size.unwrap_or(500).min(500).to_string();
     if fetch_all {
         crate::api_list_paginated_with_headers_all(
             ctx,
             "compute",
             COMPUTE_V1,
             path,
-            &[("alt", "json"), ("maxResults", "500")],
+            &[("alt", "json"), ("maxResults", max_results.as_str())],
             "items",
             "pageToken",
             hdrs,
@@ -243,7 +246,7 @@ fn compute_list_page(
             "compute",
             COMPUTE_V1,
             path,
-            &[("alt", "json"), ("maxResults", "500")],
+            &[("alt", "json"), ("maxResults", max_results.as_str())],
             "items",
             "pageToken",
             hdrs,
@@ -276,13 +279,14 @@ fn instances_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandO
             ctx,
             &format!("compute/{ver}/projects/{project}/aggregated/instances"),
             "instances",
+            true,
             hdrs.as_ref(),
         )?
     };
 
     let opts = make_display_options(
         ctx,
-        "table(name, zone.basename(), machineType.basename(), scheduling.preemptible.yesno(yes=true, no=''):label=PREEMPTIBLE, networkInterfaces[0].networkIP:label=INTERNAL_IP, networkInterfaces[0].accessConfigs[0].natIP:label=EXTERNAL_IP, status)",
+        "table(name, zone.basename(), machineType.basename(), scheduling.preemptible.yesno(yes=true, no=''):label=PREEMPTIBLE, networkInterfaces[].networkIP.notnull().list():label=INTERNAL_IP, networkInterfaces[].accessConfigs[0].natIP.notnull().list():label=EXTERNAL_IP, status)",
     );
     Ok(format_compute_list(ctx, args, re.as_ref(), items, &opts))
 }
@@ -310,6 +314,7 @@ fn instances_action(
     crate::validate_resource_id(&zone, "zone")?;
     let is_async = args.bool_flag("async");
     let mut vals = Vec::new();
+    let mut stderr = String::new();
     for name in &args.positionals {
         crate::validate_resource_id(name, "INSTANCE_NAME")?;
         let op = api_mutate(
@@ -319,7 +324,7 @@ fn instances_action(
             COMPUTE_V1,
             &format!("compute/{ver}/projects/{project}/zones/{zone}/instances/{name}/{action}"),
             &[("alt", "json")],
-            Some(&json!({})),
+            None,
         )?;
         let val = if is_async {
             op
@@ -332,14 +337,34 @@ fn instances_action(
                 ))
             })?
         };
+        if ctx.user_output_enabled() {
+            let fallback_link = format!(
+                "https://www.googleapis.com/compute/{ver}/projects/{project}/zones/{zone}/instances/{name}"
+            );
+            let target_link = val
+                .get("targetLink")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&fallback_link);
+            stderr.push_str(&format!("Updated [{target_link}].\n"));
+        }
         vals.push(val);
     }
-    let opts = make_display_options(ctx, "yaml");
-    if vals.len() == 1 {
-        Ok(CommandOutput::ok(format_single(&vals[0], &opts)))
-    } else {
-        Ok(format_list_with_opts(ctx, vals, &opts))
+    if ctx
+        .flags
+        .format
+        .as_deref()
+        .map(|s| s.trim())
+        .is_some_and(|s| !s.is_empty())
+    {
+        let opts = make_display_options(ctx, "yaml");
+        let stdout = if vals.len() == 1 {
+            format_single(&vals[0], &opts)
+        } else {
+            format_list_with_opts(ctx, vals, &opts).stdout
+        };
+        return Ok(CommandOutput::with_stderr(stdout, stderr));
     }
+    Ok(CommandOutput::with_stderr(String::new(), stderr))
 }
 
 fn instances_delete(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
@@ -357,6 +382,7 @@ fn instances_delete(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comman
     crate::validate_resource_id(&zone, "zone")?;
     let is_async = args.bool_flag("async");
     let mut vals = Vec::new();
+    let mut stderr = String::new();
     for name in &args.positionals {
         crate::validate_resource_id(name, "INSTANCE_NAME")?;
         let op = api_mutate(
@@ -379,14 +405,34 @@ fn instances_delete(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comman
                 ))
             })?
         };
+        if ctx.user_output_enabled() {
+            let fallback_link = format!(
+                "https://www.googleapis.com/compute/{ver}/projects/{project}/zones/{zone}/instances/{name}"
+            );
+            let target_link = val
+                .get("targetLink")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&fallback_link);
+            stderr.push_str(&format!("Deleted [{target_link}].\n"));
+        }
         vals.push(val);
     }
-    let opts = make_display_options(ctx, "yaml");
-    if vals.len() == 1 {
-        Ok(CommandOutput::ok(format_single(&vals[0], &opts)))
-    } else {
-        Ok(format_list_with_opts(ctx, vals, &opts))
+    if ctx
+        .flags
+        .format
+        .as_deref()
+        .map(|s| s.trim())
+        .is_some_and(|s| !s.is_empty())
+    {
+        let opts = make_display_options(ctx, "yaml");
+        let stdout = if vals.len() == 1 {
+            format_single(&vals[0], &opts)
+        } else {
+            format_list_with_opts(ctx, vals, &opts).stdout
+        };
+        return Ok(CommandOutput::with_stderr(stdout, stderr));
     }
+    Ok(CommandOutput::with_stderr(String::new(), stderr))
 }
 
 fn zones_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
@@ -470,6 +516,7 @@ fn routers_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
             ctx,
             &format!("compute/{ver}/projects/{project}/aggregated/routers"),
             "routers",
+            true,
             hdrs.as_ref(),
         )?
     };
@@ -576,12 +623,13 @@ fn disks_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
             ctx,
             &format!("compute/{ver}/projects/{project}/aggregated/disks"),
             "disks",
+            true,
             hdrs.as_ref(),
         )?
     };
     let opts = make_display_options(
         ctx,
-        "table(name, firstof(zone, region).basename():label=LOCATION, sizeGb:label=SIZE_GB, type.basename(), status)",
+        "table(name, firstof(zone, region).basename():label=LOCATION, zone.yesno(yes=zone, no=region):label=LOCATION_SCOPE, sizeGb:label=SIZE_GB, type.basename(), status)",
     );
     Ok(format_compute_list(ctx, args, re.as_ref(), items, &opts))
 }
@@ -601,6 +649,12 @@ fn networks_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOu
     for item in &mut items {
         if let Some(obj) = item.as_object_mut() {
             let subnet_mode = if obj
+                .get("IPv4Range")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.is_empty())
+            {
+                "LEGACY"
+            } else if obj
                 .get("autoCreateSubnetworks")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false)
@@ -622,7 +676,7 @@ fn networks_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOu
     }
     let opts = make_display_options(
         ctx,
-        "table(name, autoCreateSubnetworks.yesno(yes=AUTO, no=CUSTOM):label=SUBNET_MODE, routingConfig.routingMode:label=BGP_ROUTING_MODE, IPv4Range:label=IPV4_RANGE, gatewayIPv4:label=GATEWAY_IPV4, internalIpv6Range:label=INTERNAL_IPV6_RANGE)",
+        "table(name, x_gcloud_subnet_mode:label=SUBNET_MODE, routingConfig.routingMode:label=BGP_ROUTING_MODE, IPv4Range:label=IPV4_RANGE, gatewayIPv4:label=GATEWAY_IPV4, internalIpv6Range:label=INTERNAL_IPV6_RANGE)",
     );
     Ok(format_compute_list(ctx, args, re.as_ref(), items, &opts))
 }
@@ -650,6 +704,12 @@ fn networks_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comma
     )?;
     if let Some(obj) = val.as_object_mut() {
         let subnet_mode = if obj
+            .get("IPv4Range")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.is_empty())
+        {
+            "LEGACY"
+        } else if obj
             .get("autoCreateSubnetworks")
             .and_then(|v| v.as_bool())
             .unwrap_or(false)
@@ -698,6 +758,7 @@ fn subnets_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
             ctx,
             &format!("compute/{ver}/projects/{project}/aggregated/subnetworks"),
             "subnetworks",
+            true,
             hdrs.as_ref(),
         )?
     };
@@ -718,9 +779,30 @@ fn subnets_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
     }
     let opts = make_display_options(
         ctx,
-        "table(name, region.basename(), network.basename(), ipCidrRange:label=RANGE, stackType:label=STACK_TYPE)",
+        "table(name, region.basename(), network.basename(), ipCidrRange:label=RANGE, stackType:label=STACK_TYPE, ipv6AccessType:label=IPV6_ACCESS_TYPE, internalIpv6Prefix:label=INTERNAL_IPV6_PREFIX, externalIpv6Prefix:label=EXTERNAL_IPV6_PREFIX)",
     );
     Ok(format_compute_list(ctx, args, re.as_ref(), items, &opts))
+}
+
+fn format_firewall_rule_list(arr: Option<&Vec<Value>>) -> String {
+    let Some(rules) = arr else {
+        return String::new();
+    };
+    rules
+        .iter()
+        .filter_map(|r| {
+            let proto = r.get("IPProtocol").and_then(|v| v.as_str())?;
+            if let Some(ports) = r.get("ports").and_then(|v| v.as_array())
+                && !ports.is_empty()
+            {
+                let ps: Vec<&str> = ports.iter().filter_map(|p| p.as_str()).collect();
+                Some(format!("{proto}:{}", ps.join(",")))
+            } else {
+                Some(proto.to_string())
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 fn firewalls_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
@@ -729,17 +811,34 @@ fn firewalls_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandO
     let project = ctx.require_project()?;
     gcloud_http::validate_path_segment(&project, "project")?;
     let (ver, hdrs) = compute_version_and_headers(ctx);
-    let items = compute_list_page(
+    let mut items = compute_list_page(
         ctx,
         fetch_all,
         &format!("compute/{ver}/projects/{project}/global/firewalls"),
         hdrs.as_ref(),
     )?;
+    let is_default_table = ctx.flags.format.is_none();
+    if is_default_table {
+        for item in &mut items {
+            let allow_s = format_firewall_rule_list(item.get("allowed").and_then(|v| v.as_array()));
+            let deny_s = format_firewall_rule_list(item.get("denied").and_then(|v| v.as_array()));
+            if let Some(obj) = item.as_object_mut() {
+                obj.insert("__allow".into(), json!(allow_s));
+                obj.insert("__deny".into(), json!(deny_s));
+            }
+        }
+    }
     let opts = make_display_options(
         ctx,
-        "table(name, network.basename(), direction, priority, sourceRanges.list():label=SRC_RANGES, disabled)",
+        "table(name, network.basename(), direction, priority, __allow:label=ALLOW, __deny:label=DENY, disabled)",
     );
-    Ok(format_compute_list(ctx, args, re.as_ref(), items, &opts))
+    let mut out = format_compute_list(ctx, args, re.as_ref(), items, &opts);
+    if is_default_table && ctx.user_output_enabled() {
+        out.stderr.push_str(
+            "\nTo show all fields of the firewall, please show in JSON format: --format=json\nTo show all fields in table format, please see the examples in --help.\n",
+        );
+    }
+    Ok(out)
 }
 
 fn addresses_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
@@ -759,7 +858,7 @@ fn addresses_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandO
     let project = ctx.require_project()?;
     gcloud_http::validate_path_segment(&project, "project")?;
     let (ver, hdrs) = compute_version_and_headers(ctx);
-    let items = if args.bool_flag("global") {
+    let mut items = if args.bool_flag("global") {
         compute_list_page(
             ctx,
             fetch_all,
@@ -783,10 +882,27 @@ fn addresses_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandO
             ctx,
             &format!("compute/{ver}/projects/{project}/aggregated/addresses"),
             "addresses",
+            true,
             hdrs.as_ref(),
         )?
     };
-    let opts = make_display_options(ctx, "table(name, address, region.basename(), status)");
+    if ctx.flags.format.is_none() {
+        for item in &mut items {
+            let addr = item.get("address").and_then(|v| v.as_str()).unwrap_or("");
+            let formatted = if let Some(pl) = item.get("prefixLength").and_then(|v| v.as_i64()) {
+                format!("{addr}/{pl}")
+            } else {
+                addr.to_string()
+            };
+            if let Some(obj) = item.as_object_mut() {
+                obj.insert("__addr_range".into(), json!(formatted));
+            }
+        }
+    }
+    let opts = make_display_options(
+        ctx,
+        "table(name, __addr_range:label=ADDRESS/RANGE, addressType:label=TYPE, purpose, network.basename(), region.basename(), subnetwork.basename():label=SUBNET, status)",
+    );
     Ok(format_compute_list(ctx, args, re.as_ref(), items, &opts))
 }
 
@@ -814,6 +930,7 @@ fn machine_types_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comm
             ctx,
             &format!("compute/{ver}/projects/{project}/aggregated/machineTypes"),
             "machineTypes",
+            true,
             hdrs.as_ref(),
         )?
     };
@@ -893,12 +1010,13 @@ fn operations_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Command
             ctx,
             &format!("compute/{ver}/projects/{project}/aggregated/operations"),
             "operations",
+            false,
             hdrs.as_ref(),
         )?
     };
     let opts = make_display_options(
         ctx,
-        "table(name, operationType:label=TYPE, targetLink.basename():label=TARGET, status, insertTime:label=TIMESTAMP)",
+        "table(name, operationType:label=TYPE, targetLink.scope():label=TARGET, httpErrorStatusCode:label=HTTP_STATUS, status, insertTime:label=TIMESTAMP)",
     );
     Ok(format_compute_list(ctx, args, re.as_ref(), items, &opts))
 }

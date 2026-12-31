@@ -110,10 +110,20 @@ fn format_readable_size(bytes: u64) -> String {
     ];
     for (unit, div) in UNITS {
         if (bytes as f64) >= *div {
-            return format!("{:.2} {unit}", (bytes as f64) / *div);
+            return format!("{:.2}{unit}", (bytes as f64) / *div);
         }
     }
-    format!("{bytes} B")
+    format!("{:.2}B", bytes as f64)
+}
+
+fn format_storage_ls_utc(rfc3339: &str) -> String {
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(rfc3339) {
+        dt.with_timezone(&chrono::Utc)
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string()
+    } else {
+        rfc3339.to_string()
+    }
 }
 
 fn storage_ls(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
@@ -304,6 +314,7 @@ fn storage_ls(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
     }
 
     // Expand bucket wildcards for object listing as well
+    let mut unmatched_bucket_wildcard = false;
     let expanded_targets: Vec<(String, String, Option<String>)> = if has_bucket_wildcard {
         let project = ctx.require_project()?;
         let all_b = crate::api_list_paginated_all(
@@ -323,13 +334,18 @@ fn storage_ls(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
         let mut exp = Vec::new();
         for (bucket, enc_bucket, prefix_opt, is_b_wild) in parsed_targets {
             if is_b_wild {
+                let mut matched_any = false;
                 for b in &all_b {
                     if let Some(bname) = b.get("name").and_then(|v| v.as_str())
                         && gcs_glob_match(&bucket, bname)
                     {
+                        matched_any = true;
                         let eb = validate_and_encode_bucket(ctx, bname)?;
                         exp.push((bname.to_string(), eb, prefix_opt.clone()));
                     }
+                }
+                if !matched_any {
+                    unmatched_bucket_wildcard = true;
                 }
             } else {
                 exp.push((bucket, enc_bucket, prefix_opt));
@@ -349,7 +365,7 @@ fn storage_ls(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
     let mut json_entries: Vec<serde_json::Value> = Vec::new();
     let mut total_objects: u64 = 0;
     let mut total_bytes: u64 = 0;
-    let mut unmatched = false;
+    let mut unmatched = unmatched_bucket_wildcard;
     for (bucket, enc_bucket, prefix_opt_owned) in expanded_targets {
         let bucket = bucket.as_str();
         let prefix_opt = prefix_opt_owned.as_deref();
@@ -371,7 +387,11 @@ fn storage_ls(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
             let mut out_items: Vec<serde_json::Value> = Vec::new();
             let mut out_prefixes = Vec::new();
             for _page in 0..MAX_LIST_PAGES {
-                let mut q = vec![("alt", "json"), ("projection", projection)];
+                let mut q = vec![
+                    ("alt", "json"),
+                    ("maxResults", "1000"),
+                    ("projection", projection),
+                ];
                 if !recursive && !has_multi_seg_wild {
                     q.push(("delimiter", "/"));
                 }
@@ -494,43 +514,50 @@ fn storage_ls(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
             } else if want_full {
                 stdout.push_str(&format!("{url}:\n"));
                 if let Some(t) = obj.get("timeCreated").and_then(|v| v.as_str()) {
-                    stdout.push_str(&format!("    Creation time:          {t}\n"));
+                    let ts = format_storage_ls_utc(t);
+                    stdout.push_str(&format!("  Creation Time:                  {ts}\n"));
                 }
                 if let Some(t) = obj.get("updated").and_then(|v| v.as_str()) {
-                    stdout.push_str(&format!("    Update time:            {t}\n"));
+                    let ts = format_storage_ls_utc(t);
+                    stdout.push_str(&format!("  Update Time:                    {ts}\n"));
                 }
                 if let Some(sc) = obj.get("storageClass").and_then(|v| v.as_str()) {
-                    stdout.push_str(&format!("    Storage class:          {sc}\n"));
+                    stdout.push_str(&format!("  Storage Class:                  {sc}\n"));
                 }
-                stdout.push_str(&format!("    Content-Length:         {size}\n"));
+                stdout.push_str(&format!("  Content-Length:                 {size}\n"));
                 if let Some(ct) = obj.get("contentType").and_then(|v| v.as_str()) {
-                    stdout.push_str(&format!("    Content-Type:           {ct}\n"));
+                    stdout.push_str(&format!("  Content-Type:                   {ct}\n"));
                 }
                 if let Some(c) = obj.get("crc32c").and_then(|v| v.as_str()) {
-                    stdout.push_str(&format!("    Hash (crc32c):          {c}\n"));
+                    stdout.push_str(&format!("  Hash (CRC32C):                  {c}\n"));
                 }
                 if let Some(m) = obj.get("md5Hash").and_then(|v| v.as_str()) {
-                    stdout.push_str(&format!("    Hash (md5):             {m}\n"));
+                    stdout.push_str(&format!("  Hash (MD5):                     {m}\n"));
                 }
                 if let Some(e) = obj.get("etag").and_then(|v| v.as_str()) {
-                    stdout.push_str(&format!("    ETag:                   {e}\n"));
+                    stdout.push_str(&format!("  ETag:                           {e}\n"));
                 }
                 if let Some(ref g) = gen_s {
-                    stdout.push_str(&format!("    Generation:             {g}\n"));
+                    stdout.push_str(&format!("  Generation:                     {g}\n"));
                 }
                 if let Some(mg) = obj.get("metageneration") {
                     let ms = mg
                         .as_str()
                         .map(str::to_string)
                         .unwrap_or_else(|| mg.to_string());
-                    stdout.push_str(&format!("    Metageneration:         {ms}\n"));
+                    stdout.push_str(&format!("  Metageneration:                 {ms}\n"));
+                }
+                if let Some(acl) = obj.get("acl").filter(|v| !v.is_null()) {
+                    let acl_s = serde_json::to_string(acl).unwrap_or_default();
+                    stdout.push_str(&format!("  ACL:                            {acl_s}\n"));
                 }
             } else if want_long {
                 let updated = obj
                     .get("updated")
                     .or_else(|| obj.get("timeCreated"))
                     .and_then(|v| v.as_str())
-                    .unwrap_or("");
+                    .map(format_storage_ls_utc)
+                    .unwrap_or_default();
                 let size_str = if readable_sizes {
                     format_readable_size(size)
                 } else {
@@ -1179,8 +1206,8 @@ fn objects_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comman
 
 fn validate_byte_range(ctx: &RuntimeContext, raw: &str) -> Result<String> {
     let trimmed = raw.trim();
-    let spec = trimmed.strip_prefix("bytes=").unwrap_or(trimmed);
-    if spec.is_empty() {
+    // Upstream `gcloud storage cat -r` rejects explicit `bytes=` prefix with exit 2.
+    if trimmed.is_empty() || trimmed.to_ascii_lowercase().starts_with("bytes=") {
         return Err(GcloudError::InvalidArgument {
             command: ctx.command_dot_path.clone(),
             flag: "-r/--range".into(),
@@ -1189,8 +1216,11 @@ fn validate_byte_range(ctx: &RuntimeContext, raw: &str) -> Result<String> {
             ),
         });
     }
-    let ok = if let Some((left, right)) = spec.split_once('-') {
-        match (left.is_empty(), right.is_empty()) {
+    if trimmed == "-" {
+        return Ok("bytes=0-".to_string());
+    }
+    if let Some((left, right)) = trimmed.split_once('-') {
+        let ok = match (left.is_empty(), right.is_empty()) {
             (true, true) => false,
             (true, false) => right.parse::<u64>().is_ok(),
             (false, true) => left.parse::<u64>().is_ok(),
@@ -1198,20 +1228,28 @@ fn validate_byte_range(ctx: &RuntimeContext, raw: &str) -> Result<String> {
                 (Ok(a), Ok(b)) => a <= b,
                 _ => false,
             },
+        };
+        if !ok {
+            return Err(GcloudError::InvalidArgument {
+                command: ctx.command_dot_path.clone(),
+                flag: "-r/--range".into(),
+                message: format!(
+                    "Expected a non-negative integer value or a range of such values, got: '{raw}'."
+                ),
+            });
         }
-    } else {
-        spec.parse::<u64>().is_ok()
-    };
-    if !ok {
-        return Err(GcloudError::InvalidArgument {
-            command: ctx.command_dot_path.clone(),
-            flag: "-r/--range".into(),
-            message: format!(
-                "Expected a non-negative integer value or a range of such values, got: '{raw}'."
-            ),
-        });
+        return Ok(format!("bytes={trimmed}"));
     }
-    Ok(format!("bytes={spec}"))
+    if let Ok(start) = trimmed.parse::<u64>() {
+        return Ok(format!("bytes={start}-"));
+    }
+    Err(GcloudError::InvalidArgument {
+        command: ctx.command_dot_path.clone(),
+        flag: "-r/--range".into(),
+        message: format!(
+            "Expected a non-negative integer value or a range of such values, got: '{raw}'."
+        ),
+    })
 }
 
 fn storage_cat(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
@@ -1222,13 +1260,20 @@ fn storage_cat(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutp
             message: "Must be specified.".into(),
         });
     }
-    let extra_headers = if let Some(r) = args.flag("range") {
+    let mut hdr_map = indexmap::IndexMap::new();
+    for raw_ah in args.flag_values("additional-headers") {
+        for (k, v) in crate::parse_dict_flag(ctx, "--additional-headers", &raw_ah)? {
+            hdr_map.insert(k, v);
+        }
+    }
+    if let Some(r) = args.flag("range") {
         let valid_range = validate_byte_range(ctx, r)?;
-        let mut h = indexmap::IndexMap::new();
-        h.insert("Range".to_string(), valid_range);
-        Some(h)
-    } else {
+        hdr_map.insert("Range".to_string(), valid_range);
+    }
+    let extra_headers = if hdr_map.is_empty() {
         None
+    } else {
+        Some(hdr_map)
     };
     enum CatTarget {
         Direct {

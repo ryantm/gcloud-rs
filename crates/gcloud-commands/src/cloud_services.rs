@@ -34,26 +34,36 @@ pub fn dispatch_run(
                 .flag("region")
                 .map(|s| s.to_string())
                 .or_else(|| ctx.config.get_property("run", "region", &ctx.flags));
-            let base = match region.as_deref() {
+            let (base, path, is_global) = match region.as_deref() {
                 Some(r) if !r.is_empty() && r != "-" => {
                     crate::validate_region_label(&ctx.command_dot_path, "--region", r)?;
-                    format!("https://{r}-run.googleapis.com/")
+                    (
+                        format!("https://{r}-run.googleapis.com/"),
+                        format!("apis/serving.knative.dev/v1/namespaces/{project}/services"),
+                        false,
+                    )
                 }
-                _ => RUN_V1.to_string(),
+                _ => (
+                    RUN_V1.to_string(),
+                    format!("v1/projects/{project}/locations/-/services"),
+                    true,
+                ),
             };
             let items = api_list_paginated_eager(
                 ctx,
                 "run",
                 &base,
-                &format!("apis/serving.knative.dev/v1/namespaces/{project}/services"),
+                &path,
                 &[("alt", "json")],
                 "items",
                 "continue",
             )?;
-            let opts = make_display_options(
-                ctx,
-                "table(metadata.name:label=SERVICE, metadata.labels.cloud\\.googleapis\\.com/location:label=REGION, status.url:label=URL)",
-            );
+            let default_fmt = if is_global {
+                "table(metadata.name:label=SERVICE, metadata.labels.'cloud.googleapis.com/location':label=REGION, status.url:label=URL, metadata.annotations.'serving.knative.dev/lastModifier':label='LAST DEPLOYED BY', status.conditions[0].lastTransitionTime:label='LAST DEPLOYED AT')"
+            } else {
+                "table(metadata.name:label=SERVICE, status.url:label=URL, metadata.annotations.'serving.knative.dev/lastModifier':label='LAST DEPLOYED BY', status.conditions[0].lastTransitionTime:label='LAST DEPLOYED AT')"
+            };
+            let opts = make_display_options(ctx, default_fmt);
             Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         ["services", "describe"] => {
@@ -85,23 +95,32 @@ pub fn dispatch_run(
             let region = args
                 .flag("region")
                 .map(|s| s.to_string())
-                .or_else(|| ctx.config.get_property("run", "region", &ctx.flags))
-                .unwrap_or_else(|| "-".to_string());
-            if region != "-" {
-                crate::validate_resource_id(&region, "region")?;
-            }
-            let items = api_list_paginated(
+                .or_else(|| ctx.config.get_property("run", "region", &ctx.flags));
+            let (base, path) = match region.as_deref() {
+                Some(r) if !r.is_empty() && r != "-" => {
+                    crate::validate_region_label(&ctx.command_dot_path, "--region", r)?;
+                    (
+                        format!("https://{r}-run.googleapis.com/"),
+                        format!("apis/run.googleapis.com/v1/namespaces/{project}/jobs"),
+                    )
+                }
+                _ => (
+                    RUN_V1.to_string(),
+                    format!("v1/projects/{project}/locations/-/jobs"),
+                ),
+            };
+            let items = api_list_paginated_eager(
                 ctx,
                 "run",
-                RUN_V1,
-                &format!("v2/projects/{project}/locations/{region}/jobs"),
+                &base,
+                &path,
                 &[("alt", "json")],
-                "jobs",
-                "pageToken",
+                "items",
+                "continue",
             )?;
             let opts = make_display_options(
                 ctx,
-                "table(name.basename():label=JOB, updateTime:label=UPDATED)",
+                "table(metadata.name:label=JOB, metadata.labels.'cloud.googleapis.com/location':label=REGION, status.latestCreatedExecution.creationTimestamp:label='LAST RUN AT', metadata.creationTimestamp:label=CREATED, metadata.annotations.'run.googleapis.com/creator':label='CREATED BY')",
             );
             Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
@@ -484,16 +503,26 @@ pub fn dispatch_pubsub(
                     &[("alt", "json")],
                     Some(&json!({"name": full})),
                 )?;
-                if ctx.user_output_enabled() && args.positionals.len() > 1 {
+                if ctx.user_output_enabled() {
                     stderr.push_str(&format!("Created topic [{full}].\n"));
                 }
                 created.push(val);
             }
-            let opts = make_display_options(ctx, "yaml");
-            let stdout = if created.len() == 1 {
-                format_single(&created[0], &opts)
+            let stdout = if ctx
+                .flags
+                .format
+                .as_deref()
+                .map(|s| s.trim())
+                .is_some_and(|s| !s.is_empty())
+            {
+                let opts = make_display_options(ctx, "yaml");
+                if created.len() == 1 {
+                    format_single(&created[0], &opts)
+                } else {
+                    format_list_with_opts(ctx, created, &opts).stdout
+                }
             } else {
-                format_list_with_opts(ctx, created, &opts).stdout
+                String::new()
             };
             Ok(Some(CommandOutput::with_stderr(stdout, stderr)))
         }
@@ -1396,7 +1425,7 @@ pub fn dispatch_sql(
             )?;
             let opts = make_display_options(
                 ctx,
-                "table(name, databaseVersion:label=DATABASE_VERSION, region:label=LOCATION, settings.tier:label=TIER, ipAddresses[0].ipAddress:label=PRIMARY_ADDRESS, firstof(ipAddresses[1].ipAddress, '-'):label=PRIVATE_ADDRESS, state:label=STATUS)",
+                "table(name, databaseVersion:label=DATABASE_VERSION, firstof(gceZone, region):label=LOCATION, settings.tier:label=TIER, ipAddresses[0].ipAddress:label=PRIMARY_ADDRESS, firstof(ipAddresses[1].ipAddress, '-'):label=PRIVATE_ADDRESS, state:label=STATUS)",
             );
             Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
@@ -1634,7 +1663,8 @@ pub fn dispatch_builds(
                 .unwrap_or_else(|| "global".to_string());
             gcloud_http::validate_path_segment(&project, "project")?;
             crate::validate_resource_id(&region, "region")?;
-            let mut q = vec![("alt", "json"), ("pageSize", "20")];
+            let page_size = ctx.flags.page_size.unwrap_or(20).to_string();
+            let mut q = vec![("alt", "json"), ("pageSize", page_size.as_str())];
             if args.bool_flag("ongoing") {
                 q.push(("filter", "status=\"WORKING\" OR status=\"QUEUED\""));
             }
@@ -1708,8 +1738,6 @@ pub fn dispatch_functions(
                     .collect()
             } else if let Some(region) = args.flag("region") {
                 vec![region.to_string()]
-            } else if let Some(prop) = ctx.config.get_property("functions", "region", &ctx.flags) {
-                vec![prop]
             } else {
                 vec!["-".to_string()]
             };
@@ -1733,9 +1761,28 @@ pub fn dispatch_functions(
                     "pageToken",
                 )?);
             }
+            if ctx.flags.format.is_none() {
+                for item in &mut items {
+                    let trigger = if item.get("eventTrigger").is_some() {
+                        "Event Trigger"
+                    } else {
+                        "HTTP Trigger"
+                    };
+                    let env_str = match item.get("environment").and_then(|v| v.as_str()) {
+                        Some("GEN_2") => "2nd gen".to_string(),
+                        Some("GEN_1") => "1st gen".to_string(),
+                        Some(other) => other.to_string(),
+                        None => String::new(),
+                    };
+                    if let Some(obj) = item.as_object_mut() {
+                        obj.insert("__trigger".into(), json!(trigger));
+                        obj.insert("__env".into(), json!(env_str));
+                    }
+                }
+            }
             let opts = make_display_options(
                 ctx,
-                "table(name.basename():label=NAME, state:label=STATE, environment:label=ENVIRONMENT)",
+                "table(name.basename():sort=1:label=NAME, state:label=STATE, __trigger:label=TRIGGER, name.segment(3):label=REGION, __env:label=ENVIRONMENT)",
             );
             Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }

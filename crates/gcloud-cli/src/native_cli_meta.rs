@@ -324,7 +324,25 @@ pub static NATIVE_CMD_META: &[NativeCmdMeta] = &[
         ],
     },
     NativeCmdMeta {
+        path: "auth application-default revoke",
+        max_positionals: Some(0),
+        list_flags: 0,
+        flags: &[],
+    },
+    NativeCmdMeta {
+        path: "auth application-default set-quota-project",
+        max_positionals: Some(1),
+        list_flags: 0,
+        flags: &[],
+    },
+    NativeCmdMeta {
         path: "auth configure-docker",
+        max_positionals: Some(1),
+        list_flags: 0,
+        flags: &[],
+    },
+    NativeCmdMeta {
+        path: "auth describe",
         max_positionals: Some(1),
         list_flags: 0,
         flags: &[],
@@ -352,6 +370,41 @@ pub static NATIVE_CMD_META: &[NativeCmdMeta] = &[
             negatable: false,
             choices: &[],
         }],
+    },
+    NativeCmdMeta {
+        path: "auth print-identity-token",
+        max_positionals: Some(1),
+        list_flags: 0,
+        flags: &[
+            NativeFlagSpec {
+                name: "audiences",
+                tracks: 7,
+                is_bool: false,
+                negatable: false,
+                choices: &[],
+            },
+            NativeFlagSpec {
+                name: "include-email",
+                tracks: 7,
+                is_bool: true,
+                negatable: true,
+                choices: &[],
+            },
+            NativeFlagSpec {
+                name: "include-license",
+                tracks: 7,
+                is_bool: true,
+                negatable: true,
+                choices: &[],
+            },
+            NativeFlagSpec {
+                name: "token-format",
+                tracks: 7,
+                is_bool: false,
+                negatable: false,
+                choices: &["full", "standard"],
+            },
+        ],
     },
     NativeCmdMeta {
         path: "auth revoke",
@@ -1613,6 +1666,12 @@ pub static NATIVE_CMD_META: &[NativeCmdMeta] = &[
                 choices: &[],
             },
         ],
+    },
+    NativeCmdMeta {
+        path: "emulators spanner env-init",
+        max_positionals: Some(0),
+        list_flags: 0,
+        flags: &[],
     },
     NativeCmdMeta {
         path: "emulators spanner start",

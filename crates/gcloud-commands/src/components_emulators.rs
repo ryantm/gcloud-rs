@@ -294,11 +294,20 @@ fn components_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Command
     let table_fmt = format!("table[box,title='Components']({})", cols.join(", "));
     let opts = make_display_options(ctx, &table_fmt);
     let stdout = format_list(items, &opts);
-    let stderr = if ctx.flags.format.is_none() && ctx.user_output_enabled() {
-        format!(
-            "\nYour current Google Cloud CLI version is: {}\nThe latest available version is: {}\n\nTo install or remove components at your current SDK version [{}], run:\n  $ gcloud components install COMPONENT_ID\n  $ gcloud components remove COMPONENT_ID\n\nTo update your SDK installation to the latest version [{}], run:\n  $ gcloud components update\n\n",
-            ctx.sdk_version, ctx.sdk_version, ctx.sdk_version, ctx.sdk_version
-        )
+    let stderr = if ctx.user_output_enabled() {
+        if only_local {
+            format!(
+                "\nYour current Google Cloud CLI version is: {}\n",
+                ctx.sdk_version
+            )
+        } else if ctx.flags.format.is_none() {
+            format!(
+                "\nYour current Google Cloud CLI version is: {}\nThe latest available version is: {}\n\nTo install or remove components at your current Google Cloud CLI version [{}], run:\n  $ gcloud components install COMPONENT_ID\n  $ gcloud components remove COMPONENT_ID\n\nTo update your Google Cloud CLI installation to the latest version [{}], run:\n  $ gcloud components update\n\n",
+                ctx.sdk_version, ctx.sdk_version, ctx.sdk_version, ctx.sdk_version
+            )
+        } else {
+            String::new()
+        }
     } else {
         String::new()
     };

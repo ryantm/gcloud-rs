@@ -1,0 +1,86 @@
+suite = "round16_adversarial_parity"
+
+[[cases]]
+name = "trailoff_boundary_exact"
+args = ["config", "configurations", "list", "--format=value(name.trailoff(7),name.trailoff(3))"]
+check_stderr = true
+
+[[cases]]
+name = "yaml_nonexistent_field_list_exact"
+args = ["config", "configurations", "list", "--format=yaml(nonexistent_field)"]
+check_stderr = true
+
+[[cases]]
+name = "config_format_with_title_exact"
+args = ["config", "configurations", "list", "--format=config[title=MYTITLE](name)"]
+check_stderr = true
+
+[[cases]]
+name = "config_configurations_list_universe_domain_exact"
+args = ["config", "configurations", "list"]
+check_stderr = true
+
+[[cases]]
+name = "table_wide_title_non_boxed_exact"
+args = ["config", "configurations", "list", "--format=table[title=VERY_LONG_TABLE_TITLE_HEADER](name,is_active)"]
+check_stderr = true
+
+[[cases]]
+name = "table_width_and_wrap_exact"
+args = ["config", "configurations", "list", "--format=table(name:width=10,is_active)"]
+check_stderr = true
+
+[[cases]]
+name = "table_column_if_false_hides_column_exact"
+args = ["config", "configurations", "list", "--format=table(name,is_active.if(nonexistent_prop))"]
+check_stderr = true
+
+[[cases]]
+name = "format_transform_python_spec_exact"
+args = ["config", "configurations", "list", "--format=value(name.format('{0:>10}'))"]
+check_stderr = true
+
+[[cases]]
+name = "format_slice_oob_single_index_exact"
+args = ["config", "configurations", "list", "--format=value(name.slice(99))"]
+check_stderr = true
+
+[[cases]]
+name = "format_filter_transform_invalid_exit_1"
+args = ["config", "configurations", "list", "--format=value(name.filter('name =='))"]
+check_stderr = false
+
+[[cases]]
+name = "billing_projects_describe_missing_arg_exit_2"
+args = ["billing", "projects", "describe"]
+check_stderr = false
+
+[[cases]]
+name = "storage_cat_bytes_prefix_range_exit_2"
+args = ["storage", "cat", "gs://b/o", "--range=bytes=0-10"]
+check_stderr = false
+
+[[cases]]
+name = "composer_environments_list_empty_locations_exit_1"
+args = ["composer", "environments", "list", "--project=p1", "--locations="]
+check_stderr = false
+
+[[cases]]
+name = "components_list_only_local_state_json_stderr_exact"
+args = ["components", "list", "--only-local-state", "--format=json", "--filter=id=nonexistent_component_xyz"]
+check_stderr = true
+
+[[cases]]
+name = "double_dash_config_get_value_exact"
+args = ["config", "get-value", "--", "core/project"]
+check_stderr = true
+
+[[cases]]
+name = "global_flag_universe_domain_accepted"
+args = ["config", "configurations", "list", "--universe-domain=googleapis.com", "--format=value(name)"]
+check_stderr = true
+
+[[cases]]
+name = "global_flag_http_timeout_accepted"
+args = ["config", "configurations", "list", "--http-timeout=30", "--format=value(name)"]
+check_stderr = true

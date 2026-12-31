@@ -917,18 +917,26 @@ pub(crate) fn iam_set_policy_from_file(
             message: format!("Policy file [{policy_file}] must contain a valid IAM policy object."),
         });
     }
-    if let Some(etag) = policy.get("etag").and_then(|v| v.as_str()) {
-        let std_b64 = etag.replace('-', "+").replace('_', "/");
-        policy["etag"] = json!(std_b64);
-    }
-    policy["version"] = json!(3);
-    let mut req_body = serde_json::Map::new();
+    normalize_policy_etag(&mut policy);
+    let has_version = policy.get("version").is_some();
     let has_audit_configs = policy.get("auditConfigs").is_some();
+    if let Some(obj) = policy.as_object_mut()
+        && obj
+            .get("bindings")
+            .and_then(|v| v.as_array())
+            .is_some_and(|a| a.is_empty())
+    {
+        obj.remove("bindings");
+    }
+    let mut req_body = serde_json::Map::new();
     req_body.insert("policy".into(), policy);
     if api_name != "iam" {
         let mut mask_fields: Vec<&str> = vec!["bindings", "etag"];
         if has_audit_configs {
             mask_fields.push("auditConfigs");
+        }
+        if has_version {
+            mask_fields.push("version");
         }
         req_body.insert("updateMask".into(), json!(mask_fields.join(",")));
     }

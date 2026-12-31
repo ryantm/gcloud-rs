@@ -260,29 +260,34 @@ pub fn cmd_info(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
 
     let display_props: std::collections::BTreeMap<
         String,
-        std::collections::BTreeMap<String, String>,
-    > = if anonymize {
-        props
-            .iter()
-            .map(|(sec, m)| {
-                let scrubbed_map = m
-                    .iter()
-                    .map(|(k, v)| {
-                        let sv = match (sec.as_str(), k.as_str()) {
+        std::collections::BTreeMap<String, (String, &'static str, &'static str)>,
+    > = props
+        .iter()
+        .map(|(sec, m)| {
+            let map_with_src = m
+                .iter()
+                .map(|(k, v)| {
+                    let (src_enum, src_human) = ctx
+                        .config
+                        .get_property_with_source(sec, k, &ctx.flags)
+                        .map(|(_, se, sh)| (se, sh))
+                        .unwrap_or(("PROPERTY_FILE", "active_config"));
+                    let sv = if anonymize {
+                        match (sec.as_str(), k.as_str()) {
                             ("core", "account") => anon_account(v),
                             ("core", "project") => anon_word(v),
                             ("proxy", "password") | ("proxy", "username") => anon_word(v),
                             _ => scrub_str(v),
-                        };
-                        (k.clone(), sv)
-                    })
-                    .collect();
-                (sec.clone(), scrubbed_map)
-            })
-            .collect()
-    } else {
-        props.clone()
-    };
+                        }
+                    } else {
+                        v.clone()
+                    };
+                    (k.clone(), (sv, src_enum, src_human))
+                })
+                .collect();
+            (sec.clone(), map_with_src)
+        })
+        .collect();
 
     if ctx
         .flags
@@ -291,6 +296,23 @@ pub fn cmd_info(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
         .map(|s| s.trim())
         .is_some_and(|s| !s.is_empty())
     {
+        let mut json_props = serde_json::Map::new();
+        for (sec, m) in &display_props {
+            let mut sec_map = serde_json::Map::new();
+            for (k, (val_s, src_enum, src_human)) in m {
+                sec_map.insert(
+                    k.clone(),
+                    json!({
+                        "source": {
+                            "name": src_enum,
+                            "value": src_human,
+                        },
+                        "value": val_s,
+                    }),
+                );
+            }
+            json_props.insert(sec.clone(), serde_json::Value::Object(sec_map));
+        }
         let log_files = collect_log_files();
         let last_log = log_files
             .last()
@@ -332,7 +354,7 @@ pub fn cmd_info(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
                     "sdk_root": scrub_opt(sdk_root_str.as_deref()),
                 },
                 "project": if anonymize { anon_proj_val.clone() } else { raw_project.clone() },
-                "properties": display_props,
+                "properties": json_props,
                 "universe_domain": universe_domain,
             },
             "env_proxy": {},
@@ -413,8 +435,8 @@ pub fn cmd_info(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
         stdout.push_str("\nCurrent Properties:\n");
         for (sec, map) in &display_props {
             stdout.push_str(&format!("  [{sec}]\n"));
-            for (k, v) in map {
-                stdout.push_str(&format!("    {k}: [{v}]\n"));
+            for (k, (v, _, src_human)) in map {
+                stdout.push_str(&format!("    {k}: [{v}] ({src_human})\n"));
             }
         }
     }

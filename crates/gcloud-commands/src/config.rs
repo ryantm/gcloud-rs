@@ -188,7 +188,7 @@ fn cmd_get(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> 
     }
     let raw_val = ctx
         .config
-        .get_explicit_property(sec, prop, &ctx.flags)
+        .get_validated_property(sec, prop, &ctx.flags, &ctx.command_dot_path)?
         .or_else(|| {
             if sec == "core" && prop == "universe_domain" {
                 Some("googleapis.com".to_string())
@@ -373,6 +373,12 @@ fn cmd_unset(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput
 
 fn cmd_configs_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
     let configs = ctx.config.list_configurations();
+    let has_non_default_universe = configs.iter().any(|c| {
+        c.properties
+            .get("core")
+            .and_then(|m| m.get("universe_domain"))
+            .is_some_and(|u| !u.is_empty() && u != "googleapis.com")
+    });
     let items: Vec<serde_json::Value> = configs
         .into_iter()
         .map(|c| {
@@ -383,7 +389,7 @@ fn cmd_configs_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
                 std::collections::BTreeMap<String, serde_json::Value>,
             > = std::collections::BTreeMap::new();
             for spec in gcloud_core::UPSTREAM_ALL_PROPERTIES {
-                if spec.is_hidden {
+                if spec.is_hidden || spec.is_internal {
                     continue;
                 }
                 full_props
@@ -407,11 +413,23 @@ fn cmd_configs_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
             serde_json::Value::Object(m)
         })
         .collect();
-    let opts = make_display_options(
-        ctx,
-        "table(name, is_active, properties.core.account, properties.core.project, properties.compute.zone:label=COMPUTE_DEFAULT_ZONE, properties.compute.region:label=COMPUTE_DEFAULT_REGION)",
-    );
+    let default_fmt = if has_non_default_universe {
+        "table(name, is_active, properties.core.account, properties.core.project, properties.compute.zone:label=COMPUTE_DEFAULT_ZONE, properties.compute.region:label=COMPUTE_DEFAULT_REGION, properties.core.universe_domain:label=UNIVERSE_DOMAIN)"
+    } else {
+        "table(name, is_active, properties.core.account, properties.core.project, properties.compute.zone:label=COMPUTE_DEFAULT_ZONE, properties.compute.region:label=COMPUTE_DEFAULT_REGION)"
+    };
+    let opts = make_display_options(ctx, default_fmt);
     Ok(format_list_with_opts(ctx, items, &opts))
+}
+
+fn wrap_config_err(ctx: &RuntimeContext, err: GcloudError) -> GcloudError {
+    match err {
+        GcloudError::Message(message) => GcloudError::CommandError {
+            command: ctx.command_dot_path.clone(),
+            message,
+        },
+        other => other,
+    }
 }
 
 fn cmd_configs_create(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
@@ -428,7 +446,9 @@ fn cmd_configs_create(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comm
     } else {
         true
     };
-    ctx.config.create_configuration(name, activate)?;
+    ctx.config
+        .create_configuration(name, activate)
+        .map_err(|e| wrap_config_err(ctx, e))?;
     let mut stderr = String::new();
     if ctx.user_output_enabled() {
         stderr.push_str(&format!("Created [{name}].\n"));
@@ -440,7 +460,19 @@ fn cmd_configs_create(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comm
             ));
         }
     }
-    Ok(CommandOutput::with_stderr(String::new(), stderr))
+    let stdout = if ctx
+        .flags
+        .format
+        .as_deref()
+        .map(|s| s.trim())
+        .is_some_and(|s| !s.is_empty())
+    {
+        let opts = make_display_options(ctx, "none");
+        format_single(&json!(name), &opts)
+    } else {
+        String::new()
+    };
+    Ok(CommandOutput::with_stderr(stdout, stderr))
 }
 
 fn cmd_configs_activate(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
@@ -452,13 +484,27 @@ fn cmd_configs_activate(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Co
             flag: "CONFIGURATION_NAME".into(),
             message: "Must be specified.".into(),
         })?;
-    ctx.config.activate_configuration(name)?;
+    ctx.config
+        .activate_configuration(name)
+        .map_err(|e| wrap_config_err(ctx, e))?;
     let stderr = if ctx.user_output_enabled() {
         format!("Activated [{name}].\n")
     } else {
         String::new()
     };
-    Ok(CommandOutput::with_stderr(String::new(), stderr))
+    let stdout = if ctx
+        .flags
+        .format
+        .as_deref()
+        .map(|s| s.trim())
+        .is_some_and(|s| !s.is_empty())
+    {
+        let opts = make_display_options(ctx, "none");
+        format_single(&json!(name), &opts)
+    } else {
+        String::new()
+    };
+    Ok(CommandOutput::with_stderr(stdout, stderr))
 }
 
 fn cmd_configs_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
@@ -492,7 +538,7 @@ fn cmd_configs_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Co
             std::collections::BTreeMap<String, serde_json::Value>,
         > = std::collections::BTreeMap::new();
         for spec in gcloud_core::UPSTREAM_ALL_PROPERTIES {
-            if spec.is_hidden {
+            if spec.is_hidden || spec.is_internal {
                 continue;
             }
             full_props
@@ -535,16 +581,38 @@ fn cmd_configs_delete(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comm
         }
     }
     for name in &unique_names {
-        ctx.config.can_delete_configuration(name)?;
+        ctx.config
+            .can_delete_configuration(name)
+            .map_err(|e| wrap_config_err(ctx, e))?;
     }
     let mut stderr = String::new();
+    if ctx.user_output_enabled() {
+        stderr.push_str("The following configurations will be deleted:\n");
+        for name in &unique_names {
+            stderr.push_str(&format!(" - {name}\n"));
+        }
+    }
     for name in &unique_names {
-        ctx.config.delete_configuration(name)?;
+        ctx.config
+            .delete_configuration(name)
+            .map_err(|e| wrap_config_err(ctx, e))?;
         if ctx.user_output_enabled() {
             stderr.push_str(&format!("Deleted [{name}].\n"));
         }
     }
-    Ok(CommandOutput::with_stderr(String::new(), stderr))
+    let stdout = if ctx
+        .flags
+        .format
+        .as_deref()
+        .map(|s| s.trim())
+        .is_some_and(|s| !s.is_empty())
+    {
+        let opts = make_display_options(ctx, "none");
+        gcloud_format::format_list(vec![], &opts)
+    } else {
+        String::new()
+    };
+    Ok(CommandOutput::with_stderr(stdout, stderr))
 }
 
 fn cmd_configs_rename(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
@@ -563,11 +631,25 @@ fn cmd_configs_rename(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comm
             flag: "--new-name".into(),
             message: "Must be specified.".into(),
         })?;
-    ctx.config.rename_configuration(old_name, new_name)?;
+    ctx.config
+        .rename_configuration(old_name, new_name)
+        .map_err(|e| wrap_config_err(ctx, e))?;
     let stderr = if ctx.user_output_enabled() {
         format!("Renamed [{old_name}] to be [{new_name}].\n")
     } else {
         String::new()
     };
-    Ok(CommandOutput::with_stderr(String::new(), stderr))
+    let stdout = if ctx
+        .flags
+        .format
+        .as_deref()
+        .map(|s| s.trim())
+        .is_some_and(|s| !s.is_empty())
+    {
+        let opts = make_display_options(ctx, "none");
+        format_single(&json!(new_name), &opts)
+    } else {
+        String::new()
+    };
+    Ok(CommandOutput::with_stderr(stdout, stderr))
 }

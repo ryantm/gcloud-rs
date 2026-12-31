@@ -873,10 +873,12 @@ fn billing_projects_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Resu
     let proj = args
         .positionals
         .first()
-        .cloned()
-        .map(Ok)
-        .unwrap_or_else(|| ctx.require_project())?;
-    gcloud_http::validate_path_segment(&proj, "PROJECT_ID")?;
+        .ok_or_else(|| GcloudError::MissingRequiredArg {
+            command: ctx.command_dot_path.clone(),
+            arg: "PROJECT_ID".into(),
+            usage: "Usage: gcloud billing projects describe PROJECT_ID [optional flags]\n  optional flags may be  --help\n\nFor detailed information on this command and its flags, run:\n  gcloud billing projects describe --help".into(),
+        })?;
+    gcloud_http::validate_path_segment(proj, "PROJECT_ID")?;
     let val = api_get(
         ctx,
         "cloudbilling",

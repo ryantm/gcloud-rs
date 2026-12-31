@@ -119,6 +119,7 @@ fn main() -> Result<()> {
         }
         other => anyhow::bail!("Unknown subcommand: {other}"),
     }
+
     Ok(())
 }
 
@@ -158,6 +159,85 @@ fn compile_sdk(sdk_root: &Path) -> Result<SdkRegistry> {
     let mut explicit_no_repeat: BTreeSet<(String, String)> = BTreeSet::new();
     if surface_dir.exists() {
         parse_surface(&surface_dir, &yaml_refs, &mut explicit_no_repeat, &mut reg)?;
+    }
+    // Mirror the 4 upstream `loader.AddModule(...)` surface aliases in `gcloud_main.py:166-197`
+    let aliases: Vec<(&str, &str, Option<Vec<ReleaseTrack>>)> = vec![
+        ("container fleet", "container hub", None),
+        ("bigtable instances tables", "bigtable tables", None),
+        ("migration vms", "compute migration", None),
+        (
+            "app-lifecycle-manager flags",
+            "saas-runtime flags",
+            Some(vec![ReleaseTrack::Alpha, ReleaseTrack::Beta]),
+        ),
+        (
+            "app-lifecycle-manager releases",
+            "saas-runtime releases",
+            Some(vec![ReleaseTrack::Alpha, ReleaseTrack::Beta]),
+        ),
+        (
+            "app-lifecycle-manager rollout-kinds",
+            "saas-runtime rollout-kinds",
+            Some(vec![ReleaseTrack::Alpha, ReleaseTrack::Beta]),
+        ),
+        (
+            "app-lifecycle-manager rollouts",
+            "saas-runtime rollouts",
+            Some(vec![ReleaseTrack::Alpha, ReleaseTrack::Beta]),
+        ),
+        (
+            "app-lifecycle-manager saas",
+            "saas-runtime saas",
+            Some(vec![ReleaseTrack::Alpha, ReleaseTrack::Beta]),
+        ),
+        (
+            "app-lifecycle-manager tenants",
+            "saas-runtime tenants",
+            Some(vec![ReleaseTrack::Alpha, ReleaseTrack::Beta]),
+        ),
+        (
+            "app-lifecycle-manager unit-kinds",
+            "saas-runtime unit-kinds",
+            Some(vec![ReleaseTrack::Alpha, ReleaseTrack::Beta]),
+        ),
+        (
+            "app-lifecycle-manager unit-operations",
+            "saas-runtime unit-operations",
+            Some(vec![ReleaseTrack::Alpha, ReleaseTrack::Beta]),
+        ),
+        (
+            "app-lifecycle-manager units",
+            "saas-runtime units",
+            Some(vec![ReleaseTrack::Alpha, ReleaseTrack::Beta]),
+        ),
+    ];
+    let mut cloned_entries: Vec<(String, CommandEntry)> = Vec::new();
+    for (src_pfx, dst_pfx, track_filter) in &aliases {
+        let src_space = format!("{src_pfx} ");
+        for (k, entry) in &reg.commands {
+            let new_path = if k == src_pfx {
+                dst_pfx.to_string()
+            } else if let Some(rest) = k.strip_prefix(&src_space) {
+                format!("{dst_pfx} {rest}")
+            } else {
+                continue;
+            };
+            if reg.commands.contains_key(&new_path) {
+                continue;
+            }
+            let mut cloned = entry.clone();
+            cloned.path = new_path.clone();
+            if let Some(allowed) = track_filter {
+                cloned.release_tracks.retain(|t| allowed.contains(t));
+                if cloned.release_tracks.is_empty() {
+                    continue;
+                }
+            }
+            cloned_entries.push((new_path, cloned));
+        }
+    }
+    for (k, v) in cloned_entries {
+        reg.commands.entry(k).or_insert(v);
     }
     infer_implicit_param_types(&mut reg, &msg_types, &explicit_no_repeat);
 
@@ -557,6 +637,86 @@ fn parse_all_apis(apis_dir: &Path, reg: &mut SdkRegistry) -> Result<()> {
             );
         }
     }
+    // Mirror the 4 upstream `loader.AddModule(...)` surface aliases in `gcloud_main.py:166-197`
+    let aliases: Vec<(&str, &str, Option<Vec<ReleaseTrack>>)> = vec![
+        ("container fleet", "container hub", None),
+        ("bigtable instances tables", "bigtable tables", None),
+        ("migration vms", "compute migration", None),
+        (
+            "app-lifecycle-manager flags",
+            "saas-runtime flags",
+            Some(vec![ReleaseTrack::Alpha, ReleaseTrack::Beta]),
+        ),
+        (
+            "app-lifecycle-manager releases",
+            "saas-runtime releases",
+            Some(vec![ReleaseTrack::Alpha, ReleaseTrack::Beta]),
+        ),
+        (
+            "app-lifecycle-manager rollout-kinds",
+            "saas-runtime rollout-kinds",
+            Some(vec![ReleaseTrack::Alpha, ReleaseTrack::Beta]),
+        ),
+        (
+            "app-lifecycle-manager rollouts",
+            "saas-runtime rollouts",
+            Some(vec![ReleaseTrack::Alpha, ReleaseTrack::Beta]),
+        ),
+        (
+            "app-lifecycle-manager saas",
+            "saas-runtime saas",
+            Some(vec![ReleaseTrack::Alpha, ReleaseTrack::Beta]),
+        ),
+        (
+            "app-lifecycle-manager tenants",
+            "saas-runtime tenants",
+            Some(vec![ReleaseTrack::Alpha, ReleaseTrack::Beta]),
+        ),
+        (
+            "app-lifecycle-manager unit-kinds",
+            "saas-runtime unit-kinds",
+            Some(vec![ReleaseTrack::Alpha, ReleaseTrack::Beta]),
+        ),
+        (
+            "app-lifecycle-manager unit-operations",
+            "saas-runtime unit-operations",
+            Some(vec![ReleaseTrack::Alpha, ReleaseTrack::Beta]),
+        ),
+        (
+            "app-lifecycle-manager units",
+            "saas-runtime units",
+            Some(vec![ReleaseTrack::Alpha, ReleaseTrack::Beta]),
+        ),
+    ];
+    let mut cloned_entries: Vec<(String, CommandEntry)> = Vec::new();
+    for (src_pfx, dst_pfx, track_filter) in &aliases {
+        let src_space = format!("{src_pfx} ");
+        for (k, entry) in &reg.commands {
+            let new_path = if k == src_pfx {
+                dst_pfx.to_string()
+            } else if let Some(rest) = k.strip_prefix(&src_space) {
+                format!("{dst_pfx} {rest}")
+            } else {
+                continue;
+            };
+            if reg.commands.contains_key(&new_path) {
+                continue;
+            }
+            let mut cloned = entry.clone();
+            cloned.path = new_path.clone();
+            if let Some(allowed) = track_filter {
+                cloned.release_tracks.retain(|t| allowed.contains(t));
+                if cloned.release_tracks.is_empty() {
+                    continue;
+                }
+            }
+            cloned_entries.push((new_path, cloned));
+        }
+    }
+    for (k, v) in cloned_entries {
+        reg.commands.entry(k).or_insert(v);
+    }
+
     Ok(())
 }
 
@@ -1386,6 +1546,86 @@ fn parse_surface(
         }
     }
 
+    // Mirror the 4 upstream `loader.AddModule(...)` surface aliases in `gcloud_main.py:166-197`
+    let aliases: Vec<(&str, &str, Option<Vec<ReleaseTrack>>)> = vec![
+        ("container fleet", "container hub", None),
+        ("bigtable instances tables", "bigtable tables", None),
+        ("migration vms", "compute migration", None),
+        (
+            "app-lifecycle-manager flags",
+            "saas-runtime flags",
+            Some(vec![ReleaseTrack::Alpha, ReleaseTrack::Beta]),
+        ),
+        (
+            "app-lifecycle-manager releases",
+            "saas-runtime releases",
+            Some(vec![ReleaseTrack::Alpha, ReleaseTrack::Beta]),
+        ),
+        (
+            "app-lifecycle-manager rollout-kinds",
+            "saas-runtime rollout-kinds",
+            Some(vec![ReleaseTrack::Alpha, ReleaseTrack::Beta]),
+        ),
+        (
+            "app-lifecycle-manager rollouts",
+            "saas-runtime rollouts",
+            Some(vec![ReleaseTrack::Alpha, ReleaseTrack::Beta]),
+        ),
+        (
+            "app-lifecycle-manager saas",
+            "saas-runtime saas",
+            Some(vec![ReleaseTrack::Alpha, ReleaseTrack::Beta]),
+        ),
+        (
+            "app-lifecycle-manager tenants",
+            "saas-runtime tenants",
+            Some(vec![ReleaseTrack::Alpha, ReleaseTrack::Beta]),
+        ),
+        (
+            "app-lifecycle-manager unit-kinds",
+            "saas-runtime unit-kinds",
+            Some(vec![ReleaseTrack::Alpha, ReleaseTrack::Beta]),
+        ),
+        (
+            "app-lifecycle-manager unit-operations",
+            "saas-runtime unit-operations",
+            Some(vec![ReleaseTrack::Alpha, ReleaseTrack::Beta]),
+        ),
+        (
+            "app-lifecycle-manager units",
+            "saas-runtime units",
+            Some(vec![ReleaseTrack::Alpha, ReleaseTrack::Beta]),
+        ),
+    ];
+    let mut cloned_entries: Vec<(String, CommandEntry)> = Vec::new();
+    for (src_pfx, dst_pfx, track_filter) in &aliases {
+        let src_space = format!("{src_pfx} ");
+        for (k, entry) in &reg.commands {
+            let new_path = if k == src_pfx {
+                dst_pfx.to_string()
+            } else if let Some(rest) = k.strip_prefix(&src_space) {
+                format!("{dst_pfx} {rest}")
+            } else {
+                continue;
+            };
+            if reg.commands.contains_key(&new_path) {
+                continue;
+            }
+            let mut cloned = entry.clone();
+            cloned.path = new_path.clone();
+            if let Some(allowed) = track_filter {
+                cloned.release_tracks.retain(|t| allowed.contains(t));
+                if cloned.release_tracks.is_empty() {
+                    continue;
+                }
+            }
+            cloned_entries.push((new_path, cloned));
+        }
+    }
+    for (k, v) in cloned_entries {
+        reg.commands.entry(k).or_insert(v);
+    }
+
     Ok(())
 }
 
@@ -1533,6 +1773,8 @@ fn extract_declarative(
             "set-iam-policy" => Some("SET_IAM_POLICY".to_string()),
             "add-iam-policy-binding" => Some("ADD_IAM_POLICY_BINDING".to_string()),
             "remove-iam-policy-binding" => Some("REMOVE_IAM_POLICY_BINDING".to_string()),
+            "delete" => Some("DELETE".to_string()),
+            "wait" => Some("WAIT".to_string()),
             _ => None,
         });
     let method = lookup_req_track_or_top(req, tracks, "method")
@@ -1626,9 +1868,12 @@ fn extract_declarative(
 
     let mut resource_ref = None;
     let mut resource_inline = None;
-    // In upstream yaml_command_schema.py, `arguments.resource` is the parent resource on LIST
-    // commands and defaults to non-positional (`--location`, `--cluster`, etc.).
+    // In upstream yaml_command_schema.py, `arguments.resource` is the parent resource on standard LIST
+    // commands and defaults to non-positional, EXCEPT when the resource IS the target collection itself
+    // (e.g. `listRevisions`, `listDisks`, `listCleanupPolicies`) where it defaults to positional.
     let mut resource_is_positional = !is_list;
+    let mut explicit_is_positional = false;
+    let mut has_additional_arguments_hook = false;
     let mut spec_request_id_field: Option<String> = None;
     let mut removed_flags: Vec<String> = Vec::new();
     let mut params = Vec::new();
@@ -1645,9 +1890,11 @@ fn extract_declarative(
     };
 
     if let Some(args) = map.get("arguments").and_then(|v| v.as_mapping()) {
+        has_additional_arguments_hook = args.get("additional_arguments_hook").is_some();
         if let Some(res) = args.get("resource").and_then(|v| v.as_mapping()) {
             if let Some(pos) = res.get("is_positional").and_then(|v| v.as_bool()) {
                 resource_is_positional = pos;
+                explicit_is_positional = true;
             }
             if let Some(rf) = res.get("request_id_field").and_then(|v| v.as_str()) {
                 spec_request_id_field = Some(rf.to_string());
@@ -1700,6 +1947,7 @@ fn extract_declarative(
                     {
                         if let Some(pos) = pmap.get("is_positional").and_then(|v| v.as_bool()) {
                             resource_is_positional = pos;
+                            explicit_is_positional = true;
                         }
                         if spec_request_id_field.is_none()
                             && let Some(rf) = pmap.get("request_id_field").and_then(|v| v.as_str())
@@ -1769,6 +2017,10 @@ fn extract_declarative(
                         help_text: String::new(),
                         choices: BTreeMap::new(),
                         is_positional: false,
+                        hidden: false,
+                        secondary_collection: None,
+                        secondary_resource_method_param: None,
+                        processor: None,
                         release_tracks: Vec::new(),
                     });
                 }
@@ -1783,6 +2035,28 @@ fn extract_declarative(
             } else {
                 push_if_missing(&mut params, "labels", &api_field, "dict", false);
             }
+        }
+    }
+
+    // R16-S2-8: On LIST commands where `is_positional` was omitted, if the resource spec
+    // points to the target `request.collection` itself (e.g. `pubsub schemas list-revisions`,
+    // `compute storage-pools list-disks`), it is positional, not a parent flag.
+    if is_list && !explicit_is_positional {
+        let resolved_res_coll: Option<String> = resource_inline
+            .as_ref()
+            .map(|r| r.collection.clone())
+            .or_else(|| {
+                resource_ref
+                    .as_deref()
+                    .and_then(|rk| resolve_yaml_ref(yaml_refs, rk))
+                    .and_then(extract_resource_spec)
+                    .map(|r| r.collection)
+            });
+        if resolved_res_coll.as_deref() == Some(collection.as_str())
+            && method != "list"
+            && method != "aggregatedList"
+        {
+            resource_is_positional = true;
         }
     }
 
@@ -1814,6 +2088,10 @@ fn extract_declarative(
                     help_text: String::new(),
                     choices: BTreeMap::new(),
                     is_positional,
+                    hidden: false,
+                    secondary_collection: None,
+                    secondary_resource_method_param: None,
+                    processor: None,
                     release_tracks: param_tracks,
                 });
             }
@@ -1934,12 +2212,43 @@ fn extract_declarative(
         .and_then(|m| m.get("id_field"))
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
+    let response_result_attribute = map
+        .get("response")
+        .and_then(|v| v.as_mapping())
+        .and_then(|m| m.get("result_attribute"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+
+    let iam_map_top = map.get("iam").and_then(|v| v.as_mapping());
+    let iam_policy_version = iam_map_top
+        .and_then(|m| lookup_req_track_or_top(m, tracks, "policy_version"))
+        .and_then(|v| v.as_u64())
+        .map(|n| n as u8);
+    let iam_get_policy_version_path = iam_map_top
+        .and_then(|m| lookup_req_track_or_top(m, tracks, "get_iam_policy_version_path"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let iam_set_policy_request_path = iam_map_top
+        .and_then(|m| lookup_req_track_or_top(m, tracks, "set_iam_policy_request_path"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+
+    let update_map = map.get("update").and_then(|v| v.as_mapping());
+    let update_read_modify_update = update_map
+        .and_then(|m| m.get("read_modify_update"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let update_disable_auto_field_mask = update_map
+        .and_then(|m| m.get("disable_auto_field_mask"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
 
     let async_map = map.get("async").and_then(|v| v.as_mapping());
+    let default_extract_result = !matches!(command_type.as_deref(), Some("DELETE" | "WAIT"));
     let async_extract_resource_result = async_map
         .and_then(|m| lookup_req_track_or_top(m, tracks, "extract_resource_result"))
         .and_then(|v| v.as_bool())
-        .unwrap_or(true);
+        .unwrap_or(default_extract_result);
     let async_collection = async_map
         .and_then(|m| lookup_req_track_or_top(m, tracks, "collection"))
         .and_then(|v| {
@@ -2029,8 +2338,15 @@ fn extract_declarative(
         params,
         output_format,
         response_id_field,
+        response_result_attribute,
         async_collection,
         async_extract_resource_result,
+        iam_policy_version,
+        iam_get_policy_version_path,
+        iam_set_policy_request_path,
+        update_read_modify_update,
+        update_disable_auto_field_mask,
+        has_additional_arguments_hook,
         removed_flags,
         is_list,
         request_id_field: spec_request_id_field,
@@ -2238,6 +2554,10 @@ fn collect_params(
                             help_text: String::new(),
                             choices: BTreeMap::new(),
                             is_positional: false,
+                            hidden: false,
+                            secondary_collection: None,
+                            secondary_resource_method_param: None,
+                            processor: None,
                             release_tracks: grp_tracks.clone(),
                         },
                     );
@@ -2257,6 +2577,10 @@ fn collect_params(
                             help_text: String::new(),
                             choices: BTreeMap::new(),
                             is_positional: false,
+                            hidden: false,
+                            secondary_collection: None,
+                            secondary_resource_method_param: None,
+                            processor: None,
                             release_tracks: grp_tracks.clone(),
                         },
                     );
@@ -2547,6 +2871,21 @@ fn collect_params(
                     }
                 }
             }
+            let hidden = pmap
+                .get("hidden")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let processor = pmap
+                .get("processor")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let secondary_resource_method_param = pmap
+                .get("resource_method_params")
+                .and_then(|v| v.as_mapping())
+                .and_then(|rmp| rmp.values().next())
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let mut secondary_collection: Option<String> = None;
             // Register parent attribute flags for secondary `resource_spec` params (e.g. `--key-ring` for `--kms-key`).
             if !is_primary_res && let Some(sec_rs_val) = pmap.get("resource_spec") {
                 let resolved_rs = if let Some(s) = sec_rs_val.as_str() {
@@ -2557,6 +2896,7 @@ fn collect_params(
                     extract_resource_spec(sec_rs_val)
                 };
                 if let Some(rs) = resolved_rs {
+                    secondary_collection = Some(rs.collection.clone());
                     let attr_len = rs.attributes.len();
                     for (aidx, attr) in rs.attributes.iter().enumerate() {
                         if aidx + 1 == attr_len {
@@ -2580,6 +2920,10 @@ fn collect_params(
                                     help_text: String::new(),
                                     choices: BTreeMap::new(),
                                     is_positional: false,
+                                    hidden,
+                                    secondary_collection: None,
+                                    secondary_resource_method_param: None,
+                                    processor: None,
                                     release_tracks: item_tracks.clone(),
                                 },
                             );
@@ -2587,7 +2931,8 @@ fn collect_params(
                     }
                 }
             }
-            let norm_arg_name = arg_name.replace('_', "-");
+            // R16-S2-13: Preserve exact YAML `arg_name` (including underscores when upstream YAML explicitly uses them)
+            let norm_arg_name = arg_name.to_string();
             if pmap.get("repeated").and_then(|v| v.as_bool()) == Some(false) {
                 explicit_no_repeat.insert((cmd_path.to_string(), norm_arg_name.clone()));
             }
@@ -2615,6 +2960,10 @@ fn collect_params(
                         help_text: help_text.clone(),
                         choices: BTreeMap::new(),
                         is_positional: false,
+                        hidden,
+                        secondary_collection: None,
+                        secondary_resource_method_param: None,
+                        processor: None,
                         release_tracks: item_tracks.clone(),
                     },
                 );
@@ -2631,6 +2980,10 @@ fn collect_params(
                         help_text: String::new(),
                         choices: BTreeMap::new(),
                         is_positional: false,
+                        hidden,
+                        secondary_collection: None,
+                        secondary_resource_method_param: None,
+                        processor: None,
                         release_tracks: item_tracks.clone(),
                     },
                 );
@@ -2647,6 +3000,10 @@ fn collect_params(
                         help_text: String::new(),
                         choices: BTreeMap::new(),
                         is_positional: false,
+                        hidden,
+                        secondary_collection: None,
+                        secondary_resource_method_param: None,
+                        processor: None,
                         release_tracks: item_tracks.clone(),
                     },
                 );
@@ -2664,6 +3021,10 @@ fn collect_params(
                         help_text: String::new(),
                         choices: BTreeMap::new(),
                         is_positional: false,
+                        hidden,
+                        secondary_collection: None,
+                        secondary_resource_method_param: None,
+                        processor: None,
                         release_tracks: item_tracks.clone(),
                     },
                 );
@@ -2680,6 +3041,10 @@ fn collect_params(
                         help_text: help_text.clone(),
                         choices: choices.clone(),
                         is_positional: false,
+                        hidden,
+                        secondary_collection: None,
+                        secondary_resource_method_param: None,
+                        processor: None,
                         release_tracks: item_tracks.clone(),
                     },
                 );
@@ -2696,6 +3061,10 @@ fn collect_params(
                         help_text: String::new(),
                         choices: choices.clone(),
                         is_positional: false,
+                        hidden,
+                        secondary_collection: None,
+                        secondary_resource_method_param: None,
+                        processor: None,
                         release_tracks: item_tracks.clone(),
                     },
                 );
@@ -2713,6 +3082,10 @@ fn collect_params(
                         help_text: String::new(),
                         choices: BTreeMap::new(),
                         is_positional: false,
+                        hidden,
+                        secondary_collection: None,
+                        secondary_resource_method_param: None,
+                        processor: None,
                         release_tracks: item_tracks.clone(),
                     },
                 );
@@ -2730,6 +3103,10 @@ fn collect_params(
                     help_text,
                     choices,
                     is_positional,
+                    hidden,
+                    secondary_collection,
+                    secondary_resource_method_param,
+                    processor,
                     release_tracks: item_tracks,
                 },
             );
@@ -3166,6 +3543,10 @@ fn parse_static_completion_cli_tree(sdk_root: &Path, reg: &mut SdkRegistry) {
                         repeated: false,
                         append: false,
                         is_positional: false,
+                        hidden: false,
+                        secondary_collection: None,
+                        secondary_resource_method_param: None,
+                        processor: None,
                         default_value: None,
                         choices,
                         release_tracks: uncovered,
@@ -3264,11 +3645,12 @@ fn parse_static_completion_cli_tree(sdk_root: &Path, reg: &mut SdkRegistry) {
         let Some(ref mut decl) = entry.declarative else {
             continue;
         };
-        if decl.declarative_tracks.is_empty() {
+        let backfill_all = decl.has_additional_arguments_hook;
+        if decl.declarative_tracks.is_empty() && !backfill_all {
             continue;
         }
         for &t in &entry.release_tracks {
-            if decl.declarative_tracks.contains(&t) {
+            if !backfill_all && decl.declarative_tracks.contains(&t) {
                 continue;
             }
             if let Some(fvec) = tree_flags.get(&(cmd_path.clone(), t)) {
@@ -3292,6 +3674,10 @@ fn parse_static_completion_cli_tree(sdk_root: &Path, reg: &mut SdkRegistry) {
                                 help_text: String::new(),
                                 choices: BTreeMap::new(),
                                 is_positional: false,
+                                hidden: false,
+                                secondary_collection: None,
+                                secondary_resource_method_param: None,
+                                processor: None,
                                 release_tracks: vec![t],
                             },
                         );
@@ -3567,6 +3953,10 @@ fn synthesize_python_command(
                 help_text: String::new(),
                 choices: BTreeMap::new(),
                 is_positional: false,
+                hidden: false,
+                secondary_collection: None,
+                secondary_resource_method_param: None,
+                processor: None,
                 release_tracks: Vec::new(),
             });
         }
@@ -3720,8 +4110,15 @@ fn synthesize_python_command(
             params: params.clone(),
             output_format: output_format.clone(),
             response_id_field: None,
+            response_result_attribute: None,
             async_collection: None,
             async_extract_resource_result: true,
+            iam_policy_version: None,
+            iam_get_policy_version_path: None,
+            iam_set_policy_request_path: None,
+            update_read_modify_update: false,
+            update_disable_auto_field_mask: false,
+            has_additional_arguments_hook: false,
             removed_flags: Vec::new(),
             is_list,
             request_id_field: None,

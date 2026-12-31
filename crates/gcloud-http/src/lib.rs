@@ -57,6 +57,8 @@ pub struct ProxyConfig {
     /// True when configured via explicit gcloud `proxy/{type,address,port}` properties
     /// (which set `trust_env = False` upstream and therefore ignore `NO_PROXY`).
     pub from_gcloud_config: bool,
+    /// Remote DNS resolution for SOCKS4a/SOCKS5h (matches `proxy/rdns`, default `true`).
+    pub rdns: bool,
 }
 
 const MAX_HEADER_LINE_BYTES: usize = 64 * 1024;
@@ -71,6 +73,7 @@ pub struct HttpClient {
     tls_config: Arc<ClientConfig>,
     gcloud_proxy: Option<ProxyConfig>,
     log_http: bool,
+    log_http_redact_token: bool,
     timeout: Duration,
     tls_pool: Mutex<HashMap<(String, u16), StreamOwned<ClientConnection, TcpStream>>>,
     token_refresher: Mutex<Option<TokenRefresher>>,
@@ -90,6 +93,16 @@ impl HttpClient {
         let tls_config = build_tls_config(custom_ca.as_deref(), disable_ssl_validation)?;
         let gcloud_proxy = resolve_gcloud_proxy_config(ctx)?;
         let log_http = ctx.config.get_bool("core", "log_http", &ctx.flags);
+        let log_http_redact_token = ctx
+            .config
+            .get_property("core", "log_http_redact_token", &ctx.flags)
+            .map(|v| {
+                !matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "false" | "0" | "no" | "n" | "off"
+                )
+            })
+            .unwrap_or(true);
         let timeout_secs = match ctx.config.get_property("core", "http_timeout", &ctx.flags) {
             Some(raw) if !raw.trim().is_empty() => {
                 let parsed = raw
@@ -121,6 +134,7 @@ impl HttpClient {
             tls_config: Arc::new(tls_config),
             gcloud_proxy,
             log_http,
+            log_http_redact_token,
             timeout: Duration::from_secs_f64(timeout_secs),
             tls_pool: Mutex::new(HashMap::new()),
             token_refresher: Mutex::new(None),
@@ -275,16 +289,27 @@ impl HttpClient {
         let wire_bytes =
             build_http1_request_bytes(&req.method, &target, &host_header, &req.headers, &req.body)?;
 
+        let start_time = std::time::Instant::now();
+        let token_uri = is_token_uri(&req.url);
         if self.log_http {
             eprintln!("========================");
             eprintln!("==== request start ====");
-            eprintln!("uri: {}", redact_url_secrets(&req.url));
+            eprintln!(
+                "uri: {}",
+                if self.log_http_redact_token {
+                    redact_url_secrets(&req.url)
+                } else {
+                    req.url.clone()
+                }
+            );
             eprintln!("method: {}", req.method);
             eprintln!("== headers start ==");
             for (k, v) in &req.headers {
-                if is_sensitive_header(k) {
+                if self.log_http_redact_token && is_sensitive_header(k) {
                     eprintln!("{k}: --- Token Redacted ---");
-                } else if k.eq_ignore_ascii_case("location") || k.eq_ignore_ascii_case("referer") {
+                } else if self.log_http_redact_token
+                    && (k.eq_ignore_ascii_case("location") || k.eq_ignore_ascii_case("referer"))
+                {
                     eprintln!("{k}: {}", redact_url_secrets(v));
                 } else {
                     eprintln!("{k}: {v}");
@@ -293,10 +318,16 @@ impl HttpClient {
             eprintln!("== headers end ==");
             if !req.body.is_empty() {
                 eprintln!("== body start ==");
-                eprintln!(
-                    "{}",
-                    redact_body_secrets(&String::from_utf8_lossy(&req.body))
-                );
+                if self.log_http_redact_token && token_uri {
+                    eprintln!("--- Token Redacted ---");
+                } else if self.log_http_redact_token {
+                    eprintln!(
+                        "{}",
+                        redact_body_secrets(&String::from_utf8_lossy(&req.body))
+                    );
+                } else {
+                    eprintln!("{}", String::from_utf8_lossy(&req.body));
+                }
                 eprintln!("== body end ==");
             }
             eprintln!("==== request end ====");
@@ -327,13 +358,16 @@ impl HttpClient {
         };
 
         if self.log_http {
+            let elapsed_secs = start_time.elapsed().as_secs_f64();
             eprintln!("---- response start ----");
             eprintln!("status: {}", resp.status);
             eprintln!("-- headers start --");
             for (k, v) in &resp.headers {
-                if is_sensitive_header(k) {
+                if self.log_http_redact_token && is_sensitive_header(k) {
                     eprintln!("{k}: --- Token Redacted ---");
-                } else if k.eq_ignore_ascii_case("location") || k.eq_ignore_ascii_case("referer") {
+                } else if self.log_http_redact_token
+                    && (k.eq_ignore_ascii_case("location") || k.eq_ignore_ascii_case("referer"))
+                {
                     eprintln!("{k}: {}", redact_url_secrets(v));
                 } else {
                     eprintln!("{k}: {v}");
@@ -342,10 +376,20 @@ impl HttpClient {
             eprintln!("-- headers end --");
             if !resp.body.is_empty() {
                 eprintln!("-- body start --");
-                let raw_body = String::from_utf8_lossy(&resp.body);
-                eprintln!("{}", redact_body_secrets(&raw_body));
+                if self.log_http_redact_token && token_uri {
+                    eprintln!("--- Token Redacted ---");
+                } else if self.log_http_redact_token {
+                    let raw_body = String::from_utf8_lossy(&resp.body);
+                    eprintln!("{}", redact_body_secrets(&raw_body));
+                } else {
+                    eprintln!("{}", String::from_utf8_lossy(&resp.body));
+                }
                 eprintln!("-- body end --");
             }
+            eprintln!(
+                "total round trip time (request+response): {:.3} secs",
+                elapsed_secs
+            );
             eprintln!("---- response end ----");
             eprintln!("========================");
         }
@@ -539,16 +583,18 @@ impl HttpClient {
             );
         }
         let mut quota_fallback = false;
-        if enable_resource_quota
-            && has_auth_token
-            && !creds_disabled
-            && let Some(qp) =
-                ctx.config
-                    .get_explicit_property("billing", "quota_project", &ctx.flags)
-            && !qp.is_empty()
-        {
-            match qp.to_ascii_uppercase().as_str() {
-                "LEGACY" => {
+        if enable_resource_quota && has_auth_token && !creds_disabled {
+            // L1-L3 explicit user/flag/env setting overrides L4 command-group fallback / L5 default.
+            let explicit_qp = ctx
+                .config
+                .get_explicit_property("billing", "quota_project", &ctx.flags)
+                .filter(|s| !s.is_empty());
+            let effective_qp = explicit_qp
+                .unwrap_or_else(|| resolve_command_quota_policy(&ctx.command_dot_path).to_string());
+            // Upstream `creds.py:1678-1688` matches sentinel values case-sensitively so a real
+            // lowercase project ID like `--billing-project=legacy` is sent verbatim.
+            match effective_qp.as_str() {
+                "LEGACY" | "FORCE_LEGACY" => {
                     headers.retain(|k, _| !k.eq_ignore_ascii_case("x-goog-user-project"));
                 }
                 "CURRENT_PROJECT" => {
@@ -567,7 +613,11 @@ impl HttpClient {
                     }
                 }
                 _ => {
-                    upsert_header_ci(&mut headers, "X-Goog-User-Project".to_string(), qp);
+                    upsert_header_ci(
+                        &mut headers,
+                        "X-Goog-User-Project".to_string(),
+                        effective_qp,
+                    );
                 }
             }
         }
@@ -579,11 +629,10 @@ impl HttpClient {
             body,
         };
 
-        // Match Python gcloud/apitools automatic exponential backoff retry on transient
-        // HTTP 429 (Quota/Rate Limit) and idempotent 5xx responses without duplicating non-idempotent writes,
-        // plus single HTTP 401 token-refresh retry (MAX_REFRESH_ATTEMPTS = 1).
+        // Match Python gcloud/apitools (`http_wrapper.py:CheckResponse`): automatic exponential
+        // backoff retry on HTTP 429 and transient 5xx responses across API methods, plus single
+        // HTTP 401 token-refresh retry (MAX_REFRESH_ATTEMPTS = 1).
         let max_retries: u32 = 5;
-        let is_idempotent = matches!(method, "GET" | "HEAD" | "PUT" | "DELETE" | "OPTIONS");
         let mut attempt: u32 = 0;
         let mut refreshed_on_401 = false;
         loop {
@@ -614,11 +663,7 @@ impl HttpClient {
                     .retain(|k, _| !k.eq_ignore_ascii_case("x-goog-user-project"));
                 continue;
             }
-            let retryable = match resp.status {
-                429 => true,
-                500 | 502 | 503 | 504 => is_idempotent,
-                _ => false,
-            };
+            let retryable = matches!(resp.status, 429 | 500 | 502 | 503 | 504);
             if !retryable || attempt >= max_retries {
                 return Ok(resp);
             }
@@ -626,7 +671,7 @@ impl HttpClient {
                 .headers
                 .iter()
                 .find(|(k, _)| k.eq_ignore_ascii_case("retry-after"))
-                .and_then(|(_, v)| v.trim().parse::<u64>().ok())
+                .and_then(|(_, v)| parse_retry_after_secs(v))
                 .map(|s| s.min(16));
             let backoff_secs = retry_after_secs.unwrap_or_else(|| 1u64 << attempt.min(4));
             std::thread::sleep(Duration::from_secs(backoff_secs));
@@ -654,40 +699,52 @@ impl HttpClient {
             None
         };
         let (mut stream, bytes_to_send) = if let Some(ref proxy) = use_proxy {
-            let s = connect_with_timeout(&proxy.host, proxy.port, self.timeout).map_err(|e| {
-                GcloudError::Message(format!(
-                    "Failed to connect to proxy {}:{}: {e}",
-                    proxy.host, proxy.port
-                ))
-            })?;
-            let _ = s.set_nodelay(true);
-            s.set_read_timeout(Some(self.timeout))?;
-            s.set_write_timeout(Some(self.timeout))?;
-            // RFC 9110: plaintext HTTP proxy requests use normalized absolute-form target (no userinfo/fragment)
-            let mut hdrs = req.headers.clone();
-            if proxy.username.as_deref().is_some_and(|s| !s.is_empty())
-                || proxy.password.as_deref().is_some_and(|s| !s.is_empty())
-            {
-                let u = proxy.username.as_deref().unwrap_or("");
-                let p = proxy.password.as_deref().unwrap_or("");
-                let b64 = base64_encode(format!("{u}:{p}").as_bytes());
-                upsert_header_ci(
-                    &mut hdrs,
-                    "Proxy-Authorization".into(),
-                    format!("Basic {b64}"),
-                );
+            if proxy.scheme.starts_with("socks") {
+                let s = connect_via_socks_proxy(proxy, host, port, self.timeout)?;
+                (s, None)
+            } else {
+                let s =
+                    connect_with_timeout(&proxy.host, proxy.port, self.timeout).map_err(|e| {
+                        GcloudError::Message(format!(
+                            "Failed to connect to proxy {}:{}: {e}",
+                            proxy.host, proxy.port
+                        ))
+                    })?;
+                let _ = s.set_nodelay(true);
+                s.set_read_timeout(Some(self.timeout))?;
+                s.set_write_timeout(Some(self.timeout))?;
+                // RFC 9110: plaintext HTTP proxy requests use normalized absolute-form target (no userinfo/fragment)
+                let mut hdrs = req.headers.clone();
+                if proxy.username.as_deref().is_some_and(|s| !s.is_empty())
+                    || proxy.password.as_deref().is_some_and(|s| !s.is_empty())
+                {
+                    let u = proxy.username.as_deref().unwrap_or("");
+                    let p = proxy.password.as_deref().unwrap_or("");
+                    let b64 = base64_encode(format!("{u}:{p}").as_bytes());
+                    upsert_header_ci(
+                        &mut hdrs,
+                        "Proxy-Authorization".into(),
+                        format!("Basic {b64}"),
+                    );
+                }
+                let mut abs_target =
+                    format!("{}://{host_header}{}", parsed.scheme(), parsed.path());
+                if parsed.path().is_empty() {
+                    abs_target.push('/');
+                }
+                if let Some(q) = parsed.query() {
+                    abs_target.push('?');
+                    abs_target.push_str(q);
+                }
+                let abs_wire = build_http1_request_bytes(
+                    &req.method,
+                    &abs_target,
+                    host_header,
+                    &hdrs,
+                    &req.body,
+                )?;
+                (s, Some(abs_wire))
             }
-            let mut abs_target = format!("{}://{host_header}{}", parsed.scheme(), parsed.path());
-            if parsed.path().is_empty() {
-                abs_target.push('/');
-            }
-            if let Some(q) = parsed.query() {
-                abs_target.push('?');
-                abs_target.push_str(q);
-            }
-            let abs_wire =
-                build_http1_request_bytes(&req.method, &abs_target, host_header, &hdrs, &req.body)?;
-            (s, Some(abs_wire))
         } else {
             let s = connect_with_timeout(host, port, self.timeout).map_err(|e| {
                 GcloudError::Message(format!("Failed to connect to {host}:{port}: {e}"))
@@ -749,57 +806,61 @@ impl HttpClient {
             None
         };
         let tcp = if let Some(ref proxy) = use_proxy {
-            let mut s =
-                connect_with_timeout(&proxy.host, proxy.port, self.timeout).map_err(|e| {
-                    GcloudError::Message(format!(
-                        "Failed to connect to proxy {}:{}: {e}",
-                        proxy.host, proxy.port
-                    ))
-                })?;
-            let _ = s.set_nodelay(true);
-            s.set_read_timeout(Some(self.timeout))?;
-            s.set_write_timeout(Some(self.timeout))?;
+            if proxy.scheme.starts_with("socks") {
+                connect_via_socks_proxy(proxy, host, port, self.timeout)?
+            } else {
+                let mut s =
+                    connect_with_timeout(&proxy.host, proxy.port, self.timeout).map_err(|e| {
+                        GcloudError::Message(format!(
+                            "Failed to connect to proxy {}:{}: {e}",
+                            proxy.host, proxy.port
+                        ))
+                    })?;
+                let _ = s.set_nodelay(true);
+                s.set_read_timeout(Some(self.timeout))?;
+                s.set_write_timeout(Some(self.timeout))?;
 
-            // Exact Python urllib3 CONNECT framing
-            let mut connect_req =
-                format!("CONNECT {host_raw}:{port} HTTP/1.1\r\nHost: {host_raw}:{port}\r\n");
-            if proxy.username.as_deref().is_some_and(|s| !s.is_empty())
-                || proxy.password.as_deref().is_some_and(|s| !s.is_empty())
-            {
-                use std::fmt::Write as _;
-                let u = proxy.username.as_deref().unwrap_or("");
-                let p = proxy.password.as_deref().unwrap_or("");
-                let creds = format!("{u}:{p}");
-                let b64 = base64_encode(creds.as_bytes());
-                let _ = write!(connect_req, "Proxy-Authorization: Basic {b64}\r\n");
-            }
-            connect_req.push_str("\r\n");
-            s.write_all(connect_req.as_bytes())?;
-            s.flush()?;
+                // Exact Python urllib3 CONNECT framing
+                let mut connect_req =
+                    format!("CONNECT {host_raw}:{port} HTTP/1.1\r\nHost: {host_raw}:{port}\r\n");
+                if proxy.username.as_deref().is_some_and(|s| !s.is_empty())
+                    || proxy.password.as_deref().is_some_and(|s| !s.is_empty())
+                {
+                    use std::fmt::Write as _;
+                    let u = proxy.username.as_deref().unwrap_or("");
+                    let p = proxy.password.as_deref().unwrap_or("");
+                    let creds = format!("{u}:{p}");
+                    let b64 = base64_encode(creds.as_bytes());
+                    let _ = write!(connect_req, "Proxy-Authorization: Basic {b64}\r\n");
+                }
+                connect_req.push_str("\r\n");
+                s.write_all(connect_req.as_bytes())?;
+                s.flush()?;
 
-            // Read CONNECT response headers
-            let mut buf = Vec::new();
-            let mut byte = [0u8; 1];
-            loop {
-                s.read_exact(&mut byte)?;
-                buf.push(byte[0]);
-                if buf.ends_with(b"\r\n\r\n") {
-                    break;
+                // Read CONNECT response headers
+                let mut buf = Vec::new();
+                let mut byte = [0u8; 1];
+                loop {
+                    s.read_exact(&mut byte)?;
+                    buf.push(byte[0]);
+                    if buf.ends_with(b"\r\n\r\n") {
+                        break;
+                    }
+                    if buf.len() > 16384 {
+                        return Err(GcloudError::Message(
+                            "Proxy CONNECT response too large".into(),
+                        ));
+                    }
                 }
-                if buf.len() > 16384 {
-                    return Err(GcloudError::Message(
-                        "Proxy CONNECT response too large".into(),
-                    ));
+                let status_buf = String::from_utf8_lossy(&buf);
+                let first_line = status_buf.lines().next().unwrap_or("");
+                if first_line.split_whitespace().nth(1) != Some("200") {
+                    return Err(GcloudError::Message(format!(
+                        "Proxy CONNECT failed: {first_line}"
+                    )));
                 }
+                s
             }
-            let status_buf = String::from_utf8_lossy(&buf);
-            let first_line = status_buf.lines().next().unwrap_or("");
-            if first_line.split_whitespace().nth(1) != Some("200") {
-                return Err(GcloudError::Message(format!(
-                    "Proxy CONNECT failed: {first_line}"
-                )));
-            }
-            s
         } else {
             let s = connect_with_timeout(host, port, self.timeout).map_err(|e| {
                 GcloudError::Message(format!("Failed to connect to {host}:{port}: {e}"))
@@ -1025,11 +1086,31 @@ fn is_sensitive_body_key(key: &str) -> bool {
             | "keystring"
             | "client_secret"
             | "clientsecret"
+            | "client_assertion"
+            | "clientassertion"
             | "password"
             | "assertion"
             | "subject_token"
+            | "subjecttoken"
+            | "rapt_token"
+            | "rapttoken"
+            | "security_token"
+            | "securitytoken"
+            | "session_token"
+            | "sessiontoken"
             | "code"
     )
+}
+
+fn is_token_uri(uri: &str) -> bool {
+    let low = uri.to_ascii_lowercase();
+    low.contains("/oauth2/v4/token")
+        || low.contains("/o/oauth2/token")
+        || low.contains("/v1/token")
+        || low.contains("oauth2.googleapis.com/token")
+        || low.contains(":generateaccesstoken")
+        || low.contains(":generateidtoken")
+        || low.contains("/computemetadata/v1/instance/service-accounts/")
 }
 
 fn redact_parsed_url_in_place(u: &mut Url) {
@@ -1676,9 +1757,9 @@ fn resolve_gcloud_proxy_config(ctx: &RuntimeContext) -> Result<Option<ProxyConfi
                     .into(),
             ));
         };
-        if !matches!(ptype, "http" | "http_no_tunnel") {
+        if !matches!(ptype, "http" | "http_no_tunnel" | "socks4" | "socks5") {
             return Err(GcloudError::Message(format!(
-                "Unsupported proxy/type '{ptype}': only 'http' proxy is supported without cleartext credential downgrade"
+                "Unsupported proxy/type '{ptype}': supported types are http, http_no_tunnel, socks4, socks5"
             )));
         }
         let port = port_str
@@ -1690,12 +1771,39 @@ fn resolve_gcloud_proxy_config(ctx: &RuntimeContext) -> Result<Option<ProxyConfi
                     "Invalid [proxy/port] value '{port_str}': expected integer 1..=65535."
                 ))
             })?;
+        let rdns = ctx
+            .config
+            .get_property("proxy", "rdns", &ctx.flags)
+            .map(|v| {
+                !matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "false" | "0" | "no" | "n" | "off"
+                )
+            })
+            .unwrap_or(true);
+        let scheme = match ptype {
+            "socks4" => {
+                if rdns {
+                    "socks4a"
+                } else {
+                    "socks4"
+                }
+            }
+            "socks5" => {
+                if rdns {
+                    "socks5h"
+                } else {
+                    "socks5"
+                }
+            }
+            _ => "http",
+        };
         let clean_addr = addr
             .strip_prefix('[')
             .and_then(|s| s.strip_suffix(']'))
             .unwrap_or(&addr);
         return Ok(Some(ProxyConfig {
-            scheme: "http".to_string(),
+            scheme: scheme.to_string(),
             host: clean_addr.to_string(),
             port,
             username: ctx
@@ -1707,6 +1815,7 @@ fn resolve_gcloud_proxy_config(ctx: &RuntimeContext) -> Result<Option<ProxyConfi
                 .get_property("proxy", "password", &ctx.flags)
                 .filter(|s| !s.is_empty()),
             from_gcloud_config: true,
+            rdns,
         }));
     }
     Ok(None)
@@ -1733,7 +1842,10 @@ fn resolve_env_proxy_for_scheme(is_https: bool) -> Result<Option<ProxyConfig>> {
                 GcloudError::Message(format!("Invalid proxy URL in {env_var}: {e}"))
             })?;
             let scheme = u.scheme().to_ascii_lowercase();
-            if scheme != "http" {
+            if !matches!(
+                scheme.as_str(),
+                "http" | "socks4" | "socks4a" | "socks5" | "socks5h"
+            ) {
                 return Err(GcloudError::Message(format!(
                     "Unsupported proxy scheme '{scheme}' in {env_var}: refusing to downgrade proxy connection to plaintext HTTP"
                 )));
@@ -1753,6 +1865,7 @@ fn resolve_env_proxy_for_scheme(is_https: bool) -> Result<Option<ProxyConfig>> {
                 .strip_prefix('[')
                 .and_then(|s| s.strip_suffix(']'))
                 .unwrap_or(h);
+            let rdns = matches!(scheme.as_str(), "socks4a" | "socks5h");
             return Ok(Some(ProxyConfig {
                 scheme,
                 host: clean_h.to_string(),
@@ -1772,10 +1885,317 @@ fn resolve_env_proxy_for_scheme(is_https: bool) -> Result<Option<ProxyConfig>> {
                         .into_owned()
                 }),
                 from_gcloud_config: false,
+                rdns,
             }));
         }
     }
     Ok(None)
+}
+
+fn connect_via_socks_proxy(
+    proxy: &ProxyConfig,
+    target_host: &str,
+    target_port: u16,
+    timeout: Duration,
+) -> Result<TcpStream> {
+    let mut s = connect_with_timeout(&proxy.host, proxy.port, timeout).map_err(|e| {
+        GcloudError::Message(format!(
+            "Failed to connect to SOCKS proxy {}:{}: {e}",
+            proxy.host, proxy.port
+        ))
+    })?;
+    let _ = s.set_nodelay(true);
+    s.set_read_timeout(Some(timeout))?;
+    s.set_write_timeout(Some(timeout))?;
+
+    if proxy.scheme == "socks4" || proxy.scheme == "socks4a" {
+        let mut req = Vec::with_capacity(64);
+        req.push(0x04); // VER = 4
+        req.push(0x01); // CMD = CONNECT
+        req.extend_from_slice(&target_port.to_be_bytes());
+        let user = proxy.username.as_deref().unwrap_or("");
+        if let Ok(ipv4) = target_host.parse::<std::net::Ipv4Addr>() {
+            req.extend_from_slice(&ipv4.octets());
+            req.extend_from_slice(user.as_bytes());
+            req.push(0x00);
+        } else if proxy.scheme == "socks4a" || proxy.rdns {
+            req.extend_from_slice(&[0, 0, 0, 1]);
+            req.extend_from_slice(user.as_bytes());
+            req.push(0x00);
+            req.extend_from_slice(target_host.as_bytes());
+            req.push(0x00);
+        } else {
+            let addr = (target_host, target_port)
+                .to_socket_addrs()?
+                .find_map(|a| match a {
+                    std::net::SocketAddr::V4(v4) => Some(*v4.ip()),
+                    _ => None,
+                })
+                .ok_or_else(|| {
+                    GcloudError::Message(format!(
+                        "SOCKS4 proxy requires IPv4 address for {target_host}"
+                    ))
+                })?;
+            req.extend_from_slice(&addr.octets());
+            req.extend_from_slice(user.as_bytes());
+            req.push(0x00);
+        }
+        s.write_all(&req)?;
+        s.flush()?;
+        let mut resp = [0u8; 8];
+        s.read_exact(&mut resp)?;
+        if resp[1] != 0x5A {
+            return Err(GcloudError::Message(format!(
+                "SOCKS4 proxy CONNECT rejected (code 0x{:02x})",
+                resp[1]
+            )));
+        }
+        return Ok(s);
+    }
+
+    // SOCKS5 / SOCKS5h (RFC 1928 + RFC 1929 username/password auth)
+    let has_auth = proxy.username.as_deref().is_some_and(|u| !u.is_empty())
+        || proxy.password.as_deref().is_some_and(|p| !p.is_empty());
+    if has_auth {
+        s.write_all(&[0x05, 0x02, 0x00, 0x02])?;
+    } else {
+        s.write_all(&[0x05, 0x01, 0x00])?;
+    }
+    s.flush()?;
+    let mut greet = [0u8; 2];
+    s.read_exact(&mut greet)?;
+    if greet[0] != 0x05 {
+        return Err(GcloudError::Message("Invalid SOCKS5 proxy response".into()));
+    }
+    match greet[1] {
+        0x00 => {}
+        0x02 => {
+            let u = proxy.username.as_deref().unwrap_or("").as_bytes();
+            let p = proxy.password.as_deref().unwrap_or("").as_bytes();
+            if u.len() > 255 || p.len() > 255 {
+                return Err(GcloudError::Message(
+                    "SOCKS5 credentials exceed 255 bytes".into(),
+                ));
+            }
+            let mut auth_req = Vec::with_capacity(3 + u.len() + p.len());
+            auth_req.push(0x01);
+            auth_req.push(u.len() as u8);
+            auth_req.extend_from_slice(u);
+            auth_req.push(p.len() as u8);
+            auth_req.extend_from_slice(p);
+            s.write_all(&auth_req)?;
+            s.flush()?;
+            let mut auth_resp = [0u8; 2];
+            s.read_exact(&mut auth_resp)?;
+            if auth_resp[1] != 0x00 {
+                return Err(GcloudError::Message("SOCKS5 authentication failed".into()));
+            }
+        }
+        other => {
+            return Err(GcloudError::Message(format!(
+                "SOCKS5 proxy auth method 0x{other:02x} unsupported"
+            )));
+        }
+    }
+    let mut req = vec![0x05, 0x01, 0x00];
+    if let Ok(ipv4) = target_host.parse::<std::net::Ipv4Addr>() {
+        req.push(0x01);
+        req.extend_from_slice(&ipv4.octets());
+    } else if let Ok(ipv6) = target_host.parse::<std::net::Ipv6Addr>() {
+        req.push(0x04);
+        req.extend_from_slice(&ipv6.octets());
+    } else if proxy.scheme == "socks5h" || proxy.rdns {
+        let hb = target_host.as_bytes();
+        if hb.len() > 255 {
+            return Err(GcloudError::Message(
+                "Target hostname too long for SOCKS5".into(),
+            ));
+        }
+        req.push(0x03);
+        req.push(hb.len() as u8);
+        req.extend_from_slice(hb);
+    } else {
+        let addr = (target_host, target_port)
+            .to_socket_addrs()?
+            .next()
+            .ok_or_else(|| {
+                GcloudError::Message(format!("Failed to resolve {target_host} for SOCKS5"))
+            })?;
+        match addr {
+            std::net::SocketAddr::V4(v4) => {
+                req.push(0x01);
+                req.extend_from_slice(&v4.ip().octets());
+            }
+            std::net::SocketAddr::V6(v6) => {
+                req.push(0x04);
+                req.extend_from_slice(&v6.ip().octets());
+            }
+        }
+    }
+    req.extend_from_slice(&target_port.to_be_bytes());
+    s.write_all(&req)?;
+    s.flush()?;
+    let mut hdr = [0u8; 4];
+    s.read_exact(&mut hdr)?;
+    if hdr[0] != 0x05 || hdr[1] != 0x00 {
+        return Err(GcloudError::Message(format!(
+            "SOCKS5 CONNECT failed (reply code 0x{:02x})",
+            hdr[1]
+        )));
+    }
+    let skip_len = match hdr[3] {
+        0x01 => 4 + 2,
+        0x04 => 16 + 2,
+        0x03 => {
+            let mut l = [0u8; 1];
+            s.read_exact(&mut l)?;
+            l[0] as usize + 2
+        }
+        _ => 0,
+    };
+    if skip_len > 0 {
+        let mut sink = vec![0u8; skip_len];
+        s.read_exact(&mut sink)?;
+    }
+    Ok(s)
+}
+
+fn parse_retry_after_secs(val: &str) -> Option<u64> {
+    let trimmed = val.trim();
+    if let Ok(secs) = trimmed.parse::<u64>() {
+        return Some(secs);
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(trimmed) {
+        let diff = dt.signed_duration_since(chrono::Utc::now()).num_seconds();
+        return Some(diff.max(0) as u64);
+    }
+    None
+}
+
+/// Resolve the L4/L5 default `billing/quota_project` policy for a command dot-path
+/// (matching upstream SDK 594.0.0 `DisableUserProjectQuota`, `EnableUserProjectQuotaWithFallback`,
+/// `EnableUserProjectQuota`, and default `CURRENT_PROJECT`).
+fn resolve_command_quota_policy(command_dot_path: &str) -> &'static str {
+    let mut stripped = command_dot_path
+        .strip_prefix("gcloud.")
+        .unwrap_or(command_dot_path);
+    for track in ["alpha.", "beta.", "preview."] {
+        if let Some(rest) = stripped.strip_prefix(track) {
+            stripped = rest;
+            break;
+        }
+    }
+    const DISABLED: &[&str] = &[
+        "ai",
+        "ai-platform",
+        "alloydb",
+        "api-gateway",
+        "app",
+        "audit-manager",
+        "auth",
+        "beyondcorp",
+        "bigtable",
+        "billing",
+        "cloud-shell",
+        "components",
+        "composer",
+        "compute",
+        "container",
+        "data-fusion",
+        "dataflow",
+        "dataproc",
+        "datastore",
+        "deployment-manager",
+        "dns",
+        "domains",
+        "emulators",
+        "endpoints",
+        "error-reporting",
+        "firebase.test",
+        "functions",
+        "iam",
+        "kms",
+        "mps",
+        "onboarding",
+        "organizations",
+        "privateca",
+        "projects",
+        "publicca",
+        "pubsub",
+        "quotas",
+        "resource-manager",
+        "runtime-config",
+        "services",
+        "source",
+        "storage",
+        "tasks",
+        "transcoder",
+        "vector-search.collections.data-objects",
+        "zone-management.auth",
+    ];
+    const FALLBACK: &[&str] = &[
+        "builds",
+        "compute.os-login",
+        "logging",
+        "org-policies",
+        "sql",
+    ];
+    const ENABLED: &[&str] = &[
+        "billing.budgets",
+        "blockchain-node-engine",
+        "cbrs-spectrum-access.analytics.setup",
+        "cbrs-spectrum-access.migrate",
+        "cbrs-spectrum-access.provision",
+        "compute.instances.ops-agents",
+        "compute.networks.vpc-access",
+        "compute.os-config",
+        "container.fleet.list",
+        "firebase",
+        "iam.simulator",
+        "kms.inventory",
+        "policy-intelligence",
+        "secrets",
+        "spectrum-access.provision",
+    ];
+    let matches_prefix =
+        |cmd: &str, pfx: &str| -> bool { cmd == pfx || cmd.starts_with(&format!("{pfx}.")) };
+    let mut best_len = 0usize;
+    let mut best_policy = "CURRENT_PROJECT";
+    for &p in DISABLED {
+        if matches_prefix(stripped, p) && p.len() > best_len {
+            best_len = p.len();
+            best_policy = "LEGACY";
+        }
+    }
+    for &p in FALLBACK {
+        if matches_prefix(stripped, p) && p.len() > best_len {
+            best_len = p.len();
+            best_policy = "CURRENT_PROJECT_WITH_FALLBACK";
+        }
+    }
+    for &p in ENABLED {
+        if matches_prefix(stripped, p) && p.len() > best_len {
+            best_len = p.len();
+            best_policy = "CURRENT_PROJECT";
+        }
+    }
+    best_policy
+}
+
+fn is_user_account_credential_json(val: &Value) -> bool {
+    match val.get("type").and_then(|v| v.as_str()).unwrap_or("") {
+        "authorized_user" | "" | "external_account_authorized_user" => true,
+        "external_account" => {
+            val.get("workforce_pool_user_project")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.is_empty())
+                && val
+                    .get("service_account_impersonation_url")
+                    .and_then(|v| v.as_str())
+                    .is_none_or(|s| s.is_empty())
+        }
+        _ => false,
+    }
 }
 
 fn is_user_account_active(ctx: &RuntimeContext) -> bool {
@@ -1807,10 +2227,7 @@ fn is_user_account_active(ctx: &RuntimeContext) -> bool {
         if let Ok(raw) = std::fs::read_to_string(cred_file.trim())
             && let Ok(val) = serde_json::from_str::<Value>(&raw)
         {
-            return matches!(
-                val.get("type").and_then(|v| v.as_str()).unwrap_or(""),
-                "authorized_user" | ""
-            );
+            return is_user_account_credential_json(&val);
         }
         return false;
     }
@@ -1847,10 +2264,7 @@ fn is_user_account_active(ctx: &RuntimeContext) -> bool {
                 if let Some(raw_json) = raw
                     && let Ok(val) = serde_json::from_str::<Value>(&raw_json)
                 {
-                    return matches!(
-                        val.get("type").and_then(|v| v.as_str()).unwrap_or(""),
-                        "authorized_user" | ""
-                    );
+                    return is_user_account_credential_json(&val);
                 }
             }
         }

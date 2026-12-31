@@ -27,16 +27,50 @@ pub fn dispatch_tasks(
 ) -> Result<Option<CommandOutput>> {
     match sub {
         ["queues", "list"] => {
-            let loc = req_flag(ctx, args, "location")?;
-            crate::validate_resource_id(loc, "location")?;
             let project = ctx.require_project()?;
             gcloud_http::validate_path_segment(&project, "project")?;
+            let loc = if let Some(l) = args.flag("location") {
+                crate::validate_resource_id(l, "location")?;
+                l.to_string()
+            } else {
+                // Upstream `tasks queues list` resolves location via `projects/{project}/locations?pageSize=100`
+                let locs_resp = api_get(
+                    ctx,
+                    "cloudtasks",
+                    TASKS_V2,
+                    &format!("v2/projects/{project}/locations"),
+                    &[("alt", "json"), ("pageSize", "100")],
+                )?;
+                let locs = locs_resp
+                    .get("locations")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                if locs.len() == 1
+                    && let Some(id) = locs[0]
+                        .get("locationId")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                {
+                    id.to_string()
+                } else {
+                    return Err(GcloudError::CommandError {
+                        command: ctx.command_dot_path.clone(),
+                        message: "Please specify --location.".into(),
+                    });
+                }
+            };
+            let ps_str = ctx.flags.page_size.map(|n| n.to_string());
+            let mut q = vec![("alt", "json")];
+            if let Some(ref ps) = ps_str {
+                q.push(("pageSize", ps.as_str()));
+            }
             let items = api_list_paginated(
                 ctx,
                 "cloudtasks",
                 TASKS_V2,
                 &format!("v2/projects/{project}/locations/{loc}/queues"),
-                &[("alt", "json")],
+                &q,
                 "queues",
                 "pageToken",
             )?;
@@ -463,7 +497,7 @@ pub fn dispatch_app(
         ["services", "list"] => {
             let project = ctx.require_project()?;
             gcloud_http::validate_path_segment(&project, "project")?;
-            let items = api_list_paginated(
+            let mut services = api_list_paginated(
                 ctx,
                 "appengine",
                 APPENGINE_V1,
@@ -472,28 +506,97 @@ pub fn dispatch_app(
                 "services",
                 "pageToken",
             )?;
-            let opts = make_display_options(ctx, "table(id:label=SERVICE)");
-            Ok(Some(format_list_with_opts(ctx, items, &opts)))
+            for svc in &mut services {
+                if let Some(sid) = svc.get("id").and_then(|v| v.as_str()).map(str::to_string) {
+                    let vers = api_list_paginated(
+                        ctx,
+                        "appengine",
+                        APPENGINE_V1,
+                        &format!("v1/apps/{project}/services/{sid}/versions"),
+                        &[("alt", "json")],
+                        "versions",
+                        "pageToken",
+                    )
+                    .unwrap_or_default();
+                    if let Some(obj) = svc.as_object_mut() {
+                        obj.insert("versions".into(), serde_json::Value::Array(vers));
+                    }
+                }
+            }
+            let opts = make_display_options(
+                ctx,
+                "table(id:label=SERVICE:sort=1, versions.len():label=NUM_VERSIONS)",
+            );
+            Ok(Some(format_list_with_opts(ctx, services, &opts)))
         }
         ["versions", "list"] => {
             let project = ctx.require_project()?;
-            let svc = args.flag("service").unwrap_or("-");
             gcloud_http::validate_path_segment(&project, "project")?;
-            if svc != "-" {
-                crate::validate_resource_id(svc, "service")?;
+            let services_info: Vec<(String, serde_json::Value)> =
+                if let Some(svc) = args.flag("service") {
+                    crate::validate_resource_id(svc, "service")?;
+                    let s_obj = api_get(
+                        ctx,
+                        "appengine",
+                        APPENGINE_V1,
+                        &format!("v1/apps/{project}/services/{svc}"),
+                        &[("alt", "json")],
+                    )
+                    .unwrap_or_else(|_| serde_json::json!({"id": svc}));
+                    vec![(svc.to_string(), s_obj)]
+                } else {
+                    let svcs = api_list_paginated(
+                        ctx,
+                        "appengine",
+                        APPENGINE_V1,
+                        &format!("v1/apps/{project}/services"),
+                        &[("alt", "json")],
+                        "services",
+                        "pageToken",
+                    )?;
+                    svcs.into_iter()
+                        .filter_map(|s| {
+                            let id = s.get("id").and_then(|v| v.as_str())?.to_string();
+                            Some((id, s))
+                        })
+                        .collect()
+                };
+            let mut items = Vec::new();
+            for (sid, svc_obj) in services_info {
+                let allocs = svc_obj
+                    .pointer("/split/allocations")
+                    .and_then(|v| v.as_object());
+                let vers = api_list_paginated(
+                    ctx,
+                    "appengine",
+                    APPENGINE_V1,
+                    &format!("v1/apps/{project}/services/{sid}/versions"),
+                    &[("alt", "json")],
+                    "versions",
+                    "pageToken",
+                )?;
+                for v in vers {
+                    let vid = v.get("id").and_then(|x| x.as_str()).unwrap_or("");
+                    let split = allocs
+                        .and_then(|m| m.get(vid))
+                        .and_then(|x| x.as_f64())
+                        .unwrap_or(0.0);
+                    let deployed = v
+                        .get("createTime")
+                        .cloned()
+                        .unwrap_or(serde_json::Value::Null);
+                    items.push(serde_json::json!({
+                        "service": sid,
+                        "id": vid,
+                        "traffic_split": split,
+                        "last_deployed_time": deployed,
+                        "version": v,
+                    }));
+                }
             }
-            let items = api_list_paginated(
-                ctx,
-                "appengine",
-                APPENGINE_V1,
-                &format!("v1/apps/{project}/services/{svc}/versions"),
-                &[("alt", "json")],
-                "versions",
-                "pageToken",
-            )?;
             let opts = make_display_options(
                 ctx,
-                "table(id:label=VERSION.ID, servingStatus:label=SERVING_STATUS)",
+                "table(service, version.id:label=VERSION.ID, traffic_split.format('{0:.2f}'):label=TRAFFIC_SPLIT, last_deployed_time.date('%Y-%m-%dT%H:%M:%S%Oz', undefined='-'):label=LAST_DEPLOYED, version.servingStatus:label=SERVING_STATUS)",
             );
             Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
@@ -719,35 +822,37 @@ For detailed information on this command and its flags, run:
                         .next()
                         .unwrap_or("");
                     let etag = p
-                        .get("spec")
-                        .and_then(|s| s.get("etag"))
-                        .cloned()
-                        .unwrap_or(serde_json::Value::Null);
-                    let rules = p
-                        .get("spec")
-                        .and_then(|s| s.get("rules"))
-                        .and_then(|r| r.as_array());
+                        .get("etag")
+                        .or_else(|| p.get("spec").and_then(|s| s.get("etag")))
+                        .cloned();
                     let mut bool_policy = "-";
                     let mut list_policy = "-";
-                    if let Some(rules_arr) = rules {
-                        for rule in rules_arr {
-                            if let Some(enf) = rule.get("enforce").and_then(|v| v.as_bool()) {
-                                bool_policy = if enf { "SET" } else { "NOT_SET" };
-                            }
-                            if rule.get("values").is_some()
-                                || rule.get("allowAll").and_then(|v| v.as_bool()) == Some(true)
-                                || rule.get("denyAll").and_then(|v| v.as_bool()) == Some(true)
-                            {
-                                list_policy = "SET";
+                    for spec_key in ["spec", "dryRunSpec"] {
+                        if let Some(rules_arr) = p
+                            .get(spec_key)
+                            .and_then(|s| s.get("rules"))
+                            .and_then(|r| r.as_array())
+                        {
+                            for rule in rules_arr {
+                                // Upstream `HasBooleanPolicy`: presence of `enforce` (even `false`) marks SET
+                                if rule.get("enforce").is_some_and(|v| !v.is_null()) {
+                                    bool_policy = "SET";
+                                }
+                                if rule.get("values").is_some()
+                                    || rule.get("allowAll").and_then(|v| v.as_bool()) == Some(true)
+                                    || rule.get("denyAll").and_then(|v| v.as_bool()) == Some(true)
+                                {
+                                    list_policy = "SET";
+                                }
                             }
                         }
                     }
-                    serde_json::json!({
-                        "booleanPolicy": bool_policy,
-                        "constraint": cname,
-                        "etag": etag,
-                        "listPolicy": list_policy
-                    })
+                    let mut obj = serde_json::Map::new();
+                    obj.insert("booleanPolicy".into(), serde_json::json!(bool_policy));
+                    obj.insert("constraint".into(), serde_json::json!(cname));
+                    obj.insert("etag".into(), etag.unwrap_or(serde_json::Value::Null));
+                    obj.insert("listPolicy".into(), serde_json::json!(list_policy));
+                    serde_json::Value::Object(obj)
                 })
                 .collect();
             if args.bool_flag("show-unset") {
@@ -777,7 +882,6 @@ For detailed information on this command and its flags, run:
                         items.push(serde_json::json!({
                             "booleanPolicy": "-",
                             "constraint": cname,
-                            "etag": "",
                             "listPolicy": "-"
                         }));
                     }
@@ -853,12 +957,4 @@ fn req_pos<'a>(ctx: &RuntimeContext, args: &'a ParsedCmdArgs, label: &str) -> Re
             flag: label.into(),
             message: "Must be specified.".into(),
         })
-}
-
-fn req_flag<'a>(ctx: &RuntimeContext, args: &'a ParsedCmdArgs, flag: &str) -> Result<&'a str> {
-    args.flag(flag).ok_or_else(|| GcloudError::InvalidArgument {
-        command: ctx.command_dot_path.clone(),
-        flag: format!("--{flag}"),
-        message: "Must be specified.".into(),
-    })
 }

@@ -161,6 +161,14 @@ fn validate_format_depth(fmt: &str, depth: usize) -> Result<(), String> {
                 projection::validate_transform_calls_in_expr(&expr_part)
                     .map_err(|e| format!("{e} in format [{trimmed}]."))?;
             }
+            if matches!(parsed_name.as_str(), "table" | "csv" | "value" | "get") {
+                let cols = projection::parse_columns(&parsed_inner);
+                if !cols.is_empty() && cols.iter().all(|c| !projection::column_enabled_by_if(c)) {
+                    return Err(format!(
+                        "Format [{parsed_name}] requires a non-empty projection [{trimmed}]."
+                    ));
+                }
+            }
         }
     }
     if parsed_name == "multi" {
@@ -302,7 +310,7 @@ fn resolve_effective_format(fmt: &str, default_format: &str) -> String {
         };
         def_attrs.extend(add_attrs);
         let final_inner = if !add_inner.is_empty() {
-            add_inner
+            inherit_default_labels(&add_inner, &def_inner)
         } else {
             def_inner
         };
@@ -319,7 +327,67 @@ fn resolve_effective_format(fmt: &str, default_format: &str) -> String {
         }
         return merged;
     }
+    // Also inherit explicit `:label=` from `default_format` when user passes explicit `table(...)`
+    let (user_name, user_attrs, user_inner) = parse_format_expr(f);
+    let (_, _, def_inner) = parse_format_expr(default_format.trim());
+    if user_name == "table" && !user_inner.is_empty() && !def_inner.is_empty() {
+        let inherited = inherit_default_labels(&user_inner, &def_inner);
+        if inherited != user_inner {
+            let mut merged = user_name;
+            if !user_attrs.is_empty() {
+                merged.push('[');
+                merged.push_str(&user_attrs.join(","));
+                merged.push(']');
+            }
+            merged.push('(');
+            merged.push_str(&inherited);
+            merged.push(')');
+            return merged;
+        }
+    }
     f.to_string()
+}
+
+fn inherit_default_labels(user_inner: &str, def_inner: &str) -> String {
+    if def_inner.is_empty() {
+        return user_inner.to_string();
+    }
+    let def_cols = projection::parse_columns(def_inner);
+    let mut def_labels: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    for dc in &def_cols {
+        if dc.explicit_label && !dc.key.is_empty() {
+            def_labels.insert(dc.key.clone(), dc.label.clone());
+        }
+    }
+    if def_labels.is_empty() {
+        return user_inner.to_string();
+    }
+    let raw_cols = projection::split_top_level(user_inner, ',');
+    let mut changed = false;
+    let mut out_cols = Vec::with_capacity(raw_cols.len());
+    for raw in raw_cols {
+        let parsed = projection::parse_columns(&raw);
+        if let Some(c) = parsed.first()
+            && !c.explicit_label
+            && !c.key.is_empty()
+            && let Some(lbl) = def_labels.get(&c.key)
+        {
+            changed = true;
+            if lbl.contains([' ', ',', ':', ')', '(', '\'', '"']) {
+                out_cols.push(format!("{raw}:label='{}'", lbl.replace('\'', "\\'")));
+            } else {
+                out_cols.push(format!("{raw}:label={lbl}"));
+            }
+        } else {
+            out_cols.push(raw);
+        }
+    }
+    if changed {
+        out_cols.join(",")
+    } else {
+        user_inner.to_string()
+    }
 }
 
 /// Apply `--flatten`, `--filter`, `--sort-by`, `--limit`, and `--format` to a list of resources.
@@ -623,6 +691,7 @@ fn render_items_depth(
         let mut out = String::new();
         for item in items {
             match item {
+                Value::Null => out.push_str("---\n  null\n"),
                 Value::Object(m) if m.is_empty() => out.push_str("--- {}\n"),
                 Value::Array(a) if a.is_empty() => out.push_str("--- []\n"),
                 _ => {
@@ -951,16 +1020,13 @@ fn render_config(items: &[Value], attrs: &[String]) -> String {
         }
     }
     let title = extract_attr_value(attrs, "title");
-    let always_title = attrs.iter().any(|a| a.trim() == "always-display-title");
     let mut body = String::new();
     for item in items {
         if let Value::Object(map) = item {
             emit_config_map(map, "", is_export, is_unset, &mut body);
         }
     }
-    if let Some(t) = title
-        && (!body.is_empty() || always_title)
-    {
+    if let Some(t) = title {
         format!("{t}\n{body}")
     } else {
         body
@@ -1061,27 +1127,22 @@ fn render_multi(
     let separator = extract_attr_value(attrs, "separator");
     let terminator = extract_attr_value(attrs, "terminator");
     let mut out = String::new();
-    let specs: Vec<(String, String)> = projection::split_top_level(inner, ',')
+    let cols: Vec<projection::ColumnSpec> = projection::parse_columns(inner)
         .into_iter()
-        .filter_map(|raw| {
-            let s = raw.trim();
-            if s.is_empty() {
-                None
-            } else {
-                parse_multi_column(s)
-            }
-        })
+        .filter(|c| c.subformat.is_some() && projection::column_enabled_by_if(c))
         .collect();
     for item in items {
-        for (col_idx, (key, sub_fmt)) in specs.iter().enumerate() {
+        for (col_idx, col) in cols.iter().enumerate() {
+            let Some(ref sub_fmt) = col.subformat else {
+                continue;
+            };
             if (col_idx != 0 || is_list)
                 && let Some(ref sep) = separator
             {
                 out.push_str(sep);
             }
-            if let Some(val) = projection::lookup_single(item, key)
-                && !is_python_falsy(&val)
-            {
+            let val = projection::eval_column_value(item, col);
+            if !is_python_falsy(&val) {
                 let rendered = if let Value::Array(arr) = val {
                     render_items_depth(&arr, sub_fmt, true, false, depth + 1)
                 } else {
@@ -1405,10 +1466,28 @@ fn render_flattened_projected(
     for item in items {
         let mut triples: Vec<(String, String, String)> = Vec::new();
         for c in &cols {
+            if !projection::column_enabled_by_if(c) {
+                continue;
+            }
             let val = projection::eval_column_value(item, c);
             match val {
+                Value::Object(ref map) if map.is_empty() => {
+                    let display_key = c.label.to_ascii_lowercase();
+                    let sort_key = camel_to_snake_key(&c.key);
+                    triples.push((sort_key, display_key, "{}".to_string()));
+                }
+                Value::Array(ref arr) if arr.is_empty() => {
+                    let display_key = c.label.to_ascii_lowercase();
+                    let sort_key = camel_to_snake_key(&c.key);
+                    triples.push((sort_key, display_key, "[]".to_string()));
+                }
                 Value::Object(_) | Value::Array(_) => {
-                    collect_flattened_triples(&val, &c.key, &mut triples);
+                    let prefix = if c.explicit_label {
+                        c.label.to_ascii_lowercase()
+                    } else {
+                        c.key.clone()
+                    };
+                    collect_flattened_triples(&val, &prefix, &mut triples);
                 }
                 Value::Null => {
                     // Omit missing/undefined keys (matching upstream resource_projector + flattened_printer),
@@ -1614,13 +1693,11 @@ fn render_diff(items: &[Value], attrs: &[String], inner: &str, depth: usize) -> 
         if old_lines == new_lines {
             continue;
         }
-        // Emit Python `difflib.unified_diff(old_lines, new_lines)` format (where header lines
-        // have trailing `\n` and `self._out.Print(line)` appends `\n`).
+        // Emit Python `difflib.unified_diff(old_lines, new_lines, n=3)` format (3-line context hunks;
+        // header lines have trailing `\n` and `self._out.Print(line)` appends `\n`).
         out.push_str("--- \n\n+++ \n\n");
         let old_len = old_lines.len();
         let new_len = new_lines.len();
-        out.push_str(&format!("@@ -1,{old_len} +1,{new_len} @@\n\n"));
-        // Compute simple LCS-based diff lines
         let mut lcs = vec![vec![0usize; new_len + 1]; old_len + 1];
         for i in (0..old_len).rev() {
             for j in (0..new_len).rev() {
@@ -1631,38 +1708,74 @@ fn render_diff(items: &[Value], attrs: &[String], inner: &str, depth: usize) -> 
                 }
             }
         }
-        let mut i = 0;
-        let mut j = 0;
+        // Build flat edit ops: (tag, old_idx, new_idx, line)
+        let mut ops: Vec<(char, usize, usize, &str)> = Vec::new();
+        let (mut i, mut j) = (0usize, 0usize);
         while i < old_len && j < new_len {
             if old_lines[i] == new_lines[j] {
-                out.push(' ');
-                out.push_str(old_lines[i]);
-                out.push('\n');
+                ops.push((' ', i, j, old_lines[i]));
                 i += 1;
                 j += 1;
             } else if lcs[i + 1][j] >= lcs[i][j + 1] {
-                out.push('-');
-                out.push_str(old_lines[i]);
-                out.push('\n');
+                ops.push(('-', i, j, old_lines[i]));
                 i += 1;
             } else {
-                out.push('+');
-                out.push_str(new_lines[j]);
-                out.push('\n');
+                ops.push(('+', i, j, new_lines[j]));
                 j += 1;
             }
         }
         while i < old_len {
-            out.push('-');
-            out.push_str(old_lines[i]);
-            out.push('\n');
+            ops.push(('-', i, j, old_lines[i]));
             i += 1;
         }
         while j < new_len {
-            out.push('+');
-            out.push_str(new_lines[j]);
-            out.push('\n');
+            ops.push(('+', i, j, new_lines[j]));
             j += 1;
+        }
+        // Group edit ops into 3-line-context unified hunks
+        const CTX: usize = 3;
+        let change_idxs: Vec<usize> = ops
+            .iter()
+            .enumerate()
+            .filter_map(|(k, op)| if op.0 != ' ' { Some(k) } else { None })
+            .collect();
+        let mut hunks: Vec<(usize, usize)> = Vec::new();
+        for ci in change_idxs {
+            let start = ci.saturating_sub(CTX);
+            let end = (ci + CTX + 1).min(ops.len());
+            if let Some(last) = hunks.last_mut()
+                && start <= last.1
+            {
+                last.1 = last.1.max(end);
+            } else {
+                hunks.push((start, end));
+            }
+        }
+        for (h_start, h_end) in hunks {
+            let slice = &ops[h_start..h_end];
+            let old_start = slice.first().map(|o| o.1 + 1).unwrap_or(1);
+            let new_start = slice.first().map(|o| o.2 + 1).unwrap_or(1);
+            let old_count = slice.iter().filter(|o| o.0 != '+').count();
+            let new_count = slice.iter().filter(|o| o.0 != '-').count();
+            let fmt_range = |start: usize, count: usize| -> String {
+                if count == 1 {
+                    format!("{start}")
+                } else if count == 0 {
+                    format!("{},0", start.saturating_sub(1))
+                } else {
+                    format!("{start},{count}")
+                }
+            };
+            out.push_str(&format!(
+                "@@ -{} +{} @@\n\n",
+                fmt_range(old_start, old_count),
+                fmt_range(new_start, new_count)
+            ));
+            for &(tag, _, _, line) in slice {
+                out.push(tag);
+                out.push_str(line);
+                out.push('\n');
+            }
         }
     }
     out
@@ -1678,7 +1791,10 @@ fn render_table(
     if items.is_empty() {
         return String::new();
     }
-    let all_cols = projection::parse_columns(inner);
+    let all_cols: Vec<projection::ColumnSpec> = projection::parse_columns(inner)
+        .into_iter()
+        .filter(projection::column_enabled_by_if)
+        .collect();
     if all_cols.is_empty() {
         return String::new();
     }
@@ -1692,6 +1808,36 @@ fn render_table(
         .into_iter()
         .filter(|c| c.subformat.is_none())
         .collect();
+    // Aggregate subformat mode: when ALL columns have `:format=` (no plain columns),
+    // aggregate all items' subformat values into one list and render once without indentation!
+    if cols.is_empty() && !subformat_cols.is_empty() {
+        let mut out = String::new();
+        for (_, sc) in &subformat_cols {
+            if let Some(ref sf) = sc.subformat {
+                let mut agg: Vec<Value> = Vec::new();
+                for item in items {
+                    let v = projection::eval_column_value(item, sc);
+                    if is_python_falsy(&v) {
+                        continue;
+                    }
+                    match v {
+                        Value::Array(arr) => agg.extend(arr),
+                        other => agg.push(other),
+                    }
+                }
+                if !agg.is_empty() {
+                    out.push_str(&render_items_depth(
+                        &agg,
+                        sf,
+                        true,
+                        explicit_sort,
+                        depth + 1,
+                    ));
+                }
+            }
+        }
+        return out;
+    }
     let no_heading = attrs
         .iter()
         .rev()
@@ -1831,15 +1977,69 @@ fn render_table(
             .max()
             .unwrap_or(0)
     };
+    let table_max_width = attrs
+        .iter()
+        .rev()
+        .find_map(|a| {
+            a.strip_prefix("width=")
+                .and_then(|n| n.parse::<usize>().ok())
+        })
+        .filter(|&n| n > 0);
     let mut widths: Vec<usize> = cols
         .iter()
-        .map(|c| if no_heading { 0 } else { char_width(&c.label) })
+        .map(|c| {
+            let hdr_w = if no_heading { 0 } else { char_width(&c.label) };
+            c.width.map(|cw| cw.max(hdr_w)).unwrap_or(hdr_w)
+        })
         .collect();
-    for (_, row) in &rows {
-        for (i, cell) in row.iter().enumerate() {
+    for (_, row) in &mut rows {
+        for (i, cell) in row.iter_mut().enumerate() {
+            // Apply column `:wrap=N` when table `[width=N]` is constrained or explicit wrap > 0 with width
+            if let Some(wrap_target) = cols[i].wrap
+                && let Some(limit) = if wrap_target > 0 {
+                    table_max_width.map(|_| wrap_target)
+                } else {
+                    cols[i].width.or(table_max_width)
+                }
+                && limit > 0
+                && char_width(cell) > limit
+            {
+                *cell = wrap_table_cell(cell, limit);
+            }
             let cw = char_width(cell);
             if cw > widths[i] {
                 widths[i] = cw;
+            }
+        }
+    }
+    if let Some(max_tw) = table_max_width
+        && !widths.is_empty()
+    {
+        let overhead = widths.len().saturating_sub(1) * pad;
+        let total_w: usize = widths.iter().sum::<usize>() + overhead;
+        if total_w > max_tw {
+            // Shrink wrapped columns first to fit table `[width=N]`
+            let mut excess = total_w - max_tw;
+            for (i, col) in cols.iter().enumerate() {
+                if excess == 0 {
+                    break;
+                }
+                if let Some(w_min) = col.wrap {
+                    let min_w = w_min.max(if no_heading {
+                        1
+                    } else {
+                        char_width(&col.label).min(w_min.max(1))
+                    });
+                    if widths[i] > min_w {
+                        let cut = excess.min(widths[i] - min_w);
+                        widths[i] -= cut;
+                        excess -= cut;
+                        let target = widths[i];
+                        for (_, row) in &mut rows {
+                            row[i] = wrap_table_cell(&row[i], target);
+                        }
+                    }
+                }
             }
         }
     }
@@ -1935,7 +2135,9 @@ fn render_table(
             out.push_str(&mid);
         }
         for (row_pos, (orig_idx, row)) in rows.iter().enumerate() {
-            if all_box && row_pos > 0 {
+            if !subformat_cols.is_empty() && row_pos > 0 {
+                out.push_str(&top_no_title);
+            } else if all_box && row_pos > 0 {
                 out.push_str(&mid);
             }
             let split_cells: Vec<Vec<String>> = row.iter().map(|c| split_cell_lines(c)).collect();
@@ -1970,12 +2172,20 @@ fn render_table(
     }
 
     if let Some(t) = title {
+        let sum_w: usize = widths.iter().sum();
+        let tw = t.chars().count();
+        if sum_w < tw && !widths.is_empty() {
+            let extra = tw.div_ceil(widths.len());
+            for w in &mut widths {
+                *w += extra;
+            }
+        }
         let table_width = widths
             .iter()
             .copied()
             .fold(0usize, usize::saturating_add)
             .saturating_add(widths.len().saturating_sub(1).saturating_mul(pad));
-        let (t_pad, _) = py_center_pads(table_width, t.chars().count());
+        let (t_pad, _) = py_center_pads(table_width, tw);
         if t_pad > 0 {
             out.push_str(&" ".repeat(t_pad));
         }
@@ -2015,6 +2225,56 @@ fn render_table(
         }
     }
     out
+}
+
+fn wrap_table_cell(text: &str, max_width: usize) -> String {
+    if max_width == 0 {
+        return text.to_string();
+    }
+    let mut out_lines = Vec::new();
+    for raw_line in text.split('\n') {
+        if raw_line.chars().count() <= max_width {
+            out_lines.push(raw_line.to_string());
+            continue;
+        }
+        let mut cur = String::new();
+        for word in raw_line.split_whitespace() {
+            let wlen = word.chars().count();
+            if cur.is_empty() {
+                if wlen <= max_width {
+                    cur.push_str(word);
+                } else {
+                    let chars: Vec<char> = word.chars().collect();
+                    for chunk in chars.chunks(max_width) {
+                        if !cur.is_empty() {
+                            out_lines.push(std::mem::take(&mut cur));
+                        }
+                        cur.extend(chunk);
+                    }
+                }
+            } else if cur.chars().count() + 1 + wlen <= max_width {
+                cur.push(' ');
+                cur.push_str(word);
+            } else {
+                out_lines.push(std::mem::take(&mut cur));
+                if wlen <= max_width {
+                    cur.push_str(word);
+                } else {
+                    let chars: Vec<char> = word.chars().collect();
+                    for chunk in chars.chunks(max_width) {
+                        if !cur.is_empty() {
+                            out_lines.push(std::mem::take(&mut cur));
+                        }
+                        cur.extend(chunk);
+                    }
+                }
+            }
+        }
+        if !cur.is_empty() {
+            out_lines.push(cur);
+        }
+    }
+    out_lines.join("\n")
 }
 
 fn format_plain_row(
@@ -2119,7 +2379,13 @@ fn eval_cell_csv_or_value(
 }
 
 fn render_value(items: &[Value], attrs: &[String], inner: &str) -> String {
-    let cols = projection::parse_columns(inner);
+    let cols: Vec<projection::ColumnSpec> = projection::parse_columns(inner)
+        .into_iter()
+        .filter(projection::column_enabled_by_if)
+        .collect();
+    if cols.is_empty() {
+        return String::new();
+    }
     let quote = attrs
         .iter()
         .rev()
@@ -2163,7 +2429,13 @@ fn render_csv(items: &[Value], attrs: &[String], inner: &str) -> String {
     if items.is_empty() {
         return String::new();
     }
-    let cols = projection::parse_columns(inner);
+    let cols: Vec<projection::ColumnSpec> = projection::parse_columns(inner)
+        .into_iter()
+        .filter(projection::column_enabled_by_if)
+        .collect();
+    if cols.is_empty() {
+        return String::new();
+    }
     let no_heading = attrs
         .iter()
         .rev()
@@ -2267,6 +2539,29 @@ fn render_bullet_list(items: &[Value], attrs: &[String], inner: &str) -> String 
         out.push_str(&t);
         out.push('\n');
     }
+    fn prune_list_value(v: &Value) -> Option<Value> {
+        match v {
+            Value::Null => None,
+            Value::Object(map) => {
+                let mut out = serde_json::Map::new();
+                for (k, val) in map {
+                    if let Some(pruned) = prune_list_value(val) {
+                        out.insert(k.clone(), pruned);
+                    }
+                }
+                if out.is_empty() {
+                    None
+                } else {
+                    Some(Value::Object(out))
+                }
+            }
+            Value::Array(arr) => {
+                let pruned: Vec<Value> = arr.iter().filter_map(prune_list_value).collect();
+                Some(Value::Array(pruned))
+            }
+            other => Some(other.clone()),
+        }
+    }
     fn py_list_val_repr(v: &Value) -> String {
         match v {
             Value::Null => "None".to_string(),
@@ -2289,12 +2584,8 @@ fn render_bullet_list(items: &[Value], attrs: &[String], inner: &str) -> String 
                     let entries: Vec<String> = keys
                         .into_iter()
                         .filter_map(|k| {
-                            let v = &map[k];
-                            if v.is_null() {
-                                None
-                            } else {
-                                Some(format!("{k}: {}", py_list_val_repr(v)))
-                            }
+                            let pruned = prune_list_value(&map[k])?;
+                            Some(format!("{k}: {}", py_list_val_repr(&pruned)))
                         })
                         .collect();
                     if compact {

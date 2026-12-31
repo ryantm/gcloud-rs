@@ -425,6 +425,227 @@ fn bq_display_options(
     }
 }
 
+fn render_bq_sparse_table(headers: &[&str], rows: &[Vec<String>]) -> String {
+    if headers.is_empty() || rows.is_empty() {
+        return String::new();
+    }
+    let mut widths: Vec<usize> = headers.iter().map(|h| h.chars().count()).collect();
+    for r in rows {
+        for (i, cell) in r.iter().enumerate() {
+            if i < widths.len() {
+                widths[i] = widths[i].max(cell.chars().count());
+            }
+        }
+    }
+    let mut out = String::new();
+    // Header row (2-space indented, 2-space separated, matching upstream bq sparse formatter)
+    out.push_str("  ");
+    for (i, h) in headers.iter().enumerate() {
+        if i > 0 {
+            out.push_str("  ");
+        }
+        if i + 1 == headers.len() {
+            out.push_str(h);
+        } else {
+            out.push_str(&format!("{h:<width$}", width = widths[i]));
+        }
+    }
+    out.push('\n');
+    // Dashed separator row
+    out.push(' ');
+    for (i, w) in widths.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        out.push_str(&"-".repeat(w + 2));
+    }
+    out.push('\n');
+    for r in rows {
+        out.push_str("  ");
+        for (i, cell) in r.iter().enumerate() {
+            if i > 0 {
+                out.push_str("  ");
+            }
+            if i + 1 == headers.len() {
+                out.push_str(cell);
+            } else {
+                out.push_str(&format!("{cell:<width$}", width = widths[i]));
+            }
+        }
+        out.push('\n');
+    }
+    out
+}
+
+fn format_bq_list_output(
+    ctx: &RuntimeContext,
+    items: Vec<Value>,
+    headers: &[&str],
+    extract_row: impl Fn(&Value) -> Vec<String>,
+    csv_cols: &str,
+) -> String {
+    let explicit_fmt = ctx
+        .flags
+        .format
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    match explicit_fmt.as_deref() {
+        Some("none") => String::new(),
+        Some("json") => {
+            let sorted: Vec<Value> = items.iter().map(gcloud_format::sort_json_keys).collect();
+            format!(
+                "{}\n",
+                serde_json::to_string(&sorted).unwrap_or_else(|_| "[]".into())
+            )
+        }
+        Some("prettyjson") => {
+            let sorted: Vec<Value> = items.iter().map(gcloud_format::sort_json_keys).collect();
+            format!(
+                "{}\n",
+                serde_json::to_string_pretty(&sorted).unwrap_or_else(|_| "[]".into())
+            )
+        }
+        Some("csv") => {
+            let opts = bq_display_options(ctx, "csv", csv_cols, "csv");
+            format_list(items, &opts)
+        }
+        Some("pretty") => {
+            let col_names: Vec<String> = headers.iter().map(|s| (*s).to_string()).collect();
+            let col_types: Vec<String> = vec!["STRING".to_string(); col_names.len()];
+            let obj_rows: Vec<Value> = items
+                .iter()
+                .map(|it| {
+                    let cells = extract_row(it);
+                    let mut m = serde_json::Map::new();
+                    for (idx, h) in headers.iter().enumerate() {
+                        m.insert(
+                            (*h).to_string(),
+                            Value::String(cells.get(idx).cloned().unwrap_or_default()),
+                        );
+                    }
+                    Value::Object(m)
+                })
+                .collect();
+            render_bq_pretty_table(&col_names, &col_types, &obj_rows)
+        }
+        None | Some("sparse") => {
+            let rows: Vec<Vec<String>> = items.iter().map(extract_row).collect();
+            render_bq_sparse_table(headers, &rows)
+        }
+        _ => {
+            let opts = bq_display_options(ctx, "json", csv_cols, "json");
+            format_list(items, &opts)
+        }
+    }
+}
+
+fn format_bq_show_output(ctx: &RuntimeContext, val: &Value) -> String {
+    let explicit_fmt = ctx
+        .flags
+        .format
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    match explicit_fmt.as_deref() {
+        Some("none") => String::new(),
+        Some("json") => {
+            let sorted = gcloud_format::sort_json_keys(val);
+            format!(
+                "{}\n",
+                serde_json::to_string(&sorted).unwrap_or_else(|_| "{}".into())
+            )
+        }
+        Some("prettyjson") => {
+            let sorted = gcloud_format::sort_json_keys(val);
+            format!(
+                "{}\n",
+                serde_json::to_string_pretty(&sorted).unwrap_or_else(|_| "{}".into())
+            )
+        }
+        None | Some("sparse") | Some("pretty") => {
+            let kind = val.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+            let id = val.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            if kind == "bigquery#dataset" || val.get("datasetReference").is_some() {
+                let loc = val.get("location").and_then(|v| v.as_str()).unwrap_or("");
+                let desc = val
+                    .get("description")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let last_mod = val
+                    .get("lastModifiedTime")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let headers = &["Last modified", "Description", "Location"];
+                let rows = vec![vec![
+                    last_mod.to_string(),
+                    desc.to_string(),
+                    loc.to_string(),
+                ]];
+                let tbl = if explicit_fmt.as_deref() == Some("pretty") {
+                    let cn: Vec<String> = headers.iter().map(|s| (*s).to_string()).collect();
+                    let ct = vec!["STRING".to_string(); 3];
+                    let r = vec![json!({
+                        "Last modified": last_mod,
+                        "Description": desc,
+                        "Location": loc,
+                    })];
+                    render_bq_pretty_table(&cn, &ct, &r)
+                } else {
+                    render_bq_sparse_table(headers, &rows)
+                };
+                format!("Dataset {id}\n\n{tbl}")
+            } else if kind == "bigquery#table" || val.get("tableReference").is_some() {
+                let last_mod = val
+                    .get("lastModifiedTime")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let num_rows = val
+                    .get("numRows")
+                    .and_then(|v| {
+                        v.as_str()
+                            .map(str::to_string)
+                            .or_else(|| v.as_i64().map(|n| n.to_string()))
+                    })
+                    .unwrap_or_default();
+                let num_bytes = val
+                    .get("numBytes")
+                    .and_then(|v| {
+                        v.as_str()
+                            .map(str::to_string)
+                            .or_else(|| v.as_i64().map(|n| n.to_string()))
+                    })
+                    .unwrap_or_default();
+                let schema_s = val
+                    .pointer("/schema/fields")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|f| {
+                                let n = f.get("name")?.as_str()?;
+                                let t = f.get("type").and_then(|x| x.as_str()).unwrap_or("STRING");
+                                Some(format!("{n}:{t}"))
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                    .unwrap_or_default();
+                let headers = &["Last modified", "Schema", "Total Rows", "Total Bytes"];
+                let rows = vec![vec![last_mod.to_string(), schema_s, num_rows, num_bytes]];
+                let tbl = render_bq_sparse_table(headers, &rows);
+                format!("Table {id}\n\n{tbl}")
+            } else {
+                let opts = bq_display_options(ctx, "json", "", "json");
+                format_single(val, &opts)
+            }
+        }
+        _ => {
+            let opts = bq_display_options(ctx, "json", "", "json");
+            format_single(val, &opts)
+        }
+    }
+}
+
 fn bq_bool_flag(
     args: &[String],
     names: &[&str],
@@ -617,13 +838,21 @@ fn execute_bq(
                         _ => break,
                     }
                 }
-                let opts = bq_display_options(
+                return Ok(format_bq_list_output(
                     ctx,
-                    "table(id:label=projectId, friendlyName)",
+                    items,
+                    &["projectId", "friendlyName"],
+                    |it| {
+                        vec![
+                            it.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                            it.get("friendlyName")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                        ]
+                    },
                     "id:label=projectId,friendlyName",
-                    "table(id:label=projectId, friendlyName)",
-                );
-                return Ok(format_list(items, &opts));
+                ));
             }
             let proj = ctx.require_project()?;
 
@@ -693,13 +922,24 @@ fn execute_bq(
                         _ => break,
                     }
                 }
-                let opts = bq_display_options(
+                return Ok(format_bq_list_output(
                     ctx,
-                    "table(jobReference.jobId:label=jobId, state:label=State)",
+                    items,
+                    &["jobId", "State"],
+                    |it| {
+                        vec![
+                            it.pointer("/jobReference/jobId")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                            it.get("state")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                        ]
+                    },
                     "jobReference.jobId:label=jobId,state:label=State",
-                    "table(jobReference.jobId:label=jobId, state:label=State)",
-                );
-                return Ok(format_list(items, &opts));
+                ));
             }
 
             if let Some(ds) = target_ds {
@@ -739,13 +979,24 @@ fn execute_bq(
                         _ => break,
                     }
                 }
-                let opts = bq_display_options(
+                Ok(format_bq_list_output(
                     ctx,
-                    "table(tableReference.tableId:label=tableId, type:label=Type)",
+                    items,
+                    &["tableId", "Type"],
+                    |it| {
+                        vec![
+                            it.pointer("/tableReference/tableId")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                            it.get("type")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                        ]
+                    },
                     "tableReference.tableId:label=tableId,type:label=Type",
-                    "table(tableReference.tableId:label=tableId, type:label=Type)",
-                );
-                Ok(format_list(items, &opts))
+                ))
             } else {
                 let mut items = Vec::new();
                 let mut page_token: Option<String> = None;
@@ -788,13 +1039,20 @@ fn execute_bq(
                         _ => break,
                     }
                 }
-                let opts = bq_display_options(
+                Ok(format_bq_list_output(
                     ctx,
-                    "table(datasetReference.datasetId:label=datasetId, location)",
+                    items,
+                    &["datasetId"],
+                    |it| {
+                        vec![
+                            it.pointer("/datasetReference/datasetId")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                        ]
+                    },
                     "datasetReference.datasetId:label=datasetId,location",
-                    "table(datasetReference.datasetId:label=datasetId, location)",
-                );
-                Ok(format_list(items, &opts))
+                ))
             }
         }
         "show" => {
@@ -849,7 +1107,9 @@ fn execute_bq(
                 format!("{base}bigquery/v2/projects/{enc_proj}/datasets/{enc_ds}/tables/{enc_tbl}?alt=json")
             } else {
                 let enc_ds = encode_bq_seg(clean, "bq.show", "DATASET")?;
-                format!("{base}bigquery/v2/projects/{enc_proj}/datasets/{enc_ds}?alt=json")
+                format!(
+                    "{base}bigquery/v2/projects/{enc_proj}/datasets/{enc_ds}?accessPolicyVersion=3&alt=json"
+                )
             };
             let want_schema =
                 bq_bool_flag(args, &["--schema"], &show_value_flags)?.unwrap_or(false);
@@ -868,8 +1128,7 @@ fn execute_bq(
                     serde_json::to_string_pretty(&fields).unwrap_or_else(|_| "[]".into())
                 ));
             }
-            let opts = bq_display_options(ctx, "json", "", "json");
-            Ok(format_single(&val, &opts))
+            Ok(format_bq_show_output(ctx, &val))
         }
         "mk" => {
             let mk_value_flags = [
@@ -1677,6 +1936,40 @@ fn execute_bq(
                 .filter(|s| !s.is_empty());
             if matches!(explicit_fmt.as_deref(), None | Some("pretty")) {
                 return Ok(render_bq_pretty_table(&col_names, &col_types, &rows));
+            }
+            if explicit_fmt.as_deref() == Some("none") {
+                return Ok(String::new());
+            }
+            if explicit_fmt.as_deref() == Some("json") {
+                let sorted: Vec<Value> = rows.iter().map(gcloud_format::sort_json_keys).collect();
+                return Ok(format!(
+                    "{}\n",
+                    serde_json::to_string(&sorted).unwrap_or_else(|_| "[]".into())
+                ));
+            }
+            if explicit_fmt.as_deref() == Some("prettyjson") {
+                let sorted: Vec<Value> = rows.iter().map(gcloud_format::sort_json_keys).collect();
+                return Ok(format!(
+                    "{}\n",
+                    serde_json::to_string_pretty(&sorted).unwrap_or_else(|_| "[]".into())
+                ));
+            }
+            if explicit_fmt.as_deref() == Some("sparse") {
+                let hdrs: Vec<&str> = col_names.iter().map(|s| s.as_str()).collect();
+                let srows: Vec<Vec<String>> = rows
+                    .iter()
+                    .map(|r| {
+                        col_names
+                            .iter()
+                            .map(|c| match r.get(c) {
+                                None | Some(Value::Null) => "NULL".to_string(),
+                                Some(Value::String(s)) => s.clone(),
+                                Some(other) => other.to_string(),
+                            })
+                            .collect()
+                    })
+                    .collect();
+                return Ok(render_bq_sparse_table(&hdrs, &srows));
             }
             let table_spec = if col_names.is_empty() {
                 "table".to_string()

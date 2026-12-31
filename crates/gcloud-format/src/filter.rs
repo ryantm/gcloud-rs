@@ -884,7 +884,7 @@ fn value_contains_scalar_substring(val: &Value, needle_lc: &str) -> bool {
             s.contains(needle_lc)
         }
         Value::Number(n) => n.to_string().to_ascii_lowercase().contains(needle_lc),
-        Value::String(s) => s.to_ascii_lowercase().contains(needle_lc),
+        Value::String(s) => normalize_for_search(s).contains(needle_lc),
         Value::Array(arr) => arr
             .iter()
             .any(|item| value_contains_scalar_substring(item, needle_lc)),
@@ -905,7 +905,7 @@ fn eval_term(res: &Value, term: &str) -> bool {
         return eval_comparison(res, lhs, op, &rhs_unescaped);
     }
     // Global substring search matches leaf scalar values only (never JSON keys or punctuation)
-    let needle = unquote_unescape(term).to_ascii_lowercase();
+    let needle = normalize_for_search(&unquote_unescape(term));
     value_contains_scalar_substring(res, &needle)
 }
 
@@ -1065,12 +1065,118 @@ fn value_matches_has(val: &Value, rhs: &str) -> bool {
     }
 }
 
+fn normalize_for_search(s: &str) -> String {
+    if s.is_ascii() {
+        return s.to_ascii_lowercase();
+    }
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        // Strip Unicode combining diacritical marks (NFKD Mn category ranges)
+        let cp = ch as u32;
+        if (0x0300..=0x036F).contains(&cp)
+            || (0x1AB0..=0x1AFF).contains(&cp)
+            || (0x1DC0..=0x1DFF).contains(&cp)
+            || (0x20D0..=0x20FF).contains(&cp)
+            || (0xFE20..=0xFE2F).contains(&cp)
+        {
+            continue;
+        }
+        // Fullwidth ASCII (U+FF01..=U+FF5E) -> ASCII
+        if (0xFF01..=0xFF5E).contains(&cp)
+            && let Some(asc) = char::from_u32(cp - 0xFEE0)
+        {
+            out.push(asc.to_ascii_lowercase());
+            continue;
+        }
+        // Precomposed Latin/Greek/Cyrillic/ligature NFKD base mapping
+        let mapped: Option<&str> = match ch {
+            'À'..='Å'
+            | 'à'..='å'
+            | 'Ā'..='ą'
+            | 'Ǎ'
+            | 'ǎ'
+            | 'Ǟ'..='ǡ'
+            | 'Ǻ'
+            | 'ǻ'
+            | 'Ȁ'..='ȃ'
+            | 'Ȧ'
+            | 'ȧ'
+            | 'Ạ'..='ặ' => Some("a"),
+            'Æ' | 'æ' => Some("æ"),
+            'Ç' | 'ç' | 'Ć'..='č' => Some("c"),
+            'Ď' | 'ď' | 'Đ' | 'đ' => Some("d"),
+            'È'..='Ë' | 'è'..='ë' | 'Ē'..='ě' | 'Ȅ'..='ȇ' | 'Ȩ' | 'ȩ' | 'Ẹ'..='ệ' => {
+                Some("e")
+            }
+            'Ĝ'..='ģ' | 'Ǧ' | 'ǧ' | 'Ǵ' | 'ǵ' => Some("g"),
+            'Ĥ' | 'ĥ' | 'Ħ' | 'ħ' | 'Ȟ' | 'ȟ' => Some("h"),
+            'Ì'..='Ï' | 'ì'..='ï' | 'Ĩ'..='ı' | 'Ǐ' | 'ǐ' | 'Ȉ'..='ȋ' | 'Ị'..='ị' => {
+                Some("i")
+            }
+            'Ĵ' | 'ĵ' => Some("j"),
+            'Ķ' | 'ķ' | 'Ǩ' | 'ǩ' => Some("k"),
+            'Ĺ'..='ł' => Some("l"),
+            'Ñ' | 'ñ' | 'Ń'..='ň' | 'Ǹ' | 'ǹ' => Some("n"),
+            'Ò'..='Ö'
+            | 'ò'..='ö'
+            | 'Ō'..='ő'
+            | 'Ơ'
+            | 'ơ'
+            | 'Ǒ'
+            | 'ǒ'
+            | 'Ǫ'..='ǭ'
+            | 'Ȍ'..='ȏ'
+            | 'Ȫ'..='ȱ'
+            | 'Ọ'..='ợ' => Some("o"),
+            'Ŕ'..='ř' | 'Ȑ'..='ȓ' => Some("r"),
+            'Ś'..='š' | 'Ș' | 'ș' => Some("s"),
+            'Ţ'..='ť' | 'Ț' | 'ț' => Some("t"),
+            'Ù'..='Ü' | 'ù'..='ü' | 'Ũ'..='ų' | 'Ư' | 'ư' | 'Ǔ'..='ǜ' | 'Ȕ'..='ȗ' | 'Ụ'..='ự' => {
+                Some("u")
+            }
+            'Ŵ' | 'ŵ' => Some("w"),
+            'Ý' | 'ý' | 'ÿ' | 'Ŷ' | 'ŷ' | 'Ÿ' | 'Ȳ' | 'ȳ' | 'Ỳ'..='ỹ' => Some("y"),
+            'Ź'..='ž' => Some("z"),
+            'ﬁ' => Some("fi"),
+            'ﬂ' => Some("fl"),
+            'ﬀ' => Some("ff"),
+            'ﬃ' => Some("ffi"),
+            'ﬄ' => Some("ffl"),
+            '²' => Some("2"),
+            '³' => Some("3"),
+            '¹' => Some("1"),
+            'º' => Some("o"),
+            'ª' => Some("a"),
+            'Ё' | 'ё' => Some("е"),
+            'Й' | 'й' => Some("и"),
+            'Ά' | 'ά' => Some("α"),
+            'Έ' | 'έ' => Some("ε"),
+            'Ή' | 'ή' => Some("η"),
+            'Ί' | 'ί' | 'Ϊ' | 'ϊ' | 'ΐ' => Some("ι"),
+            'Ό' | 'ό' => Some("ο"),
+            'Ύ' | 'ύ' | 'Ϋ' | 'ϋ' | 'ΰ' => Some("υ"),
+            'Ώ' | 'ώ' => Some("ω"),
+            _ => None,
+        };
+        if let Some(m) = mapped {
+            out.push_str(m);
+        } else {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+        }
+    }
+    out
+}
+
 fn str_matches_has(s: &str, rhs: &str) -> bool {
-    if rhs.contains('*') {
-        let pat = format!("(?im)^{}$", regex::escape(rhs).replace(r"\*", ".*"));
-        Regex::new(&pat).map(|re| re.is_match(s)).unwrap_or(false)
+    let ns = normalize_for_search(s);
+    let nr = normalize_for_search(rhs);
+    if nr.contains('*') {
+        let pat = format!("(?im)^{}$", regex::escape(&nr).replace(r"\*", ".*"));
+        Regex::new(&pat).map(|re| re.is_match(&ns)).unwrap_or(false)
     } else {
-        s.to_ascii_lowercase().contains(&rhs.to_ascii_lowercase())
+        ns.contains(&nr)
     }
 }
 
@@ -1103,12 +1209,12 @@ fn value_matches_eq(val: &Value, rhs: &str) -> bool {
             }
             numeric_operand_matches(val, rhs)
         }
-        Value::Object(map) => map
-            .iter()
-            .any(|(k, v)| k.eq_ignore_ascii_case(rhs) || value_matches_eq(v, rhs)),
+        Value::Object(map) => map.iter().any(|(k, v)| {
+            normalize_for_search(k) == normalize_for_search(rhs) || value_matches_eq(v, rhs)
+        }),
         Value::Array(arr) => arr.iter().any(|item| value_matches_eq(item, rhs)),
         Value::String(s) => {
-            if s.eq_ignore_ascii_case(rhs) {
+            if s.eq_ignore_ascii_case(rhs) || normalize_for_search(s) == normalize_for_search(rhs) {
                 return true;
             }
             if numeric_operand_matches(val, rhs) {

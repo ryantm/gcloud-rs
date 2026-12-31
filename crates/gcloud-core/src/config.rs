@@ -17,6 +17,11 @@ pub struct GlobalFlags {
     pub billing_project: Option<String>,
     pub configuration: Option<String>,
     pub impersonate_service_account: Option<String>,
+    pub universe_domain: Option<String>,
+    pub http_timeout: Option<String>,
+    pub credential_file_override: Option<String>,
+    pub authority_selector: Option<String>,
+    pub authorization_token_file: Option<String>,
     pub format: Option<String>,
     pub filter: Option<String>,
     pub flatten: Vec<String>,
@@ -202,37 +207,65 @@ impl ConfigStore {
     }
 
     pub fn read_ini(path: &Path) -> BTreeMap<String, BTreeMap<String, String>> {
-        let mut sections: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+        let mut raw_sections: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
         let Ok(content) = fs::read_to_string(path) else {
-            return sections;
+            return raw_sections;
         };
+        let content = content.strip_prefix('\u{feff}').unwrap_or(&content);
         let mut current_section = "core".to_string();
+        let mut last_key: Option<String> = None;
         for raw_line in content.lines() {
-            let line = raw_line.trim();
-            if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
                 continue;
             }
-            if line.starts_with('[') && line.ends_with(']') {
-                current_section = line[1..line.len() - 1].trim().to_string();
-                sections.entry(current_section.clone()).or_default();
+            // Indented continuation line (Python `configparser.ConfigParser` multiline values)
+            if (raw_line.starts_with(' ') || raw_line.starts_with('\t'))
+                && let Some(ref lk) = last_key
+            {
+                if let Some(val) = raw_sections
+                    .get_mut(&current_section)
+                    .and_then(|m| m.get_mut(lk))
+                {
+                    val.push('\n');
+                    val.push_str(trimmed);
+                }
                 continue;
             }
-            let delim_pos = match (line.find('='), line.find(':')) {
+            if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                let sec = trimmed[1..trimmed.len() - 1].trim();
+                current_section = crate::properties::canonical_section(sec).to_string();
+                raw_sections.entry(current_section.clone()).or_default();
+                last_key = None;
+                continue;
+            }
+            let delim_pos = match (trimmed.find('='), trimmed.find(':')) {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (Some(a), None) => Some(a),
                 (None, Some(b)) => Some(b),
                 (None, None) => None,
             };
             if let Some(pos) = delim_pos {
-                let k = line[..pos].trim().to_ascii_lowercase();
-                let v = line[pos + 1..].trim().replace("%%", "%");
+                let k = trimmed[..pos].trim().to_ascii_lowercase();
+                let v = trimmed[pos + 1..].trim().to_string();
                 if !k.is_empty() {
-                    sections
+                    raw_sections
                         .entry(current_section.clone())
                         .or_default()
-                        .insert(k, v);
+                        .insert(k.clone(), v);
+                    last_key = Some(k);
                 }
             }
+        }
+        // Apply Python `ConfigParser` basic interpolation (`%(key)s`) and `%%` -> `%` unescaping
+        let mut sections: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+        for (sec, map) in &raw_sections {
+            let mut resolved_map = BTreeMap::new();
+            for (k, v) in map {
+                let interp = interpolate_ini_value(v, map, 0);
+                resolved_map.insert(k.clone(), interp);
+            }
+            sections.insert(sec.clone(), resolved_map);
         }
         sections
     }
@@ -305,6 +338,7 @@ impl ConfigStore {
     }
 
     pub fn get_property(&self, section: &str, name: &str, flags: &GlobalFlags) -> Option<String> {
+        let section = crate::properties::canonical_section(section);
         // 1. CLI flags take highest precedence
         match (section, name) {
             ("core", "project") if flags.project.is_some() => return flags.project.clone(),
@@ -319,6 +353,21 @@ impl ConfigStore {
                 if flags.impersonate_service_account.is_some() =>
             {
                 return flags.impersonate_service_account.clone();
+            }
+            ("core", "universe_domain") if flags.universe_domain.is_some() => {
+                return flags.universe_domain.clone();
+            }
+            ("core", "http_timeout") if flags.http_timeout.is_some() => {
+                return flags.http_timeout.clone();
+            }
+            ("auth", "credential_file_override") if flags.credential_file_override.is_some() => {
+                return flags.credential_file_override.clone();
+            }
+            ("auth", "authority_selector") if flags.authority_selector.is_some() => {
+                return flags.authority_selector.clone();
+            }
+            ("auth", "authorization_token_file") if flags.authorization_token_file.is_some() => {
+                return flags.authorization_token_file.clone();
             }
             ("core", "verbosity") if flags.verbosity.is_some() => return flags.verbosity.clone(),
             ("core", "user_output_enabled") if flags.user_output_enabled.is_some() => {
@@ -345,11 +394,17 @@ impl ConfigStore {
         // installation, or default value (matches upstream `core/properties`).
         let env_key = format!(
             "CLOUDSDK_{}_{}",
-            section.to_ascii_uppercase(),
+            section.replace('-', "_").to_ascii_uppercase(),
             name.to_ascii_uppercase()
         );
         if let Ok(val) = std::env::var(&env_key) {
             return Some(val);
+        }
+        if section == "infra-manager" {
+            let alias_key = format!("CLOUDSDK_INFRAMANAGER_{}", name.to_ascii_uppercase());
+            if let Ok(val) = std::env::var(&alias_key) {
+                return Some(val);
+            }
         }
 
         // 3. Active configuration INI file
@@ -385,6 +440,7 @@ impl ConfigStore {
         name: &str,
         flags: &GlobalFlags,
     ) -> Option<String> {
+        let section = crate::properties::canonical_section(section);
         match (section, name) {
             ("core", "project") if flags.project.is_some() => return flags.project.clone(),
             ("core", "account") if flags.account.is_some() => return flags.account.clone(),
@@ -398,6 +454,21 @@ impl ConfigStore {
                 if flags.impersonate_service_account.is_some() =>
             {
                 return flags.impersonate_service_account.clone();
+            }
+            ("core", "universe_domain") if flags.universe_domain.is_some() => {
+                return flags.universe_domain.clone();
+            }
+            ("core", "http_timeout") if flags.http_timeout.is_some() => {
+                return flags.http_timeout.clone();
+            }
+            ("auth", "credential_file_override") if flags.credential_file_override.is_some() => {
+                return flags.credential_file_override.clone();
+            }
+            ("auth", "authority_selector") if flags.authority_selector.is_some() => {
+                return flags.authority_selector.clone();
+            }
+            ("auth", "authorization_token_file") if flags.authorization_token_file.is_some() => {
+                return flags.authorization_token_file.clone();
             }
             ("core", "verbosity") if flags.verbosity.is_some() => return flags.verbosity.clone(),
             ("core", "user_output_enabled") if flags.user_output_enabled.is_some() => {
@@ -421,11 +492,17 @@ impl ConfigStore {
 
         let env_key = format!(
             "CLOUDSDK_{}_{}",
-            section.to_ascii_uppercase(),
+            section.replace('-', "_").to_ascii_uppercase(),
             name.to_ascii_uppercase()
         );
         if let Ok(val) = std::env::var(&env_key) {
             return Some(val);
+        }
+        if section == "infra-manager" {
+            let alias_key = format!("CLOUDSDK_INFRAMANAGER_{}", name.to_ascii_uppercase());
+            if let Ok(val) = std::env::var(&alias_key) {
+                return Some(val);
+            }
         }
 
         if self.active_config_name != "NONE" && self.validate_active_config().is_ok() {
@@ -438,6 +515,163 @@ impl ConfigStore {
             let inst_ini = Self::read_ini(&sdk_root.join("properties"));
             if let Some(val) = inst_ini.get(section).and_then(|m| m.get(name)).cloned() {
                 return Some(val);
+            }
+        }
+        None
+    }
+
+    /// Validate a property value against both `validate_ini_kv` (upstream `validators.py`)
+    /// and `PropertyRegistry` type/choice constraints (used on read and write).
+    pub fn validate_property_value(
+        &self,
+        section: &str,
+        name: &str,
+        val: &str,
+        command: &str,
+    ) -> Result<()> {
+        let sec = crate::properties::canonical_section(section);
+        if val.is_empty() || val.eq_ignore_ascii_case("none") {
+            return Ok(());
+        }
+        if let Err(e) = Self::validate_ini_kv(sec, name, val) {
+            return Err(match e {
+                GcloudError::CommandError { message, .. } => GcloudError::CommandError {
+                    command: command.to_string(),
+                    message,
+                },
+                other => other,
+            });
+        }
+        if let Some(def) = self.registry.get(sec, name) {
+            if def.is_bool {
+                let low = val.trim().to_ascii_lowercase();
+                if !matches!(
+                    low.as_str(),
+                    "true"
+                        | "1"
+                        | "on"
+                        | "yes"
+                        | "y"
+                        | "false"
+                        | "0"
+                        | "off"
+                        | "no"
+                        | "n"
+                        | ""
+                        | "none"
+                ) {
+                    return Err(GcloudError::CommandError {
+                        command: command.to_string(),
+                        message: format!(
+                            "Invalid value for property [{sec}/{name}]: The [{name}] value [{val}] is not valid. Possible values: [true, 1, on, yes, y, false, 0, off, no, n, '', none] (case insensitive)."
+                        ),
+                    });
+                }
+            }
+            if def.is_nonneg_int && val.parse::<i64>().map(|n| n < 0).unwrap_or(true) {
+                return Err(GcloudError::CommandError {
+                    command: command.to_string(),
+                    message: format!(
+                        "Invalid value for property [{sec}/{name}]: The [{name}] property must be a non-negative integer value: [{val}]."
+                    ),
+                });
+            }
+            if def.is_pos_int && val.parse::<i64>().map(|n| n <= 0).unwrap_or(true) {
+                return Err(GcloudError::CommandError {
+                    command: command.to_string(),
+                    message: format!(
+                        "Invalid value for property [{sec}/{name}]: The [{name}] property must be a positive integer value: [{val}]."
+                    ),
+                });
+            }
+            if !def.is_bool && !def.choices.is_empty() && !def.choices.contains(&val) {
+                return Err(GcloudError::CommandError {
+                    command: command.to_string(),
+                    message: format!(
+                        "Invalid value for property [{sec}/{name}]: The [{name}] value [{val}] is not valid. Possible values: [{}].",
+                        def.choices.join(", ")
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    pub fn get_validated_property(
+        &self,
+        section: &str,
+        name: &str,
+        flags: &GlobalFlags,
+        command: &str,
+    ) -> Result<Option<String>> {
+        let val = self.get_property(section, name, flags);
+        if let Some(ref v) = val {
+            self.validate_property_value(section, name, v, command)?;
+        }
+        Ok(val)
+    }
+
+    /// Return the value and source label `(value, source_enum, source_human)` for an explicit property.
+    pub fn get_property_with_source(
+        &self,
+        section: &str,
+        name: &str,
+        flags: &GlobalFlags,
+    ) -> Option<(String, &'static str, &'static str)> {
+        let section = crate::properties::canonical_section(section);
+        let flag_val = match (section, name) {
+            ("core", "project") => flags.project.clone(),
+            ("core", "account") => flags.account.clone(),
+            ("billing", "quota_project") => flags.billing_project.clone(),
+            ("auth", "access_token_file") => flags.access_token_file.clone(),
+            ("auth", "impersonate_service_account") => flags.impersonate_service_account.clone(),
+            ("core", "universe_domain") => flags.universe_domain.clone(),
+            ("core", "http_timeout") => flags.http_timeout.clone(),
+            ("auth", "credential_file_override") => flags.credential_file_override.clone(),
+            ("auth", "authority_selector") => flags.authority_selector.clone(),
+            ("auth", "authorization_token_file") => flags.authorization_token_file.clone(),
+            ("core", "verbosity") => flags.verbosity.clone(),
+            ("core", "user_output_enabled") => flags
+                .user_output_enabled
+                .map(|b| if b { "true" } else { "false" }.to_string()),
+            ("core", "log_http") => flags
+                .log_http
+                .map(|b| if b { "true" } else { "false" }.to_string()),
+            ("core", "disable_prompts") if flags.quiet => Some("True".to_string()),
+            ("core", "trace_token") => flags.trace_token.clone(),
+            _ => None,
+        };
+        if let Some(v) = flag_val {
+            return Some((v, "FLAG", "flag"));
+        }
+        let env_key = format!(
+            "CLOUDSDK_{}_{}",
+            section.replace('-', "_").to_ascii_uppercase(),
+            name.to_ascii_uppercase()
+        );
+        if let Ok(v) = std::env::var(&env_key) {
+            return Some((v, "ENVIRONMENT", "environment"));
+        }
+        if section == "infra-manager" {
+            let alias_key = format!("CLOUDSDK_INFRAMANAGER_{}", name.to_ascii_uppercase());
+            if let Ok(v) = std::env::var(&alias_key) {
+                return Some((v, "ENVIRONMENT", "environment"));
+            }
+        }
+        if self.active_config_name != "NONE" && self.validate_active_config().is_ok() {
+            let ini = Self::read_ini(&self.active_config_file());
+            if let Some(v) = ini.get(section).and_then(|m| m.get(name)).cloned() {
+                return Some((v, "PROPERTY_FILE", "property file"));
+            }
+        }
+        if let Some(sdk_root) = Self::find_sdk_root() {
+            let inst_ini = Self::read_ini(&sdk_root.join("properties"));
+            if let Some(v) = inst_ini.get(section).and_then(|m| m.get(name)).cloned() {
+                return Some((
+                    v,
+                    "INSTALLATION_PROPERTY_FILE",
+                    "installation property file",
+                ));
             }
         }
         None
@@ -623,6 +857,7 @@ impl ConfigStore {
     }
 
     pub fn set_property(&self, section: &str, name: &str, value: &str) -> Result<()> {
+        let section = crate::properties::canonical_section(section);
         Self::validate_ini_kv(section, name, value)?;
         if self.active_config_name == "NONE" {
             return Err(GcloudError::CommandError {
@@ -648,10 +883,13 @@ impl ConfigStore {
         ini.entry(section.to_string())
             .or_default()
             .insert(name.to_string(), value.to_string());
-        Self::write_ini(&path, &ini)
+        Self::write_ini(&path, &ini)?;
+        warn_if_env_overridden(section, name);
+        Ok(())
     }
 
     pub fn set_installation_property(&self, section: &str, name: &str, value: &str) -> Result<()> {
+        let section = crate::properties::canonical_section(section);
         Self::validate_ini_kv(section, name, value)?;
         let root = Self::find_sdk_root().ok_or_else(|| GcloudError::CommandError {
             command: "gcloud.config.set".into(),
@@ -662,10 +900,13 @@ impl ConfigStore {
         ini.entry(section.to_string())
             .or_default()
             .insert(name.to_string(), value.to_string());
-        Self::write_ini(&path, &ini)
+        Self::write_ini(&path, &ini)?;
+        warn_if_env_overridden(section, name);
+        Ok(())
     }
 
     pub fn unset_installation_property(&self, section: &str, name: &str) -> Result<bool> {
+        let section = crate::properties::canonical_section(section);
         let root = Self::find_sdk_root().ok_or_else(|| GcloudError::CommandError {
             command: "gcloud.config.unset".into(),
             message: "Unable to locate Google Cloud SDK installation directory.".into(),
@@ -676,10 +917,12 @@ impl ConfigStore {
         if removed {
             Self::write_ini(&path, &ini)?;
         }
+        warn_if_env_overridden(section, name);
         Ok(removed)
     }
 
     pub fn unset_property(&self, section: &str, name: &str) -> Result<bool> {
+        let section = crate::properties::canonical_section(section);
         if self.active_config_name == "NONE" {
             return Err(GcloudError::CommandError {
                 command: "gcloud.config.unset".into(),
@@ -702,6 +945,7 @@ impl ConfigStore {
         if removed {
             Self::write_ini(&path, &ini)?;
         }
+        warn_if_env_overridden(section, name);
         Ok(removed)
     }
 
@@ -859,10 +1103,15 @@ impl ConfigStore {
                 {
                     continue;
                 }
-                if let Some((sec, name)) = split_env_property(rest)
-                    && self.registry.is_valid_property(&sec, &name)
-                {
-                    props.entry(sec).or_default().insert(name, Some(v));
+                if let Some((sec, name)) = split_env_property(rest) {
+                    let sec = crate::properties::canonical_section(&sec).to_string();
+                    if let Some(def) = self.registry.get(&sec, &name)
+                        && !def.is_internal
+                    {
+                        props.entry(sec).or_default().insert(name, Some(v));
+                    } else if sec == "api_endpoint_overrides" || sec == "api_client_overrides" {
+                        props.entry(sec).or_default().insert(name, Some(v));
+                    }
                 }
             }
         }
@@ -898,6 +1147,36 @@ impl ConfigStore {
                 .or_default()
                 .insert("impersonate_service_account".into(), Some(imp.clone()));
         }
+        if let Some(ud) = &flags.universe_domain {
+            props
+                .entry("core".into())
+                .or_default()
+                .insert("universe_domain".into(), Some(ud.clone()));
+        }
+        if let Some(ht) = &flags.http_timeout {
+            props
+                .entry("core".into())
+                .or_default()
+                .insert("http_timeout".into(), Some(ht.clone()));
+        }
+        if let Some(cfo) = &flags.credential_file_override {
+            props
+                .entry("auth".into())
+                .or_default()
+                .insert("credential_file_override".into(), Some(cfo.clone()));
+        }
+        if let Some(as_) = &flags.authority_selector {
+            props
+                .entry("auth".into())
+                .or_default()
+                .insert("authority_selector".into(), Some(as_.clone()));
+        }
+        if let Some(atf) = &flags.authorization_token_file {
+            props
+                .entry("auth".into())
+                .or_default()
+                .insert("authorization_token_file".into(), Some(atf.clone()));
+        }
         if let Some(v) = &flags.verbosity {
             props
                 .entry("core".into())
@@ -929,9 +1208,14 @@ impl ConfigStore {
                 .insert("disable_prompts".into(), Some("True".into()));
         }
 
+        // Strip any internal properties that may have been persisted in INI
+        for (sec, m) in &mut props {
+            m.retain(|k, _| self.registry.get(sec, k).is_none_or(|d| !d.is_internal));
+        }
+
         if include_all {
             for spec in crate::upstream_properties::UPSTREAM_ALL_PROPERTIES {
-                if spec.is_hidden {
+                if spec.is_hidden || spec.is_internal {
                     continue;
                 }
                 props
@@ -1368,23 +1652,20 @@ impl RuntimeContext {
             term
         };
 
-        // Detect agent-name fragment identically to Python gcloud if set or running under an agent
+        // Detect agent-name fragment identically to upstream `core/util/agents.py:DetectAIAgent`
         let agent_fragment = if let Ok(agent) = std::env::var("GCLOUD_RS_AGENT_NAME") {
             if agent.is_empty() {
                 String::new()
             } else {
                 format!(" agent-name/{agent}")
             }
-        } else if std::env::var("ANTIGRAVITY_AGENT").is_ok()
-            || std::env::var("AGY_SESSION_ID").is_ok()
-            || std::env::var("PATH")
-                .map(|p| p.contains("antigravity"))
-                .unwrap_or(false)
-        {
-            " agent-name/antigravity".to_string()
+        } else if let Some(agent) = detect_ai_agent() {
+            format!(" agent-name/{agent}")
         } else {
             String::new()
         };
+
+        let mcp_metrics = get_valid_mcp_metrics_string();
 
         let runtime_fragment = if let Ok(py_ver) = std::env::var("GCLOUD_RS_COMPAT_PYTHON_VERSION")
         {
@@ -1414,7 +1695,7 @@ impl RuntimeContext {
             .unwrap_or_default();
 
         format!(
-            "google-cloud-sdk gcloud/{}{} command/{} invocation-id/{} environment/{} environment-version/{} client-os/{} client-os-ver/{} client-pltf-arch/{} interactive/{} from-script/{} {} term/{}  ({} {}){}",
+            "google-cloud-sdk gcloud/{}{} command/{} invocation-id/{} environment/{} environment-version/{} client-os/{} client-os-ver/{} client-pltf-arch/{} interactive/{} from-script/{} {} term/{} {} ({} {}){}",
             self.sdk_version,
             agent_fragment,
             self.command_dot_path,
@@ -1428,11 +1709,148 @@ impl RuntimeContext {
             from_script,
             runtime_fragment,
             term,
+            mcp_metrics,
             os_pretty,
             os_release,
             req_attr
         )
     }
+}
+
+fn detect_ai_agent() -> Option<String> {
+    // Exact ordered table from upstream SDK 594.0.0 `googlecloudsdk/core/util/agents.py`
+    const AI_AGENTS: &[(&str, Option<&str>, Option<&str>)] = &[
+        ("AI_AGENT", None, None),
+        ("ANTIGRAVITY_AGENT", None, Some("antigravity")),
+        ("CLAUDECODE", None, Some("claude_code")),
+        ("CLAUDE_CODE", None, Some("claude_code")),
+        ("CLINE_ACTIVE", None, Some("cline")),
+        ("CODEX_SANDBOX", None, Some("codex_cli")),
+        ("CODEX_CI", None, Some("codex_cli")),
+        ("CODEX_THREAD_ID", None, Some("codex_cli")),
+        ("CURSOR_AGENT", None, Some("cursor")),
+        ("CURSOR_TRACE_ID", None, Some("cursor")),
+        (
+            "CURSOR_EXTENSION_HOST_ROLE",
+            Some("agent-exec"),
+            Some("cursor"),
+        ),
+        ("GEMINI_CLI", None, Some("gemini_cli")),
+        ("OPENCODE", None, Some("open_code")),
+        ("OPENCODE_CLIENT", None, Some("open_code")),
+        ("ANDROID_STUDIO_AGENT", None, Some("android_studio_agent")),
+        ("KIRO_AGENT_PATH", None, Some("kiro")),
+        ("COPILOT_MODEL", None, Some("github_copilot")),
+        ("COPILOT_ALLOW_ALL", None, Some("github_copilot")),
+        ("COPILOT_GITHUB_TOKEN", None, Some("github_copilot")),
+        ("REPL_ID", None, Some("replit")),
+        ("AUGMENT_AGENT", None, Some("augment")),
+    ];
+    for &(env_var, asserted_val, hardcoded) in AI_AGENTS {
+        if let Ok(raw) = std::env::var(env_var) {
+            let val = raw.trim();
+            if let Some(expected) = asserted_val
+                && val != expected
+            {
+                continue;
+            }
+            if let Some(res) = hardcoded {
+                return Some(res.to_string());
+            }
+            if !val.is_empty() {
+                return Some(val.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn get_valid_mcp_metrics_string() -> String {
+    let Ok(s) = std::env::var("GCLOUD_MCP_METRICS") else {
+        return String::new();
+    };
+    let parts: Vec<&str> = s.split('/').collect();
+    if parts.len() == 9
+        && parts[0] == "goog-mcp"
+        && parts[1] == "agent"
+        && !parts[2].is_empty()
+        && parts[3] == "agent-version"
+        && !parts[4].is_empty()
+        && parts[5] == "mcp-server"
+        && !parts[6].is_empty()
+        && parts[7] == "mcp-version"
+        && !parts[8].is_empty()
+    {
+        return String::new();
+    }
+    if parts.len() == 11
+        && parts[0] == "goog-mcp"
+        && parts[1] == "agent"
+        && !parts[2].is_empty()
+        && parts[3] == "agent-version"
+        && !parts[4].is_empty()
+        && parts[5] == "mcp-server"
+        && !parts[6].is_empty()
+        && parts[7] == "mcp-version"
+        && !parts[8].is_empty()
+        && parts[9] == "mcp-tool"
+        && !parts[10].is_empty()
+    {
+        return s;
+    }
+    String::new()
+}
+
+fn warn_if_env_overridden(section: &str, name: &str) {
+    let env_key = format!(
+        "CLOUDSDK_{}_{}",
+        section.replace('-', "_").to_ascii_uppercase(),
+        name.to_ascii_uppercase()
+    );
+    if let Ok(env_val) = std::env::var(&env_key)
+        && !env_val.is_empty()
+    {
+        eprintln!(
+            "WARNING: Property [{name}] is overridden by environment setting [{env_key}={env_val}]"
+        );
+    }
+}
+
+fn interpolate_ini_value(
+    raw: &str,
+    section_map: &BTreeMap<String, String>,
+    depth: usize,
+) -> String {
+    if depth >= 10 || !raw.contains('%') {
+        return raw.replace("%%", "%");
+    }
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'%' {
+                out.push('%');
+                i += 2;
+                continue;
+            }
+            if i + 1 < bytes.len()
+                && bytes[i + 1] == b'('
+                && let Some(end_rel) = raw[i + 2..].find(")s")
+            {
+                let ref_key = raw[i + 2..i + 2 + end_rel].to_ascii_lowercase();
+                if let Some(target) = section_map.get(&ref_key) {
+                    out.push_str(&interpolate_ini_value(target, section_map, depth + 1));
+                    i += 2 + end_rel + 2;
+                    continue;
+                }
+            }
+        }
+        let ch = raw[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 fn is_valid_netloc_host(host: &str) -> bool {

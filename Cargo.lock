@@ -455,6 +455,7 @@ name = "gcloud-declarative"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "chrono",
  "gcloud-auth",
  "gcloud-core",
  "gcloud-format",
@@ -487,6 +488,7 @@ dependencies = [
 name = "gcloud-http"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "flate2",
  "gcloud-core",
  "indexmap",

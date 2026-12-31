@@ -635,18 +635,19 @@ pub fn dispatch_dataproc(
             let region = require_dataproc_region()?;
             let project = ctx.require_project()?;
             gcloud_http::validate_path_segment(&project, "project")?;
+            let page_size = ctx.flags.page_size.unwrap_or(100).to_string();
             let items = api_list_paginated(
                 ctx,
                 "dataproc",
                 DATAPROC_V1,
                 &format!("v1/projects/{project}/regions/{region}/clusters"),
-                &[("alt", "json"), ("pageSize", "100")],
+                &[("alt", "json"), ("pageSize", page_size.as_str())],
                 "clusters",
                 "pageToken",
             )?;
             let opts = make_display_options(
                 ctx,
-                "table(clusterName:label=NAME, config.workerConfig.numInstances:label=WORKER_COUNT, status.state:label=STATUS)",
+                "table(clusterName:label=NAME, config.gceClusterConfig.yesno(yes=GCE, no=GKE):label=PLATFORM, config.workerConfig.numInstances:label=PRIMARY_WORKER_COUNT, config.secondaryWorkerConfig.numInstances:label=SECONDARY_WORKER_COUNT, status.state:label=STATUS, config.firstof(gkeClusterConfig.namespacedGkeDeploymentTarget.targetGkeCluster, gceClusterConfig.zoneUri).basename():label=ZONE, config.lifecycleConfig.autoDeleteTime.yesno(yes=true, no=''):label=SCHEDULED_DELETE, config.lifecycleConfig.autoStopTime.yesno(yes=true, no=''):label=SCHEDULED_STOP)",
             );
             Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
@@ -683,11 +684,12 @@ pub fn dispatch_dataproc(
             let region = require_dataproc_region()?;
             let project = ctx.require_project()?;
             gcloud_http::validate_path_segment(&project, "project")?;
-            let mut q = vec![("alt", "json"), ("pageSize", "100")];
+            let page_size = ctx.flags.page_size.unwrap_or(100).to_string();
+            let mut q = vec![("alt", "json"), ("pageSize", page_size.as_str())];
             if let Some(cluster) = args.flag("cluster") {
                 q.push(("clusterName", cluster));
             }
-            let items = api_list_paginated(
+            let mut items = api_list_paginated(
                 ctx,
                 "dataproc",
                 DATAPROC_V1,
@@ -696,9 +698,30 @@ pub fn dispatch_dataproc(
                 "jobs",
                 "pageToken",
             )?;
+            if ctx.flags.format.is_none() {
+                for item in &mut items {
+                    let jtype = [
+                        ("hadoopJob", "hadoop"),
+                        ("sparkJob", "spark"),
+                        ("pysparkJob", "pyspark"),
+                        ("hiveJob", "hive"),
+                        ("pigJob", "pig"),
+                        ("sparkRJob", "spark-r"),
+                        ("sparkSqlJob", "spark-sql"),
+                        ("prestoJob", "presto"),
+                        ("trinoJob", "trino"),
+                    ]
+                    .iter()
+                    .find_map(|&(k, lbl)| item.get(k).map(|_| lbl))
+                    .unwrap_or("-");
+                    if let Some(obj) = item.as_object_mut() {
+                        obj.insert("__job_type".into(), serde_json::json!(jtype));
+                    }
+                }
+            }
             let opts = make_display_options(
                 ctx,
-                "table(reference.jobId:label=JOB_ID, status.state:label=STATUS)",
+                "table(reference.jobId:label=JOB_ID, __job_type:label=TYPE, status.state:label=STATUS)",
             );
             Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
@@ -818,6 +841,12 @@ pub fn dispatch_composer(
                 .map(|s| s.trim())
                 .filter(|s| !s.is_empty())
                 .collect();
+            if locs.is_empty() {
+                return Err(GcloudError::CommandError {
+                    command: ctx.command_dot_path.clone(),
+                    message: "Missing required argument [--locations]: Must specify at least one location.".into(),
+                });
+            }
             for &loc in &locs {
                 crate::validate_resource_id(loc, "location")?;
             }

@@ -267,7 +267,10 @@ fn r15_s1_external_account_wif_and_impersonation() {
     assert!(
         reqs[0]
             .3
-            .contains("urn:ietf:params:oauth:grant-type:token-exchange")
+            .contains("urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange")
+            || reqs[0]
+                .3
+                .contains("urn:ietf:params:oauth:grant-type:token-exchange")
     );
     assert_eq!(reqs[1].0, "POST");
     assert!(reqs[1].1.contains(":generateAccessToken"));
