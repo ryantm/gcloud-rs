@@ -844,7 +844,7 @@ fn round22_slice4_commands_and_plugins() {
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(0));
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "[]\n");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "");
     let _ = handle.join();
 
     // 3. gsutil mb validates -b strictly on/off, --rpo strictly ASYNC_TURBO/DEFAULT, --placement 2 regions

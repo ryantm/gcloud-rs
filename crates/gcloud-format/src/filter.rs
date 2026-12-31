@@ -23,6 +23,12 @@ pub fn validate_filter(expr: &str) -> Result<(), String> {
             }
             continue;
         }
+        if c == '\\' {
+            // Backslash escapes outside quotes (e.g. `a\"b@example.com`, `foo\(bar`) escape the
+            // next character so it does not open a quote or alter paren depth.
+            let _ = chars.next();
+            continue;
+        }
         match c {
             '"' | '\'' => in_quote = Some(c),
             '(' => {
@@ -261,7 +267,7 @@ pub fn validate_filter(expr: &str) -> Result<(), String> {
     let mut prev_was_term = false;
     let mut scope_has_and: Vec<bool> = vec![false];
     let mut scope_has_or: Vec<bool> = vec![false];
-    for (idx, tok) in tokens.iter().enumerate() {
+    for tok in &tokens {
         match tok {
             Token::LParen => {
                 scope_has_and.push(false);
@@ -269,10 +275,12 @@ pub fn validate_filter(expr: &str) -> Result<(), String> {
                 prev_was_term = false;
             }
             Token::RParen => {
-                // Standalone `()` is a valid no-op in Python gcloud, but `a=1 AND ()` is an error
-                let is_standalone_empty_parens =
-                    tokens.len() == 2 && idx == 1 && tokens[0] == Token::LParen;
-                if !prev_was_term && !is_standalone_empty_parens {
+                // Standalone empty parens `()` or nested empty parens `(())` are valid no-ops in
+                // Python gcloud, whereas `a=1 AND ()` is an error.
+                let is_all_empty_parens = tokens
+                    .iter()
+                    .all(|t| matches!(t, Token::LParen | Token::RParen));
+                if !prev_was_term && !is_all_empty_parens {
                     return Err(format!("Term operand expected in filter [{trimmed}]."));
                 }
                 scope_has_and.pop();
@@ -326,6 +334,11 @@ pub fn validate_filter(expr: &str) -> Result<(), String> {
                         ));
                     }
                     let lhs_raw = &w[..pos];
+                    if has_empty_dotted_key_segment(lhs_raw) {
+                        return Err(format!(
+                            "Malformed dotted key name [{lhs_raw}] in filter [{trimmed}]."
+                        ));
+                    }
                     crate::projection::validate_transform_calls_in_expr(lhs_raw)
                         .map_err(|e| format!("{e} in filter [{trimmed}]."))?;
                     let rhs_raw = &w[pos + op.len()..];
@@ -357,12 +370,14 @@ pub fn validate_filter(expr: &str) -> Result<(), String> {
                     && w.contains('(')
                     && w.ends_with(')')
                 {
-                    if w.contains('.') {
+                    let open_pos = w.find('(').unwrap_or(0);
+                    let before_paren = &w[..open_pos];
+                    if before_paren.contains('.') {
                         return Err(format!(
                             "Operator expected after key transform [{w}] in filter [{trimmed}]."
                         ));
                     }
-                    let fn_name = &w[..w.find('(').unwrap_or(0)];
+                    let fn_name = before_paren;
                     if !fn_name.is_empty()
                         && fn_name
                             .chars()
@@ -773,15 +788,29 @@ fn tokenize(input: &str) -> Vec<Token> {
                     if matches!(w.as_str(), "=" | "!=" | ":" | "~" | "!~" | "<" | "<=" | ">" | ">=")
                         || ends_with_dangling_operator(w)
             );
-        if chars[i] == '-' && !prev_is_value_context && !last_was_dash_not && i + 1 < chars.len() {
-            out.push(Token::Not);
-            last_was_dash_not = true;
-            i += 1;
-            continue;
+        if chars[i] == '-' && !prev_is_value_context && !last_was_dash_not {
+            if i + 1 < chars.len() {
+                out.push(Token::Not);
+                last_was_dash_not = true;
+                i += 1;
+                continue;
+            } else if out.is_empty() {
+                // Standalone bare `-` is a no-op filter in Python gcloud (matches all items).
+                i += 1;
+                continue;
+            }
         }
         last_was_dash_not = false;
         let mut word = String::new();
         while i < chars.len() && !chars[i].is_whitespace() && chars[i] != ')' {
+            if chars[i] == '\\' && i + 1 < chars.len() {
+                // Backslash escape outside quotes: preserve both chars so unquoted `a\"b`
+                // does not start a quoted span.
+                word.push('\\');
+                word.push(chars[i + 1]);
+                i += 2;
+                continue;
+            }
             if chars[i] == '(' {
                 // Keep balanced `(...)` attached to dotted key transforms (`name.lower()=default`)
                 // and top-level transform functions (`firstof(id, name)=core`), while leaving
@@ -973,6 +1002,34 @@ fn eval_term(res: &Value, term: &str) -> bool {
         let rhs = &term[pos + op.len()..];
         let rhs_unescaped = unquote_unescape(rhs);
         return eval_comparison(res, lhs, op, &rhs_unescaped);
+    }
+    // Top-level global transform predicate (e.g. `firstof(properties.compute.zone, name)` or
+    // `len()`): evaluate the transform on the resource and apply Python truthiness.
+    if !term.starts_with('"')
+        && !term.starts_with('\'')
+        && let Some(open) = term.find('(')
+        && term.ends_with(')')
+    {
+        let fn_name = &term[..open];
+        if !fn_name.is_empty()
+            && fn_name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+            && crate::projection::is_known_transform_name(fn_name)
+        {
+            let cols = crate::projection::parse_columns(term);
+            if let Some(col) = cols.first() {
+                let v = crate::projection::eval_column_value(res, col);
+                return match v {
+                    Value::Null => false,
+                    Value::Bool(b) => b,
+                    Value::Number(n) => n.as_f64().is_some_and(|x| x != 0.0),
+                    Value::String(s) => !s.is_empty(),
+                    Value::Array(a) => !a.is_empty(),
+                    Value::Object(m) => !m.is_empty(),
+                };
+            }
+        }
     }
     // Global bare-term restriction: case-insensitive literal regex match on truthy leaf scalars
     let raw_term = unquote_unescape(term);
@@ -1264,9 +1321,13 @@ fn value_matches_eq(val: &Value, rhs: &str) -> bool {
         Value::Null => rhs.is_empty() || rhs.eq_ignore_ascii_case("null"),
         Value::Bool(b) => {
             if *b {
-                rhs.eq_ignore_ascii_case("true") || rhs == "1"
+                rhs.eq_ignore_ascii_case("true")
+                    || rhs == "1"
+                    || numeric_operand_matches(&Value::Number(1.into()), rhs)
             } else {
-                rhs.eq_ignore_ascii_case("false") || rhs == "0"
+                rhs.eq_ignore_ascii_case("false")
+                    || rhs == "0"
+                    || numeric_operand_matches(&Value::Number(0.into()), rhs)
             }
         }
         Value::Number(n) => {
@@ -1321,13 +1382,109 @@ fn value_matches_eq(val: &Value, rhs: &str) -> bool {
             if numeric_operand_matches(val, rhs) {
                 return true;
             }
-            if let (Some(dt_a), Some(dt_b)) = (parse_filter_datetime(s), parse_filter_datetime(rhs))
-            {
+            if let (Some(dt_a), Some(dt_b)) = (
+                parse_filter_resource_datetime(s),
+                parse_filter_datetime(rhs),
+            ) {
                 return dt_a == dt_b;
             }
             false
         }
     }
+}
+
+/// Returns true iff `lhs` has an empty dotted segment outside quotes/parens/brackets
+/// (e.g. `.name`, `properties.`, `a..b`), matching upstream `resource_lex.py:Key`.
+fn has_empty_dotted_key_segment(lhs: &str) -> bool {
+    let t = lhs.trim();
+    if t.is_empty() {
+        return true;
+    }
+    let mut in_quote: Option<char> = None;
+    let mut escaped = false;
+    let mut depth = 0usize;
+    let mut prev_was_dot = false;
+    let mut first = true;
+    let mut last_was_dot = false;
+    for ch in t.chars() {
+        if let Some(q) = in_quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                in_quote = None;
+            }
+            first = false;
+            prev_was_dot = false;
+            last_was_dot = false;
+            continue;
+        }
+        if escaped {
+            escaped = false;
+            first = false;
+            prev_was_dot = false;
+            last_was_dot = false;
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            '"' | '\'' => {
+                in_quote = Some(ch);
+                first = false;
+                prev_was_dot = false;
+                last_was_dot = false;
+            }
+            '(' | '[' => {
+                depth += 1;
+                first = false;
+                prev_was_dot = false;
+                last_was_dot = false;
+            }
+            ')' | ']' => {
+                depth = depth.saturating_sub(1);
+                first = false;
+                prev_was_dot = false;
+                last_was_dot = false;
+            }
+            '.' if depth == 0 => {
+                if first || prev_was_dot {
+                    return true;
+                }
+                prev_was_dot = true;
+                last_was_dot = true;
+            }
+            _ => {
+                first = false;
+                prev_was_dot = false;
+                last_was_dot = false;
+            }
+        }
+    }
+    last_was_dot
+}
+
+/// Upstream `resource_expr.py:520`: only coerce a RESOURCE string to datetime when it includes
+/// an explicit time component (`YYYY-MM-DD[ T]HH:MM:SS...`), NOT date-only strings like `YYYY-MM-DD`.
+fn parse_filter_resource_datetime(raw: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    let s = raw.trim();
+    let b = s.as_bytes();
+    if b.len() < 19
+        || !b[0..4].iter().all(u8::is_ascii_digit)
+        || b[4] != b'-'
+        || !b[5..7].iter().all(u8::is_ascii_digit)
+        || b[7] != b'-'
+        || !b[8..10].iter().all(u8::is_ascii_digit)
+        || !matches!(b[10], b'T' | b't' | b' ')
+        || !b[11..13].iter().all(u8::is_ascii_digit)
+        || b[13] != b':'
+        || !b[14..16].iter().all(u8::is_ascii_digit)
+        || b[16] != b':'
+        || !b[17..19].iter().all(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    parse_filter_datetime(s)
 }
 
 /// Parse an absolute or relative (`-P1D`, `+P1H`, `YYYY-MM-DD`, RFC3339, space-separated)
@@ -1500,9 +1657,10 @@ fn compare_ord(val: &Value, rhs: &str, op: &str) -> bool {
                     Some(o) => o,
                     None => return false,
                 }
-            } else if let (Some(dt_a), Some(dt_b)) =
-                (parse_filter_datetime(&s), parse_filter_datetime(rhs))
-            {
+            } else if let (Some(dt_a), Some(dt_b)) = (
+                parse_filter_resource_datetime(&s),
+                parse_filter_datetime(rhs),
+            ) {
                 dt_a.cmp(&dt_b)
             } else {
                 s.as_str().cmp(rhs)

@@ -646,17 +646,12 @@ fn roles_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandO
             message: "Must be specified.".into(),
         })?;
     let path = if role.starts_with("projects/") || role.starts_with("organizations/") {
-        let parts: Vec<&str> = role.split('/').collect();
-        if parts.len() != 4 || parts[2] != "roles" {
-            return Err(GcloudError::InvalidArgument {
-                command: ctx.command_dot_path.clone(),
-                flag: "ROLE_ID".into(),
-                message: format!("Invalid IAM role resource [{role}]."),
-            });
-        }
-        gcloud_http::validate_path_segment(parts[1], parts[0])?;
-        crate::validate_resource_id(parts[3], "ROLE_ID")?;
-        format!("v1/{}/{}/roles/{}", parts[0], parts[1], parts[3])
+        // Upstream `command_lib/iam/iam_util.py:1338-1341` (`GetRoleName`) rejects `projects/`
+        // and `organizations/` prefixes pre-HTTP with exit code 1.
+        return Err(GcloudError::CommandError {
+            command: ctx.command_dot_path.clone(),
+            message: "Invalid value for [ROLE_ID]: The role id should not include any 'projects/' or 'organizations/' prefix.".into(),
+        });
     } else if role.starts_with("roles/") {
         if args.flag("organization").is_some()
             || args.flag("project").is_some()

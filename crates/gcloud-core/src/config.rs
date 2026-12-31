@@ -754,8 +754,9 @@ impl ConfigStore {
                     });
                 }
             }
-            // Upstream `validators.py:177, 196`: `int(value)` strips surrounding whitespace
-            if def.is_nonneg_int && val.trim().parse::<i64>().map(|n| n < 0).unwrap_or(true) {
+            // Upstream `validators.py:177, 196`: Python `int(value)` strips surrounding whitespace
+            // and accepts PEP-515 digit-group underscores (`1_0`, `8_080`).
+            if def.is_nonneg_int && parse_py_int(val).map(|n| n < 0).unwrap_or(true) {
                 return Err(GcloudError::CommandError {
                     command: command.to_string(),
                     message: format!(
@@ -763,7 +764,7 @@ impl ConfigStore {
                     ),
                 });
             }
-            if def.is_pos_int && val.trim().parse::<i64>().map(|n| n <= 0).unwrap_or(true) {
+            if def.is_pos_int && parse_py_int(val).map(|n| n <= 0).unwrap_or(true) {
                 return Err(GcloudError::CommandError {
                     command: command.to_string(),
                     message: format!(
@@ -1022,27 +1023,27 @@ impl ConfigStore {
                     )));
                 }
             }
-            PV::Integer => match value.trim().parse::<i64>() {
-                Ok(n) if n >= 0 => {}
-                Ok(_) => {
+            PV::Integer => match parse_py_int(value) {
+                Some(n) if n >= 0 => {}
+                Some(_) => {
                     return Err(err(format!(
                         "The value [{value}] is not valid. Only integer values greater than or equal to 0 are allowed."
                     )));
                 }
-                Err(_) => {
+                None => {
                     return Err(err(format!(
                         "The value [{value}] is not valid. Only integer values are allowed."
                     )));
                 }
             },
-            PV::PositiveInteger => match value.trim().parse::<i64>() {
-                Ok(n) if n > 0 => {}
-                Ok(_) => {
+            PV::PositiveInteger => match parse_py_int(value) {
+                Some(n) if n > 0 => {}
+                Some(_) => {
                     return Err(err(format!(
                         "The value [{value}] is not valid. Only positive integer values are allowed."
                     )));
                 }
-                Err(_) => {
+                None => {
                     return Err(err(format!(
                         "The value [{value}] is not valid. Only integer values are allowed."
                     )));
@@ -2320,6 +2321,42 @@ fn split_host_and_optional_port(authority: &str) -> Option<(&str, Option<&str>)>
         return Some((h, Some(p)));
     }
     Some((authority, None))
+}
+
+/// Parse a base-10 integer matching Python `int(s)` (strips surrounding whitespace and accepts
+/// PEP-515 single underscores strictly between ASCII digits, e.g. `" 1_000 "`).
+pub fn parse_py_int(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let (sign, body) = if let Some(rest) = s.strip_prefix('-') {
+        ("-", rest)
+    } else if let Some(rest) = s.strip_prefix('+') {
+        ("", rest)
+    } else {
+        ("", s)
+    };
+    if body.is_empty() || body.starts_with('_') || body.ends_with('_') {
+        return None;
+    }
+    let mut cleaned = String::with_capacity(sign.len() + body.len());
+    cleaned.push_str(sign);
+    let mut prev_underscore = false;
+    for b in body.bytes() {
+        if b == b'_' {
+            if prev_underscore {
+                return None;
+            }
+            prev_underscore = true;
+        } else if b.is_ascii_digit() {
+            prev_underscore = false;
+            cleaned.push(b as char);
+        } else {
+            return None;
+        }
+    }
+    cleaned.parse::<i64>().ok()
 }
 
 fn is_valid_endpoint_override(value: &str) -> bool {

@@ -303,9 +303,10 @@ fn compute_list_page(
     hdrs: Option<&IndexMap<String, String>>,
 ) -> Result<Vec<Value>> {
     let max_results = ctx.flags.page_size.unwrap_or(500).min(500).to_string();
-    let filter_param = args
-        .flag("regexp")
-        .map(|pat| format!("name eq \".*(^{pat}$).*\""));
+    let filter_param = args.flag("regexp").map(|pat| {
+        let escaped = pat.replace('\\', "\\\\").replace('"', "\\\"");
+        format!("name eq \".*(^{escaped}$).*\"")
+    });
     let mut q: Vec<(&str, &str)> = vec![("alt", "json")];
     if let Some(ref f) = filter_param {
         q.push(("filter", f.as_str()));

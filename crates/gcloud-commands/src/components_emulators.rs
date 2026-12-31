@@ -21,6 +21,16 @@ pub fn dispatch_components(
         ["remove"] => Ok(Some(components_remove(ctx, args)?)),
         ["update"] => Ok(Some(components_update(ctx)?)),
         ["repositories", "list"] => {
+            let repos: Vec<String> = ctx
+                .config
+                .get_property("component_manager", "additional_repositories", &ctx.flags)
+                .map(|raw| {
+                    raw.split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
             if ctx
                 .flags
                 .format
@@ -28,15 +38,23 @@ pub fn dispatch_components(
                 .map(|s| s.trim())
                 .is_some_and(|s| !s.is_empty())
             {
-                let opts = make_display_options(ctx, "table(url)");
-                Ok(Some(CommandOutput::ok(format_list(Vec::new(), &opts))))
-            } else {
+                let items: Vec<Value> = repos.into_iter().map(Value::String).collect();
+                let opts = make_display_options(ctx, "table(.:label=REPOSITORY)");
+                Ok(Some(CommandOutput::ok(format_list(items, &opts))))
+            } else if repos.is_empty() {
                 let stderr = if ctx.user_output_enabled() {
                     "You have no registered component repositories.  To add one, run:\n  $ gcloud components repositories add URL\n\n".to_string()
                 } else {
                     String::new()
                 };
                 Ok(Some(CommandOutput::with_stderr(String::new(), stderr)))
+            } else {
+                let items: Vec<Value> = repos
+                    .into_iter()
+                    .map(|r| json!({"repository": r}))
+                    .collect();
+                let opts = make_display_options(ctx, "table(repository:label=REPOSITORY)");
+                Ok(Some(CommandOutput::ok(format_list(items, &opts))))
             }
         }
         _ => Ok(None),

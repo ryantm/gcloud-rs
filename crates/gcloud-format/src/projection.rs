@@ -33,6 +33,7 @@ pub enum Transform {
     Segment {
         index: i32,
         undefined: String,
+        invalid_index: bool,
     },
     Scope(Vec<String>),
     YesNo {
@@ -52,6 +53,7 @@ pub enum Transform {
         tz_default: Option<String>,
         unit: f64,
         undefined: String,
+        invalid: bool,
     },
     Iso {
         undefined: String,
@@ -91,10 +93,13 @@ pub enum Transform {
         pattern: String,
         match_val: Option<String>,
         nomatch_val: String,
+        missing_pattern: bool,
     },
     Trailoff {
         limit: Option<isize>,
         undefined: String,
+        missing_limit: bool,
+        invalid_limit: bool,
     },
     Filter(String),
     Resolution {
@@ -120,6 +125,7 @@ pub enum Transform {
         count: usize,
         ignorecase: bool,
         invalid_count: bool,
+        missing_args: bool,
     },
     Split {
         sep: String,
@@ -136,6 +142,7 @@ pub enum Transform {
         precision: Option<usize>,
         zero: Option<String>,
         min: Option<f64>,
+        invalid_arg: bool,
     },
     Duration {
         start: Option<String>,
@@ -151,6 +158,7 @@ pub enum Transform {
         precision: usize,
         spec: Option<char>,
         undefined: String,
+        invalid_err: Option<String>,
     },
     NotNull(String),
     Uri {
@@ -599,7 +607,19 @@ fn parse_single_column(raw: &str) -> ColumnSpec {
 
     // Split key path from trailing transforms like `.basename()`, `.yesno(yes='*', no='')`
     let (key, transforms) = parse_key_and_transforms(expr);
-    let final_label = label.unwrap_or_else(|| key_to_header(&key));
+    let final_label = label.unwrap_or_else(|| {
+        if key.is_empty()
+            && let Some(Transform::Extract(keys)) = transforms.first()
+            && !keys.is_empty()
+        {
+            return keys
+                .iter()
+                .map(|k| key_to_header(k))
+                .collect::<Vec<_>>()
+                .join("_");
+        }
+        key_to_header(&key)
+    });
 
     ColumnSpec {
         key,
@@ -679,6 +699,21 @@ fn parse_synthesize_schemas(args_str: &str) -> Vec<Vec<SynthItem>> {
     schemas
 }
 
+/// Upstream `resource_transform.GetBooleanArgValue`: only `""`, `"false"` (case-insensitive),
+/// and numeric `0` (`0`, `0.0`, etc.) evaluate to `false`; all other values (including `"no"`)
+/// evaluate to `true`.
+fn parse_py_bool_arg(raw: &str) -> bool {
+    let uq = unquote_unescape(raw);
+    let t = uq.trim();
+    if t.is_empty() || t.eq_ignore_ascii_case("false") {
+        return false;
+    }
+    if let Ok(f) = t.parse::<f64>() {
+        return f != 0.0;
+    }
+    true
+}
+
 fn parse_transform(s: &str) -> Option<Transform> {
     let open = s.find('(')?;
     let name = &s[..open];
@@ -689,9 +724,9 @@ fn parse_transform(s: &str) -> Option<Transform> {
             for kv in split_top_level(args_str, ',') {
                 let kv = kv.trim();
                 if let Some(v) = kv.strip_prefix("undefined=") {
-                    undefined = unquote(v).to_string();
+                    undefined = unquote_unescape(v);
                 } else if !kv.is_empty() && !kv.contains('=') && undefined.is_empty() {
-                    undefined = unquote(kv).to_string();
+                    undefined = unquote_unescape(kv);
                 }
             }
             Some(Transform::Basename { undefined })
@@ -699,6 +734,7 @@ fn parse_transform(s: &str) -> Option<Transform> {
         "segment" => {
             let mut index = -1i32;
             let mut undefined = String::new();
+            let mut invalid_index = false;
             let mut pos_idx = 0usize;
             for kv in split_top_level(args_str, ',') {
                 let kv = kv.trim();
@@ -706,28 +742,34 @@ fn parse_transform(s: &str) -> Option<Transform> {
                     continue;
                 }
                 if let Some(v) = kv.strip_prefix("index=") {
-                    if let Ok(n) = unquote(v).parse::<i32>() {
-                        index = n;
+                    match unquote_unescape(v).trim().parse::<i32>() {
+                        Ok(n) => index = n,
+                        Err(_) => invalid_index = true,
                     }
                 } else if let Some(v) = kv.strip_prefix("undefined=") {
-                    undefined = unquote(v).to_string();
+                    undefined = unquote_unescape(v);
                 } else if !kv.contains('=') {
                     if pos_idx == 0 {
-                        if let Ok(n) = unquote(kv).parse::<i32>() {
-                            index = n;
+                        match unquote_unescape(kv).trim().parse::<i32>() {
+                            Ok(n) => index = n,
+                            Err(_) => invalid_index = true,
                         }
                     } else if pos_idx == 1 {
-                        undefined = unquote(kv).to_string();
+                        undefined = unquote_unescape(kv);
                     }
                     pos_idx += 1;
                 }
             }
-            Some(Transform::Segment { index, undefined })
+            Some(Transform::Segment {
+                index,
+                undefined,
+                invalid_index,
+            })
         }
         "scope" => {
             let mut scopes: Vec<String> = split_top_level(args_str, ',')
                 .into_iter()
-                .map(|a| unquote(a.trim()).to_string())
+                .map(|a| unquote_unescape(a.trim()))
                 .filter(|s| !s.is_empty())
                 .collect();
             if scopes.is_empty() {
@@ -777,16 +819,16 @@ fn parse_transform(s: &str) -> Option<Transform> {
                     continue;
                 }
                 if let Some(v) = kv.strip_prefix("separator=") {
-                    separator = unquote(v).to_string();
+                    separator = unquote_unescape(v);
                 } else if let Some(v) = kv.strip_prefix("show=") {
-                    show = Some(unquote(v).to_string());
+                    show = Some(unquote_unescape(v));
                 } else if let Some(v) = kv.strip_prefix("undefined=") {
-                    undefined = unquote(v).to_string();
+                    undefined = unquote_unescape(v);
                 } else if !kv.contains('=') {
                     match pos_idx {
-                        0 => show = Some(unquote(kv).to_string()),
-                        1 => undefined = unquote(kv).to_string(),
-                        2 => separator = unquote(kv).to_string(),
+                        0 => show = Some(unquote_unescape(kv)),
+                        1 => undefined = unquote_unescape(kv),
+                        2 => separator = unquote_unescape(kv),
                         _ => {}
                     }
                     pos_idx += 1;
@@ -806,6 +848,7 @@ fn parse_transform(s: &str) -> Option<Transform> {
             let mut tz_default = None;
             let mut unit = 1.0f64;
             let mut undefined = String::new();
+            let mut invalid = false;
             let mut pos_idx = 0usize;
             for kv in split_top_level(args_str, ',') {
                 let kv = kv.trim();
@@ -813,34 +856,28 @@ fn parse_transform(s: &str) -> Option<Transform> {
                     continue;
                 }
                 if let Some(v) = kv.strip_prefix("format=") {
-                    format = Some(unquote(v).to_string());
+                    format = Some(unquote_unescape(v));
                 } else if let Some(v) = kv.strip_prefix("tz=") {
-                    tz = Some(unquote(v).to_string());
+                    tz = Some(unquote_unescape(v));
                 } else if let Some(v) = kv.strip_prefix("tz_default=") {
-                    tz_default = Some(unquote(v).to_string());
+                    tz_default = Some(unquote_unescape(v));
                 } else if let Some(v) = kv.strip_prefix("unit=") {
-                    if let Ok(u) = unquote(v).parse::<f64>()
-                        && u.is_finite()
-                        && u >= 0.0
-                    {
-                        unit = u;
+                    match unquote_unescape(v).trim().parse::<f64>() {
+                        Ok(u) if u.is_finite() => unit = u,
+                        _ => invalid = true,
                     }
                 } else if let Some(v) = kv.strip_prefix("undefined=") {
-                    undefined = unquote(v).to_string();
+                    undefined = unquote_unescape(v);
                 } else if !kv.contains('=') {
                     match pos_idx {
-                        0 if format.is_none() => format = Some(unquote(kv).to_string()),
-                        1 => {
-                            if let Ok(u) = unquote(kv).parse::<f64>()
-                                && u.is_finite()
-                                && u >= 0.0
-                            {
-                                unit = u;
-                            }
-                        }
-                        2 => undefined = unquote(kv).to_string(),
-                        3 => tz = Some(unquote(kv).to_string()),
-                        4 => tz_default = Some(unquote(kv).to_string()),
+                        0 if format.is_none() => format = Some(unquote_unescape(kv)),
+                        1 => match unquote_unescape(kv).trim().parse::<f64>() {
+                            Ok(u) if u.is_finite() => unit = u,
+                            _ => invalid = true,
+                        },
+                        2 => undefined = unquote_unescape(kv),
+                        3 => tz = Some(unquote_unescape(kv)),
+                        4 => tz_default = Some(unquote_unescape(kv)),
                         _ => {}
                     }
                     pos_idx += 1;
@@ -852,6 +889,7 @@ fn parse_transform(s: &str) -> Option<Transform> {
                 tz_default,
                 unit,
                 undefined,
+                invalid,
             })
         }
         "iso" => {
@@ -862,9 +900,9 @@ fn parse_transform(s: &str) -> Option<Transform> {
                     continue;
                 }
                 if let Some(v) = kv.strip_prefix("undefined=") {
-                    undefined = unquote(v).to_string();
+                    undefined = unquote_unescape(v);
                 } else if !kv.contains('=') {
-                    undefined = unquote(kv).to_string();
+                    undefined = unquote_unescape(kv);
                 }
             }
             Some(Transform::Iso { undefined })
@@ -881,12 +919,12 @@ fn parse_transform(s: &str) -> Option<Transform> {
                     continue;
                 }
                 if let Some(v) = kv.strip_prefix("undefined=") {
-                    undefined = unquote(v).to_string();
+                    undefined = unquote_unescape(v);
                 } else if let Some(v) = kv.strip_prefix("op=") {
-                    slice_arg = unquote(v).to_string();
+                    slice_arg = unquote_unescape(v);
                     saw_slice_arg = true;
                 } else if !saw_slice_arg {
-                    slice_arg = unquote(kv).to_string();
+                    slice_arg = unquote_unescape(kv);
                     saw_slice_arg = true;
                 }
             }
@@ -952,13 +990,13 @@ fn parse_transform(s: &str) -> Option<Transform> {
                     continue;
                 }
                 if let Some(v) = kv.strip_prefix("encoding=") {
-                    encoding = unquote(v).to_string();
+                    encoding = unquote_unescape(v);
                 } else if let Some(v) = kv.strip_prefix("undefined=") {
-                    undefined = unquote(v).to_string();
+                    undefined = unquote_unescape(v);
                 } else if !kv.contains('=') {
                     match pos_idx {
-                        0 => encoding = unquote(kv).to_string(),
-                        1 => undefined = unquote(kv).to_string(),
+                        0 => encoding = unquote_unescape(kv),
+                        1 => undefined = unquote_unescape(kv),
                         _ => {}
                     }
                     pos_idx += 1;
@@ -980,6 +1018,8 @@ fn parse_transform(s: &str) -> Option<Transform> {
         "sub" => {
             let mut pattern = String::new();
             let mut replacement = String::new();
+            let mut saw_pattern = false;
+            let mut saw_replacement = false;
             let mut count = 0usize;
             let mut ignorecase = true;
             let mut invalid_count = false;
@@ -991,36 +1031,40 @@ fn parse_transform(s: &str) -> Option<Transform> {
                 }
                 if let Some(v) = kv.strip_prefix("pattern=") {
                     pattern = unquote_unescape(v);
+                    saw_pattern = true;
                 } else if let Some(v) = kv.strip_prefix("replacement=") {
                     replacement = unquote_unescape(v);
+                    saw_replacement = true;
                 } else if let Some(v) = kv.strip_prefix("count=") {
-                    let uq = unquote(v);
+                    let uq = unquote_unescape(v);
                     if !uq.is_empty() {
-                        match uq.parse::<usize>() {
+                        match uq.trim().parse::<usize>() {
                             Ok(n) => count = n,
                             Err(_) => invalid_count = true,
                         }
                     }
                 } else if let Some(v) = kv.strip_prefix("ignorecase=") {
-                    let low = unquote(v).to_ascii_lowercase();
-                    ignorecase = !matches!(low.as_str(), "false" | "0" | "no");
+                    ignorecase = parse_py_bool_arg(v);
                 } else {
                     match pos_idx {
-                        0 => pattern = unquote_unescape(kv),
-                        1 => replacement = unquote_unescape(kv),
+                        0 => {
+                            pattern = unquote_unescape(kv);
+                            saw_pattern = true;
+                        }
+                        1 => {
+                            replacement = unquote_unescape(kv);
+                            saw_replacement = true;
+                        }
                         2 => {
-                            let uq = unquote(kv);
+                            let uq = unquote_unescape(kv);
                             if !uq.is_empty() {
-                                match uq.parse::<usize>() {
+                                match uq.trim().parse::<usize>() {
                                     Ok(n) => count = n,
                                     Err(_) => invalid_count = true,
                                 }
                             }
                         }
-                        3 => {
-                            let low = unquote(kv).to_ascii_lowercase();
-                            ignorecase = !matches!(low.as_str(), "false" | "0" | "no");
-                        }
+                        3 => ignorecase = parse_py_bool_arg(kv),
                         _ => {}
                     }
                     pos_idx += 1;
@@ -1032,6 +1076,7 @@ fn parse_transform(s: &str) -> Option<Transform> {
                 count,
                 ignorecase,
                 invalid_count,
+                missing_args: !saw_pattern || !saw_replacement,
             })
         }
         "split" => {
@@ -1098,6 +1143,7 @@ fn parse_transform(s: &str) -> Option<Transform> {
             let mut zero = None;
             // Upstream `TransformSize(r, zero='0', precision=1, units_in=None, units_out=None, min=0)`
             let mut min = Some(0.0f64);
+            let mut invalid_arg = false;
             let mut pos_idx = 0usize;
             for kv in split_top_level(args_str, ',') {
                 let kv = kv.trim();
@@ -1105,22 +1151,34 @@ fn parse_transform(s: &str) -> Option<Transform> {
                     continue;
                 }
                 if let Some(v) = kv.strip_prefix("units_in=") {
-                    units_in = Some(unquote(v).to_string());
+                    units_in = Some(unquote_unescape(v));
                 } else if let Some(v) = kv.strip_prefix("units_out=") {
-                    units_out = Some(unquote(v).to_string());
+                    units_out = Some(unquote_unescape(v));
                 } else if let Some(v) = kv.strip_prefix("precision=") {
-                    precision = unquote(v).parse::<usize>().ok().map(|p| p.min(20));
+                    match unquote_unescape(v).trim().parse::<usize>() {
+                        Ok(p) => precision = Some(p.min(20)),
+                        Err(_) => invalid_arg = true,
+                    }
                 } else if let Some(v) = kv.strip_prefix("zero=") {
-                    zero = Some(unquote(v).to_string());
+                    zero = Some(unquote_unescape(v));
                 } else if let Some(v) = kv.strip_prefix("min=") {
-                    min = unquote(v).parse::<f64>().ok().filter(|x| x.is_finite());
+                    match unquote_unescape(v).trim().parse::<f64>() {
+                        Ok(x) if x.is_finite() => min = Some(x),
+                        _ => invalid_arg = true,
+                    }
                 } else if !kv.contains('=') {
                     match pos_idx {
-                        0 => zero = Some(unquote(kv).to_string()),
-                        1 => precision = unquote(kv).parse::<usize>().ok().map(|p| p.min(20)),
-                        2 => units_in = Some(unquote(kv).to_string()),
-                        3 => units_out = Some(unquote(kv).to_string()),
-                        4 => min = unquote(kv).parse::<f64>().ok().filter(|x| x.is_finite()),
+                        0 => zero = Some(unquote_unescape(kv)),
+                        1 => match unquote_unescape(kv).trim().parse::<usize>() {
+                            Ok(p) => precision = Some(p.min(20)),
+                            Err(_) => invalid_arg = true,
+                        },
+                        2 => units_in = Some(unquote_unescape(kv)),
+                        3 => units_out = Some(unquote_unescape(kv)),
+                        4 => match unquote_unescape(kv).trim().parse::<f64>() {
+                            Ok(x) if x.is_finite() => min = Some(x),
+                            _ => invalid_arg = true,
+                        },
                         _ => {}
                     }
                     pos_idx += 1;
@@ -1132,6 +1190,7 @@ fn parse_transform(s: &str) -> Option<Transform> {
                 precision,
                 zero,
                 min,
+                invalid_arg,
             })
         }
         "duration" => {
@@ -1150,81 +1209,71 @@ fn parse_transform(s: &str) -> Option<Transform> {
                     continue;
                 }
                 if let Some(v) = kv.strip_prefix("start=") {
-                    let s = unquote(v).to_string();
+                    let s = unquote_unescape(v);
                     if !s.is_empty() {
                         start = Some(s);
                     }
                 } else if let Some(v) = kv.strip_prefix("end=") {
-                    let s = unquote(v).to_string();
+                    let s = unquote_unescape(v);
                     if !s.is_empty() {
                         end = Some(s);
                     }
                 } else if let Some(v) = kv.strip_prefix("parts=") {
-                    if let Ok(p) = unquote(v).parse::<usize>() {
+                    if let Ok(p) = unquote_unescape(v).trim().parse::<usize>() {
                         parts = p;
                     } else {
                         invalid = true;
                     }
                 } else if let Some(v) = kv.strip_prefix("precision=") {
-                    if let Ok(p) = unquote(v).parse::<usize>() {
+                    if let Ok(p) = unquote_unescape(v).trim().parse::<usize>() {
                         precision = p.min(9);
                     } else {
                         invalid = true;
                     }
                 } else if let Some(v) = kv.strip_prefix("calendar=") {
-                    let low = unquote(v).to_ascii_lowercase();
-                    calendar = !matches!(low.as_str(), "false" | "0" | "no");
+                    calendar = parse_py_bool_arg(v);
                 } else if let Some(v) = kv.strip_prefix("unit=") {
-                    if let Ok(u) = unquote(v).parse::<f64>()
-                        && u.is_finite()
-                        && u > 0.0
-                    {
-                        unit = u;
+                    match unquote_unescape(v).trim().parse::<f64>() {
+                        Ok(u) if u.is_finite() => unit = u,
+                        _ => invalid = true,
                     }
                 } else if let Some(v) = kv.strip_prefix("undefined=") {
-                    undefined = unquote(v).to_string();
+                    undefined = unquote_unescape(v);
                 } else if !kv.contains('=') {
                     // Match upstream `TransformDuration(r, start='', end='', parts=3, precision=3, calendar=True, unit=1, undefined='')`
                     match pos_idx {
                         0 => {
-                            let s = unquote(kv).to_string();
+                            let s = unquote_unescape(kv);
                             if !s.is_empty() {
                                 start = Some(s);
                             }
                         }
                         1 => {
-                            let s = unquote(kv).to_string();
+                            let s = unquote_unescape(kv);
                             if !s.is_empty() {
                                 end = Some(s);
                             }
                         }
                         2 => {
-                            if let Ok(p) = unquote(kv).parse::<usize>() {
+                            if let Ok(p) = unquote_unescape(kv).trim().parse::<usize>() {
                                 parts = p;
                             } else {
                                 invalid = true;
                             }
                         }
                         3 => {
-                            if let Ok(p) = unquote(kv).parse::<usize>() {
+                            if let Ok(p) = unquote_unescape(kv).trim().parse::<usize>() {
                                 precision = p.min(9);
                             } else {
                                 invalid = true;
                             }
                         }
-                        4 => {
-                            let low = unquote(kv).to_ascii_lowercase();
-                            calendar = !matches!(low.as_str(), "false" | "0" | "no");
-                        }
-                        5 => {
-                            if let Ok(u) = unquote(kv).parse::<f64>()
-                                && u.is_finite()
-                                && u > 0.0
-                            {
-                                unit = u;
-                            }
-                        }
-                        6 => undefined = unquote(kv).to_string(),
+                        4 => calendar = parse_py_bool_arg(kv),
+                        5 => match unquote_unescape(kv).trim().parse::<f64>() {
+                            Ok(u) if u.is_finite() => unit = u,
+                            _ => invalid = true,
+                        },
+                        6 => undefined = unquote_unescape(kv),
                         _ => {}
                     }
                     pos_idx += 1;
@@ -1245,29 +1294,55 @@ fn parse_transform(s: &str) -> Option<Transform> {
             let mut precision = 6usize;
             let mut spec: Option<char> = None;
             let mut undefined = String::new();
+            let mut invalid_err: Option<String> = None;
             let mut pos_idx = 0usize;
+            let parse_spec = |raw: &str, err_slot: &mut Option<String>| -> Option<char> {
+                let s = unquote_unescape(raw);
+                let mut cs = s.chars();
+                match (cs.next(), cs.next()) {
+                    (Some(c), None) if matches!(c, 'e' | 'E' | 'f' | 'F' | 'g' | 'G' | '%') => {
+                        Some(c)
+                    }
+                    _ => {
+                        *err_slot = Some(format!(
+                            "Unknown format code '{s}' for object of type 'float'"
+                        ));
+                        None
+                    }
+                }
+            };
             for kv in split_top_level(args_str, ',') {
                 let kv = kv.trim();
                 if kv.is_empty() {
                     continue;
                 }
                 if let Some(v) = kv.strip_prefix("precision=") {
-                    if let Ok(p) = unquote(v).parse::<usize>() {
-                        precision = p.min(20);
+                    match unquote_unescape(v).trim().parse::<usize>() {
+                        Ok(p) => precision = p.min(20),
+                        Err(_) => {
+                            invalid_err =
+                                Some(format!("Invalid float precision [{}]", unquote_unescape(v)));
+                        }
                     }
                 } else if let Some(v) = kv.strip_prefix("spec=") {
-                    spec = unquote(v).chars().next();
+                    spec = parse_spec(v, &mut invalid_err);
                 } else if let Some(v) = kv.strip_prefix("undefined=") {
-                    undefined = unquote(v).to_string();
+                    undefined = unquote_unescape(v);
                 } else if !kv.contains('=') {
                     if pos_idx == 0 {
-                        if let Ok(p) = unquote(kv).parse::<usize>() {
-                            precision = p.min(20);
+                        match unquote_unescape(kv).trim().parse::<usize>() {
+                            Ok(p) => precision = p.min(20),
+                            Err(_) => {
+                                invalid_err = Some(format!(
+                                    "Invalid float precision [{}]",
+                                    unquote_unescape(kv)
+                                ));
+                            }
                         }
                     } else if pos_idx == 1 {
-                        spec = unquote(kv).chars().next();
+                        spec = parse_spec(kv, &mut invalid_err);
                     } else if pos_idx == 2 {
-                        undefined = unquote(kv).to_string();
+                        undefined = unquote_unescape(kv);
                     }
                     pos_idx += 1;
                 }
@@ -1276,9 +1351,10 @@ fn parse_transform(s: &str) -> Option<Transform> {
                 precision,
                 spec,
                 undefined,
+                invalid_err,
             })
         }
-        "notnull" => Some(Transform::NotNull(unquote(args_str.trim()).to_string())),
+        "notnull" => Some(Transform::NotNull(unquote_unescape(args_str.trim()))),
         "uri" => {
             let mut undefined = ".".to_string();
             for kv in split_top_level(args_str, ',') {
@@ -1287,9 +1363,9 @@ fn parse_transform(s: &str) -> Option<Transform> {
                     continue;
                 }
                 if let Some(v) = kv.strip_prefix("undefined=") {
-                    undefined = unquote(v).to_string();
+                    undefined = unquote_unescape(v);
                 } else if !kv.contains('=') {
-                    undefined = unquote(kv).to_string();
+                    undefined = unquote_unescape(kv);
                 }
             }
             Some(Transform::Uri { undefined })
@@ -1297,7 +1373,7 @@ fn parse_transform(s: &str) -> Option<Transform> {
         "extract" => {
             let keys: Vec<String> = split_top_level(args_str, ',')
                 .into_iter()
-                .map(|s| unquote(s.trim()).to_string())
+                .map(|s| unquote_unescape(s.trim()))
                 .filter(|s| !s.is_empty())
                 .collect();
             Some(Transform::Extract(keys))
@@ -1313,16 +1389,16 @@ fn parse_transform(s: &str) -> Option<Transform> {
                     continue;
                 }
                 if let Some(v) = kv.strip_prefix("show=") {
-                    show = unquote(v).to_string();
+                    show = unquote_unescape(v);
                 } else if let Some(v) = kv.strip_prefix("undefined=") {
-                    undefined = unquote(v).to_string();
+                    undefined = unquote_unescape(v);
                 } else if let Some(v) = kv.strip_prefix("separator=") {
-                    separator = unquote(v).to_string();
+                    separator = unquote_unescape(v);
                 } else if !kv.contains('=') {
                     match pos_idx {
-                        0 => show = unquote(kv).to_string(),
-                        1 => undefined = unquote(kv).to_string(),
-                        2 => separator = unquote(kv).to_string(),
+                        0 => show = unquote_unescape(kv),
+                        1 => undefined = unquote_unescape(kv),
+                        2 => separator = unquote_unescape(kv),
                         _ => {}
                     }
                     pos_idx += 1;
@@ -1370,6 +1446,7 @@ fn parse_transform(s: &str) -> Option<Transform> {
         }
         "regex" => {
             let mut pattern = String::new();
+            let mut saw_pattern = false;
             let mut match_val: Option<String> = None;
             let mut nomatch_val = String::new();
             let mut pos_idx = 0usize;
@@ -1383,6 +1460,7 @@ fn parse_transform(s: &str) -> Option<Transform> {
                     .or_else(|| kv.strip_prefix("pattern="))
                 {
                     pattern = unquote_unescape(v);
+                    saw_pattern = true;
                 } else if let Some(v) = kv
                     .strip_prefix("does_match=")
                     .or_else(|| kv.strip_prefix("match="))
@@ -1392,7 +1470,10 @@ fn parse_transform(s: &str) -> Option<Transform> {
                     nomatch_val = unquote_unescape(v);
                 } else if !kv.contains('=') {
                     match pos_idx {
-                        0 => pattern = unquote_unescape(kv),
+                        0 => {
+                            pattern = unquote_unescape(kv);
+                            saw_pattern = true;
+                        }
                         1 => match_val = Some(unquote_unescape(kv)),
                         2 => nomatch_val = unquote_unescape(kv),
                         _ => {}
@@ -1404,10 +1485,13 @@ fn parse_transform(s: &str) -> Option<Transform> {
                 pattern,
                 match_val,
                 nomatch_val,
+                missing_pattern: !saw_pattern,
             })
         }
         "trailoff" => {
             let mut limit: Option<isize> = None;
+            let mut saw_limit = false;
+            let mut invalid_limit = false;
             let mut undefined = String::new();
             let mut pos_idx = 0usize;
             for kv in split_top_level(args_str, ',') {
@@ -1419,21 +1503,36 @@ fn parse_transform(s: &str) -> Option<Transform> {
                     .strip_prefix("character_limit=")
                     .or_else(|| kv.strip_prefix("length="))
                 {
-                    limit = unquote(v).parse::<isize>().ok();
+                    saw_limit = true;
+                    match unquote_unescape(v).trim().parse::<isize>() {
+                        Ok(n) => limit = Some(n),
+                        Err(_) => invalid_limit = true,
+                    }
                 } else if let Some(v) = kv.strip_prefix("undefined=") {
-                    undefined = unquote(v).to_string();
+                    undefined = unquote_unescape(v);
                 } else if !kv.contains('=') {
                     match pos_idx {
-                        0 => limit = unquote(kv).parse::<isize>().ok(),
-                        1 => undefined = unquote(kv).to_string(),
+                        0 => {
+                            saw_limit = true;
+                            match unquote_unescape(kv).trim().parse::<isize>() {
+                                Ok(n) => limit = Some(n),
+                                Err(_) => invalid_limit = true,
+                            }
+                        }
+                        1 => undefined = unquote_unescape(kv),
                         _ => {}
                     }
                     pos_idx += 1;
                 }
             }
-            Some(Transform::Trailoff { limit, undefined })
+            Some(Transform::Trailoff {
+                limit,
+                undefined,
+                missing_limit: !saw_limit,
+                invalid_limit,
+            })
         }
-        "filter" => Some(Transform::Filter(unquote(args_str.trim()).to_string())),
+        "filter" => Some(Transform::Filter(unquote_unescape(args_str.trim()))),
         "resolution" => {
             let mut undefined = String::new();
             let mut transpose = false;
@@ -1444,17 +1543,13 @@ fn parse_transform(s: &str) -> Option<Transform> {
                     continue;
                 }
                 if let Some(v) = kv.strip_prefix("undefined=") {
-                    undefined = unquote(v).to_string();
+                    undefined = unquote_unescape(v);
                 } else if let Some(v) = kv.strip_prefix("transpose=") {
-                    let low = unquote(v).to_ascii_lowercase();
-                    transpose = matches!(low.as_str(), "true" | "1" | "yes");
+                    transpose = parse_py_bool_arg(v);
                 } else if !kv.contains('=') {
                     match pos_idx {
-                        0 => undefined = unquote(kv).to_string(),
-                        1 => {
-                            let low = unquote(kv).to_ascii_lowercase();
-                            transpose = matches!(low.as_str(), "true" | "1" | "yes");
-                        }
+                        0 => undefined = unquote_unescape(kv),
+                        1 => transpose = parse_py_bool_arg(kv),
                         _ => {}
                     }
                     pos_idx += 1;
@@ -1937,19 +2032,101 @@ fn format_py_value_with_spec(val: &Value, fmt_spec: &str) -> String {
                 raw_str
             }
         }
-        Some('s') | None => {
-            if ty.is_none()
-                && !fmt_spec.is_empty()
-                && let Value::Bool(b) = val
-            {
-                is_numeric_rendered = true;
-                if *b { "1".to_string() } else { "0".to_string() }
+        Some('s') => {
+            if matches!(
+                val,
+                Value::Null
+                    | Value::Bool(_)
+                    | Value::Number(_)
+                    | Value::Array(_)
+                    | Value::Object(_)
+            ) {
+                record_transform_error(
+                    false,
+                    format!("Unknown format code 's' for object of type '{py_type_name}'"),
+                );
+                raw_str
             } else if let Some(p) = precision {
                 raw_str.chars().take(p).collect()
             } else {
                 raw_str
             }
         }
+        None => match val {
+            Value::Null | Value::Array(_) | Value::Object(_) => {
+                record_transform_error(
+                    false,
+                    format!("unsupported format string passed to {py_type_name}.__format__"),
+                );
+                raw_str
+            }
+            Value::Bool(b) => {
+                if precision.is_some() {
+                    record_transform_error(
+                        false,
+                        "Precision not allowed in integer format specifier".to_string(),
+                    );
+                    raw_str
+                } else {
+                    is_numeric_rendered = true;
+                    let d = if *b { "1" } else { "0" };
+                    format!("{}{d}", sign_prefix(false))
+                }
+            }
+            Value::Number(n) => {
+                is_numeric_rendered = true;
+                if let Some(iv) = n.as_i64() {
+                    if precision.is_some() {
+                        record_transform_error(
+                            false,
+                            "Precision not allowed in integer format specifier".to_string(),
+                        );
+                        raw_str
+                    } else {
+                        let digits = iv.unsigned_abs().to_string();
+                        let s = if let Some(gc) = grouping_char {
+                            format_digits_with_sep(&digits, gc, 3)
+                        } else {
+                            digits
+                        };
+                        format!("{}{s}", sign_prefix(iv < 0))
+                    }
+                } else if let Some(uv) = n.as_u64() {
+                    if precision.is_some() {
+                        record_transform_error(
+                            false,
+                            "Precision not allowed in integer format specifier".to_string(),
+                        );
+                        raw_str
+                    } else {
+                        let digits = uv.to_string();
+                        let s = if let Some(gc) = grouping_char {
+                            format_digits_with_sep(&digits, gc, 3)
+                        } else {
+                            digits
+                        };
+                        format!("{}{s}", sign_prefix(false))
+                    }
+                } else if let Some(f) = n.as_f64() {
+                    let s = if let Some(p) = precision {
+                        format_sig_figs(f.abs(), p)
+                    } else {
+                        f.abs().to_string()
+                    };
+                    let s = apply_float_grouping(s, grouping_char);
+                    format!("{}{s}", sign_prefix(f.is_sign_negative()))
+                } else {
+                    raw_str
+                }
+            }
+            Value::String(_) => {
+                if let Some(p) = precision {
+                    raw_str.chars().take(p).collect()
+                } else {
+                    raw_str
+                }
+            }
+        },
         Some(other_code) => {
             record_transform_error(
                 false,
@@ -2236,8 +2413,16 @@ fn apply_transform(val: Value, t: &Transform, depth: usize) -> Value {
                 }
             }
         }
-        Transform::Segment { index, undefined } => {
+        Transform::Segment {
+            index,
+            undefined,
+            invalid_index,
+        } => {
             if is_python_falsy_val(&val) {
+                return Value::String(undefined.clone());
+            }
+            if *invalid_index {
+                record_transform_error(false, "invalid literal for int() in segment()".to_string());
                 return Value::String(undefined.clone());
             }
             let s = url_unquote_simple(&scalar_to_string(&val));
@@ -2373,14 +2558,20 @@ fn apply_transform(val: Value, t: &Transform, depth: usize) -> Value {
             tz_default,
             unit,
             undefined,
-        } => format_date_value(
-            &val,
-            format.as_deref(),
-            tz.as_deref(),
-            tz_default.as_deref(),
-            *unit,
-            undefined,
-        ),
+            invalid,
+        } => {
+            if *invalid {
+                return Value::String(undefined.clone());
+            }
+            format_date_value(
+                &val,
+                format.as_deref(),
+                tz.as_deref(),
+                tz_default.as_deref(),
+                *unit,
+                undefined,
+            )
+        }
         Transform::Iso { undefined } => format_date_value(
             &val,
             Some("%Y-%m-%dT%H:%M:%S%.3f%Oz"),
@@ -2535,28 +2726,41 @@ fn apply_transform(val: Value, t: &Transform, depth: usize) -> Value {
             count,
             ignorecase,
             invalid_count,
+            missing_args,
         } => {
+            if *missing_args {
+                record_transform_error(
+                    false,
+                    "TransformSub() missing required positional arguments".to_string(),
+                );
+                return Value::String(String::new());
+            }
             let Value::String(s) = val else {
                 return val;
             };
             if *invalid_count {
+                record_transform_error(false, "invalid literal for int() in sub()".to_string());
                 return Value::String(s);
             }
-            if let Ok(re) = regex::RegexBuilder::new(pattern)
+            match regex::RegexBuilder::new(pattern)
                 .case_insensitive(*ignorecase)
                 .multi_line(true)
                 .dot_matches_new_line(true)
                 .build()
             {
-                let rust_rep = translate_py_re_replacement(replacement);
-                let out = if *count > 0 {
-                    re.replacen(&s, *count, rust_rep.as_str()).into_owned()
-                } else {
-                    re.replace_all(&s, rust_rep.as_str()).into_owned()
-                };
-                Value::String(out)
-            } else {
-                Value::String(s)
+                Ok(re) => {
+                    let rust_rep = translate_py_re_replacement(replacement);
+                    let out = if *count > 0 {
+                        re.replacen(&s, *count, rust_rep.as_str()).into_owned()
+                    } else {
+                        re.replace_all(&s, rust_rep.as_str()).into_owned()
+                    };
+                    Value::String(out)
+                }
+                Err(e) => {
+                    record_transform_error(false, format!("re.error: {e}"));
+                    Value::String(s)
+                }
             }
         }
         Transform::Split { sep, undefined } => {
@@ -2643,7 +2847,15 @@ fn apply_transform(val: Value, t: &Transform, depth: usize) -> Value {
                     keys.sort();
                     Value::Array(keys.into_iter().map(Value::String).collect())
                 }
-                _ => Value::Array(vec![]),
+                other => {
+                    let ty = match other {
+                        Value::Bool(_) => "bool",
+                        Value::Number(_) => "int",
+                        _ => "object",
+                    };
+                    record_transform_error(false, format!("'{ty}' object is not iterable"));
+                    Value::Array(vec![])
+                }
             }
         }
         Transform::Size {
@@ -2652,6 +2864,7 @@ fn apply_transform(val: Value, t: &Transform, depth: usize) -> Value {
             precision,
             zero,
             min,
+            invalid_arg,
         } => {
             fn unit_mult(u: &str) -> f64 {
                 let t = u.trim();
@@ -2684,6 +2897,10 @@ fn apply_transform(val: Value, t: &Transform, depth: usize) -> Value {
                 if let Some(z) = zero {
                     return Value::String(z.clone());
                 }
+                return Value::String("0".to_string());
+            }
+            if *invalid_arg {
+                record_transform_error(false, "invalid numeric argument in size()".to_string());
                 return Value::String("0".to_string());
             }
             let raw_s = scalar_to_string(&val);
@@ -2801,6 +3018,10 @@ fn apply_transform(val: Value, t: &Transform, depth: usize) -> Value {
                 Value::Bool(b) => if *b { "1" } else { "0" }.to_string(),
                 _ => scalar_to_string(&val),
             };
+            if *unit == 0.0 && s.trim().parse::<f64>().is_ok_and(|x| x.is_finite()) {
+                record_transform_error(false, "division by zero".to_string());
+                return Value::String(undefined.clone());
+            }
             if let Some(formatted) = format_iso_duration(&s, *parts, *precision, *calendar, *unit) {
                 return Value::String(formatted);
             }
@@ -2821,6 +3042,7 @@ fn apply_transform(val: Value, t: &Transform, depth: usize) -> Value {
             precision,
             spec,
             undefined,
+            invalid_err,
         } => {
             let parsed_f = match &val {
                 Value::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
@@ -2829,9 +3051,14 @@ fn apply_transform(val: Value, t: &Transform, depth: usize) -> Value {
                 _ => None,
             };
             if let Some(f) = parsed_f {
+                if let Some(msg) = invalid_err {
+                    record_transform_error(false, msg.clone());
+                    return Value::String(undefined.clone());
+                }
                 let p = (*precision).min(20);
                 let out = match spec {
                     Some('f') | Some('F') => format!("{f:.p$}"),
+                    Some('%') => format!("{:.p$}%", f * 100.0),
                     Some('e') | Some('E') => {
                         let exp_ch = if *spec == Some('E') { 'E' } else { 'e' };
                         let raw = format!("{f:.p$e}");
@@ -2846,16 +3073,26 @@ fn apply_transform(val: Value, t: &Transform, depth: usize) -> Value {
                     Some('g') => format_sig_figs(f, p),
                     Some('G') => format_sig_figs(f, p).replace('e', "E"),
                     _ => {
-                        let repr = format_sig_figs(f, p);
-                        if let Some(idx) = repr.find("e+")
-                            && let Ok(exp) = repr[idx + 2..].parse::<i32>()
-                            && exp < 9
-                        {
-                            format!("{f:.1}")
-                        } else if !repr.contains('.') && !repr.contains('e') {
-                            format!("{repr}.0")
+                        if p == 0 {
+                            if f == 0.0 {
+                                "0.0".to_string()
+                            } else if f.abs() >= 1e-4 && f.abs() < 1e9 {
+                                format!("{f:.1}")
+                            } else {
+                                format_sig_figs(f, 1)
+                            }
                         } else {
-                            repr
+                            let repr = format_sig_figs(f, p);
+                            if let Some(idx) = repr.find("e+")
+                                && let Ok(exp) = repr[idx + 2..].parse::<i32>()
+                                && exp < 9
+                            {
+                                format!("{f:.1}")
+                            } else if !repr.contains('.') && !repr.contains('e') {
+                                format!("{repr}.0")
+                            } else {
+                                repr
+                            }
                         }
                     }
                 };
@@ -3053,7 +3290,15 @@ fn apply_transform(val: Value, t: &Transform, depth: usize) -> Value {
                     mk.into_iter().map(Value::String).collect()
                 }
                 Value::String(s) => s.chars().map(|c| Value::String(c.to_string())).collect(),
-                other => vec![other],
+                other => {
+                    let ty = match other {
+                        Value::Bool(_) => "bool",
+                        Value::Number(_) => "int",
+                        _ => "object",
+                    };
+                    record_transform_error(false, format!("'{ty}' object is not iterable"));
+                    return Value::String("[]".to_string());
+                }
             };
             let mut out = String::new();
             for (idx, item) in items.iter().enumerate() {
@@ -3089,7 +3334,16 @@ fn apply_transform(val: Value, t: &Transform, depth: usize) -> Value {
             pattern,
             match_val,
             nomatch_val,
+            missing_pattern,
         } => {
+            if *missing_pattern {
+                record_transform_error(
+                    false,
+                    "TransformRegex() missing 1 required positional argument: 'expression'"
+                        .to_string(),
+                );
+                return Value::String(nomatch_val.clone());
+            }
             let Value::String(s) = val else {
                 return Value::String(nomatch_val.clone());
             };
@@ -3099,9 +3353,13 @@ fn apply_transform(val: Value, t: &Transform, depth: usize) -> Value {
             // Upstream `TransformRegex` uses Python `re.match(r)` (start-anchored) and returns
             // `does_match or r` when matched.
             let anchored = format!("\\A(?:{pattern})");
-            let matched = regex::Regex::new(&anchored)
-                .map(|re| re.is_match(&s))
-                .unwrap_or(false);
+            let matched = match regex::Regex::new(&anchored) {
+                Ok(re) => re.is_match(&s),
+                Err(e) => {
+                    record_transform_error(false, format!("re.error: {e}"));
+                    return Value::String(nomatch_val.clone());
+                }
+            };
             if matched {
                 match match_val.as_deref() {
                     Some(m) if !m.is_empty() => Value::String(m.to_string()),
@@ -3111,20 +3369,49 @@ fn apply_transform(val: Value, t: &Transform, depth: usize) -> Value {
                 Value::String(nomatch_val.clone())
             }
         }
-        Transform::Trailoff { limit, undefined } => match limit {
-            Some(lim) if *lim > 3 => {
-                let s = scalar_to_string(&val);
-                let chars: Vec<char> = s.chars().collect();
-                let lim_u = *lim as usize;
-                if chars.len() < lim_u {
-                    Value::String(s)
-                } else {
-                    let prefix: String = chars[..lim_u - 3].iter().collect();
-                    Value::String(format!("{prefix}..."))
-                }
+        Transform::Trailoff {
+            limit,
+            undefined,
+            missing_limit,
+            invalid_limit,
+        } => {
+            if *missing_limit {
+                record_transform_error(
+                    false,
+                    "TransformTrailoff() missing 1 required positional argument: 'character_limit'"
+                        .to_string(),
+                );
+                return Value::String(undefined.clone());
             }
-            _ => Value::String(undefined.clone()),
-        },
+            if *invalid_limit {
+                record_transform_error(
+                    false,
+                    "invalid literal for int() in trailoff()".to_string(),
+                );
+                return Value::String(undefined.clone());
+            }
+            match limit {
+                Some(lim) if *lim > 3 => {
+                    if val.is_null() {
+                        record_transform_error(
+                            false,
+                            "object of type 'NoneType' has no len()".to_string(),
+                        );
+                        return Value::String(undefined.clone());
+                    }
+                    let s = scalar_to_string(&val);
+                    let chars: Vec<char> = s.chars().collect();
+                    let lim_u = *lim as usize;
+                    if chars.len() < lim_u {
+                        Value::String(s)
+                    } else {
+                        let prefix: String = chars[..lim_u - 3].iter().collect();
+                        Value::String(format!("{prefix}..."))
+                    }
+                }
+                _ => Value::String(undefined.clone()),
+            }
+        }
         Transform::Filter(expr) => {
             if is_python_falsy_val(&val) {
                 return val;
@@ -4155,7 +4442,7 @@ fn format_date_value(
                 record_transform_error(false, "float division by zero".to_string());
                 return Value::String(undefined.to_string());
             }
-            let epoch_f = if unit > 0.0 { raw_num / unit } else { raw_num };
+            let epoch_f = raw_num / unit;
             let mut secs = epoch_f.floor() as i64;
             let mut nanos = ((epoch_f - epoch_f.floor()) * 1e9).round() as u32;
             if nanos >= 1_000_000_000 {
@@ -4290,7 +4577,7 @@ fn format_iso_duration(
     if t.is_empty() {
         return None;
     }
-    let (neg, body) = if let Some(rest) = t.strip_prefix('-') {
+    let (mut neg, body) = if let Some(rest) = t.strip_prefix('-') {
         (true, rest)
     } else if let Some(rest) = t.strip_prefix('+') {
         (false, rest)
@@ -4306,11 +4593,14 @@ fn format_iso_duration(
         && v.is_finite()
         && v >= 0.0
     {
-        let scaled = if unit_divisor > 0.0 {
-            v / unit_divisor
-        } else {
-            v
-        };
+        if unit_divisor == 0.0 {
+            return None;
+        }
+        let mut scaled = v / unit_divisor;
+        if scaled < 0.0 {
+            neg = !neg;
+            scaled = -scaled;
+        }
         (scaled, true, true)
     } else {
         let s_up = body.to_ascii_uppercase();
@@ -4593,11 +4883,11 @@ fn format_iso_duration(
     if !total_secs.is_finite() || total_secs > u64::MAX as f64 {
         return None;
     }
-    if total_secs == 0.0 {
-        return Some("P0".to_string());
-    }
     let scale = 10f64.powi(precision as i32);
     let rounded_total = (total_secs * scale).round() / scale;
+    if rounded_total == 0.0 {
+        return Some("P0".to_string());
+    }
     let whole = rounded_total.floor() as u64;
     let frac = rounded_total - (whole as f64);
     let (mut years, mut days, rem_d) = if has_calendar_days {

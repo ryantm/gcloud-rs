@@ -1413,18 +1413,6 @@ fn validate_declarative_flags(
         return Ok(());
     }
     let mut allowed: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    // Allow ancestor `GROUP_LEVEL_FLAGS` inherited from parent command groups (e.g. `run revisions --platform`).
-    for k in 1..cmd_tokens.len() {
-        let prefix = cmd_tokens[..k].join(" ");
-        if let Some((_, gflags)) = GROUP_LEVEL_FLAGS.iter().find(|(g, _)| *g == prefix) {
-            for &gf in *gflags {
-                allowed.insert(gf.to_string());
-                if gf == "async" {
-                    allowed.insert("no-async".to_string());
-                }
-            }
-        }
-    }
     let res_spec = spec
         .track_resource_inlines
         .get(&track)
@@ -1481,13 +1469,27 @@ fn validate_declarative_flags(
         }
     }
 
-    // Apply `resource.removed_flags` BEFORE adding explicit `spec.params` so flags re-declared
-    // in `arguments.params` (e.g. `network-connectivity transports create --region`) are kept.
+    // Apply `resource.removed_flags` BEFORE adding ancestor `GROUP_LEVEL_FLAGS` and explicit
+    // `spec.params` so group-level flags (e.g. `run services --region` where the YAML removes
+    // the resource-level `--region` because the parent group already defines it) are preserved.
     for rf in &spec.removed_flags {
         allowed.remove(rf.as_str());
     }
     for ef in &spec.excluded_flags {
         allowed.remove(ef.as_str());
+    }
+
+    // Allow ancestor `GROUP_LEVEL_FLAGS` inherited from parent command groups (e.g. `run services --region`, `run revisions --platform`).
+    for k in 1..cmd_tokens.len() {
+        let prefix = cmd_tokens[..k].join(" ");
+        if let Some((_, gflags)) = GROUP_LEVEL_FLAGS.iter().find(|(g, _)| *g == prefix) {
+            for &gf in *gflags {
+                allowed.insert(gf.to_string());
+                if gf == "async" {
+                    allowed.insert("no-async".to_string());
+                }
+            }
+        }
     }
 
     if spec.command_type.as_deref() != Some("WAIT")
@@ -1857,7 +1859,7 @@ fn lookup_non_storage_short_flag(
         {
             Some(("regexp", false))
         }
-        ("dns", 'z') => Some(("zone", false)),
+        ("dns", 'z') if accepts_flag("zone") => Some(("zone", false)),
         ("container", 'z') if accepts_flag("zone") => Some(("zone", false)),
         ("container", 'm') if accepts_flag("machine-type") => Some(("machine-type", false)),
         ("container", 'u') if accepts_flag("username") => Some(("username", false)),
@@ -2373,19 +2375,29 @@ fn parse_argv(
                 }
                 _ => {
                     // Command-specific flag: check boolean arity before accepting `=value`
-                    // so `--all=true`, `--async=false`, `--no-all=true` fail with exit 2.
+                    // so known boolean flags on this command reject `--flag=val` with exit 2.
+                    // For unregistered `--flag=val` tokens (e.g. `--no-bogus=123`, `--all=123`
+                    // on commands that don't declare `--all`), do NOT guess boolean arity — let
+                    // command flag validation report `unrecognized arguments` matching upstream argparse.
+                    let eff_cmd_ref = if !cmd_tokens.is_empty() {
+                        &cmd_tokens
+                    } else {
+                        &prescanned
+                    };
+                    let native_is_bool = lookup_native_flag_is_bool(eff_cmd_ref, track, name);
                     let decl_is_bool = if !cmd_tokens.is_empty() {
                         lookup_declarative_flag_is_bool(&cmd_tokens, track, name)
                             .or_else(|| lookup_declarative_flag_is_bool(&prescanned, track, name))
                     } else {
                         lookup_declarative_flag_is_bool(&prescanned, track, name)
                     };
-                    let is_bool = match decl_is_bool {
+                    let known_cmd_bool = native_is_bool.or(decl_is_bool);
+                    let is_bool = match known_cmd_bool {
                         Some(b) => b,
                         None => is_known_bool_flag(name),
                     };
                     let val = if let Some(v) = inline_val {
-                        if is_bool {
+                        if known_cmd_bool == Some(true) {
                             return Err(GcloudError::InvalidArgument {
                                 command: err_cmd_dot(),
                                 flag: format!("--{name}"),

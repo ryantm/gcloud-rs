@@ -1303,15 +1303,55 @@ impl AuthManager {
             "GET {path_and_query} HTTP/1.1\r\nHost: {host_header}\r\nMetadata-Flavor: Google\r\nConnection: close\r\n\r\n"
         );
         s.write_all(req.as_bytes())?;
+        // Frame HTTP/1.1 response properly (headers up to `\r\n\r\n`, then exact `Content-Length`
+        // or chunked body) so keep-alive metadata servers never block waiting for TCP EOF.
         let mut resp = Vec::new();
-        let mut limited = s.take(1024 * 1024 + 1);
-        limited.read_to_end(&mut resp)?;
-        if resp.len() > 1024 * 1024 {
-            return Err(GcloudError::AuthError(
-                "Metadata response exceeded 1 MiB limit".into(),
-            ));
+        let mut buf = [0u8; 4096];
+        let mut sep_pos: Option<usize> = None;
+        let mut content_length: Option<usize> = None;
+        let mut is_chunked = false;
+        loop {
+            let n = s.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            if resp.len() + n > 1024 * 1024 {
+                return Err(GcloudError::AuthError(
+                    "Metadata response exceeded 1 MiB limit".into(),
+                ));
+            }
+            resp.extend_from_slice(&buf[..n]);
+            if sep_pos.is_none()
+                && let Some(pos) = resp.windows(4).position(|w| w == b"\r\n\r\n")
+            {
+                sep_pos = Some(pos);
+                let head_tmp = String::from_utf8_lossy(&resp[..pos]);
+                for l in head_tmp.lines() {
+                    if let Some((k, v)) = l.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            content_length = v.trim().parse::<usize>().ok();
+                        } else if k.trim().eq_ignore_ascii_case("transfer-encoding")
+                            && v.to_ascii_lowercase().contains("chunked")
+                        {
+                            is_chunked = true;
+                        }
+                    }
+                }
+            }
+            if let Some(pos) = sep_pos {
+                let body_so_far = &resp[pos + 4..];
+                if let Some(cl) = content_length
+                    && body_so_far.len() >= cl
+                {
+                    resp.truncate(pos + 4 + cl);
+                    break;
+                }
+                if is_chunked && decode_chunked_bytes(body_so_far).is_ok() {
+                    break;
+                }
+            }
         }
-        let Some(sep_pos) = resp.windows(4).position(|w| w == b"\r\n\r\n") else {
+        let Some(sep_pos) = sep_pos else {
             return Err(GcloudError::AuthError("Malformed metadata response".into()));
         };
         let head = String::from_utf8_lossy(&resp[..sep_pos]);
@@ -1662,9 +1702,19 @@ impl AuthManager {
         expiry: DateTime<Utc>,
         id_token: Option<&str>,
     ) -> Result<()> {
+        let db_key = Self::format_db_account_id(ctx, account);
+        Self::write_cached_token_for_db_key(ctx, &db_key, token, expiry, id_token)
+    }
+
+    fn write_cached_token_for_db_key(
+        ctx: &RuntimeContext,
+        db_key: &str,
+        token: &str,
+        expiry: DateTime<Utc>,
+        id_token: Option<&str>,
+    ) -> Result<()> {
         let db_path = Self::access_tokens_db_path(ctx);
         let conn = Self::init_access_tokens_db(&db_path)?;
-        let db_key = Self::format_db_account_id(ctx, account);
         let exp_str = expiry.format("%Y-%m-%d %H:%M:%S%.6f").to_string();
         conn.execute(
             "INSERT INTO access_tokens (account_id, access_token, token_expiry, id_token) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(account_id) DO UPDATE SET access_token = excluded.access_token, token_expiry = excluded.token_expiry, id_token = excluded.id_token",
@@ -1787,6 +1837,7 @@ impl AuthManager {
                     &key,
                     &CLOUDSDK_SCOPES.join(" "),
                     &effective_universe,
+                    false,
                 )?;
                 Some((tok, exp))
             } else {
@@ -1810,7 +1861,7 @@ impl AuthManager {
             );
         }
         if let Some((tok, exp)) = validated_token {
-            let _ = Self::write_cached_token_with_id_token(ctx, account, &tok, exp, None);
+            let _ = Self::write_cached_token_for_db_key(ctx, &db_key, &tok, exp, None);
         }
 
         // Set active account (and update core/universe_domain when specified OR on conflict,
@@ -2117,8 +2168,15 @@ impl AuthManager {
                     None if is_adc => "https://www.googleapis.com/auth/cloud-platform".into(),
                     None => CLOUDSDK_SCOPES.join(" "),
                 };
-                let (tok, exp) =
-                    Self::exchange_service_account_with_scope(ctx, http, &sa, &scope_str)?;
+                let active_univ = ctx.universe_domain();
+                let (tok, exp) = Self::exchange_service_account_with_scope_for_universe(
+                    ctx,
+                    http,
+                    &sa,
+                    &scope_str,
+                    &active_univ,
+                    is_credential_file_override,
+                )?;
                 Ok((tok, exp, None))
             }
             "impersonated_service_account" => {
@@ -2245,7 +2303,13 @@ impl AuthManager {
                 let au: AuthorizedUserCreds = serde_json::from_value(val).map_err(|e| {
                     GcloudError::AuthError(format!("Invalid authorized_user JSON: {e}"))
                 })?;
-                Self::exchange_refresh_token_with_scopes(ctx, http, &au, scopes)
+                Self::exchange_refresh_token_with_scopes_opts(
+                    ctx,
+                    http,
+                    &au,
+                    scopes,
+                    is_credential_file_override,
+                )
             }
             other => Err(GcloudError::AuthError(format!(
                 "Unsupported credential type: {other}"
@@ -2365,10 +2429,12 @@ impl AuthManager {
                 ))
             })?;
             Self::extract_subject_token_from_raw(&raw, format_obj)?
-        } else if let Some(env_id) = cred_src.get("environment_id").and_then(|v| v.as_str())
-            && env_id.starts_with("aws")
-        {
-            let ver = env_id.strip_prefix("aws").unwrap_or("");
+        } else if let Some(env_id) = cred_src.get("environment_id").and_then(|v| v.as_str()) {
+            let Some(ver) = env_id.strip_prefix("aws") else {
+                return Err(GcloudError::AuthError(format!(
+                    "Failed to load external account credentials: unsupported environment_id '{env_id}'."
+                )));
+            };
             if ver != "1" {
                 return Err(GcloudError::AuthError(format!(
                     "aws version '{ver}' is not supported in the current build."
@@ -2585,8 +2651,8 @@ impl AuthManager {
                     cmd.env("GOOGLE_EXTERNAL_ACCOUNT_IMPERSONATED_EMAIL", email);
                     cmd.env("GOOGLE_EXTERNAL_ACCOUNT_ID", email);
                 } else {
-                    let acct = ctx.account().unwrap_or_default();
-                    cmd.env("GOOGLE_EXTERNAL_ACCOUNT_ID", acct);
+                    // Upstream `pluggable.py:296, 336`: never leak ambient `core/account` to third-party helpers.
+                    cmd.env("GOOGLE_EXTERNAL_ACCOUNT_ID", "");
                 }
                 if let Some(of) = output_file {
                     cmd.env("GOOGLE_EXTERNAL_ACCOUNT_OUTPUT_FILE", of);
@@ -2813,11 +2879,10 @@ impl AuthManager {
             .and_then(|v| v.as_str())
             .ok_or_else(|| GcloudError::AuthError("STS response missing access_token".into()))?
             .to_string();
-        let sts_exp = sts_json
-            .get("expires_in")
-            .and_then(|v| v.as_i64())
-            .map(|s| Utc::now() + Duration::seconds(s))
-            .unwrap_or_else(|| Utc::now() + Duration::seconds(3600));
+        let sts_exp = match sts_json.get("expires_in").and_then(|v| v.as_i64()) {
+            Some(s) => safe_expiry_from_secs(s)?,
+            None => safe_expiry_from_secs(3600)?,
+        };
 
         if let Some(imp) = imp_url {
             validate_token_endpoint_url(imp)?;
@@ -2926,16 +2991,21 @@ impl AuthManager {
             .get("client_secret")
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty());
-        let (cid, csec) = if is_credential_file_override {
-            (CLOUDSDK_CLIENT_ID, CLOUDSDK_CLIENT_NOTSOSECRET)
-        } else {
-            match (file_cid, file_csec) {
-                (Some(c), Some(s)) => (c, s),
-                _ => {
-                    return Err(GcloudError::AuthError(
-                        "external_account_authorized_user cannot refresh without client_id and client_secret".into(),
-                    ));
+        // Upstream `store.py:846-876` + `external_account_authorized_user.py:153-159`:
+        // validate `client_id` and `client_secret` exist in the file BEFORE substituting gcloud's
+        // OAuth client credentials on `auth/credential_file_override`.
+        let (cid, csec) = match (file_cid, file_csec) {
+            (Some(c), Some(s)) => {
+                if is_credential_file_override {
+                    (CLOUDSDK_CLIENT_ID, CLOUDSDK_CLIENT_NOTSOSECRET)
+                } else {
+                    (c, s)
                 }
+            }
+            _ => {
+                return Err(GcloudError::AuthError(
+                    "external_account_authorized_user cannot refresh without client_id and client_secret".into(),
+                ));
             }
         };
         let params_vec: Vec<(&str, &str)> = vec![
@@ -2976,19 +3046,27 @@ impl AuthManager {
                 )
             })?
             .to_string();
-        let exp = j
-            .get("expires_in")
-            .and_then(|v| v.as_i64())
-            .map(|s| Utc::now() + Duration::seconds(s))
-            .unwrap_or_else(|| Utc::now() + Duration::seconds(3600));
+        let exp = match j.get("expires_in").and_then(|v| v.as_i64()) {
+            Some(s) => safe_expiry_from_secs(s)?,
+            None => safe_expiry_from_secs(3600)?,
+        };
         Ok((tok, exp, None))
     }
 
     /// Upstream `creds.py:GetEffectiveTokenUriFromCreds` 3-step precedence:
     /// 1. `auth/token_host` property/env override
-    /// 2. Custom non-default `token_uri` from the credential JSON
+    /// 2. Custom non-default `token_uri` from the credential JSON (skipped for `auth/credential_file_override`)
     /// 3. `https://oauth2.<universe_domain>/token`
     fn resolve_token_uri(ctx: &RuntimeContext, cred_token_uri: Option<&str>) -> Result<String> {
+        Self::resolve_token_uri_for_universe(ctx, cred_token_uri, None, false)
+    }
+
+    fn resolve_token_uri_for_universe(
+        ctx: &RuntimeContext,
+        cred_token_uri: Option<&str>,
+        universe_override: Option<&str>,
+        ignore_cred_token_uri: bool,
+    ) -> Result<String> {
         let uri = if let Some(host) = ctx
             .config
             .get_explicit_property("auth", "token_host", &ctx.flags)
@@ -2996,14 +3074,20 @@ impl AuthManager {
             .filter(|s| !s.is_empty())
         {
             host
-        } else if let Some(raw) = cred_token_uri.map(str::trim).filter(|s| {
-            !s.is_empty()
-                && *s != "https://oauth2.googleapis.com/token"
-                && *s != "https://oauth2.mtls.googleapis.com/token"
-        }) {
+        } else if !ignore_cred_token_uri
+            && let Some(raw) = cred_token_uri.map(str::trim).filter(|s| {
+                !s.is_empty()
+                    && *s != "https://oauth2.googleapis.com/token"
+                    && *s != "https://oauth2.mtls.googleapis.com/token"
+            })
+        {
             raw.to_string()
         } else {
-            format!("https://oauth2.{}/token", ctx.validated_universe_domain()?)
+            let univ = match universe_override {
+                Some(u) => u.to_string(),
+                None => ctx.validated_universe_domain()?,
+            };
+            format!("https://oauth2.{univ}/token")
         };
         validate_token_endpoint_url(&uri)?;
         Ok(uri)
@@ -3015,6 +3099,18 @@ impl AuthManager {
         sa: &ServiceAccountKey,
         audience: &str,
     ) -> Result<String> {
+        // Upstream `store.py:1292-1293`: honor `auth/service_account_disable_id_token_refresh`.
+        if ctx.config.get_validated_bool(
+            "auth",
+            "service_account_disable_id_token_refresh",
+            &ctx.flags,
+            false,
+        )? {
+            return Err(GcloudError::CommandError {
+                command: ctx.command_dot_path.clone(),
+                message: "No identity token can be obtained from the current credentials.".into(),
+            });
+        }
         // Upstream `google/oauth2/service_account.py:652-658, 825-871`:
         // in non-default universe domains, mint a self-signed JWT with IAM scope and call
         // `iamcredentials.<universe>/v1/projects/-/serviceAccounts/<email>:generateIdToken`.
@@ -3169,7 +3265,14 @@ impl AuthManager {
         scope: &str,
     ) -> Result<(String, DateTime<Utc>)> {
         let active_univ = ctx.universe_domain();
-        Self::exchange_service_account_with_scope_for_universe(ctx, http, sa, scope, &active_univ)
+        Self::exchange_service_account_with_scope_for_universe(
+            ctx,
+            http,
+            sa,
+            scope,
+            &active_univ,
+            false,
+        )
     }
 
     fn exchange_service_account_with_scope_for_universe(
@@ -3178,6 +3281,7 @@ impl AuthManager {
         sa: &ServiceAccountKey,
         scope: &str,
         active_universe: &str,
+        ignore_cred_token_uri: bool,
     ) -> Result<(String, DateTime<Utc>)> {
         let now = Utc::now().timestamp();
         let exp = now + 3600;
@@ -3190,6 +3294,16 @@ impl AuthManager {
             header_map.insert("kid".into(), serde_json::json!(kid));
         }
         let header = Value::Object(header_map);
+        let token_uri = if use_ssj {
+            String::new()
+        } else {
+            Self::resolve_token_uri_for_universe(
+                ctx,
+                sa.token_uri.as_deref(),
+                Some(active_universe),
+                ignore_cred_token_uri,
+            )?
+        };
         let claims = if use_ssj {
             // AIP-4111 self-signed JWT: minted locally with zero HTTP calls.
             serde_json::json!({
@@ -3200,7 +3314,6 @@ impl AuthManager {
                 "iat": now
             })
         } else {
-            let token_uri = Self::resolve_token_uri(ctx, sa.token_uri.as_deref())?;
             serde_json::json!({
                 "iss": sa.client_email,
                 "scope": scope,
@@ -3229,7 +3342,6 @@ impl AuthManager {
             return Ok((assertion, safe_expiry_from_secs(3600)?));
         }
 
-        let token_uri = Self::resolve_token_uri(ctx, sa.token_uri.as_deref())?;
         let form_body = format!(
             "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion={assertion}"
         );
@@ -3242,7 +3354,22 @@ impl AuthManager {
         au: &AuthorizedUserCreds,
         scopes: Option<&[String]>,
     ) -> Result<(String, DateTime<Utc>, Option<String>)> {
-        let token_uri = Self::resolve_token_uri(ctx, au.token_uri.as_deref())?;
+        Self::exchange_refresh_token_with_scopes_opts(ctx, http, au, scopes, false)
+    }
+
+    fn exchange_refresh_token_with_scopes_opts(
+        ctx: &RuntimeContext,
+        http: &HttpClient,
+        au: &AuthorizedUserCreds,
+        scopes: Option<&[String]>,
+        ignore_cred_token_uri: bool,
+    ) -> Result<(String, DateTime<Utc>, Option<String>)> {
+        let token_uri = Self::resolve_token_uri_for_universe(
+            ctx,
+            au.token_uri.as_deref(),
+            None,
+            ignore_cred_token_uri,
+        )?;
         let mut pairs: Vec<(&str, String)> = vec![
             ("client_id", au.client_id.clone()),
             ("client_secret", au.client_secret.clone()),
@@ -3655,8 +3782,10 @@ impl AuthManager {
         } else if let Some(rurl) = cred_src.get("region_url").and_then(|v| v.as_str()) {
             let az = aws_get(rurl)?;
             let t = az.trim();
-            if t.len() > 1 {
-                t[..t.len() - 1].to_string()
+            // Strip one Unicode code point safely (matching Python `response_body[:-1]`).
+            let mut chars = t.chars();
+            if chars.next_back().is_some() && !chars.as_str().is_empty() {
+                chars.as_str().to_string()
             } else {
                 return Err(GcloudError::AuthError(
                     "Unable to determine AWS region from region_url.".into(),

@@ -586,10 +586,14 @@ pub fn dispatch_pubsub(
                 Vec::new()
             };
             let parsed_retention = if let Some(dur) = args.flag("message-retention-duration") {
-                Some(parse_duration_to_proto_seconds_checked(
+                Some(parse_duration_to_proto_seconds_bounded(
                     ctx,
                     "--message-retention-duration",
                     dur,
+                    600,
+                    31 * 86_400,
+                    "10m",
+                    "31d",
                 )?)
             } else {
                 None
@@ -830,10 +834,14 @@ pub fn dispatch_pubsub(
                 None
             };
             let parsed_retention = if let Some(dur) = args.flag("message-retention-duration") {
-                Some(parse_duration_to_proto_seconds_checked(
+                Some(parse_duration_to_proto_seconds_bounded(
                     ctx,
                     "--message-retention-duration",
                     dur,
+                    600,
+                    31 * 86_400,
+                    "10m",
+                    "31d",
                 )?)
             } else {
                 None
@@ -1071,20 +1079,29 @@ pub fn dispatch_secrets(
         ["list"] => {
             let project = ctx.require_project()?;
             gcloud_http::validate_path_segment(&project, "project")?;
-            let loc_opt = args
-                .flag("location")
-                .filter(|l| !l.is_empty() && *l != "global");
+            let loc_opt = args.flag("location").filter(|l| !l.is_empty());
             let (base_url, rel_path) = if let Some(loc) = loc_opt {
-                crate::validate_region_label(&ctx.command_dot_path, "--location", loc).map_err(
-                    |e| GcloudError::CommandError {
-                        command: ctx.command_dot_path.clone(),
-                        message: e.to_string(),
-                    },
-                )?;
-                (
-                    format!("https://secretmanager.{loc}.rep.googleapis.com/"),
-                    format!("v1/projects/{project}/locations/{loc}/secrets"),
-                )
+                if loc != "global" {
+                    crate::validate_region_label(&ctx.command_dot_path, "--location", loc)
+                        .map_err(|e| match e {
+                            GcloudError::InvalidArgument { flag, message, .. } => {
+                                GcloudError::CommandError {
+                                    command: ctx.command_dot_path.clone(),
+                                    message: format!("argument {flag}: {message}"),
+                                }
+                            }
+                            other => other,
+                        })?;
+                    (
+                        format!("https://secretmanager.{loc}.rep.googleapis.com/"),
+                        format!("v1/projects/{project}/locations/{loc}/secrets"),
+                    )
+                } else {
+                    (
+                        SECRETS_V1.to_string(),
+                        format!("v1/projects/{project}/locations/global/secrets"),
+                    )
+                }
             } else {
                 (
                     SECRETS_V1.to_string(),
@@ -2127,10 +2144,10 @@ pub fn dispatch_builds(
                 }
             }
             let opts = make_display_options(
-                ctx,
+                &builds_ctx,
                 "table(id, createTime.date('%Y-%m-%dT%H:%M:%S%Oz', undefined='-'):label=CREATE_TIME, __duration:label=DURATION, __source:label=SOURCE, __images:label=IMAGES, status)",
             );
-            Ok(Some(format_list_with_opts(ctx, items, &opts)))
+            Ok(Some(format_list_with_opts(&builds_ctx, items, &opts)))
         }
         ["describe"] => {
             let id_raw = req_pos(ctx, args, "BUILD")?;
@@ -2414,51 +2431,10 @@ fn parse_secret_resource_path_with_loc(
 }
 
 fn parse_duration_secs(raw: &str) -> Option<i64> {
-    let s = raw.trim();
-    if s.is_empty() {
-        return None;
-    }
-    if let Ok(n) = s.parse::<i64>() {
-        return Some(n);
-    }
-    // Support ISO-8601 (`P1DT2H30M`, `PT5M`) and compound Go/gcloud durations (`1h30m`, `2d12h`, `5m`)
-    let norm = s.to_ascii_uppercase();
-    let body = norm.strip_prefix('P').unwrap_or(&norm);
-    let mut total: i64 = 0;
-    let mut num_buf = String::new();
-    let mut in_time = !norm.starts_with('P');
-    let mut matched_any = false;
-    for ch in body.chars() {
-        if ch == 'T' {
-            in_time = true;
-            continue;
-        }
-        if ch.is_ascii_digit() {
-            num_buf.push(ch);
-            continue;
-        }
-        if num_buf.is_empty() {
-            return None;
-        }
-        let n: i64 = num_buf.parse().ok()?;
-        num_buf.clear();
-        let mult = match (ch, in_time) {
-            ('Y', _) => 365 * 86400,
-            ('W', _) => 7 * 86400,
-            ('D', _) => 86400,
-            ('H', _) => 3600,
-            ('M', false) => 30 * 86400,
-            ('M', true) => 60,
-            ('S', _) => 1,
-            _ => return None,
-        };
-        total = total.checked_add(n.checked_mul(mult)?)?;
-        matched_any = true;
-    }
-    if !num_buf.is_empty() || !matched_any {
-        return None;
-    }
-    Some(total)
+    gcloud_core::parse_duration_seconds(raw.trim(), "s")
+        .ok()
+        .filter(|s| s.is_finite() && *s >= 0.0 && *s <= (i64::MAX as f64))
+        .map(|s| s.round() as i64)
 }
 
 fn parse_duration_to_proto_seconds_checked(
@@ -2466,7 +2442,7 @@ fn parse_duration_to_proto_seconds_checked(
     flag: &str,
     raw: &str,
 ) -> Result<String> {
-    if let Some(secs) = parse_duration_secs(raw).filter(|&s| s >= 0) {
+    if let Some(secs) = parse_duration_secs(raw) {
         Ok(format!("{secs}s"))
     } else {
         Err(GcloudError::InvalidArgument {
@@ -2475,6 +2451,37 @@ fn parse_duration_to_proto_seconds_checked(
             message: format!("Failed to parse duration: '{raw}'."),
         })
     }
+}
+
+fn parse_duration_to_proto_seconds_bounded(
+    ctx: &RuntimeContext,
+    flag: &str,
+    raw: &str,
+    min_secs: i64,
+    max_secs: i64,
+    min_label: &str,
+    max_label: &str,
+) -> Result<String> {
+    let secs = parse_duration_secs(raw).ok_or_else(|| GcloudError::InvalidArgument {
+        command: ctx.command_dot_path.clone(),
+        flag: flag.into(),
+        message: format!("Failed to parse duration: '{raw}'."),
+    })?;
+    if secs < min_secs {
+        return Err(GcloudError::InvalidArgument {
+            command: ctx.command_dot_path.clone(),
+            flag: flag.into(),
+            message: format!("value must be greater than or equal to {min_label}; received: {raw}"),
+        });
+    }
+    if secs > max_secs {
+        return Err(GcloudError::InvalidArgument {
+            command: ctx.command_dot_path.clone(),
+            flag: flag.into(),
+            message: format!("value must be less than or equal to {max_label}; received: {raw}"),
+        });
+    }
+    Ok(format!("{secs}s"))
 }
 
 fn req_pos<'a>(ctx: &RuntimeContext, args: &'a ParsedCmdArgs, label: &str) -> Result<&'a str> {

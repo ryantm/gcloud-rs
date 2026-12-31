@@ -78,15 +78,15 @@ fn parse_token_lifetime_and_scopes(
     require_cli_impersonation_for_lifetime: bool,
 ) -> Result<(Option<u64>, Option<Vec<String>>)> {
     let lifetime_secs: Option<u64> = if let Some(lt) = args.flag("lifetime") {
-        let parsed_secs = gcloud_core::parse_duration_seconds(lt.trim(), "s")
+        let parsed_raw = gcloud_core::parse_duration_seconds(lt.trim(), "s")
             .ok()
-            .filter(|s| s.is_finite() && *s >= 0.0 && *s <= 43_200.0)
-            .map(|s| s.trunc() as u64);
-        match parsed_secs {
-            Some(secs) => {
-                // Upstream `print_access_token.py`: `if args.lifetime` is falsy for `0s`,
-                // so only require `--impersonate-service-account` when lifetime > 0.
-                if require_cli_impersonation_for_lifetime && secs > 0 {
+            .filter(|s| s.is_finite() && *s >= 0.0 && *s <= 43_200.0);
+        match parsed_raw {
+            Some(raw_secs) => {
+                // Upstream `print_access_token.py`: check `raw_secs > 0.0` BEFORE truncating
+                // to integer seconds so sub-second positive durations like `--lifetime=0.5s`
+                // still require `--impersonate-service-account`.
+                if require_cli_impersonation_for_lifetime && raw_secs > 0.0 {
                     let has_cli_imp = ctx
                         .flags
                         .impersonate_service_account
@@ -100,6 +100,7 @@ fn parse_token_lifetime_and_scopes(
                         });
                     }
                 }
+                let secs = raw_secs.trunc() as u64;
                 if secs == 0 { None } else { Some(secs) }
             }
             None => {
@@ -433,33 +434,16 @@ fn cmd_adc_revoke(ctx: &RuntimeContext) -> Result<CommandOutput> {
             ),
         });
     }
-    // Upstream `auth/application_default/revoke.py`: read from stdin before checking TTY so piped
-    // `echo y | ...` / `echo n | ...` work identically to Python `console_io.PromptContinue`.
+    // Upstream `auth/application_default/revoke.py`: PromptContinue(throw_if_unattended=True, cancel_on_no=True).
     if !ctx.flags.quiet && !ctx.config.get_bool("core", "disable_prompts", &ctx.flags) {
-        use std::io::{IsTerminal, Write};
+        use std::io::Write;
         let _ = writeln!(
             std::io::stderr(),
             "You are about to revoke the credentials stored in: [{}]",
             adc_path.display()
         );
-        let _ = write!(std::io::stderr(), "\nDo you want to continue (Y/n)?  ");
-        let _ = std::io::stderr().flush();
-        let mut answer = String::new();
-        let n = std::io::stdin().read_line(&mut answer).unwrap_or(0);
-        if n == 0 && !std::io::stdin().is_terminal() {
-            return Err(GcloudError::CommandError {
-                command: ctx.command_dot_path.clone(),
-                message: "This prompt could not be answered because you are not in an interactive session. You can re-run the command with the --quiet flag to accept default answers for all prompts.".into(),
-            });
-        }
-        let low = answer.trim().to_ascii_lowercase();
-        if n == 0 || (!low.is_empty() && !matches!(low.as_str(), "y" | "yes")) {
-            return Err(GcloudError::CommandError {
-                command: ctx.command_dot_path.clone(),
-                message: "Aborted by user.".into(),
-            });
-        }
     }
+    crate::prompt_continue(ctx, "\nDo you want to continue", true, true)?;
     std::fs::remove_file(&adc_path).map_err(|e| GcloudError::CommandError {
         command: ctx.command_dot_path.clone(),
         message: format!(
@@ -536,6 +520,9 @@ fn cmd_adc_set_quota_project(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Resu
 }
 
 fn cmd_configure_docker(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
+    // Upstream `auth/configure_docker.py`: PromptContinue(default=True, cancel_on_no=True)
+    // unless `--quiet` or `core/disable_prompts` is set.
+    crate::prompt_continue(ctx, "\nDo you want to continue", true, false)?;
     let msg = gcloud_plugins::docker_cred::configure_docker_config(&args.positionals, "gcloud")
         .map_err(|e| GcloudError::CommandError {
             command: ctx.command_dot_path.clone(),

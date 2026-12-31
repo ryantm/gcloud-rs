@@ -296,7 +296,7 @@ pub fn cmd_info(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
                                 }
                             }
                             ("proxy", "username") => anon_word(v),
-                            _ => scrub_str(v),
+                            _ => v.clone(),
                         }
                     } else {
                         v.clone()
@@ -309,7 +309,7 @@ pub fn cmd_info(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
         .collect();
 
     let has_gcloud_proxy = props.get("proxy").is_some_and(|pm| {
-        pm.contains_key("address") && pm.contains_key("port") && pm.contains_key("type")
+        pm.contains_key("address") || pm.contains_key("port") || pm.contains_key("type")
     });
     let empty_env_proxy = || {
         json!({
@@ -517,7 +517,16 @@ pub fn cmd_info(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
             },
             "env_proxy": env_proxy_val,
             "installation": {
-                "additional_repos": [],
+                "additional_repos": ctx
+                    .config
+                    .get_property("component_manager", "additional_repositories", &ctx.flags)
+                    .map(|raw| {
+                        raw.split(',')
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default(),
                 "components": comps,
                 "duplicate_tool_paths": [],
                 "kubectl": serde_json::Value::Null,

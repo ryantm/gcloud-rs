@@ -236,6 +236,8 @@ fn projects_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
         )?
     };
     if ctx.flags.uri {
+        let base = ctx.try_resolve_api_base_url("cloudresourcemanager", CRM_V1)?;
+        let base_trim = base.trim_end_matches('/');
         for item in &mut items {
             if let Some(obj) = item.as_object_mut()
                 && !obj.contains_key("selfLink")
@@ -244,9 +246,7 @@ fn projects_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
             {
                 obj.insert(
                     "uri".into(),
-                    json!(format!(
-                        "https://cloudresourcemanager.googleapis.com/v1/projects/{pid}"
-                    )),
+                    json!(format!("{base_trim}/v1/projects/{pid}")),
                 );
             }
         }

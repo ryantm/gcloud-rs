@@ -1432,6 +1432,23 @@ fn parse_surface(
                             for (t, sf_map) in secondary.track_static_fields {
                                 primary.track_static_fields.entry(t).or_insert(sf_map);
                             }
+                            for (t, ver) in secondary.track_iam_policy_versions {
+                                primary.track_iam_policy_versions.entry(t).or_insert(ver);
+                            }
+                            if primary.iam_get_policy_version_path.is_none() {
+                                primary.iam_get_policy_version_path =
+                                    secondary.iam_get_policy_version_path;
+                            }
+                            if primary.iam_set_policy_request_path.is_none() {
+                                primary.iam_set_policy_request_path =
+                                    secondary.iam_set_policy_request_path;
+                            }
+                            for (k, v) in secondary.arg_dict_specs {
+                                primary.arg_dict_specs.entry(k).or_insert(v);
+                            }
+                            for (k, v) in secondary.arg_object_schemas {
+                                primary.arg_object_schemas.entry(k).or_insert(v);
+                            }
                             if !secondary.async_extract_resource_result {
                                 primary.async_extract_resource_result = false;
                             }
@@ -2214,18 +2231,28 @@ fn extract_declarative(
         };
         let ct = command_type.as_deref().unwrap_or("");
         let iam_map = map.get("iam").and_then(|v| v.as_mapping());
+        let lookup_track_iam_field =
+            |t: ReleaseTrack, field: &str| -> Option<&serde_yaml_ng::Value> {
+                let tk = track_key_str(t);
+                map.get(tk)
+                    .and_then(|v| v.as_mapping())
+                    .and_then(|tm| tm.get("iam"))
+                    .and_then(|v| v.as_mapping())
+                    .and_then(|im| im.get(field))
+                    .or_else(|| {
+                        iam_map.and_then(|m| {
+                            m.get(tk)
+                                .and_then(|v| v.as_mapping())
+                                .and_then(|tm| tm.get(field))
+                                .or_else(|| m.get(field))
+                        })
+                    })
+            };
         let cond_tracks: Vec<ReleaseTrack> = tracks
             .iter()
             .copied()
             .filter(|&t| {
-                let tk = track_key_str(t);
-                iam_map
-                    .and_then(|m| {
-                        m.get(tk)
-                            .and_then(|v| v.as_mapping())
-                            .and_then(|tm| tm.get("enable_condition"))
-                            .or_else(|| m.get("enable_condition"))
-                    })
+                lookup_track_iam_field(t, "enable_condition")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false)
             })
@@ -2333,7 +2360,22 @@ fn extract_declarative(
         }
     }
 
-    let output_map = map.get("output").and_then(|v| v.as_mapping());
+    let lookup_top_section_map = |section: &str| -> Option<&serde_yaml_ng::Mapping> {
+        map.get(section).and_then(|v| v.as_mapping()).or_else(|| {
+            for &t in tracks {
+                if let Some(sm) = map
+                    .get(track_key_str(t))
+                    .and_then(|v| v.as_mapping())
+                    .and_then(|tm| tm.get(section))
+                    .and_then(|v| v.as_mapping())
+                {
+                    return Some(sm);
+                }
+            }
+            None
+        })
+    };
+    let output_map = lookup_top_section_map("output");
     let output_format = output_map
         .and_then(|m| m.get("format"))
         .and_then(|v| v.as_str())
@@ -2349,7 +2391,7 @@ fn extract_declarative(
         })
         .unwrap_or_default();
 
-    let input_map = map.get("input").and_then(|v| v.as_mapping());
+    let input_map = lookup_top_section_map("input");
     let default_continue = input_map
         .and_then(|m| m.get("default_continue"))
         .and_then(|v| v.as_bool())
@@ -2490,7 +2532,7 @@ fn extract_declarative(
                 if hs.contains("UseMaxRequestedPolicyVersion") {
                     hook_max_iam_ver = Some(3);
                 }
-                if hs.contains("SetRunNameInBody") {
+                if hs.contains("NameInBody") {
                     body_name_mode = Some("full".to_string());
                 } else if hs.contains("add_name_to_payload")
                     || hs.contains("AddNameToPayload")
@@ -2510,17 +2552,53 @@ fn extract_declarative(
     }
 
     let iam_map_top = map.get("iam").and_then(|v| v.as_mapping());
+    let lookup_iam_track_val = |t: ReleaseTrack, field: &str| -> Option<&serde_yaml_ng::Value> {
+        let tk = track_key_str(t);
+        map.get(tk)
+            .and_then(|v| v.as_mapping())
+            .and_then(|tm| tm.get("iam"))
+            .and_then(|v| v.as_mapping())
+            .and_then(|im| im.get(field))
+            .or_else(|| {
+                iam_map_top.and_then(|m| {
+                    m.get(tk)
+                        .and_then(|v| v.as_mapping())
+                        .and_then(|tm| tm.get(field))
+                        .or_else(|| m.get(field))
+                })
+            })
+    };
+    let mut track_iam_policy_versions: BTreeMap<ReleaseTrack, u8> = BTreeMap::new();
+    for &t in tracks {
+        if let Some(v) = lookup_iam_track_val(t, "policy_version")
+            .and_then(|v| v.as_u64())
+            .map(|n| n as u8)
+            .or(hook_max_iam_ver)
+        {
+            track_iam_policy_versions.insert(t, v);
+        }
+    }
     let iam_policy_version = iam_map_top
-        .and_then(|m| lookup_req_track_or_top(m, tracks, "policy_version"))
+        .and_then(|m| m.get("policy_version"))
         .and_then(|v| v.as_u64())
         .map(|n| n as u8)
         .or(hook_max_iam_ver);
     let iam_get_policy_version_path = iam_map_top
         .and_then(|m| lookup_req_track_or_top(m, tracks, "get_iam_policy_version_path"))
+        .or_else(|| {
+            tracks
+                .iter()
+                .find_map(|&t| lookup_iam_track_val(t, "get_iam_policy_version_path"))
+        })
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
     let iam_set_policy_request_path = iam_map_top
         .and_then(|m| lookup_req_track_or_top(m, tracks, "set_iam_policy_request_path"))
+        .or_else(|| {
+            tracks
+                .iter()
+                .find_map(|&t| lookup_iam_track_val(t, "set_iam_policy_request_path"))
+        })
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
 
@@ -2658,6 +2736,7 @@ fn extract_declarative(
         async_collection,
         async_extract_resource_result,
         iam_policy_version,
+        track_iam_policy_versions,
         iam_get_policy_version_path,
         iam_set_policy_request_path,
         update_read_modify_update,
@@ -2683,6 +2762,7 @@ fn extract_declarative(
         regional_endpoint_compatibility,
         repeated_message_paths: Vec::new(),
         arg_dict_specs,
+        arg_object_schemas: BTreeMap::new(),
         tree_flags_validated: false,
         update_mask_path: None,
         import_abort_if_equivalent,
@@ -5046,6 +5126,7 @@ fn synthesize_python_command(
             async_collection: None,
             async_extract_resource_result: true,
             iam_policy_version: None,
+            track_iam_policy_versions: BTreeMap::new(),
             iam_get_policy_version_path: None,
             iam_set_policy_request_path: None,
             update_read_modify_update: false,
@@ -5075,6 +5156,7 @@ fn synthesize_python_command(
             regional_endpoint_compatibility: None,
             repeated_message_paths: Vec::new(),
             arg_dict_specs: BTreeMap::new(),
+            arg_object_schemas: BTreeMap::new(),
             tree_flags_validated: false,
             update_mask_path: None,
             import_abort_if_equivalent: false,
@@ -5669,19 +5751,74 @@ fn infer_implicit_param_types(
                             }
                         }
                     }
-                    if let Some(rest) = new_name.strip_prefix("add-")
-                        && let Some(base_spec) = spec.arg_dict_specs.get(rest).cloned()
-                    {
-                        spec.arg_dict_specs
-                            .insert(format!("add-{rest}"), base_spec.clone());
-                        spec.arg_dict_specs
-                            .insert(format!("remove-{rest}"), base_spec);
+                    if let Some(rest) = new_name.strip_prefix("add-") {
+                        if let Some(base_spec) = spec.arg_dict_specs.get(rest).cloned() {
+                            spec.arg_dict_specs
+                                .insert(format!("add-{rest}"), base_spec.clone());
+                            spec.arg_dict_specs
+                                .insert(format!("remove-{rest}"), base_spec);
+                        }
+                        if let Some(base_obj) = spec.arg_object_schemas.get(rest).cloned() {
+                            spec.arg_object_schemas
+                                .insert(format!("add-{rest}"), base_obj.clone());
+                            spec.arg_object_schemas
+                                .insert(format!("remove-{rest}"), base_obj);
+                        }
                     }
                 }
             }
-            // R22-S2-12: Infer protobuf scalar & enum subfield types on `spec.arg_dict_specs`
-            // from apitools `*_messages.py` (so `int32`/`bool`/`EnumField` subfields validate
-            // and serialize with exact proto3 JSON types & enum names).
+            // R23-S2-8: Compile recursive protobuf message schemas for `arg_object` params
+            // (including clearable `--add-*`/`--remove-*` variants) from apitools `*_messages.py`
+            // so runtime validation rejects unknown keys and coerces scalar/repeated subfields.
+            fn build_arg_obj_schema(
+                api_msgs: &BTreeMap<String, BTreeMap<String, MsgFieldInfo>>,
+                msg_name: &str,
+                depth: usize,
+            ) -> Vec<ArgObjectFieldSchema> {
+                if depth == 0 {
+                    return Vec::new();
+                }
+                let Some(fields) = api_msgs.get(msg_name) else {
+                    return Vec::new();
+                };
+                // Skip freeform map/JSON value wrappers so arbitrary keys aren't rejected.
+                if fields.is_empty()
+                    || (fields.len() == 1 && fields.contains_key("additionalProperties"))
+                    || matches!(msg_name, "JsonValue" | "ExtraField" | "Struct")
+                {
+                    return Vec::new();
+                }
+                let mut out = Vec::new();
+                for (fname, fi) in fields {
+                    let (kind, choices, subfields) = match &fi.kind {
+                        MsgFieldKind::Bool => ("bool".to_string(), BTreeMap::new(), Vec::new()),
+                        MsgFieldKind::Int32 => ("int32".to_string(), BTreeMap::new(), Vec::new()),
+                        MsgFieldKind::Int64 => ("int64".to_string(), BTreeMap::new(), Vec::new()),
+                        MsgFieldKind::Float => ("float".to_string(), BTreeMap::new(), Vec::new()),
+                        MsgFieldKind::Enum(variants) => {
+                            let mut cm = BTreeMap::new();
+                            for v in variants {
+                                cm.insert(v.to_ascii_lowercase().replace('_', "-"), v.clone());
+                            }
+                            ("enum".to_string(), cm, Vec::new())
+                        }
+                        MsgFieldKind::Other => ("str".to_string(), BTreeMap::new(), Vec::new()),
+                        MsgFieldKind::Message(sub_msg) => {
+                            let subs = build_arg_obj_schema(api_msgs, sub_msg, depth - 1);
+                            ("message".to_string(), BTreeMap::new(), subs)
+                        }
+                    };
+                    out.push(ArgObjectFieldSchema {
+                        name: fname.clone(),
+                        api_field: fname.clone(),
+                        kind,
+                        repeated: fi.repeated,
+                        choices,
+                        subfields,
+                    });
+                }
+                out
+            }
             let param_api_fields: BTreeMap<String, String> = spec
                 .params
                 .iter()
@@ -5699,6 +5836,39 @@ fn infer_implicit_param_types(
                     (p.arg_name.clone(), clean.to_string())
                 })
                 .collect();
+            for p in &spec.params {
+                let pt_low = p.param_type.to_ascii_lowercase();
+                if !(pt_low == "arg_object" || pt_low.contains("argobject")) {
+                    continue;
+                }
+                let Some(base_field) = param_api_fields.get(&p.arg_name).filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let mut cur_msg = Some(req_type);
+                for seg in base_field.split('.') {
+                    let Some(cm) = cur_msg else {
+                        break;
+                    };
+                    if let Some(fi) = api_msgs.get(cm).and_then(|m| m.get(seg))
+                        && let MsgFieldKind::Message(ref next_m) = fi.kind
+                    {
+                        cur_msg = Some(next_m.as_str());
+                    } else {
+                        cur_msg = None;
+                        break;
+                    }
+                }
+                if let Some(elem_msg) = cur_msg {
+                    let schema = build_arg_obj_schema(api_msgs, elem_msg, 5);
+                    if !schema.is_empty() {
+                        spec.arg_object_schemas.insert(p.arg_name.clone(), schema);
+                    }
+                }
+            }
+            // R22-S2-12: Infer protobuf scalar & enum subfield types on `spec.arg_dict_specs`
+            // from apitools `*_messages.py` (so `int32`/`bool`/`EnumField` subfields validate
+            // and serialize with exact proto3 JSON types & enum names).
             for (arg_name, sfields) in &mut spec.arg_dict_specs {
                 let Some(base_field) = param_api_fields.get(arg_name).filter(|s| !s.is_empty())
                 else {

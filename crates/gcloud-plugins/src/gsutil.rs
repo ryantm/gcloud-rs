@@ -670,8 +670,10 @@ fn execute_gsutil(
                     )));
                 }
                 if args[idx].starts_with('-') && args[idx].len() > 1 {
-                    for ch in args[idx][1..].chars() {
-                        match ch {
+                    let chars: Vec<char> = args[idx][1..].chars().collect();
+                    let mut ci = 0;
+                    while ci < chars.len() {
+                        match chars[ci] {
                             'a' => ls_all_versions = true,
                             'b' => ls_buckets_only = true,
                             'd' => ls_dirs_only = true,
@@ -680,12 +682,30 @@ fn execute_gsutil(
                             'l' => ls_long = true,
                             'L' => ls_full = true,
                             'r' | 'R' => ls_recursive = true,
-                            _ => {
+                            'p' => {
+                                let byte_off: usize =
+                                    1 + chars[..=ci].iter().map(|c| c.len_utf8()).sum::<usize>();
+                                if byte_off < args[idx].len() {
+                                    proj_override = Some(&args[idx][byte_off..]);
+                                } else {
+                                    if idx + 1 >= args.len() {
+                                        return Err(gcloud_core::GcloudError::Message(
+                                            "CommandException: Option '-p' requires an argument."
+                                                .into(),
+                                        ));
+                                    }
+                                    proj_override = Some(args[idx + 1].as_str());
+                                    idx += 1;
+                                }
+                                break;
+                            }
+                            ch => {
                                 return Err(gcloud_core::GcloudError::Message(format!(
                                     "CommandException: Incorrect option(s) specified: '-{ch}' for ls command."
                                 )));
                             }
                         }
+                        ci += 1;
                     }
                 }
                 idx += 1;
@@ -2023,19 +2043,56 @@ fn execute_gsutil(
                     )));
                 }
                 if a.starts_with('-') && a.len() > 1 {
-                    for ch in a[1..].chars() {
-                        match ch {
+                    let chars: Vec<char> = a[1..].chars().collect();
+                    let mut ci = 0;
+                    while ci < chars.len() {
+                        match chars[ci] {
                             '0' => du_zero = true,
                             'a' => du_all_versions = true,
                             'c' => du_grand_total = true,
                             'h' => du_human = true,
                             's' => du_summary = true,
-                            _ => {
+                            opt @ ('e' | 'X') => {
+                                let byte_off: usize =
+                                    1 + chars[..=ci].iter().map(|c| c.len_utf8()).sum::<usize>();
+                                let opt_val = if byte_off < a.len() {
+                                    &a[byte_off..]
+                                } else {
+                                    if di + 1 >= args.len() {
+                                        return Err(gcloud_core::GcloudError::Message(format!(
+                                            "CommandException: Option '-{opt}' requires an argument."
+                                        )));
+                                    }
+                                    di += 1;
+                                    args[di].as_str()
+                                };
+                                if opt == 'e' {
+                                    exclude_globs.push(opt_val.to_string());
+                                } else {
+                                    let raw_x = if opt_val == "-" {
+                                        use std::io::Read;
+                                        let mut buf = String::new();
+                                        std::io::stdin().read_to_string(&mut buf)?;
+                                        buf
+                                    } else {
+                                        std::fs::read_to_string(opt_val)?
+                                    };
+                                    for line in raw_x.lines() {
+                                        let pat = line.trim();
+                                        if !pat.is_empty() {
+                                            exclude_globs.push(pat.to_string());
+                                        }
+                                    }
+                                }
+                                break;
+                            }
+                            ch => {
                                 return Err(gcloud_core::GcloudError::Message(format!(
                                     "CommandException: Incorrect option(s) specified: '-{ch}' for du command."
                                 )));
                             }
                         }
+                        ci += 1;
                     }
                 }
                 di += 1;
@@ -2251,21 +2308,36 @@ fn execute_gsutil(
                                     let sz_s = fmt_sz(sz_u64);
                                     out.push_str(&format!("{sz_s:<11}  {full_uri}{term}"));
                                     // Accumulate subdirectory subtotals matching upstream `gsutil du`
-                                    let base_pref = pref.unwrap_or("");
-                                    let rel = n.strip_prefix(base_pref).unwrap_or(n);
-                                    if let Some(slash_pos) = rel.find('/') {
-                                        let mut acc = base_pref.to_string();
+                                    // without producing double slashes (`dir//`) when `pref` omits trailing `/`.
+                                    let base_pref = pref.unwrap_or("").trim_end_matches('/');
+                                    let rel = if base_pref.is_empty() {
+                                        n
+                                    } else if let Some(rest) =
+                                        n.strip_prefix(&format!("{base_pref}/"))
+                                    {
+                                        *subdir_totals
+                                            .entry(format!("{base_pref}/"))
+                                            .or_insert(0) += sz_u64;
+                                        rest
+                                    } else {
+                                        ""
+                                    };
+                                    if rel.contains('/') {
+                                        let mut acc = if base_pref.is_empty() {
+                                            String::new()
+                                        } else {
+                                            format!("{base_pref}/")
+                                        };
                                         let segs: Vec<&str> = rel.split('/').collect();
                                         for seg in &segs[..segs.len() - 1] {
-                                            if !acc.is_empty() && !acc.ends_with('/') {
-                                                acc.push('/');
+                                            if seg.is_empty() {
+                                                continue;
                                             }
                                             acc.push_str(seg);
                                             acc.push('/');
                                             *subdir_totals.entry(acc.clone()).or_insert(0) +=
                                                 sz_u64;
                                         }
-                                        let _ = slash_pos;
                                     }
                                 }
                             }
@@ -2292,7 +2364,14 @@ fn execute_gsutil(
                     };
                     out.push_str(&format!("{sz_s:<11}  {display_t}{term}"));
                 } else {
-                    for (sub_dir, sub_sz) in subdir_totals {
+                    // Upstream `gsutil du` emits deepest subdirectories before their parents.
+                    let mut ordered_subs: Vec<(String, u64)> = subdir_totals.into_iter().collect();
+                    ordered_subs.sort_by(|(a, _), (b, _)| {
+                        let da = a.matches('/').count();
+                        let db = b.matches('/').count();
+                        db.cmp(&da).then_with(|| a.cmp(b))
+                    });
+                    for (sub_dir, sub_sz) in ordered_subs {
                         let sz_s = fmt_sz(sub_sz);
                         out.push_str(&format!("{sz_s:<11}  gs://{b}/{sub_dir}{term}"));
                     }
@@ -2307,7 +2386,7 @@ fn execute_gsutil(
         "mb" => {
             let mut proj_override: Option<&str> = None;
             let mut loc_override: Option<&str> = None;
-            let mut class_override: Option<&str> = None;
+            let mut class_override: Option<String> = None;
             let mut ubla_override: Option<bool> = None;
             let mut pap_override: Option<&str> = None;
             let mut rpo_override: Option<&str> = None;
@@ -2315,12 +2394,64 @@ fn execute_gsutil(
             let mut kms_key_override: Option<&str> = None;
             let mut placement_override: Option<&str> = None;
             let mut autoclass_enabled = false;
+            let normalize_mb_storage_class = |val: &str| -> String {
+                match val.to_ascii_lowercase().as_str() {
+                    "s" | "std" | "standard" => "standard".to_string(),
+                    "nl" | "nearline" => "nearline".to_string(),
+                    "cl" | "coldline" => "coldline".to_string(),
+                    "a" | "archive" => "archive".to_string(),
+                    "dra" | "durable_reduced_availability" => {
+                        "durable_reduced_availability".to_string()
+                    }
+                    "regional" => "regional".to_string(),
+                    "multi_regional" => "multi_regional".to_string(),
+                    other => other.to_string(),
+                }
+            };
             let mut idx = 1;
+            let mut targets: Vec<&str> = Vec::new();
             while idx < args.len() {
                 if args[idx] == "--" {
+                    for rest in &args[idx + 1..] {
+                        targets.push(rest.as_str());
+                    }
                     break;
                 }
-                match args[idx].as_str() {
+                let a = args[idx].as_str();
+                // Support both separated (`-p val`) and attached (`-pval`) short options
+                // matching Python `getopt` in `gsutil mb`.
+                let attached_short: Option<(&str, &str)> = if a.len() > 2
+                    && a.starts_with('-')
+                    && !a.starts_with("--")
+                    && matches!(&a[..2], "-p" | "-l" | "-c" | "-s" | "-k" | "-b")
+                {
+                    Some((&a[..2], &a[2..]))
+                } else {
+                    None
+                };
+                if let Some((opt, val)) = attached_short {
+                    match opt {
+                        "-p" => proj_override = Some(val),
+                        "-l" => loc_override = Some(val),
+                        "-c" | "-s" => class_override = Some(normalize_mb_storage_class(val)),
+                        "-b" => {
+                            ubla_override = match val {
+                                "on" => Some(true),
+                                "off" => Some(false),
+                                _ => {
+                                    return Err(gcloud_core::GcloudError::Message(format!(
+                                        "CommandException: Invalid value '{val}' for -b (expected 'on' or 'off')."
+                                    )));
+                                }
+                            };
+                        }
+                        "-k" => kms_key_override = Some(val),
+                        _ => {}
+                    }
+                    idx += 1;
+                    continue;
+                }
+                match a {
                     opt @ ("-p" | "-l" | "-c" | "-s" | "-k" | "-b" | "--pap" | "--rpo"
                     | "--retention" | "--placement") => {
                         if idx + 1 >= args.len() {
@@ -2332,23 +2463,9 @@ fn execute_gsutil(
                         match opt {
                             "-p" => proj_override = Some(val),
                             "-l" => loc_override = Some(val),
-                            "-c" | "-s" => {
-                                let norm = match val.to_ascii_lowercase().as_str() {
-                                    "std" | "standard" => "STANDARD",
-                                    "nearline" => "NEARLINE",
-                                    "coldline" => "COLDLINE",
-                                    "archive" => "ARCHIVE",
-                                    "dra" | "durable_reduced_availability" => {
-                                        "DURABLE_REDUCED_AVAILABILITY"
-                                    }
-                                    "multi_regional" | "mra" => "MULTI_REGIONAL",
-                                    "regional" => "REGIONAL",
-                                    _ => val,
-                                };
-                                class_override = Some(norm);
-                            }
+                            "-c" | "-s" => class_override = Some(normalize_mb_storage_class(val)),
                             "-b" => {
-                                ubla_override = match val.to_ascii_lowercase().as_str() {
+                                ubla_override = match val {
                                     "on" => Some(true),
                                     "off" => Some(false),
                                     _ => {
@@ -2392,24 +2509,12 @@ fn execute_gsutil(
                             "CommandException: Incorrect option(s) specified: '{s}' for mb command."
                         )));
                     }
-                    _ => idx += 1,
+                    _ => {
+                        targets.push(a);
+                        idx += 1;
+                    }
                 }
             }
-            let targets = collect_positionals_skipping_flags(
-                args,
-                &[
-                    "-p",
-                    "-l",
-                    "-c",
-                    "-s",
-                    "-k",
-                    "-b",
-                    "--retention",
-                    "--pap",
-                    "--rpo",
-                    "--placement",
-                ],
-            );
             if targets.is_empty() {
                 return Err(gcloud_core::GcloudError::Message(
                     "CommandException: The mb command requires at least one bucket URL.".into(),
@@ -2425,9 +2530,8 @@ fn execute_gsutil(
                 None
             };
             let validated_rpo: Option<String> = if let Some(rpo) = rpo_override {
-                let up = rpo.to_ascii_uppercase();
-                if matches!(up.as_str(), "ASYNC_TURBO" | "DEFAULT") {
-                    Some(up)
+                if matches!(rpo, "ASYNC_TURBO" | "DEFAULT") {
+                    Some(rpo.to_string())
                 } else {
                     return Err(gcloud_core::GcloudError::Message(format!(
                         "CommandException: Invalid value '{rpo}' for --rpo (expected 'ASYNC_TURBO' or 'DEFAULT')."
@@ -2436,6 +2540,23 @@ fn execute_gsutil(
             } else {
                 None
             };
+            if let Some(kms) = kms_key_override {
+                let kms_parts: Vec<&str> = kms.split('/').collect();
+                let valid_kms = kms_parts.len() == 8
+                    && kms_parts[0] == "projects"
+                    && !kms_parts[1].is_empty()
+                    && kms_parts[2] == "locations"
+                    && !kms_parts[3].is_empty()
+                    && kms_parts[4] == "keyRings"
+                    && !kms_parts[5].is_empty()
+                    && kms_parts[6] == "cryptoKeys"
+                    && !kms_parts[7].is_empty();
+                if !valid_kms {
+                    return Err(gcloud_core::GcloudError::Message(format!(
+                        "CommandException: Invalid KMS key name '{kms}'. Expected 'projects/<project>/locations/<location>/keyRings/<keyring>/cryptoKeys/<key>'."
+                    )));
+                }
+            }
             let validated_placement: Option<Vec<String>> = if let Some(pl) = placement_override {
                 if pl.chars().any(char::is_whitespace) {
                     return Err(gcloud_core::GcloudError::Message(format!(
@@ -2460,6 +2581,35 @@ fn execute_gsutil(
                         "CommandException: \"mb\" command requires a bucket URL (gs://bucket), got {t}."
                     )));
                 }
+                // Upstream `gslib/commands/mb.py:180-182`:
+                // BUCKET_NAME_RE = r'^[a-zA-Z0-9][a-zA-Z0-9\._-]{1,253}[a-zA-Z0-9]$'
+                // TOO_LONG_DNS_NAME_COMP = r'[-_a-z0-9]{64}'
+                let b_bytes = b.as_bytes();
+                let mut dns_run = 0usize;
+                let mut has_too_long_dns = false;
+                for &c in b_bytes {
+                    if c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-' || c == b'_' {
+                        dns_run += 1;
+                        if dns_run >= 64 {
+                            has_too_long_dns = true;
+                            break;
+                        }
+                    } else {
+                        dns_run = 0;
+                    }
+                }
+                let valid_bucket_name = (3..=255).contains(&b_bytes.len())
+                    && b_bytes.first().is_some_and(|c| c.is_ascii_alphanumeric())
+                    && b_bytes.last().is_some_and(|c| c.is_ascii_alphanumeric())
+                    && b_bytes.iter().all(|c| {
+                        c.is_ascii_alphanumeric() || matches!(*c, b'.' | b'_' | b'-')
+                    })
+                    && !has_too_long_dns;
+                if !valid_bucket_name {
+                    return Err(gcloud_core::GcloudError::Message(format!(
+                        "InvalidUrlError: Invalid bucket name in URL \"{b}\"."
+                    )));
+                }
                 let _ = encode_gs_bucket(b)?;
                 validated_buckets.push(b);
             }
@@ -2476,9 +2626,9 @@ fn execute_gsutil(
                 let mut body = serde_json::Map::new();
                 body.insert("name".into(), json!(b));
                 if let Some(l) = loc_override {
-                    body.insert("location".into(), json!(l));
+                    body.insert("location".into(), json!(l.to_ascii_lowercase()));
                 }
-                if let Some(c) = class_override {
+                if let Some(ref c) = class_override {
                     body.insert("storageClass".into(), json!(c));
                 }
                 if let Some(ref rpo) = validated_rpo {
@@ -2503,10 +2653,12 @@ fn execute_gsutil(
                     );
                 }
                 let mut iam_cfg = serde_json::Map::new();
-                if let Some(ubla) = ubla_override {
+                // Upstream `gsutil mb`: `-b on` emits `uniformBucketLevelAccess: {enabled: true}`,
+                // while `-b off` omits `uniformBucketLevelAccess` (and `iamConfiguration` if empty).
+                if ubla_override == Some(true) {
                     iam_cfg.insert(
                         "uniformBucketLevelAccess".into(),
-                        json!({"enabled": ubla}),
+                        json!({"enabled": true}),
                     );
                 }
                 if let Some(pap) = pap_override {

@@ -633,7 +633,7 @@ fn round12_plugins_bq_and_gsutil_regressions() {
             let (mut stream, _) = gcs_listener.accept().unwrap();
             let mut buf = vec![0u8; 4096];
             let _ = stream.read(&mut buf);
-            let body = r#"{"name":"b1"}"#;
+            let body = r#"{"name":"bkt1"}"#;
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body.len(),
@@ -644,7 +644,7 @@ fn round12_plugins_bq_and_gsutil_regressions() {
     });
     let mb_out = Command::new(gcloud_bin())
         .arg0("gsutil")
-        .args(["mb", "-p", "proj", "gs://b1"])
+        .args(["mb", "-p", "proj", "gs://bkt1"])
         .env("CLOUDSDK_CONFIG", &cfg)
         .env("CLOUDSDK_AUTH_ACCESS_TOKEN", "ya29.dummy")
         .env("STORAGE_EMULATOR_HOST", format!("http://{gcs_addr}"))
@@ -653,12 +653,12 @@ fn round12_plugins_bq_and_gsutil_regressions() {
     assert!(mb_out.status.success());
     assert!(mb_out.stdout.is_empty(), "gsutil mb stdout must be empty");
     assert!(
-        String::from_utf8_lossy(&mb_out.stderr).contains("Creating gs://b1/..."),
+        String::from_utf8_lossy(&mb_out.stderr).contains("Creating gs://bkt1/..."),
         "expected Creating line on stderr"
     );
     let mb_q = Command::new(gcloud_bin())
         .arg0("gsutil")
-        .args(["-q", "mb", "-p", "proj", "gs://b1"])
+        .args(["-q", "mb", "-p", "proj", "gs://bkt1"])
         .env("CLOUDSDK_CONFIG", &cfg)
         .env("CLOUDSDK_AUTH_ACCESS_TOKEN", "ya29.dummy")
         .env("STORAGE_EMULATOR_HOST", format!("http://{gcs_addr}"))

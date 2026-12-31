@@ -221,13 +221,37 @@ fn validate_format_depth(fmt: &str, depth: usize) -> Result<(), String> {
         }
     }
     for attr in &parsed_attrs {
-        if let Some((k, v)) = attr.split_once('=')
-            && matches!(k.trim(), "terminator" | "separator" | "delimiter")
-            && v.trim().is_empty()
-        {
-            return Err(format!(
-                "Empty value for format attribute [{k}] in [{trimmed}] (quote literal commas like {k}=',')."
-            ));
+        if let Some((k, v)) = attr.split_once('=') {
+            let kt = k.trim();
+            let vt = v.trim();
+            if matches!(kt, "terminator" | "separator" | "delimiter") && vt.is_empty() {
+                return Err(format!(
+                    "Empty value for format attribute [{k}] in [{trimmed}] (quote literal commas like {k}=',')."
+                ));
+            }
+            if parsed_name == "yaml" && kt == "version" {
+                let ver = projection::unquote(vt);
+                let valid = ver.split_once('.').is_some_and(|(maj, min)| {
+                    !maj.is_empty()
+                        && !min.is_empty()
+                        && maj.bytes().all(|b| b.is_ascii_digit())
+                        && min.bytes().all(|b| b.is_ascii_digit())
+                });
+                if !valid {
+                    return Err(format!(
+                        "Invalid YAML version [{ver}] in format [{trimmed}]: expected MAJOR.MINOR."
+                    ));
+                }
+            }
+            if parsed_name == "diff" && kt == "format" {
+                let sub_fmt = unescape_format_attr(vt);
+                if sub_fmt.trim().is_empty() {
+                    return Err(format!(
+                        "Empty format attribute value in diff format [{trimmed}]."
+                    ));
+                }
+                validate_format_depth(&sub_fmt, depth + 1)?;
+            }
         }
     }
     if matches!(
@@ -644,15 +668,21 @@ fn expand_aliases_in_format(
     fmt: &str,
     aliases: &std::collections::HashMap<String, DefaultAlias>,
 ) -> String {
-    if aliases.is_empty() {
-        return fmt.to_string();
-    }
     let (name, attrs, inner, key_only, trailing) = parse_format_expr_with_key_only(fmt);
     if !trailing.trim().is_empty() || (inner.is_empty() && key_only.is_empty()) {
         return fmt.to_string();
     }
+    let has_inline_alias = inner.contains(":alias=") || key_only.contains(":alias=");
+    if aliases.is_empty() && !has_inline_alias {
+        return fmt.to_string();
+    }
     let is_structured_fmt = matches!(name.as_str(), "json" | "yaml");
-    let rewrite_cols = |cols_str: &str| -> String {
+    // Maintain a running alias table seeded from default/prior formats and extended in-order
+    // by `:alias=` definitions inside `:(...)` and earlier columns of `(...)` so same-format
+    // and transitive aliases (`value:(name:alias=N, N:alias=M)(M)`, `value(name:alias=N, N)`)
+    // resolve identically to upstream `resource_projector.py`.
+    let mut local_aliases = aliases.clone();
+    let mut rewrite_cols = |cols_str: &str| -> String {
         projection::split_top_level(cols_str, ',')
             .into_iter()
             .map(|raw| {
@@ -670,21 +700,25 @@ fn expand_aliases_in_format(
                         mapped.expr.clone()
                     }
                 };
-                let (expanded, inherited_label) = if let Some(mapped) = aliases.get(trimmed_first) {
-                    (pick_alias_expr(mapped), mapped.label.clone())
-                } else if let Some((head, tail)) = trimmed_first.split_once('.')
-                    && let Some(mapped) = aliases.get(head)
-                {
-                    (format!("{}.{tail}", pick_alias_expr(mapped)), None)
+                let (rebuilt_expr, inherited_label, expanded_any) =
+                    if let Some(mapped) = local_aliases.get(trimmed_first) {
+                        (pick_alias_expr(mapped), mapped.label.clone(), true)
+                    } else if let Some((head, tail)) = trimmed_first.split_once('.')
+                        && let Some(mapped) = local_aliases.get(head)
+                    {
+                        (format!("{}.{tail}", pick_alias_expr(mapped)), None, true)
+                    } else {
+                        (trimmed_first.to_string(), None, false)
+                    };
+                let mut rebuilt = if !expanded_any {
+                    raw.clone()
+                } else if segs.len() == 1 {
+                    rebuilt_expr.clone()
                 } else {
-                    return raw;
+                    format!("{rebuilt_expr}:{}", segs[1..].join(":"))
                 };
-                let mut rebuilt = if segs.len() == 1 {
-                    expanded
-                } else {
-                    format!("{expanded}:{}", segs[1..].join(":"))
-                };
-                if !has_explicit_label
+                if expanded_any
+                    && !has_explicit_label
                     && let Some(lbl) = inherited_label
                     && !lbl.is_empty()
                 {
@@ -694,20 +728,43 @@ fn expand_aliases_in_format(
                         rebuilt.push_str(&format!(":label={lbl}"));
                     }
                 }
+                // Record any `:alias=` declared on this column (using the already-expanded expr
+                // so transitive aliases like `N:alias=M` expand to the underlying expression!).
+                if let Some(col) = projection::parse_columns(&rebuilt).first()
+                    && let Some(ref a) = col.alias
+                {
+                    let base_key = if col.key.is_empty() {
+                        rebuilt_expr.clone()
+                    } else {
+                        col.key.clone()
+                    };
+                    local_aliases.insert(
+                        a.clone(),
+                        DefaultAlias {
+                            expr: rebuilt_expr,
+                            key: base_key,
+                            label: if col.explicit_label {
+                                Some(col.label.clone())
+                            } else {
+                                None
+                            },
+                        },
+                    );
+                }
                 rebuilt
             })
             .collect::<Vec<_>>()
             .join(",")
     };
-    let new_inner = if inner.is_empty() {
-        inner
-    } else {
-        rewrite_cols(&inner)
-    };
     let new_ko = if key_only.is_empty() {
         key_only
     } else {
         rewrite_cols(&key_only)
+    };
+    let new_inner = if inner.is_empty() {
+        inner
+    } else {
+        rewrite_cols(&inner)
     };
     let mut out = name;
     if !attrs.is_empty() {
@@ -1522,7 +1579,12 @@ fn apply_json_yaml_attrs(
                 if prune_nulls {
                     None
                 } else if let Some(ns) = null_str {
-                    Some(Value::String(ns.to_string()))
+                    // `yaml[null=null]` keeps YAML null unquoted (`null`, not `'null'`).
+                    if ns == "null" {
+                        Some(Value::Null)
+                    } else {
+                        Some(Value::String(ns.to_string()))
+                    }
                 } else {
                     Some(Value::Null)
                 }
@@ -1924,16 +1986,12 @@ fn render_python_object(items: &[Value], attrs: &[String], is_list: bool) -> Str
                 && let Some(ref s) = sep
             {
                 out.push_str(s);
-                if !s.ends_with('\n') {
-                    out.push('\n');
-                }
+                out.push('\n');
             }
             out.push_str(&format_top(item));
             if let Some(ref t) = term {
                 out.push_str(t);
-                if !t.ends_with('\n') {
-                    out.push('\n');
-                }
+                out.push('\n');
             }
         }
         out
@@ -1941,9 +1999,7 @@ fn render_python_object(items: &[Value], attrs: &[String], is_list: bool) -> Str
         let mut out = format_top(first);
         if let Some(ref t) = term {
             out.push_str(t);
-            if !t.ends_with('\n') {
-                out.push('\n');
-            }
+            out.push('\n');
         }
         out
     } else {
@@ -2554,16 +2610,16 @@ fn render_diff(items: &[Value], attrs: &[String], inner: &str, depth: usize) -> 
         return String::new();
     }
     let cols = projection::parse_columns(inner);
-    if cols.len() < 2 {
-        return String::new();
-    }
     let sub_fmt = extract_attr_value(attrs, "format").unwrap_or_else(|| "flattened".to_string());
-    let mut title = extract_attr_value(attrs, "title");
+    let title = extract_attr_value(attrs, "title");
     let mut out = String::new();
     for item in items {
-        if let Some(t) = title.take() {
-            out.push_str(&t);
+        if let Some(ref t) = title {
+            out.push_str(t);
             out.push('\n');
+        }
+        if cols.len() < 2 {
+            continue;
         }
         let v_old = projection::eval_column_value(item, &cols[0]);
         let v_new = projection::eval_column_value(item, &cols[1]);
@@ -3305,10 +3361,20 @@ fn eval_cell_csv_or_value(
         Value::Array(arr) => arr
             .iter()
             .map(|elem| {
-                let s = if elem.is_null() {
+                // Upstream `csv_printer.py`: falsy list elements (`None`, `False`, `0`, `""`, `[]`, `{}`)
+                // render as `""`, while truthy elements render via Python `str(elem)` (`py_str_value`).
+                let is_falsy = match elem {
+                    Value::Null => true,
+                    Value::Bool(b) => !*b,
+                    Value::Number(n) => n.as_f64().is_none_or(|x| x == 0.0),
+                    Value::String(s) => s.is_empty(),
+                    Value::Array(a) => a.is_empty(),
+                    Value::Object(m) => m.is_empty(),
+                };
+                let s = if is_falsy {
                     String::new()
                 } else {
-                    projection::scalar_to_string(elem)
+                    py_str_value(elem)
                 };
                 q(s)
             })

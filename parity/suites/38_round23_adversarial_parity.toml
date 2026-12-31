@@ -1,0 +1,99 @@
+suite = "round23_adversarial_parity"
+
+[[cases]]
+name = "r23_filter_bool_float_numeric_eq"
+args = ["config", "configurations", "list", "--filter=is_active=1.0", "--format=value(name)"]
+
+[[cases]]
+name = "r23_filter_nested_empty_parens"
+args = ["config", "configurations", "list", "--filter=(())", "--format=value(name)"]
+
+[[cases]]
+name = "r23_filter_bare_dash_noop"
+args = ["config", "configurations", "list", "--filter=-", "--format=value(name)"]
+
+[[cases]]
+name = "r23_filter_top_level_firstof_predicate"
+args = ["config", "configurations", "list", "--filter=firstof(properties.compute.zone, name)", "--format=value(name)"]
+
+[[cases]]
+name = "r23_filter_malformed_dotted_key_rejected"
+args = ["config", "configurations", "list", "--filter=.name=default"]
+check_stderr = false
+
+[[cases]]
+name = "r23_format_same_format_alias_key_only"
+args = ["config", "configurations", "list", "--format=value:(name:alias=N)(N)"]
+
+[[cases]]
+name = "r23_format_same_format_inline_alias"
+args = ["config", "configurations", "list", "--format=value(name:alias=N, N)"]
+
+[[cases]]
+name = "r23_format_extract_default_header"
+args = ["config", "configurations", "list", "--format=table(extract(is_active, name))"]
+
+[[cases]]
+name = "r23_format_float_precision_zero"
+args = ["config", "configurations", "list", "--format=value(name.sub('default','3.14159').float(precision=0))"]
+
+[[cases]]
+name = "r23_format_float_percent_spec"
+args = ["config", "configurations", "list", "--format=value(name.sub('default','3.14159').float(precision=2,spec='%'))"]
+
+[[cases]]
+name = "r23_format_duration_tiny_rounds_to_P0"
+args = ["config", "configurations", "list", "--format=value(name.sub('default','0.0001').duration(precision=3))"]
+
+[[cases]]
+name = "r23_format_yaml_null_unquoted"
+args = ["config", "configurations", "list", "--format=yaml[null=null](properties.core.project)"]
+
+[[cases]]
+name = "r23_format_yaml_invalid_version_rc1"
+args = ["config", "configurations", "list", "--format=yaml[version=bad]"]
+check_stderr = false
+
+[[cases]]
+name = "r23_format_diff_invalid_format_rc1"
+args = ["config", "configurations", "list", "--format=diff[format=badfmt](name,is_active)"]
+check_stderr = false
+
+[[cases]]
+name = "r23_format_object_newline_terminator"
+args = ["components", "repositories", "list", "--format=object[terminator='\\n']"]
+extra_env = { CLOUDSDK_COMPONENT_MANAGER_ADDITIONAL_REPOSITORIES = "https://r1.example/c.json" }
+
+[[cases]]
+name = "r23_format_sub_ignorecase_no_is_true"
+args = ["config", "configurations", "list", "--format=value(name.sub('DEFAULT','X',ignorecase=no))"]
+
+[[cases]]
+name = "r23_info_additional_repos_json"
+args = ["info", "--format=json(installation.additional_repos)"]
+extra_env = { CLOUDSDK_COMPONENT_MANAGER_ADDITIONAL_REPOSITORIES = "https://r1.example/c.json,https://r2.example/c.json" }
+
+[[cases]]
+name = "r23_components_repos_list_json"
+args = ["components", "repositories", "list", "--format=json"]
+extra_env = { CLOUDSDK_COMPONENT_MANAGER_ADDITIONAL_REPOSITORIES = "https://r1.example/c.json,https://r2.example/c.json" }
+
+[[cases]]
+name = "r23_dns_policies_list_rejects_short_z"
+args = ["dns", "policies", "list", "-z"]
+check_stderr = false
+
+[[cases]]
+name = "r23_compute_instances_list_unknown_bool_val_rc2"
+args = ["compute", "instances", "list", "--no-bogus=123"]
+check_stderr = false
+
+[[cases]]
+name = "r23_iam_roles_describe_rejects_project_prefix"
+args = ["iam", "roles", "describe", "projects/p1/roles/r1"]
+check_stderr = false
+
+[[cases]]
+name = "r23_auth_print_access_token_subsecond_lifetime"
+args = ["auth", "print-access-token", "--lifetime=0.5s"]
+check_stderr = false

@@ -147,6 +147,75 @@ pub fn run_docker_credential(args: &[String], is_gcr: bool) -> i32 {
         "_dcgcloud_token"
     };
 
+    // Upstream `bin/docker-credential-gcloud` -> `gcloud auth docker-helper METHOD [GCLOUD_WIDE_FLAG ...]`:
+    // parse gcloud global flags and reject unrecognized flags / extra positionals with exit code 2.
+    let mut gflags = GlobalFlags::default();
+    if !is_gcr && !matches!(sub, "" | "-h" | "--help") {
+        let mut extra_bad: Vec<String> = Vec::new();
+        let mut i = 1usize;
+        while i < args.len() {
+            let a = args[i].as_str();
+            if matches!(a, "-h" | "--help") {
+                println!(
+                    "NAME\n    gcloud auth docker-helper - a Docker credential helper to provide access to\n        GCR repositories\n\nSYNOPSIS\n    gcloud auth docker-helper METHOD [GCLOUD_WIDE_FLAG ...]\n"
+                );
+                return 0;
+            }
+            if let Some(v) = a.strip_prefix("--project=") {
+                gflags.project = Some(v.to_string());
+            } else if a == "--project" && i + 1 < args.len() {
+                i += 1;
+                gflags.project = Some(args[i].clone());
+            } else if let Some(v) = a.strip_prefix("--account=") {
+                gflags.account = Some(v.to_string());
+            } else if a == "--account" && i + 1 < args.len() {
+                i += 1;
+                gflags.account = Some(args[i].clone());
+            } else if let Some(v) = a.strip_prefix("--configuration=") {
+                gflags.configuration = Some(v.to_string());
+            } else if a == "--configuration" && i + 1 < args.len() {
+                i += 1;
+                gflags.configuration = Some(args[i].clone());
+            } else if let Some(v) = a.strip_prefix("--access-token-file=") {
+                gflags.access_token_file = Some(v.to_string());
+            } else if a == "--access-token-file" && i + 1 < args.len() {
+                i += 1;
+                gflags.access_token_file = Some(args[i].clone());
+            } else if let Some(v) = a.strip_prefix("--impersonate-service-account=") {
+                gflags.impersonate_service_account = Some(v.to_string());
+            } else if a == "--impersonate-service-account" && i + 1 < args.len() {
+                i += 1;
+                gflags.impersonate_service_account = Some(args[i].clone());
+            } else if let Some(v) = a.strip_prefix("--verbosity=") {
+                gflags.verbosity = Some(v.to_string());
+            } else if a == "--verbosity" && i + 1 < args.len() {
+                i += 1;
+                gflags.verbosity = Some(args[i].clone());
+            } else if matches!(
+                a,
+                "-q" | "--quiet"
+                    | "--log-http"
+                    | "--no-log-http"
+                    | "--user-output-enabled"
+                    | "--no-user-output-enabled"
+            ) {
+                if matches!(a, "-q" | "--quiet") {
+                    gflags.quiet = true;
+                }
+            } else {
+                extra_bad.push(a.to_string());
+            }
+            i += 1;
+        }
+        if !extra_bad.is_empty() {
+            eprintln!(
+                "ERROR: (gcloud.auth.docker-helper) unrecognized arguments: {}",
+                extra_bad.join(" ")
+            );
+            return 2;
+        }
+    }
+
     match sub {
         "-h" | "--help" => {
             if is_gcr {
@@ -171,8 +240,7 @@ pub fn run_docker_credential(args: &[String], is_gcr: bool) -> i32 {
             let mut input = String::new();
             let _ = std::io::stdin().read_to_string(&mut input);
             let server = input.trim();
-            let ctx =
-                RuntimeContext::new(GlobalFlags::default(), "gcloud.auth.docker-helper".into());
+            let ctx = RuntimeContext::new(gflags, "gcloud.auth.docker-helper".into());
             // Upstream `docker_helper.py`: checks active account FIRST and prints the
             // credential-helper error to stdout (as expected by Docker CLI) before checking the registry.
             if !is_gcr

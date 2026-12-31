@@ -128,10 +128,8 @@ impl HttpClient {
         let dry_run = std::env::var("CLOUDSDK_CORE_DRY_RUN").as_deref() == Ok("1");
         let timeout_secs = match ctx.config.get_property("core", "http_timeout", &ctx.flags) {
             Some(raw) => {
-                let parsed = raw
-                    .trim()
-                    .parse::<i64>()
-                    .map_err(|_| GcloudError::CommandError {
+                let parsed =
+                    gcloud_core::parse_py_int(&raw).ok_or_else(|| GcloudError::CommandError {
                         command: ctx.command_dot_path.clone(),
                         message: format!(
                             "The property [core/http_timeout] must have an integer value: [{raw}]."
@@ -1037,7 +1035,9 @@ fn build_http1_request_bytes(
         out.extend_from_slice(v.as_bytes());
         out.extend_from_slice(b"\r\n");
     }
-    if cl_count == 0 && !body.is_empty() {
+    // RFC 9110 §8.6: always emit `Content-Length` for non-empty bodies AND empty-body POST/PUT/PATCH
+    // (required by strict servers such as AWS IMDSv2 `PUT /latest/api/token` which return HTTP 411).
+    if cl_count == 0 && (!body.is_empty() || matches!(method, "POST" | "PUT" | "PATCH")) {
         out.extend_from_slice(b"Content-Length: ");
         out.extend_from_slice(body.len().to_string().as_bytes());
         out.extend_from_slice(b"\r\n");
@@ -1836,7 +1836,7 @@ fn resolve_gcloud_proxy_config(ctx: &RuntimeContext) -> Result<Option<ProxyConfi
         )));
     }
     let parsed_port = if let Some(ref port_str) = proxy_port_raw {
-        let p_i64 = port_str.parse::<i64>().map_err(|_| {
+        let p_i64 = gcloud_core::parse_py_int(port_str).ok_or_else(|| {
             GcloudError::Message(format!(
                 "The property [proxy/port] must have an integer value: [{port_str}]."
             ))
@@ -2446,14 +2446,11 @@ fn should_bypass_proxy(host: &str, port: u16) -> bool {
         .unwrap_or(host)
         .to_ascii_lowercase();
     let target_ip = clean.parse::<std::net::IpAddr>().ok();
+    // Match Python `urllib.request.getproxies_environment()` / `requests.utils.should_bypass_proxies`:
+    // lowercase `no_proxy` takes exclusive precedence even when set to `""` (bypass nothing).
     let no_proxy = std::env::var("no_proxy")
         .ok()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            std::env::var("NO_PROXY")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-        });
+        .or_else(|| std::env::var("NO_PROXY").ok());
     if let Some(no_proxy) = no_proxy {
         for entry in no_proxy.split(',') {
             let e = entry.trim();

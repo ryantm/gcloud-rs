@@ -741,6 +741,93 @@ fn render_bq_sparse_table(headers: &[&str], rows: &[Vec<String>]) -> String {
         let rem = w.saturating_sub(len);
         format!(" {}{} ", s, " ".repeat(rem))
     };
+    let pad_right = |s: &str, w: usize| -> String {
+        let len = s.chars().count();
+        let rem = w.saturating_sub(len);
+        format!(" {}{} ", " ".repeat(rem), s)
+    };
+    render_bq_sparse_table_impl(headers, rows, None, pad_center, pad_left, pad_right)
+}
+
+fn render_bq_sparse_table_with_types(
+    headers: &[&str],
+    col_types: &[String],
+    rows: &[Vec<String>],
+) -> String {
+    let mut widths: Vec<usize> = headers
+        .iter()
+        .map(|h| h.lines().map(|l| l.chars().count()).max().unwrap_or(0))
+        .collect();
+    for r in rows {
+        for (i, cell) in r.iter().enumerate() {
+            if i < widths.len() {
+                let w = cell.lines().map(|l| l.chars().count()).max().unwrap_or(0);
+                widths[i] = widths[i].max(w);
+            }
+        }
+    }
+    let pad_center = |s: &str, w: usize| -> String {
+        let len = s.chars().count();
+        let rem = w.saturating_sub(len);
+        let left = rem / 2;
+        let right = rem - left;
+        format!(" {}{}{} ", " ".repeat(left), s, " ".repeat(right))
+    };
+    let pad_left = |s: &str, w: usize| -> String {
+        let len = s.chars().count();
+        let rem = w.saturating_sub(len);
+        format!(" {}{} ", s, " ".repeat(rem))
+    };
+    let pad_right = |s: &str, w: usize| -> String {
+        let len = s.chars().count();
+        let rem = w.saturating_sub(len);
+        format!(" {}{} ", " ".repeat(rem), s)
+    };
+    render_bq_sparse_table_impl(
+        headers,
+        rows,
+        Some((col_types, &widths)),
+        pad_center,
+        pad_left,
+        pad_right,
+    )
+}
+
+fn render_bq_sparse_table_impl<FC, FL, FR>(
+    headers: &[&str],
+    rows: &[Vec<String>],
+    types_and_widths: Option<(&[String], &[usize])>,
+    pad_center: FC,
+    pad_left: FL,
+    pad_right: FR,
+) -> String
+where
+    FC: Fn(&str, usize) -> String,
+    FL: Fn(&str, usize) -> String,
+    FR: Fn(&str, usize) -> String,
+{
+    let computed_widths: Vec<usize>;
+    let widths: &[usize] = if let Some((_, w)) = types_and_widths {
+        w
+    } else {
+        computed_widths = {
+            let mut w: Vec<usize> = headers
+                .iter()
+                .map(|h| h.lines().map(|l| l.chars().count()).max().unwrap_or(0))
+                .collect();
+            for r in rows {
+                for (i, cell) in r.iter().enumerate() {
+                    if i < w.len() {
+                        let cw = cell.lines().map(|l| l.chars().count()).max().unwrap_or(0);
+                        w[i] = w[i].max(cw);
+                    }
+                }
+            }
+            w
+        };
+        &computed_widths
+    };
+    let col_types = types_and_widths.map(|(ct, _)| ct);
     let mut out = String::new();
     // Header lines (centered)
     let hdr_lines: Vec<Vec<&str>> = headers
@@ -762,12 +849,12 @@ fn render_bq_sparse_table(headers: &[&str], rows: &[Vec<String>]) -> String {
     }
     // Dashed separator row (`' '.join([''] + ['-'*(w+2) ...] + [''])`)
     out.push(' ');
-    for w in &widths {
+    for w in widths {
         out.push_str(&"-".repeat(w + 2));
         out.push(' ');
     }
     out.push('\n');
-    // Data rows (multi-line, top-aligned, left-justified)
+    // Data rows (upstream `table_formatter.py`: left-align STRING, right-align all other types)
     for r in rows {
         let cell_lines: Vec<Vec<&str>> = (0..headers.len())
             .map(|i| {
@@ -781,7 +868,14 @@ fn render_bq_sparse_table(headers: &[&str], rows: &[Vec<String>]) -> String {
             out.push(' ');
             for (i, ls) in cell_lines.iter().enumerate() {
                 let text = ls.get(li).copied().unwrap_or("");
-                out.push_str(&pad_left(text, widths[i]));
+                let right_align = col_types
+                    .and_then(|ct| ct.get(i))
+                    .is_some_and(|t| t != "STRING");
+                if right_align {
+                    out.push_str(&pad_right(text, widths[i]));
+                } else {
+                    out.push_str(&pad_left(text, widths[i]));
+                }
                 out.push(' ');
             }
             out.push('\n');
@@ -803,6 +897,11 @@ fn format_bq_list_output(
         .as_deref()
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty());
+    // Upstream `platform/bq/frontend/command_list.py:702-709`: skip printing entirely when
+    // `results` is empty (emitting empty stdout even for `--format=json`/`prettyjson`).
+    if items.is_empty() {
+        return String::new();
+    }
     match explicit_fmt.as_deref() {
         Some("none") => return String::new(),
         Some("json") => {
@@ -820,9 +919,6 @@ fn format_bq_list_output(
             );
         }
         _ => {}
-    }
-    if items.is_empty() {
-        return String::new();
     }
     match explicit_fmt.as_deref() {
         Some("none" | "json" | "prettyjson") => unreachable!(),
@@ -2777,7 +2873,7 @@ fn execute_bq(
                             .collect()
                     })
                     .collect();
-                return Ok(render_bq_sparse_table(&hdrs, &srows));
+                return Ok(render_bq_sparse_table_with_types(&hdrs, &col_types, &srows));
             }
             if explicit_fmt.as_deref() == Some("csv")
                 && let Some(fields) = val.pointer("/schema/fields").and_then(|f| f.as_array())
@@ -2910,13 +3006,8 @@ fn render_bq_pretty_table(col_names: &[String], col_types: &[String], rows: &[Va
             out.push('|');
             for (i, ls) in lines_per_col.iter().enumerate() {
                 let text = ls.get(li).copied().unwrap_or("");
-                let is_num = col_types.get(i).is_some_and(|t| {
-                    matches!(
-                        t.as_str(),
-                        "INTEGER" | "INT64" | "FLOAT" | "FLOAT64" | "NUMERIC" | "BIGNUMERIC"
-                    )
-                });
-                out.push_str(&pad_cell(text, widths[i], is_num));
+                let right_align = col_types.get(i).is_some_and(|t| t != "STRING");
+                out.push_str(&pad_cell(text, widths[i], right_align));
                 out.push('|');
             }
             out.push('\n');

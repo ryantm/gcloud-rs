@@ -233,6 +233,8 @@ pub struct DeclarativeCommandSpec {
     #[serde(default)]
     pub iam_policy_version: Option<u8>,
     #[serde(default)]
+    pub track_iam_policy_versions: BTreeMap<ReleaseTrack, u8>,
+    #[serde(default)]
     pub iam_get_policy_version_path: Option<String>,
     #[serde(default)]
     pub iam_set_policy_request_path: Option<String>,
@@ -295,6 +297,9 @@ pub struct DeclarativeCommandSpec {
     /// Structured `type: { arg_dict: { spec: [...] } }` field specs keyed by `param.arg_name`.
     #[serde(default)]
     pub arg_dict_specs: BTreeMap<String, Vec<ArgDictSpecField>>,
+    /// Recursive protobuf/YAML schemas for `arg_object` parameters keyed by `param.arg_name`.
+    #[serde(default)]
+    pub arg_object_schemas: BTreeMap<String, Vec<ArgObjectFieldSchema>>,
     /// True when a `SynthesizedPython` command's flags were backfilled from `STATIC_COMPLETION_CLI_TREE`.
     #[serde(default)]
     pub tree_flags_validated: bool,
@@ -324,6 +329,18 @@ pub struct ArgDictSpecField {
     pub required: bool,
     #[serde(default)]
     pub choices: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArgObjectFieldSchema {
+    pub name: String,
+    pub api_field: String,
+    pub kind: String,
+    pub repeated: bool,
+    #[serde(default)]
+    pub choices: BTreeMap<String, String>,
+    #[serde(default)]
+    pub subfields: Vec<ArgObjectFieldSchema>,
 }
 
 fn default_true() -> bool {

@@ -11,7 +11,7 @@ pub mod services_iam;
 pub mod storage;
 
 use gcloud_auth::AuthManager;
-use gcloud_core::{Result, RuntimeContext};
+use gcloud_core::{GcloudError, Result, RuntimeContext};
 use gcloud_declarative::ParsedCmdArgs;
 use gcloud_format::DisplayOptions;
 use gcloud_http::{HttpClient, build_query_string, format_api_error};
@@ -52,6 +52,68 @@ impl CommandOutput {
             stdout_bytes: None,
             stderr,
             exit_code: 0,
+        }
+    }
+}
+
+/// Upstream `console_io.PromptContinue(default=default_yes, cancel_on_no=True,
+/// throw_if_unattended=throw_if_unattended)`: skips prompting when `--quiet` or
+/// `core/disable_prompts` is set, reads stdin before TTY checks so piped responses work,
+/// loops on invalid input printing `Please enter 'y' or 'n':  `, and accepts `default_yes`
+/// on empty line (or EOF when `!throw_if_unattended`).
+pub(crate) fn prompt_continue(
+    ctx: &RuntimeContext,
+    prompt_str: &str,
+    default_yes: bool,
+    throw_if_unattended: bool,
+) -> Result<()> {
+    if ctx.flags.quiet || ctx.config.get_bool("core", "disable_prompts", &ctx.flags) {
+        return Ok(());
+    }
+    use std::io::{IsTerminal, Write};
+    let suffix = if default_yes { "(Y/n)" } else { "(y/N)" };
+    let _ = write!(std::io::stderr(), "{prompt_str} {suffix}?  ");
+    let _ = std::io::stderr().flush();
+    loop {
+        let mut answer = String::new();
+        let n = std::io::stdin().read_line(&mut answer).unwrap_or(0);
+        if n == 0 {
+            if throw_if_unattended && !std::io::stdin().is_terminal() {
+                return Err(GcloudError::CommandError {
+                    command: ctx.command_dot_path.clone(),
+                    message: "This prompt could not be answered because you are not in an interactive session. You can re-run the command with the --quiet flag to accept default answers for all prompts.".into(),
+                });
+            }
+            if default_yes {
+                return Ok(());
+            }
+            return Err(GcloudError::CommandError {
+                command: ctx.command_dot_path.clone(),
+                message: "Aborted by user.".into(),
+            });
+        }
+        let low = answer.trim().to_ascii_lowercase();
+        if low.is_empty() {
+            if default_yes {
+                return Ok(());
+            }
+            return Err(GcloudError::CommandError {
+                command: ctx.command_dot_path.clone(),
+                message: "Aborted by user.".into(),
+            });
+        }
+        match low.as_str() {
+            "y" | "yes" => return Ok(()),
+            "n" | "no" => {
+                return Err(GcloudError::CommandError {
+                    command: ctx.command_dot_path.clone(),
+                    message: "Aborted by user.".into(),
+                });
+            }
+            _ => {
+                let _ = write!(std::io::stderr(), "Please enter 'y' or 'n':  ");
+                let _ = std::io::stderr().flush();
+            }
         }
     }
 }

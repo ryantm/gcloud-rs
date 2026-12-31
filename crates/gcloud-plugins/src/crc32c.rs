@@ -44,6 +44,8 @@ pub fn crc32c_base64(hash: u32) -> String {
 }
 
 fn parse_go_int64(raw: &str) -> std::result::Result<i64, ()> {
+    // Match Go 1.13+ `strconv.ParseInt(s, 0, 64)`: optional sign, base prefix (`0x`/`0o`/`0b`/`0`),
+    // single `_` digit separators, and full `i64::MIN` (`-9223372036854775808`) range.
     let s = raw.trim();
     if s.is_empty() {
         return Err(());
@@ -55,23 +57,56 @@ fn parse_go_int64(raw: &str) -> std::result::Result<i64, ()> {
     } else {
         (false, s)
     };
-    let (radix, digits) =
+    let (radix, raw_digits, allow_leading_us) =
         if let Some(h) = rest.strip_prefix("0x").or_else(|| rest.strip_prefix("0X")) {
-            (16, h)
+            (16, h, true)
         } else if let Some(o) = rest.strip_prefix("0o").or_else(|| rest.strip_prefix("0O")) {
-            (8, o)
+            (8, o, true)
         } else if let Some(b) = rest.strip_prefix("0b").or_else(|| rest.strip_prefix("0B")) {
-            (2, b)
+            (2, b, true)
         } else if rest.len() > 1 && rest.starts_with('0') {
-            (8, &rest[1..])
+            (8, &rest[1..], true)
         } else {
-            (10, rest)
+            (10, rest, false)
         };
+    if raw_digits.is_empty()
+        || raw_digits.ends_with('_')
+        || (!allow_leading_us && raw_digits.starts_with('_'))
+    {
+        return Err(());
+    }
+    let mut digits = String::with_capacity(raw_digits.len());
+    let mut prev_us = false;
+    for ch in raw_digits.chars() {
+        if ch == '_' {
+            if prev_us {
+                return Err(());
+            }
+            prev_us = true;
+        } else if ch.is_digit(radix) {
+            prev_us = false;
+            digits.push(ch);
+        } else {
+            return Err(());
+        }
+    }
     if digits.is_empty() {
         return Err(());
     }
-    let mag = i64::from_str_radix(digits, radix).map_err(|_| ())?;
-    Ok(if neg { mag.saturating_neg() } else { mag })
+    let mag = u64::from_str_radix(&digits, radix).map_err(|_| ())?;
+    if neg {
+        if mag == (i64::MAX as u64) + 1 {
+            Ok(i64::MIN)
+        } else if mag <= i64::MAX as u64 {
+            Ok(-(mag as i64))
+        } else {
+            Err(())
+        }
+    } else if mag <= i64::MAX as u64 {
+        Ok(mag as i64)
+    } else {
+        Err(())
+    }
 }
 
 fn parse_go_bool(raw: &str) -> std::result::Result<bool, ()> {

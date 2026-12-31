@@ -364,7 +364,7 @@ fn round18_bq_show_job_empty_ls_schema_and_query_jobs_insert() {
         .unwrap();
     h2.join().unwrap();
     assert_eq!(empty_ls.status.code(), Some(0));
-    assert_eq!(String::from_utf8_lossy(&empty_ls.stdout), "[]\n");
+    assert_eq!(String::from_utf8_lossy(&empty_ls.stdout), "");
 
     // 3. bq show --schema on table without schema exits 1 with message
     let (base3, _cap3, h3) = spawn_capture_server(vec![(

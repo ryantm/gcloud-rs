@@ -6,16 +6,68 @@ use std::io::Read;
 pub fn run_git_credential(args: &[String]) -> i32 {
     let mut action: Option<&str> = None;
     let mut extra_pos: Vec<&str> = Vec::new();
+    let mut gflags = GlobalFlags::default();
     // Upstream `bin/git-credential-gcloud.sh` invokes `gcloud auth git-helper --ignore-unknown "$@"`,
-    // so `--ignore-unknown` defaults to `true` unless overridden by `--no-ignore-unknown`.
+    // so `--ignore-unknown` defaults to `true` unless overridden by `--no-ignore-unknown`, and
+    // standard gcloud global flags are accepted.
     let mut ignore_unknown = true;
-    for a in args {
-        match a.as_str() {
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
             "--ignore-unknown" => ignore_unknown = true,
             "--no-ignore-unknown" => ignore_unknown = false,
             "-h" | "--help" => {
                 println!("Usage: gcloud auth git-helper METHOD [--ignore-unknown]");
                 return 0;
+            }
+            "-q" | "--quiet" => gflags.quiet = true,
+            "--log-http"
+            | "--no-log-http"
+            | "--user-output-enabled"
+            | "--no-user-output-enabled" => {}
+            "--project" if i + 1 < args.len() => {
+                i += 1;
+                gflags.project = Some(args[i].clone());
+            }
+            "--account" if i + 1 < args.len() => {
+                i += 1;
+                gflags.account = Some(args[i].clone());
+            }
+            "--configuration" if i + 1 < args.len() => {
+                i += 1;
+                gflags.configuration = Some(args[i].clone());
+            }
+            "--access-token-file" if i + 1 < args.len() => {
+                i += 1;
+                gflags.access_token_file = Some(args[i].clone());
+            }
+            "--impersonate-service-account" if i + 1 < args.len() => {
+                i += 1;
+                gflags.impersonate_service_account = Some(args[i].clone());
+            }
+            "--verbosity" if i + 1 < args.len() => {
+                i += 1;
+                gflags.verbosity = Some(args[i].clone());
+            }
+            s if s.starts_with("--project=") => {
+                gflags.project = Some(s["--project=".len()..].to_string());
+            }
+            s if s.starts_with("--account=") => {
+                gflags.account = Some(s["--account=".len()..].to_string());
+            }
+            s if s.starts_with("--configuration=") => {
+                gflags.configuration = Some(s["--configuration=".len()..].to_string());
+            }
+            s if s.starts_with("--access-token-file=") => {
+                gflags.access_token_file = Some(s["--access-token-file=".len()..].to_string());
+            }
+            s if s.starts_with("--impersonate-service-account=") => {
+                gflags.impersonate_service_account =
+                    Some(s["--impersonate-service-account=".len()..].to_string());
+            }
+            s if s.starts_with("--verbosity=") => {
+                gflags.verbosity = Some(s["--verbosity=".len()..].to_string());
             }
             s if s.starts_with('-') => {
                 eprintln!("ERROR: (gcloud.auth.git-helper) unrecognized arguments: {s}");
@@ -29,6 +81,7 @@ pub fn run_git_credential(args: &[String]) -> i32 {
                 }
             }
         }
+        i += 1;
     }
     if !extra_pos.is_empty() {
         eprintln!(
@@ -60,11 +113,13 @@ pub fn run_git_credential(args: &[String]) -> i32 {
     let mut host: Option<String> = None;
     for raw_line in input.lines() {
         let line = raw_line.trim_end_matches('\r');
-        if line.trim().is_empty() {
+        // Upstream `git_helper.py:53`: `_BLANK_LINE_RE = re.compile(r'^ *$')` only skips
+        // space-only lines (rejecting tab-only `\t` lines with exit code 1).
+        if line.bytes().all(|b| b == b' ') {
             continue;
         }
         let Some((k, v)) = line.split_once('=') else {
-            eprintln!("ERROR: (gcloud.auth.git-helper) Invalid input line [{line}].");
+            eprintln!("ERROR: (gcloud.auth.git-helper) Invalid input line format: [{line}].");
             return 1;
         };
         // Upstream `git_helper.py:_ParseInput` preserves leading/trailing whitespace on key names
@@ -88,10 +143,19 @@ pub fn run_git_credential(args: &[String]) -> i32 {
         eprintln!("ERROR: (gcloud.auth.git-helper) Invalid protocol [{proto}].");
         return 1;
     }
-    let Some(raw_host) = host.as_deref().filter(|h| !h.is_empty()) else {
+    // Upstream `git_helper.py`: check `'host' not in info` (empty `host=` proceeds to
+    // `_ValidateHost("")`, which exits 0 with `--ignore-unknown` and 1 with `--no-ignore-unknown`).
+    let Some(raw_host) = host.as_deref() else {
         eprintln!("ERROR: (gcloud.auth.git-helper) Required key [host] missing.");
         return 1;
     };
+    if raw_host.is_empty() {
+        if !ignore_unknown {
+            eprintln!("ERROR: (gcloud.auth.git-helper) Unknown host [].");
+            return 1;
+        }
+        return 0;
+    }
     // Reject obviously malformed host characters (userinfo, path, query, fragment, whitespace, controls)
     // before domain matching. Note: check exact `core/credentialed_hosted_repo_domains` BEFORE
     // rejecting uppercase or `:port` so custom hosted domains like `MyGit.Corp:8443` work while
@@ -107,7 +171,7 @@ pub fn run_git_credential(args: &[String]) -> i32 {
         return 0;
     }
 
-    let ctx = RuntimeContext::new(GlobalFlags::default(), "gcloud.auth.git-helper".into());
+    let ctx = RuntimeContext::new(gflags, "gcloud.auth.git-helper".into());
     let extra_domains = ctx
         .config
         .get_property("core", "credentialed_hosted_repo_domains", &ctx.flags)
