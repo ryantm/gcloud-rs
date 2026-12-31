@@ -120,7 +120,7 @@ fn format_readable_size(bytes: u64) -> String {
 }
 
 fn format_bucket_full_metadata(bname: &str, b: &serde_json::Value) -> String {
-    let mut out = format!("gs://{bname}/ :\n");
+    let mut out = format!("gs://{bname}/:\n");
     let mut push_kv = |label: &str, val: String| {
         out.push_str(&format!("  {label:<29}{val}\n"));
     };
@@ -128,73 +128,70 @@ fn format_bucket_full_metadata(bname: &str, b: &serde_json::Value) -> String {
         .get("storageClass")
         .and_then(|v| v.as_str())
         .unwrap_or("None");
-    push_kv("Storage class:", st_class.to_string());
+    push_kv("Storage Class:", st_class.to_string());
     let loc_type = b
         .get("locationType")
         .and_then(|v| v.as_str())
         .unwrap_or("None");
-    push_kv("Location type:", loc_type.to_string());
+    push_kv("Location Type:", loc_type.to_string());
     let loc = b.get("location").and_then(|v| v.as_str()).unwrap_or("None");
-    push_kv("Location constraint:", loc.to_string());
+    push_kv("Location Constraint:", loc.to_string());
     let ver = b
         .get("versioning")
         .and_then(|v| v.get("enabled"))
         .and_then(|v| v.as_bool())
         .map(|b| if b { "True" } else { "False" })
         .unwrap_or("None");
-    push_kv("Versioning enabled:", ver.to_string());
+    push_kv("Versioning Enabled:", ver.to_string());
     let logging = if b.get("logging").is_some_and(|v| !v.is_null()) {
         "Present"
     } else {
         "None"
     };
-    push_kv("Logging configuration:", logging.to_string());
+    push_kv("Logging Configuration:", logging.to_string());
     let website = if b.get("website").is_some_and(|v| !v.is_null()) {
         "Present"
     } else {
         "None"
     };
-    push_kv("Website configuration:", website.to_string());
-    let cors = if b
+    push_kv("Website Configuration:", website.to_string());
+    let cors = b
         .get("cors")
-        .and_then(|v| v.as_array())
-        .is_some_and(|a| !a.is_empty())
-    {
-        "Present"
-    } else {
-        "None"
-    };
-    push_kv("CORS configuration:", cors.to_string());
+        .filter(|v| !v.is_null())
+        .map(|v| serde_json::to_string(v).unwrap_or_else(|_| "[]".into()))
+        .unwrap_or_else(|| "[]".to_string());
+    push_kv("CORS Configuration:", cors);
     let lifecycle = if b.get("lifecycle").is_some_and(|v| !v.is_null()) {
         "Present"
     } else {
         "None"
     };
-    push_kv("Lifecycle configuration:", lifecycle.to_string());
+    push_kv("Lifecycle Configuration:", lifecycle.to_string());
     let req_pays = b
         .get("billing")
         .and_then(|v| v.get("requesterPays"))
         .and_then(|v| v.as_bool())
         .map(|b| if b { "True" } else { "False" })
         .unwrap_or("None");
-    push_kv("Requester Pays enabled:", req_pays.to_string());
-    let labels = b
+    push_kv("Requester Pays Enabled:", req_pays.to_string());
+    if let Some(lbls) = b
         .get("labels")
-        .filter(|v| !v.is_null())
-        .map(|v| serde_json::to_string(v).unwrap_or_else(|_| "None".into()))
-        .unwrap_or_else(|| "None".to_string());
-    push_kv("Labels:", labels);
+        .filter(|v| v.as_object().is_some_and(|m| !m.is_empty()))
+    {
+        let labels = serde_json::to_string(lbls).unwrap_or_else(|_| "{}".into());
+        push_kv("Labels:", labels);
+    }
     let kms = b
         .get("encryption")
         .and_then(|v| v.get("defaultKmsKeyName"))
         .and_then(|v| v.as_str())
         .unwrap_or("None");
-    push_kv("Default KMS key:", kms.to_string());
+    push_kv("Default KMS Key:", kms.to_string());
     if let Some(t) = b.get("timeCreated").and_then(|v| v.as_str()) {
-        push_kv("Time created:", format_storage_ls_utc(t));
+        push_kv("Time Created:", format_storage_ls_utc(t));
     }
     if let Some(t) = b.get("updated").and_then(|v| v.as_str()) {
-        push_kv("Time updated:", format_storage_ls_utc(t));
+        push_kv("Time Updated:", format_storage_ls_utc(t));
     }
     if let Some(mg) = b.get("metageneration") {
         let ms = mg
@@ -210,25 +207,23 @@ fn format_bucket_full_metadata(bname: &str, b: &serde_json::Value) -> String {
         .and_then(|v| v.as_bool())
         .map(|b| if b { "True" } else { "False" })
         .unwrap_or("False");
-    push_kv("Bucket Policy Only enabled:", ubla.to_string());
+    push_kv("Bucket Policy Only Enabled:", ubla.to_string());
     let pap = b
         .get("iamConfiguration")
         .and_then(|v| v.get("publicAccessPrevention"))
         .and_then(|v| v.as_str())
         .unwrap_or("inherited");
-    push_kv("Public access prevention:", pap.to_string());
+    push_kv("Public Access Prevention:", pap.to_string());
     let acl = b
         .get("acl")
         .filter(|v| !v.is_null())
         .map(|v| serde_json::to_string(v).unwrap_or_else(|_| "[]".into()))
         .unwrap_or_else(|| "[]".to_string());
     push_kv("ACL:", acl);
-    let dacl = b
-        .get("defaultObjectAcl")
-        .filter(|v| !v.is_null())
-        .map(|v| serde_json::to_string(v).unwrap_or_else(|_| "[]".into()))
-        .unwrap_or_else(|| "[]".to_string());
-    push_kv("Default ACL:", dacl);
+    if let Some(dacl_v) = b.get("defaultObjectAcl").filter(|v| !v.is_null()) {
+        let dacl = serde_json::to_string(dacl_v).unwrap_or_else(|_| "[]".into());
+        push_kv("Default ACL:", dacl);
+    }
     out
 }
 
@@ -301,7 +296,11 @@ fn storage_ls(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
         let mut stdout = String::new();
         for b in items {
             if let Some(name) = b.get("name").and_then(|v| v.as_str()) {
-                stdout.push_str(&format!("gs://{name}/\n"));
+                if want_full {
+                    stdout.push_str(&format_bucket_full_metadata(name, &b));
+                } else {
+                    stdout.push_str(&format!("gs://{name}/\n"));
+                }
             }
         }
         return Ok(CommandOutput::ok(stdout));
@@ -480,7 +479,8 @@ fn storage_ls(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
     };
 
     let recursive = args.bool_flag("recursive");
-    let all_versions = args.bool_flag("all-versions");
+    // Upstream `gcloud storage rm -r` implies `--all-versions` so versioned objects & buckets delete cleanly
+    let all_versions = args.bool_flag("all-versions") || recursive;
     let mut stdout = String::new();
     let mut json_entries: Vec<serde_json::Value> = Vec::new();
     let mut total_objects: u64 = 0;
@@ -674,9 +674,9 @@ fn storage_ls(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
                     .unwrap_or_else(|| "[]".to_string());
                 stdout.push_str(&format!("  {:<29}{acl_s}\n", "ACL:"));
             } else if want_long {
-                let updated = obj
-                    .get("updated")
-                    .or_else(|| obj.get("timeCreated"))
+                let ts = obj
+                    .get("timeCreated")
+                    .or_else(|| obj.get("updated"))
                     .and_then(|v| v.as_str())
                     .map(format_storage_ls_utc)
                     .unwrap_or_default();
@@ -685,12 +685,20 @@ fn storage_ls(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
                 } else {
                     size.to_string()
                 };
+                let mut line = format!("{size_str:>10}  {ts}  {url}");
+                if all_versions && let Some(mg) = obj.get("metageneration") {
+                    let ms = mg
+                        .as_str()
+                        .map(str::to_string)
+                        .unwrap_or_else(|| mg.to_string());
+                    line.push_str(&format!("  metageneration={ms}"));
+                }
                 if want_etag {
                     let etag = obj.get("etag").and_then(|v| v.as_str()).unwrap_or("");
-                    stdout.push_str(&format!("{size_str:>10}  {updated}  {url}  etag={etag}\n"));
-                } else {
-                    stdout.push_str(&format!("{size_str:>10}  {updated}  {url}\n"));
+                    line.push_str(&format!("  etag={etag}"));
                 }
+                line.push('\n');
+                stdout.push_str(&line);
             } else if want_etag {
                 let etag = obj.get("etag").and_then(|v| v.as_str()).unwrap_or("");
                 stdout.push_str(&format!("{url}  etag={etag}\n"));
@@ -1572,7 +1580,8 @@ fn storage_rm(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
         });
     }
     let recursive = args.bool_flag("recursive");
-    let all_versions = args.bool_flag("all-versions");
+    // Upstream `gcloud storage rm -r` implies `--all-versions` so versioned objects & buckets delete cleanly
+    let all_versions = args.bool_flag("all-versions") || recursive;
     let continue_on_error = args.bool_flag("continue-on-error");
     let mut stderr = String::new();
     let mut had_error = false;

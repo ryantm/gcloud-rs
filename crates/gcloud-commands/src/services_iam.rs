@@ -528,7 +528,7 @@ fn sa_set_iam_policy(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comma
         "iam",
         IAM_V1,
         &format!("{}:setIamPolicy", sa_resource_path(ctx, email)?),
-        "serviceAccount",
+        "service account",
         email,
         policy_file,
     )
@@ -550,7 +550,7 @@ fn sa_add_iam_policy_binding(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Resu
         IAM_V1,
         &format!("{base_path}:getIamPolicy"),
         &format!("{base_path}:setIamPolicy"),
-        "serviceAccount",
+        "service account",
         email,
         args,
         true,
@@ -576,7 +576,7 @@ fn sa_remove_iam_policy_binding(
         IAM_V1,
         &format!("{base_path}:getIamPolicy"),
         &format!("{base_path}:setIamPolicy"),
-        "serviceAccount",
+        "service account",
         email,
         args,
         false,
@@ -775,13 +775,10 @@ fn services_toggle(
             &[("alt", "json")],
             Some(&json!({"serviceIds": args.positionals})),
         )?;
-        let val = poll_su_op(op)?;
-        if ctx.flags.format.is_some() {
-            let opts = make_display_options(ctx, "yaml");
-            return Ok(CommandOutput::ok(format_single(&val, &opts)));
-        }
+        let initial_done = op.get("done").and_then(|d| d.as_bool()).unwrap_or(false);
+        let val = if initial_done { op } else { poll_su_op(op)? };
         let op_name = val.get("name").and_then(|v| v.as_str()).unwrap_or("");
-        let stderr = if ctx.user_output_enabled() && !op_name.is_empty() {
+        let stderr = if ctx.user_output_enabled() && !initial_done && !op_name.is_empty() {
             if is_async {
                 format!(
                     "Asynchronous operation is in progress... Use the following command to wait for its completion:\n gcloud beta services operations wait {op_name}\n"
@@ -792,9 +789,15 @@ fn services_toggle(
         } else {
             String::new()
         };
-        return Ok(CommandOutput::with_stderr(String::new(), stderr));
+        let stdout = if ctx.flags.format.is_some() {
+            let opts = make_display_options(ctx, "none");
+            gcloud_format::format_list(Vec::new(), &opts)
+        } else {
+            String::new()
+        };
+        return Ok(CommandOutput::with_stderr(stdout, stderr));
     }
-    let mut vals = Vec::new();
+    let mut ops_status: Vec<(serde_json::Value, bool)> = Vec::new();
     for svc in &args.positionals {
         crate::validate_resource_id(svc, "SERVICE")?;
         let req_body = if action == "disable" {
@@ -815,19 +818,15 @@ fn services_toggle(
             &[("alt", "json")],
             Some(&req_body),
         )?;
-        vals.push(poll_su_op(op)?);
-    }
-    if ctx.flags.format.is_some() {
-        let opts = make_display_options(ctx, "yaml");
-        if vals.len() == 1 {
-            return Ok(CommandOutput::ok(format_single(&vals[0], &opts)));
-        }
-        return Ok(format_list_with_opts(ctx, vals, &opts));
+        let initial_done = op.get("done").and_then(|d| d.as_bool()).unwrap_or(false);
+        let final_op = if initial_done { op } else { poll_su_op(op)? };
+        ops_status.push((final_op, initial_done));
     }
     let mut stderr = String::new();
     if ctx.user_output_enabled() {
-        for v in &vals {
-            if let Some(op_name) = v.get("name").and_then(|n| n.as_str())
+        for (v, initial_done) in &ops_status {
+            if !initial_done
+                && let Some(op_name) = v.get("name").and_then(|n| n.as_str())
                 && !op_name.is_empty()
             {
                 if is_async {
@@ -840,7 +839,13 @@ fn services_toggle(
             }
         }
     }
-    Ok(CommandOutput::with_stderr(String::new(), stderr))
+    let stdout = if ctx.flags.format.is_some() {
+        let opts = make_display_options(ctx, "none");
+        gcloud_format::format_list(Vec::new(), &opts)
+    } else {
+        String::new()
+    };
+    Ok(CommandOutput::with_stderr(stdout, stderr))
 }
 
 fn billing_accounts_list(ctx: &RuntimeContext) -> Result<CommandOutput> {

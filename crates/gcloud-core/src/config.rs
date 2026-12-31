@@ -93,6 +93,7 @@ impl ConfigStore {
     pub fn validate_active_config(&self) -> Result<()> {
         if self.active_config_name != "NONE" {
             validate_config_name(&self.active_config_name)?;
+            self.validate_active_config_ini()?;
         }
         Ok(())
     }
@@ -206,21 +207,48 @@ impl ConfigStore {
         write_res
     }
 
-    pub fn read_ini_strict(path: &Path) -> Result<BTreeMap<String, BTreeMap<String, String>>> {
+    /// Parse a Python `configparser.ConfigParser(strict=True, empty_lines_in_values=True)` INI file
+    /// WITHOUT resolving interpolation or unescaping `%%` (preserving `[DEFAULT]` separately so
+    /// write round-trips keep untouched raw values verbatim).
+    #[allow(clippy::type_complexity)]
+    fn read_ini_raw_strict(
+        path: &Path,
+    ) -> Result<(
+        BTreeMap<String, String>,
+        BTreeMap<String, BTreeMap<String, String>>,
+    )> {
         let mut raw_sections: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
         let mut defaults: BTreeMap<String, String> = BTreeMap::new();
         let content = match fs::read_to_string(path) {
             Ok(c) => c,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(raw_sections),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok((defaults, raw_sections));
+            }
             Err(e) => return Err(e.into()),
         };
         let content = content.strip_prefix('\u{feff}').unwrap_or(&content);
         let mut current_section: Option<String> = None;
+        let mut seen_sections: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut last_key: Option<(bool, String)> = None;
         for (idx, raw_line) in content.lines().enumerate() {
             let line_no = idx + 1;
             let trimmed = raw_line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            if trimmed.is_empty() {
+                if let Some((is_default, ref lk)) = last_key {
+                    let target_map = if is_default {
+                        Some(&mut defaults)
+                    } else {
+                        current_section
+                            .as_deref()
+                            .and_then(|s| raw_sections.get_mut(s))
+                    };
+                    if let Some(val) = target_map.and_then(|m| m.get_mut(lk)) {
+                        val.push('\n');
+                    }
+                }
+                continue;
+            }
+            if trimmed.starts_with('#') || trimmed.starts_with(';') {
                 continue;
             }
             // Indented continuation line (Python `configparser.ConfigParser` multiline values)
@@ -258,6 +286,12 @@ impl ConfigStore {
                     current_section = Some("DEFAULT".to_string());
                 } else {
                     let canon = crate::properties::canonical_section(sec).to_string();
+                    if !seen_sections.insert(canon.clone()) {
+                        return Err(GcloudError::Message(format!(
+                            "PropertiesParseError: While reading from '{}' [line {line_no}]: section '{sec}' already exists",
+                            path.display()
+                        )));
+                    }
                     raw_sections.entry(canon.clone()).or_default();
                     current_section = Some(canon);
                 }
@@ -294,21 +328,54 @@ impl ConfigStore {
                 )));
             }
             if cur_sec == "DEFAULT" {
+                if defaults.contains_key(&k) {
+                    return Err(GcloudError::Message(format!(
+                        "PropertiesParseError: While reading from '{}' [line {line_no}]: option '{k}' in section 'DEFAULT' already exists",
+                        path.display()
+                    )));
+                }
                 defaults.insert(k.clone(), v);
                 last_key = Some((true, k));
             } else {
-                raw_sections
-                    .entry(cur_sec.clone())
-                    .or_default()
-                    .insert(k.clone(), v);
+                let sec_map = raw_sections.entry(cur_sec.clone()).or_default();
+                if sec_map.contains_key(&k) {
+                    return Err(GcloudError::Message(format!(
+                        "PropertiesParseError: While reading from '{}' [line {line_no}]: option '{k}' in section '{cur_sec}' already exists",
+                        path.display()
+                    )));
+                }
+                sec_map.insert(k.clone(), v);
                 last_key = Some((false, k));
             }
         }
+        for v in defaults.values_mut() {
+            while v.ends_with('\n') {
+                v.pop();
+            }
+        }
+        for map in raw_sections.values_mut() {
+            for v in map.values_mut() {
+                while v.ends_with('\n') {
+                    v.pop();
+                }
+            }
+        }
+        Ok((defaults, raw_sections))
+    }
+
+    pub fn read_ini_strict(path: &Path) -> Result<BTreeMap<String, BTreeMap<String, String>>> {
+        let (defaults, raw_sections) = Self::read_ini_raw_strict(path)?;
         // Apply Python `ConfigParser` basic interpolation (`%(key)s` consulting section + [DEFAULT])
-        // and `%%` -> `%` unescaping. `[DEFAULT]` itself is omitted from returned sections.
+        // and `%%` -> `%` unescaping. Every non-DEFAULT section inherits `[DEFAULT]` options.
         let mut sections: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
         for (sec, map) in &raw_sections {
             let mut resolved_map = BTreeMap::new();
+            for (dk, dv) in &defaults {
+                if !map.contains_key(dk) {
+                    let interp = interpolate_ini_value_strict(dv, map, &defaults, sec, dk, 0)?;
+                    resolved_map.insert(dk.clone(), interp);
+                }
+            }
             for (k, v) in map {
                 let interp = interpolate_ini_value_strict(v, map, &defaults, sec, k, 0)?;
                 resolved_map.insert(k.clone(), interp);
@@ -323,14 +390,17 @@ impl ConfigStore {
     }
 
     pub fn validate_active_config_ini(&self) -> Result<()> {
-        if self.active_config_name != "NONE" && self.validate_active_config().is_ok() {
+        if self.active_config_name != "NONE"
+            && validate_config_name(&self.active_config_name).is_ok()
+        {
             let _ = Self::read_ini_strict(&self.active_config_file())?;
         }
         Ok(())
     }
 
-    pub fn write_ini(
+    fn write_ini_raw(
         path: &Path,
+        defaults: &BTreeMap<String, String>,
         sections: &BTreeMap<String, BTreeMap<String, String>>,
     ) -> Result<()> {
         if let Some(parent) = path.parent() {
@@ -338,6 +408,14 @@ impl ConfigStore {
         }
         let mut out = String::new();
         let mut first = true;
+        if !defaults.is_empty() {
+            first = false;
+            out.push_str("[DEFAULT]\n");
+            for (k, v) in defaults {
+                let formatted = v.replace('\n', "\n\t");
+                out.push_str(&format!("{k} = {formatted}\n"));
+            }
+        }
         for (sec, props) in sections {
             if !first {
                 out.push('\n');
@@ -345,14 +423,7 @@ impl ConfigStore {
             first = false;
             out.push_str(&format!("[{sec}]\n"));
             for (k, v) in props {
-                // Match upstream `_EscapePercentSign`: skip escaping if `%%` is already present.
-                let escaped = if v.contains("%%") {
-                    v.clone()
-                } else {
-                    v.replace('%', "%%")
-                };
-                // Indent continuation lines so Python `configparser.ConfigParser` reads them back.
-                let formatted = escaped.replace('\n', "\n\t");
+                let formatted = v.replace('\n', "\n\t");
                 out.push_str(&format!("{k} = {formatted}\n"));
             }
         }
@@ -401,6 +472,22 @@ impl ConfigStore {
             let _ = fs::remove_file(&tmp_path);
         }
         write_res
+    }
+
+    pub fn write_ini(
+        path: &Path,
+        sections: &BTreeMap<String, BTreeMap<String, String>>,
+    ) -> Result<()> {
+        let mut raw_sections = BTreeMap::new();
+        for (sec, props) in sections {
+            let mut m = BTreeMap::new();
+            for (k, v) in props {
+                let escaped = escape_and_validate_ini_percent(v)?;
+                m.insert(k.clone(), escaped);
+            }
+            raw_sections.insert(sec.clone(), m);
+        }
+        Self::write_ini_raw(path, &BTreeMap::new(), &raw_sections)
     }
 
     pub fn get_property(&self, section: &str, name: &str, flags: &GlobalFlags) -> Option<String> {
@@ -603,7 +690,8 @@ impl ConfigStore {
         }
         if let Some(def) = self.registry.get(sec, name) {
             if def.is_bool {
-                let low = val.trim().to_ascii_lowercase();
+                // Upstream `validators.py:159`: `Stringize(value).lower()` (does NOT strip whitespace)
+                let low = val.to_ascii_lowercase();
                 if !matches!(
                     low.as_str(),
                     "true"
@@ -627,7 +715,8 @@ impl ConfigStore {
                     });
                 }
             }
-            if def.is_nonneg_int && val.parse::<i64>().map(|n| n < 0).unwrap_or(true) {
+            // Upstream `validators.py:177, 196`: `int(value)` strips surrounding whitespace
+            if def.is_nonneg_int && val.trim().parse::<i64>().map(|n| n < 0).unwrap_or(true) {
                 return Err(GcloudError::CommandError {
                     command: command.to_string(),
                     message: format!(
@@ -635,7 +724,7 @@ impl ConfigStore {
                     ),
                 });
             }
-            if def.is_pos_int && val.parse::<i64>().map(|n| n <= 0).unwrap_or(true) {
+            if def.is_pos_int && val.trim().parse::<i64>().map(|n| n <= 0).unwrap_or(true) {
                 return Err(GcloudError::CommandError {
                     command: command.to_string(),
                     message: format!(
@@ -931,11 +1020,12 @@ impl ConfigStore {
         if self.active_config_name == "default" {
             self.ensure_default_config()?;
         }
-        let mut ini = Self::read_ini_strict(&path)?;
+        let escaped = escape_and_validate_ini_percent(value)?;
+        let (defaults, mut ini) = Self::read_ini_raw_strict(&path)?;
         ini.entry(section.to_string())
             .or_default()
-            .insert(name.to_string(), value.to_string());
-        Self::write_ini(&path, &ini)?;
+            .insert(name.to_string(), escaped);
+        Self::write_ini_raw(&path, &defaults, &ini)?;
         warn_if_env_overridden(section, name);
         Ok(())
     }
@@ -943,16 +1033,17 @@ impl ConfigStore {
     pub fn set_installation_property(&self, section: &str, name: &str, value: &str) -> Result<()> {
         let section = crate::properties::canonical_section(section);
         Self::validate_ini_kv(section, name, value)?;
+        let escaped = escape_and_validate_ini_percent(value)?;
         let root = Self::find_sdk_root().ok_or_else(|| GcloudError::CommandError {
             command: "gcloud.config.set".into(),
             message: "Unable to locate Google Cloud SDK installation directory.".into(),
         })?;
         let path = root.join("properties");
-        let mut ini = Self::read_ini_strict(&path)?;
+        let (defaults, mut ini) = Self::read_ini_raw_strict(&path)?;
         ini.entry(section.to_string())
             .or_default()
-            .insert(name.to_string(), value.to_string());
-        Self::write_ini(&path, &ini)?;
+            .insert(name.to_string(), escaped);
+        Self::write_ini_raw(&path, &defaults, &ini)?;
         warn_if_env_overridden(section, name);
         Ok(())
     }
@@ -964,10 +1055,10 @@ impl ConfigStore {
             message: "Unable to locate Google Cloud SDK installation directory.".into(),
         })?;
         let path = root.join("properties");
-        let mut ini = Self::read_ini(&path);
+        let (defaults, mut ini) = Self::read_ini_raw_strict(&path)?;
         let removed = ini.get_mut(section).and_then(|m| m.remove(name)).is_some();
         if removed {
-            Self::write_ini(&path, &ini)?;
+            Self::write_ini_raw(&path, &defaults, &ini)?;
         }
         warn_if_env_overridden(section, name);
         Ok(removed)
@@ -992,10 +1083,10 @@ impl ConfigStore {
                 ),
             });
         }
-        let mut ini = Self::read_ini_strict(&path)?;
+        let (defaults, mut ini) = Self::read_ini_raw_strict(&path)?;
         let removed = ini.get_mut(section).and_then(|m| m.remove(name)).is_some();
         if removed {
-            Self::write_ini(&path, &ini)?;
+            Self::write_ini_raw(&path, &defaults, &ini)?;
         }
         warn_if_env_overridden(section, name);
         Ok(removed)
@@ -1583,10 +1674,17 @@ impl RuntimeContext {
     }
 
     pub fn require_project(&self) -> Result<String> {
-        self.project().ok_or_else(|| GcloudError::CommandError {
-            command: self.command_dot_path.clone(),
-            message: "The required property [project] is not currently set.\nIt can be set on a per-command basis by re-running your command with the [--project] flag.\n\nYou may set it for your current workspace by running:\n\n  $ gcloud config set project VALUE\n\nor it can be set temporarily by the environment variable [CLOUDSDK_CORE_PROJECT]".into(),
-        })
+        match self.config.get_property("core", "project", &self.flags) {
+            Some(ref s) if s.trim().is_empty() => Err(GcloudError::CommandError {
+                command: self.command_dot_path.clone(),
+                message: "The project property is set to the empty string, which is invalid.\nTo set your project, run:\n\n  $ gcloud config set project PROJECT_ID\n\nor to unset it, run:\n\n  $ gcloud config unset project".into(),
+            }),
+            Some(s) => Ok(s),
+            None => Err(GcloudError::CommandError {
+                command: self.command_dot_path.clone(),
+                message: "The required property [project] is not currently set.\nIt can be set on a per-command basis by re-running your command with the [--project] flag.\n\nYou may set it for your current workspace by running:\n\n  $ gcloud config set project VALUE\n\nor it can be set temporarily by the environment variable [CLOUDSDK_CORE_PROJECT]".into(),
+            }),
+        }
     }
 
     pub fn account(&self) -> Option<String> {
@@ -1687,7 +1785,8 @@ impl RuntimeContext {
             "aarch64" => "arm64",
             other => other,
         };
-        let interactive = if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+        // Upstream `console_io.IsInteractive(error=True, heuristic=True)`: checks stdin & stderr TTY
+        let interactive = if std::io::stdin().is_terminal() && std::io::stderr().is_terminal() {
             "True"
         } else {
             "False"
@@ -1730,6 +1829,16 @@ impl RuntimeContext {
             .config
             .get_property("metrics", "environment", &self.flags)
             .filter(|s| !s.is_empty())
+            .or_else(|| {
+                if std::env::var("DEVSHELL_CLIENT_PORT")
+                    .ok()
+                    .is_some_and(|s| !s.is_empty())
+                {
+                    Some("devshell".to_string())
+                } else {
+                    None
+                }
+            })
             .unwrap_or_else(|| "None".to_string());
         let env_ver = self
             .config
@@ -1868,6 +1977,43 @@ fn warn_if_env_overridden(section: &str, name: &str) {
     }
 }
 
+fn escape_and_validate_ini_percent(value: &str) -> Result<String> {
+    let escaped = if value.contains("%%") {
+        value.to_string()
+    } else {
+        value.replace('%', "%%")
+    };
+    let bytes = escaped.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'%' {
+                i += 2;
+                continue;
+            }
+            if i + 1 < bytes.len()
+                && bytes[i + 1] == b'('
+                && let Some(close_rel) = escaped[i + 2..].find(')')
+            {
+                let after_paren = i + 2 + close_rel + 1;
+                let key_part = &escaped[i + 2..i + 2 + close_rel];
+                if after_paren < bytes.len()
+                    && bytes[after_paren] == b's'
+                    && !key_part.contains('%')
+                {
+                    i = after_paren + 1;
+                    continue;
+                }
+            }
+            return Err(GcloudError::Message(format!(
+                "ValueError: invalid interpolation syntax in '{escaped}' at position {i}"
+            )));
+        }
+        i += 1;
+    }
+    Ok(escaped)
+}
+
 fn interpolate_ini_value_strict(
     raw: &str,
     section_map: &BTreeMap<String, String>,
@@ -1876,7 +2022,7 @@ fn interpolate_ini_value_strict(
     key: &str,
     depth: usize,
 ) -> Result<String> {
-    if depth >= 10 {
+    if depth > 10 {
         return Err(GcloudError::Message(format!(
             "InterpolationDepthError: Recursion limit exceeded in value substitution: option '{key}' in section '{section}'"
         )));
@@ -1896,25 +2042,34 @@ fn interpolate_ini_value_strict(
             }
             if i + 1 < bytes.len()
                 && bytes[i + 1] == b'('
-                && let Some(end_rel) = raw[i + 2..].find(")s")
+                && let Some(close_rel) = raw[i + 2..].find(')')
             {
-                let ref_key = raw[i + 2..i + 2 + end_rel].to_ascii_lowercase();
-                if let Some(target) = section_map.get(&ref_key).or_else(|| defaults.get(&ref_key)) {
-                    let resolved = interpolate_ini_value_strict(
-                        target,
-                        section_map,
-                        defaults,
-                        section,
-                        key,
-                        depth + 1,
-                    )?;
-                    out.push_str(&resolved);
-                    i += 2 + end_rel + 2;
-                    continue;
+                let after_paren = i + 2 + close_rel + 1;
+                let key_slice = &raw[i + 2..i + 2 + close_rel];
+                if after_paren < bytes.len()
+                    && bytes[after_paren] == b's'
+                    && !key_slice.contains('%')
+                {
+                    let ref_key = key_slice.to_ascii_lowercase();
+                    if let Some(target) =
+                        section_map.get(&ref_key).or_else(|| defaults.get(&ref_key))
+                    {
+                        let resolved = interpolate_ini_value_strict(
+                            target,
+                            section_map,
+                            defaults,
+                            section,
+                            key,
+                            depth + 1,
+                        )?;
+                        out.push_str(&resolved);
+                        i = after_paren + 1;
+                        continue;
+                    }
+                    return Err(GcloudError::Message(format!(
+                        "InterpolationMissingOptionError: Bad value substitution: option '{key}' in section '{section}' contains an interpolation key '{ref_key}' which is not a valid option name."
+                    )));
                 }
-                return Err(GcloudError::Message(format!(
-                    "InterpolationMissingOptionError: Bad value substitution: option '{key}' in section '{section}' contains an interpolation key '{ref_key}' which is not a valid option name."
-                )));
             }
             return Err(GcloudError::Message(format!(
                 "InterpolationSyntaxError: '%' must be followed by '%' or '(', found: {:?}",
@@ -1932,16 +2087,16 @@ fn is_valid_netloc_host(host: &str) -> bool {
     if host.is_empty() {
         return false;
     }
-    // IPv6 literal (with or without brackets)
+    // IPv6 literal (with or without brackets; matches upstream `\[?[A-F0-9]*:[A-F0-9:]+\]?`, incl. `[::]`)
     let stripped_v6 = host
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(host);
-    if stripped_v6.contains(':')
+    if stripped_v6.len() >= 2
+        && stripped_v6.contains(':')
         && stripped_v6
             .chars()
             .all(|c| c.is_ascii_hexdigit() || c == ':')
-        && stripped_v6.chars().any(|c| c.is_ascii_hexdigit())
     {
         return true;
     }
@@ -2008,7 +2163,10 @@ fn is_valid_endpoint_override(value: &str) -> bool {
     };
     let authority = &rest[..slash_idx];
     let tail = &rest[slash_idx..];
-    if !tail.ends_with('/') || tail.chars().any(char::is_whitespace) {
+    // Matches upstream `_VALID_ENDPOINT_OVERRIDE_REGEX`: `(?:/|[/?]\S+/)`
+    let valid_tail = tail == "/"
+        || (tail.len() >= 3 && tail.ends_with('/') && !tail.chars().any(char::is_whitespace));
+    if !valid_tail {
         return false;
     }
     let Some((host, _port)) = split_host_and_optional_port(authority) else {
@@ -2071,50 +2229,104 @@ pub fn parse_duration_seconds(raw: &str, default_suffix: &str) -> std::result::R
         if iso.is_empty() || iso == "T" {
             return Err(format!("Invalid ISO-8601 duration [{raw}]."));
         }
+        if iso == "0" {
+            return Ok(0.0);
+        }
         let mut total = 0.0f64;
         let mut in_time = false;
-        let mut num_buf = String::new();
+        let mut chars = iso.chars().peekable();
         let mut any_unit = false;
-        for ch in iso.chars() {
-            if ch == 'T' {
-                if in_time || !num_buf.is_empty() {
+        let mut saw_subsecond = false;
+        while let Some(&c) = chars.peek() {
+            if c == 'T' {
+                if in_time {
                     return Err(format!("Invalid ISO-8601 duration [{raw}]."));
                 }
                 in_time = true;
+                chars.next();
                 continue;
             }
-            if ch.is_ascii_digit() || ch == '.' {
-                num_buf.push(ch);
-                continue;
+            if saw_subsecond {
+                return Err(format!("Sub-second unit must be last in duration [{raw}]."));
+            }
+            let mut num_buf = String::new();
+            while let Some(&ch) = chars.peek() {
+                if ch.is_ascii_digit() || ch == '.' || ch == ',' {
+                    num_buf.push(if ch == ',' { '.' } else { ch });
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            let mut unit_buf = String::new();
+            while let Some(&ch) = chars.peek() {
+                if ch.is_ascii_alphabetic() {
+                    if ch == 'T' && unit_buf.is_empty() {
+                        break;
+                    }
+                    unit_buf.push(ch);
+                    chars.next();
+                    if unit_buf.len() == 1 && !matches!(ch, 'M' | 'U' | 'N') {
+                        break;
+                    }
+                    if unit_buf.len() == 1 && chars.peek() != Some(&'S') {
+                        break;
+                    }
+                    if unit_buf.len() == 2 {
+                        break;
+                    }
+                } else {
+                    break;
+                }
             }
             if num_buf.is_empty() {
+                let bad = if unit_buf.is_empty() {
+                    chars.next().map(|x| x.to_string()).unwrap_or_default()
+                } else {
+                    unit_buf
+                };
                 return Err(format!(
-                    "Duration unit '{ch}' must be preceded by a number."
+                    "Duration unit '{bad}' must be preceded by a number."
                 ));
+            }
+            if unit_buf.is_empty() {
+                return Err(format!("Invalid ISO-8601 duration [{raw}]."));
             }
             let val: f64 = num_buf
                 .parse()
                 .map_err(|_| format!("Invalid number '{num_buf}' in duration [{raw}]."))?;
-            num_buf.clear();
-            let mult = match (in_time, ch) {
-                (false, 'Y') => 365.0 * 86400.0,
-                (false, 'M') => 30.0 * 86400.0,
-                (false, 'W') => 7.0 * 86400.0,
-                (false, 'D') => 86400.0,
-                (true, 'H') => 3600.0,
-                (true, 'M') => 60.0,
-                (true, 'S') => 1.0,
+            let mult = match (in_time, unit_buf.as_str()) {
+                (false, "Y") => 365.0 * 86400.0,
+                (false, "M") => 30.0 * 86400.0,
+                (false, "W") => 7.0 * 86400.0,
+                (false, "D") => 86400.0,
+                (_, "H") => 3600.0,
+                (true, "M") => 60.0,
+                (_, "S") => 1.0,
+                (_, "MS") => {
+                    saw_subsecond = true;
+                    1e-3
+                }
+                (_, "US") => {
+                    saw_subsecond = true;
+                    1e-6
+                }
+                (_, "NS") => {
+                    saw_subsecond = true;
+                    1e-9
+                }
                 _ => {
-                    return Err(format!("Unknown duration unit '{ch}' in [{raw}]."));
+                    return Err(format!("Unknown duration unit '{unit_buf}' in [{raw}]."));
                 }
             };
             total += val * mult;
             any_unit = true;
         }
-        if !num_buf.is_empty() || !any_unit {
+        if !any_unit {
             return Err(format!("Invalid ISO-8601 duration [{raw}]."));
         }
-        return Ok(sign * total);
+        let rounded = (total * 10_000.0).round() / 10_000.0;
+        return Ok(sign * rounded);
     }
 
     // Bare integer -> use default_suffix (matches upstream `times.ParseDuration` `int(string)`)
@@ -2127,19 +2339,26 @@ pub fn parse_duration_seconds(raw: &str, default_suffix: &str) -> std::result::R
         return Ok(sign * val * mult);
     }
 
-    // Shorthand like `2m`, `1h30m`, `500ms`, `1.5s`
+    // Shorthand like `2m`, `1h30m`, `500ms`, `1.5s`, `1,5s` (no spaces between components;
+    // sub-second units `ms`/`us`/`ns` only valid as final component).
     let mut total = 0.0f64;
     let mut chars = body.chars().peekable();
     let mut any = false;
+    let mut saw_subsecond = false;
     while let Some(&c) = chars.peek() {
         if c.is_ascii_whitespace() {
-            chars.next();
-            continue;
+            return Err(format!(
+                "Duration unit '{}' must be preceded by a number.",
+                chars.collect::<String>()
+            ));
+        }
+        if saw_subsecond {
+            return Err(format!("Sub-second unit must be last in duration [{raw}]."));
         }
         let mut num_buf = String::new();
         while let Some(&ch) = chars.peek() {
-            if ch.is_ascii_digit() || ch == '.' {
-                num_buf.push(ch);
+            if ch.is_ascii_digit() || ch == '.' || ch == ',' {
+                num_buf.push(if ch == ',' { '.' } else { ch });
                 chars.next();
             } else {
                 break;
@@ -2170,18 +2389,21 @@ pub fn parse_duration_seconds(raw: &str, default_suffix: &str) -> std::result::R
         if unit_buf.is_empty() {
             return Err("Duration must end with time part character.".into());
         }
-        let unit_str = unit_buf.as_str();
-        let mult = duration_unit_mult(unit_str)
-            .ok_or_else(|| format!("Unknown duration unit '{unit_str}' in [{raw}]."))?;
+        let unit_low = unit_buf.to_ascii_lowercase();
+        if matches!(unit_low.as_str(), "ms" | "us" | "ns") {
+            saw_subsecond = true;
+        }
+        let mult = duration_unit_mult(&unit_low)
+            .ok_or_else(|| format!("Unknown duration unit '{unit_buf}' in [{raw}]."))?;
         total += val * mult;
         any = true;
     }
     if !any {
         return Err(format!("Invalid duration [{raw}]."));
     }
-    // Upstream `times.ParseDuration` has microsecond resolution (`10ns` truncates to `0s`).
-    let total_us = (total * 1_000_000.0).trunc() / 1_000_000.0;
-    Ok(sign * total_us)
+    // Upstream `iso_duration.py:_Percolate` rounds fractional seconds via `round(f, 4)` (0.1ms).
+    let rounded = (total * 10_000.0).round() / 10_000.0;
+    Ok(sign * rounded)
 }
 
 fn duration_unit_mult(unit: &str) -> Option<f64> {

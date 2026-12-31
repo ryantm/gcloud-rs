@@ -83,7 +83,12 @@ impl PropertyRegistry {
 
     pub fn parse_property_name(raw: &str) -> (&str, &str) {
         if let Some((sec, prop)) = raw.split_once('/') {
-            (canonical_section(sec), prop)
+            let eff_sec = if sec.is_empty() {
+                "core"
+            } else {
+                canonical_section(sec)
+            };
+            (eff_sec, prop)
         } else {
             ("core", raw)
         }

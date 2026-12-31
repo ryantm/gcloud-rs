@@ -93,16 +93,8 @@ impl HttpClient {
         let tls_config = build_tls_config(custom_ca.as_deref(), disable_ssl_validation)?;
         let gcloud_proxy = resolve_gcloud_proxy_config(ctx)?;
         let log_http = ctx.config.get_bool("core", "log_http", &ctx.flags);
-        let log_http_redact_token = ctx
-            .config
-            .get_property("core", "log_http_redact_token", &ctx.flags)
-            .map(|v| {
-                !matches!(
-                    v.trim().to_ascii_lowercase().as_str(),
-                    "false" | "0" | "no" | "n" | "off"
-                )
-            })
-            .unwrap_or(true);
+        let log_http_redact_token =
+            parse_strict_bool_prop(ctx, "core", "log_http_redact_token", true)?;
         let timeout_secs = match ctx.config.get_property("core", "http_timeout", &ctx.flags) {
             Some(raw) if !raw.trim().is_empty() => {
                 let parsed = raw
@@ -292,7 +284,7 @@ impl HttpClient {
         let start_time = std::time::Instant::now();
         let token_uri = is_token_uri(&req.url);
         if self.log_http {
-            eprintln!("========================");
+            eprintln!("=======================");
             eprintln!("==== request start ====");
             eprintln!(
                 "uri: {}",
@@ -316,8 +308,8 @@ impl HttpClient {
                 }
             }
             eprintln!("== headers end ==");
+            eprintln!("== body start ==");
             if !req.body.is_empty() {
-                eprintln!("== body start ==");
                 if self.log_http_redact_token && token_uri {
                     eprintln!("--- Token Redacted ---");
                 } else if self.log_http_redact_token {
@@ -328,8 +320,8 @@ impl HttpClient {
                 } else {
                     eprintln!("{}", String::from_utf8_lossy(&req.body));
                 }
-                eprintln!("== body end ==");
             }
+            eprintln!("== body end ==");
             eprintln!("==== request end ====");
         }
 
@@ -374,8 +366,8 @@ impl HttpClient {
                 }
             }
             eprintln!("-- headers end --");
+            eprintln!("-- body start --");
             if !resp.body.is_empty() {
-                eprintln!("-- body start --");
                 if self.log_http_redact_token && token_uri {
                     eprintln!("--- Token Redacted ---");
                 } else if self.log_http_redact_token {
@@ -384,14 +376,14 @@ impl HttpClient {
                 } else {
                     eprintln!("{}", String::from_utf8_lossy(&resp.body));
                 }
-                eprintln!("-- body end --");
             }
+            eprintln!("-- body end --");
             eprintln!(
                 "total round trip time (request+response): {:.3} secs",
                 elapsed_secs
             );
             eprintln!("---- response end ----");
-            eprintln!("========================");
+            eprintln!("----------------------");
         }
 
         Ok(resp)
@@ -641,7 +633,7 @@ impl HttpClient {
             } else {
                 self.execute_no_redirects(&req)?
             };
-            if resp.status == 401 && enable_resource_quota && has_auth_token && !refreshed_on_401 {
+            if resp.status == 401 && has_auth_token && !refreshed_on_401 {
                 let refresher = self.token_refresher.lock().ok().and_then(|g| g.clone());
                 if let Some(f) = refresher {
                     refreshed_on_401 = true;
@@ -1698,6 +1690,11 @@ fn build_tls_config(
     if let Some(ca_path) = custom_ca_file
         && !ca_path.is_empty()
     {
+        if !Path::new(ca_path).is_absolute() {
+            return Err(GcloudError::Message(format!(
+                "Invalid value [{ca_path}] for property [core/custom_ca_certs_file]: The provided path must be absolute."
+            )));
+        }
         if !Path::new(ca_path).exists() {
             return Err(GcloudError::Message(format!(
                 "Custom CA certificates file not found: {ca_path}"
@@ -1730,6 +1727,29 @@ fn build_tls_config(
     Ok(config)
 }
 
+fn parse_strict_bool_prop(
+    ctx: &RuntimeContext,
+    section: &str,
+    name: &str,
+    default_val: bool,
+) -> Result<bool> {
+    let Some(raw) = ctx.config.get_property(section, name, &ctx.flags) else {
+        return Ok(default_val);
+    };
+    // Upstream `parsers.py:_GetBoolProperty`: `""` -> False, `"none"` -> None (falsy),
+    // invalid string -> InvalidValueError.
+    match raw.to_ascii_lowercase().as_str() {
+        "true" | "1" | "on" | "yes" | "y" => Ok(true),
+        "false" | "0" | "off" | "no" | "n" | "" | "none" => Ok(false),
+        _ => Err(GcloudError::CommandError {
+            command: ctx.command_dot_path.clone(),
+            message: format!(
+                "Invalid value for property [{section}/{name}]: The [{name}] value [{raw}] is not valid. Possible values: [true, 1, on, yes, y, false, 0, off, no, n, '', none] (case insensitive)."
+            ),
+        }),
+    }
+}
+
 fn resolve_gcloud_proxy_config(ctx: &RuntimeContext) -> Result<Option<ProxyConfig>> {
     let proxy_addr = ctx
         .config
@@ -1747,41 +1767,45 @@ fn resolve_gcloud_proxy_config(ctx: &RuntimeContext) -> Result<Option<ProxyConfi
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
-    if proxy_addr.is_some() || proxy_port_raw.is_some() || proxy_type_raw.is_some() {
+    // Upstream `proxy_config.py:37-60`: validate individual proxy properties BEFORE
+    // checking all-or-none completeness!
+    if let Some(ref ptype) = proxy_type_raw
+        && !matches!(
+            ptype.as_str(),
+            "http" | "http_no_tunnel" | "socks4" | "socks5"
+        )
+    {
+        return Err(GcloudError::Message(format!(
+            "Invalid value for property [proxy/type]: [{ptype}] is not one of ['http', 'http_no_tunnel', 'socks4', 'socks5']."
+        )));
+    }
+    let parsed_port = if let Some(ref port_str) = proxy_port_raw {
+        let p = port_str
+            .parse::<u16>()
+            .ok()
+            .filter(|&p| p >= 1)
+            .ok_or_else(|| {
+                GcloudError::Message(format!(
+                    "The property [proxy/port] must have an integer value: [{port_str}]."
+                ))
+            })?;
+        Some(p)
+    } else {
+        None
+    };
+
+    if proxy_addr.is_some() || parsed_port.is_some() || proxy_type_raw.is_some() {
         // Match upstream http_proxy.py: require all three of proxy/type, proxy/address, proxy/port
         // (fail closed instead of silently falling back to direct/env connections).
-        let (Some(ptype), Some(addr), Some(port_str)) =
-            (proxy_type_raw.as_deref(), proxy_addr, proxy_port_raw)
+        let (Some(ptype), Some(addr), Some(port)) =
+            (proxy_type_raw.as_deref(), proxy_addr, parsed_port)
         else {
             return Err(GcloudError::Message(
                 "Please set all or none of the following properties: proxy/type, proxy/address and proxy/port."
                     .into(),
             ));
         };
-        if !matches!(ptype, "http" | "http_no_tunnel" | "socks4" | "socks5") {
-            return Err(GcloudError::Message(format!(
-                "Invalid value for property [proxy/type]: [{ptype}] is not one of ['http', 'http_no_tunnel', 'socks4', 'socks5']."
-            )));
-        }
-        let port = port_str
-            .parse::<u16>()
-            .ok()
-            .filter(|&p| p >= 1)
-            .ok_or_else(|| {
-                GcloudError::Message(format!(
-                    "Invalid [proxy/port] value '{port_str}': expected integer 1..=65535."
-                ))
-            })?;
-        let rdns = ctx
-            .config
-            .get_property("proxy", "rdns", &ctx.flags)
-            .map(|v| {
-                !matches!(
-                    v.trim().to_ascii_lowercase().as_str(),
-                    "false" | "0" | "no" | "n" | "off"
-                )
-            })
-            .unwrap_or(true);
+        let rdns = parse_strict_bool_prop(ctx, "proxy", "rdns", true)?;
         let scheme = match ptype {
             "socks4" => {
                 if rdns {
@@ -2588,13 +2612,42 @@ pub fn format_api_error(command: &str, resp: &HttpResponse) -> GcloudError {
     }
 }
 
-/// Serialize a JSON Value matching Python `json.dumps(val, sort_keys=True)` exact spacing (`", "`, `": "`).
+fn python_json_escape_string(s: &str) -> String {
+    // Match Python `json.dumps(s, ensure_ascii=True)`: escape non-ASCII chars as `\uXXXX`
+    // (with UTF-16 surrogate pairs for supplementary plane code points > U+FFFF).
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c if c.is_ascii() => out.push(c),
+            c => {
+                let mut buf = [0u16; 2];
+                for unit in c.encode_utf16(&mut buf) {
+                    out.push_str(&format!("\\u{unit:04x}"));
+                }
+            }
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Serialize a JSON Value matching Python `json.dumps(val, sort_keys=True)` exact spacing (`", "`, `": "`)
+/// and `ensure_ascii=True` (`\uXXXX` escapes).
 pub fn python_json_dumps(val: &Value) -> String {
     match val {
         Value::Null => "null".to_string(),
         Value::Bool(b) => if *b { "true" } else { "false" }.to_string(),
         Value::Number(n) => n.to_string(),
-        Value::String(s) => serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string()),
+        Value::String(s) => python_json_escape_string(s),
         Value::Array(arr) => {
             let parts: Vec<String> = arr.iter().map(python_json_dumps).collect();
             format!("[{}]", parts.join(", "))
@@ -2605,7 +2658,7 @@ pub fn python_json_dumps(val: &Value) -> String {
             let parts: Vec<String> = keys
                 .into_iter()
                 .map(|k| {
-                    let ks = serde_json::to_string(k).unwrap();
+                    let ks = python_json_escape_string(k);
                     let vs = python_json_dumps(&map[k]);
                     format!("{ks}: {vs}")
                 })

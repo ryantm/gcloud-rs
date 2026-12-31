@@ -341,6 +341,77 @@ pub fn poll_lro(
     })
 }
 
+/// Poll a Compute Engine LRO via `POST .../operations/{op}/wait?alt=json` with optional headers
+/// (e.g. `X-Goog-Api-Version: 2026-11-01`), matching upstream `compute` poller wire traffic.
+pub fn poll_compute_lro<F>(
+    ctx: &RuntimeContext,
+    api_name: &str,
+    default_base: &str,
+    initial_op: Value,
+    extra_headers: Option<&indexmap::IndexMap<String, String>>,
+    poll_path_fn: F,
+) -> Result<Value>
+where
+    F: Fn(&Value) -> Option<String>,
+{
+    let is_done = |v: &Value| -> bool {
+        v.get("done").and_then(|d| d.as_bool()) == Some(true)
+            || v.get("status").and_then(|s| s.as_str()) == Some("DONE")
+    };
+    let check_op_error = |v: &Value| -> Result<()> {
+        if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
+            let msg = err
+                .get("message")
+                .and_then(|m| m.as_str())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| err.to_string());
+            return Err(gcloud_core::GcloudError::CommandError {
+                command: ctx.command_dot_path.clone(),
+                message: format!("Operation failed: {msg}"),
+            });
+        }
+        Ok(())
+    };
+    let mut cur = initial_op;
+    if is_done(&cur) {
+        check_op_error(&cur)?;
+        return Ok(cur);
+    }
+    let Some(poll_path) = poll_path_fn(&cur) else {
+        check_op_error(&cur)?;
+        return Ok(cur);
+    };
+    let wait_path = if poll_path.ends_with("/wait") {
+        poll_path
+    } else {
+        format!("{poll_path}/wait")
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
+    let mut delay = std::time::Duration::from_millis(100);
+    while std::time::Instant::now() < deadline {
+        std::thread::sleep(delay);
+        delay = (delay * 2).min(std::time::Duration::from_secs(2));
+        cur = api_mutate_with_headers(
+            ctx,
+            "POST",
+            api_name,
+            default_base,
+            &wait_path,
+            &[("alt", "json")],
+            None,
+            extra_headers,
+        )?;
+        if is_done(&cur) {
+            check_op_error(&cur)?;
+            return Ok(cur);
+        }
+    }
+    Err(gcloud_core::GcloudError::CommandError {
+        command: ctx.command_dot_path.clone(),
+        message: format!("Timed out waiting for operation [{wait_path}] to complete."),
+    })
+}
+
 /// Shared authenticated GET helper with query parameters and optional extra headers.
 pub fn api_get_with_headers(
     ctx: &RuntimeContext,

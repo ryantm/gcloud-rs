@@ -252,6 +252,11 @@ pub fn cmd_info(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
         {
             out = out.replace(proj, masked);
         }
+        if let Some(ref root) = sdk_root_str
+            && !root.is_empty()
+        {
+            out = out.replace(root.as_str(), "${SDK_ROOT}");
+        }
         if !cfg_dir_str.is_empty() {
             out = out.replace(&cfg_dir_str, "${CLOUDSDK_CONFIG}");
         }

@@ -226,14 +226,41 @@ pub fn dispatch_container(
                 &format!("v1/projects/{project}/locations/{loc}/clusters"),
                 &[("alt", "json")],
             )?;
-            let items = val
+            let mut items = val
                 .get("clusters")
                 .and_then(|v| v.as_array())
                 .cloned()
                 .unwrap_or_default();
+            if ctx.flags.format.is_none() {
+                for item in &mut items {
+                    let machine_type = item
+                        .pointer("/nodePools/0/config/machineType")
+                        .or_else(|| item.pointer("/nodeConfig/machineType"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let num_nodes = item
+                        .get("currentNodeCount")
+                        .or_else(|| item.get("initialNodeCount"))
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0);
+                    let stack_type = item
+                        .pointer("/ipAllocationPolicy/stackType")
+                        .or_else(|| item.pointer("/networkConfig/stackType"))
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("IPV4")
+                        .to_string();
+                    if let Some(obj) = item.as_object_mut() {
+                        obj.insert("__machine_type".into(), json!(machine_type));
+                        obj.insert("__num_nodes".into(), json!(num_nodes));
+                        obj.insert("__stack_type".into(), json!(stack_type));
+                    }
+                }
+            }
             let opts = make_display_options(
                 ctx,
-                "table(name, zone:label=LOCATION, currentMasterVersion:label=MASTER_VERSION, endpoint:label=MASTER_IP, nodeConfig.machineType:label=MACHINE_TYPE, currentNodeVersion:label=NODE_VERSION, currentNodeCount:label=NUM_NODES, status, networkConfig.stackType.basename(undefined='IPV4'):label=STACK_TYPE)",
+                "table(name:sort=2, zone:label=LOCATION:sort=1, currentMasterVersion:label=MASTER_VERSION, endpoint:label=MASTER_IP, __machine_type:label=MACHINE_TYPE, currentNodeVersion:label=NODE_VERSION, __num_nodes:label=NUM_NODES, status, __stack_type:label=STACK_TYPE)",
             );
             Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
@@ -1917,32 +1944,83 @@ pub fn dispatch_functions(
                 raw_locs
             };
             let mut items = Vec::new();
+            let mut seen_names: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            // Upstream `functions list` queries v1 locations, then v2 (`environment="GEN_2"`) + v1 functions
+            let _ = api_get(
+                ctx,
+                "cloudfunctions",
+                FUNC_V2,
+                &format!("v1/projects/{project}/locations"),
+                &[("alt", "json")],
+            );
             for loc in &locs {
                 if loc != "-" {
                     crate::validate_resource_id(loc, "--regions")?;
                 }
-                items.extend(api_list_paginated(
+                let v2_items = api_list_paginated(
                     ctx,
                     "cloudfunctions",
                     FUNC_V2,
                     &format!("v2/projects/{project}/locations/{loc}/functions"),
-                    &[("alt", "json")],
+                    &[
+                        ("alt", "json"),
+                        ("filter", "environment=\"GEN_2\""),
+                        ("pageSize", "100"),
+                    ],
                     "functions",
                     "pageToken",
-                )?);
+                )?;
+                for it in v2_items {
+                    let key = it
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    if key.is_empty() || seen_names.insert(key) {
+                        items.push(it);
+                    }
+                }
+                if let Ok(v1_items) = api_list_paginated(
+                    ctx,
+                    "cloudfunctions",
+                    FUNC_V2,
+                    &format!("v1/projects/{project}/locations/{loc}/functions"),
+                    &[("alt", "json"), ("pageSize", "100")],
+                    "functions",
+                    "pageToken",
+                ) {
+                    for it in v1_items {
+                        let key = it
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        if key.is_empty() || seen_names.insert(key) {
+                            items.push(it);
+                        }
+                    }
+                }
             }
             if ctx.flags.format.is_none() {
                 for item in &mut items {
-                    let trigger = if item.get("eventTrigger").is_some() {
+                    let trigger = if item.get("eventTrigger").is_some_and(|v| !v.is_null()) {
                         "Event Trigger"
-                    } else {
+                    } else if item.get("httpsTrigger").is_some_and(|v| !v.is_null())
+                        || item
+                            .pointer("/serviceConfig/uri")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|s| !s.is_empty())
+                    {
                         "HTTP Trigger"
+                    } else {
+                        ""
                     };
                     let env_str = match item.get("environment").and_then(|v| v.as_str()) {
                         Some("GEN_2") => "2nd gen".to_string(),
                         Some("GEN_1") => "1st gen".to_string(),
                         Some(other) => other.to_string(),
-                        None => String::new(),
+                        None => "1st gen".to_string(),
                     };
                     if let Some(obj) = item.as_object_mut() {
                         obj.insert("__trigger".into(), json!(trigger));

@@ -350,7 +350,7 @@ pub fn dispatch_eventarc(
             )?;
             let opts = make_display_options(
                 ctx,
-                "table(name.basename():label=INSTANCE_NAME, name.segment(3):label=REGION, authorizedNetwork.basename():label=NETWORK, nodeCount:label=NODE_COUNT, nodeConfig.cpuCount:label=NODE_CPU, nodeConfig.memorySizeMb:label=NODE_MB, memcacheVersion:label=MEMCACHED_VERSION, state:label=STATUS, createTime.date():label=CREATE_TIME, updateTime.date():label=UPDATE_TIME)",
+                "table(name.basename():label=NAME, provider:label=PROVIDER, state:label=STATE, pubsubTopic:label=PUBSUB_TOPIC)",
             );
             Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
@@ -449,7 +449,7 @@ pub fn dispatch_memcache(
             )?;
             let opts = make_display_options(
                 ctx,
-                "table(name.basename():label=INSTANCE_NAME, name.segment(3):label=REGION, authorizedNetwork.basename():label=NETWORK, nodeCount:label=NODE_COUNT, nodeConfig.cpuCount:label=NODE_CPU, nodeConfig.memorySizeMb:label=NODE_MB, memcacheVersion:label=MEMCACHED_VERSION, state:label=STATUS, createTime.date():label=CREATE_TIME, updateTime.date():label=UPDATE_TIME)",
+                "table(name.basename():label=NAME, provider:label=PROVIDER, state:label=STATE, pubsubTopic:label=PUBSUB_TOPIC)",
             );
             Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
@@ -718,8 +718,9 @@ pub fn dispatch_ai(
     };
     let project = ctx.require_project()?;
     gcloud_http::validate_path_segment(&project, "project")?;
+    let resolved_endpoint = ctx.resolve_api_base_url("aiplatform", &regional_base);
     let endpoint_stderr = if ctx.user_output_enabled() {
-        format!("Using endpoint [{regional_base}]\n")
+        format!("Using endpoint [{resolved_endpoint}]\n")
     } else {
         String::new()
     };
@@ -1007,7 +1008,11 @@ For detailed information on this command and its flags, run:
                 "servicemanagement",
                 ENDPOINTS_V1,
                 "v1/services",
-                &[("alt", "json"), ("producerProjectId", project.as_str())],
+                &[
+                    ("alt", "json"),
+                    ("pageSize", "2000"),
+                    ("producerProjectId", project.as_str()),
+                ],
                 "services",
                 "pageToken",
             )?;
@@ -1031,7 +1036,7 @@ For detailed information on this command and its flags, run:
             )?;
             let opts = make_display_options(
                 ctx,
-                "table(name.basename():label=API_ID, displayName, managedService, state, createTime)",
+                "table(name.basename():label=API_ID, displayName, managedService, state, createTime.date():label=CREATE_TIME)",
             );
             Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }

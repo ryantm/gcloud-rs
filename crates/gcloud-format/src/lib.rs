@@ -84,7 +84,16 @@ fn validate_format_depth(fmt: &str, depth: usize) -> Result<(), String> {
     if in_quote.is_some() || paren_depth != 0 || bracket_depth != 0 {
         return Err(format!("More tokens expected [{trimmed}]."));
     }
-    let split_idx = trimmed.find(['[', '(']).unwrap_or(trimmed.len());
+    // Support composed format expressions like `table(name:alias=n) value(n)` and key-only
+    // modifiers like `json:(name:sort=1:reverse)` or `table[box]:(id:sort=1)(name)`.
+    let segments = split_composed_formats(trimmed);
+    if segments.len() > 1 {
+        for seg in segments {
+            validate_format_depth(&seg, depth + 1)?;
+        }
+        return Ok(());
+    }
+    let split_idx = trimmed.find(['[', '(', ':']).unwrap_or(trimmed.len());
     let name = trimmed[..split_idx].trim();
     if !matches!(
         name,
@@ -108,12 +117,14 @@ fn validate_format_depth(fmt: &str, depth: usize) -> Result<(), String> {
     ) {
         return Err(format!("Name expected [{trimmed}]."));
     }
-    let (parsed_name, parsed_attrs, parsed_inner, trailing) = parse_format_expr_full(trimmed);
+    let (parsed_name, parsed_attrs, parsed_inner, parsed_key_only, trailing) =
+        parse_format_expr_with_key_only(trimmed);
     if !trailing.trim().is_empty() {
         return Err(format!(
             "Unexpected trailing characters [{trailing}] in format [{trimmed}]."
         ));
     }
+    let _ = parsed_key_only;
     for attr in &parsed_attrs {
         if let Some((k, v)) = attr.split_once('=')
             && matches!(k.trim(), "terminator" | "separator" | "delimiter")
@@ -329,10 +340,15 @@ fn resolve_effective_format(fmt: &str, default_format: &str) -> String {
         }
         return merged;
     }
-    // Also inherit explicit `:label=` from `default_format` when user passes explicit `table(...)`
-    let (user_name, user_attrs, user_inner) = parse_format_expr(f);
+    // Also inherit explicit `:label=` from `default_format` on table, csv, flattened, and text
+    let (user_name, user_attrs, user_inner, user_key_only, user_trailing) =
+        parse_format_expr_with_key_only(f);
     let (_, _, def_inner) = parse_format_expr(default_format.trim());
-    if user_name == "table" && !user_inner.is_empty() && !def_inner.is_empty() {
+    if user_trailing.trim().is_empty()
+        && matches!(user_name.as_str(), "table" | "csv" | "flattened" | "text")
+        && !user_inner.is_empty()
+        && !def_inner.is_empty()
+    {
         let inherited = inherit_default_labels(&user_inner, &def_inner);
         if inherited != user_inner {
             let mut merged = user_name;
@@ -341,6 +357,11 @@ fn resolve_effective_format(fmt: &str, default_format: &str) -> String {
                 merged.push_str(&user_attrs.join(","));
                 merged.push(']');
             }
+            if !user_key_only.is_empty() {
+                merged.push_str(":(");
+                merged.push_str(&user_key_only);
+                merged.push(')');
+            }
             merged.push('(');
             merged.push_str(&inherited);
             merged.push(')');
@@ -348,6 +369,145 @@ fn resolve_effective_format(fmt: &str, default_format: &str) -> String {
         }
     }
     f.to_string()
+}
+
+/// Extract label/alias -> real key mappings from a default format specification
+/// (e.g. `properties.compute.zone:label=COMPUTE_DEFAULT_ZONE` -> `COMPUTE_DEFAULT_ZONE => properties.compute.zone`).
+fn extract_default_aliases(default_format: &str) -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::new();
+    let (_, _, def_inner) = parse_format_expr(default_format.trim());
+    if def_inner.is_empty() {
+        return map;
+    }
+    for col in projection::parse_columns(&def_inner) {
+        if !col.key.is_empty() {
+            if col.explicit_label && !col.label.is_empty() {
+                map.insert(col.label.clone(), col.key.clone());
+            }
+            if let Some(a) = col.alias {
+                map.insert(a, col.key.clone());
+            }
+        }
+    }
+    map
+}
+
+fn expand_aliases_in_key(key: &str, aliases: &std::collections::HashMap<String, String>) -> String {
+    if aliases.is_empty() {
+        return key.to_string();
+    }
+    if let Some(mapped) = aliases.get(key) {
+        return mapped.clone();
+    }
+    if let Some((head, tail)) = key.split_once('.')
+        && let Some(mapped) = aliases.get(head)
+    {
+        return format!("{mapped}.{tail}");
+    }
+    key.to_string()
+}
+
+fn expand_aliases_in_filter(
+    expr: &str,
+    aliases: &std::collections::HashMap<String, String>,
+) -> String {
+    if aliases.is_empty() {
+        return expr.to_string();
+    }
+    let mut out = expr.to_string();
+    for (alias, real_key) in aliases {
+        // Replace bare alias identifiers followed by a filter operator or dot
+        for op in ["=", "!=", ":", "~", "!~", "<", "<=", ">", ">=", "."] {
+            let needle = format!("{alias}{op}");
+            if out.contains(&needle) {
+                // Only replace at token boundary
+                let mut rebuilt = String::with_capacity(out.len());
+                let mut rest = out.as_str();
+                while let Some(pos) = rest.find(&needle) {
+                    let boundary_ok =
+                        pos == 0 || matches!(rest.as_bytes()[pos - 1], b' ' | b'\t' | b'(' | b'-');
+                    if boundary_ok {
+                        rebuilt.push_str(&rest[..pos]);
+                        rebuilt.push_str(real_key);
+                        rebuilt.push_str(op);
+                    } else {
+                        rebuilt.push_str(&rest[..pos + needle.len()]);
+                    }
+                    rest = &rest[pos + needle.len()..];
+                }
+                rebuilt.push_str(rest);
+                out = rebuilt;
+            }
+        }
+    }
+    out
+}
+
+fn expand_aliases_in_format(
+    fmt: &str,
+    aliases: &std::collections::HashMap<String, String>,
+) -> String {
+    if aliases.is_empty() {
+        return fmt.to_string();
+    }
+    let (name, attrs, inner, key_only, trailing) = parse_format_expr_with_key_only(fmt);
+    if !trailing.trim().is_empty() || (inner.is_empty() && key_only.is_empty()) {
+        return fmt.to_string();
+    }
+    let rewrite_cols = |cols_str: &str| -> String {
+        projection::split_top_level(cols_str, ',')
+            .into_iter()
+            .map(|raw| {
+                let segs = projection::split_top_level(&raw, ':');
+                let Some(first) = segs.first() else {
+                    return raw;
+                };
+                let trimmed_first = first.trim();
+                let expanded = if let Some(mapped) = aliases.get(trimmed_first) {
+                    mapped.clone()
+                } else if let Some((head, tail)) = trimmed_first.split_once('.')
+                    && let Some(mapped) = aliases.get(head)
+                {
+                    format!("{mapped}.{tail}")
+                } else {
+                    return raw;
+                };
+                if segs.len() == 1 {
+                    expanded
+                } else {
+                    format!("{expanded}:{}", segs[1..].join(":"))
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let new_inner = if inner.is_empty() {
+        inner
+    } else {
+        rewrite_cols(&inner)
+    };
+    let new_ko = if key_only.is_empty() {
+        key_only
+    } else {
+        rewrite_cols(&key_only)
+    };
+    let mut out = name;
+    if !attrs.is_empty() {
+        out.push('[');
+        out.push_str(&attrs.join(","));
+        out.push(']');
+    }
+    if !new_ko.is_empty() {
+        out.push_str(":(");
+        out.push_str(&new_ko);
+        out.push(')');
+    }
+    if !new_inner.is_empty() {
+        out.push('(');
+        out.push_str(&new_inner);
+        out.push(')');
+    }
+    out
 }
 
 fn inherit_default_labels(user_inner: &str, def_inner: &str) -> String {
@@ -442,9 +602,12 @@ pub fn format_list(mut items: Vec<Value>, opts: &DisplayOptions) -> String {
         }
     }
 
+    let def_aliases = extract_default_aliases(&opts.default_format);
+
     // 2. Filter
     if let Some(ref f) = opts.filter {
-        items.retain(|item| filter::matches_filter(item, f));
+        let expanded_f = expand_aliases_in_filter(f, &def_aliases);
+        items.retain(|item| filter::matches_filter(item, &expanded_f));
     }
 
     // 3. Sort
@@ -456,12 +619,25 @@ pub fn format_list(mut items: Vec<Value>, opts: &DisplayOptions) -> String {
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
         .unwrap_or(opts.default_format.as_str());
-    let eff_fmt_preview = resolve_effective_format(raw_fmt_preview, &opts.default_format);
+    let eff_fmt_preview = expand_aliases_in_format(
+        &resolve_effective_format(raw_fmt_preview, &opts.default_format),
+        &def_aliases,
+    );
     let is_table_fmt = eff_fmt_preview.starts_with("table");
-    let explicit_sort = !opts.sort_by.is_empty();
-    if explicit_sort {
+    let resolved_sort_by: Vec<String> = opts
+        .sort_by
+        .iter()
+        .map(|k| {
+            if let Some(stripped) = k.strip_prefix('~') {
+                format!("~{}", expand_aliases_in_key(stripped, &def_aliases))
+            } else {
+                expand_aliases_in_key(k, &def_aliases)
+            }
+        })
+        .collect();
+    if !resolved_sort_by.is_empty() {
         items.sort_by(|a, b| {
-            for key in &opts.sort_by {
+            for key in &resolved_sort_by {
                 let (desc, field) = if let Some(k) = key.strip_prefix('~') {
                     (true, k)
                 } else {
@@ -520,7 +696,7 @@ pub fn format_list(mut items: Vec<Value>, opts: &DisplayOptions) -> String {
             .filter(|s| !s.is_empty())
         {
             let eff = resolve_effective_format(fmt, "value(.)");
-            return render_items(&uris, &eff, true, explicit_sort);
+            return render_items(&uris, &eff, true, &resolved_sort_by);
         }
         let mut out = String::new();
         for u in uris {
@@ -532,13 +708,7 @@ pub fn format_list(mut items: Vec<Value>, opts: &DisplayOptions) -> String {
         return out;
     }
 
-    let raw_fmt = opts
-        .format
-        .as_deref()
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .unwrap_or(opts.default_format.as_str());
-    let fmt_owned = resolve_effective_format(raw_fmt, &opts.default_format);
+    let fmt_owned = eff_fmt_preview;
     let fmt = fmt_owned.as_str();
 
     if let Some(ps) = opts.page_size
@@ -553,12 +723,12 @@ pub fn format_list(mut items: Vec<Value>, opts: &DisplayOptions) -> String {
             } else {
                 fmt.to_string()
             };
-            chunks_out.push(render_items(chunk, &chunk_fmt, true, explicit_sort));
+            chunks_out.push(render_items(chunk, &chunk_fmt, true, &resolved_sort_by));
         }
         return chunks_out.join("\n");
     }
 
-    render_items(&items, fmt, true, explicit_sort)
+    render_items(&items, fmt, true, &resolved_sort_by)
 }
 
 fn strip_table_title_attr(fmt: &str) -> String {
@@ -615,7 +785,7 @@ pub fn format_single(item: &Value, opts: &DisplayOptions) -> String {
         if fmt == "yaml" || fmt == "default" || fmt.is_empty() {
             return format_yaml_single(&sorted);
         }
-        return render_items(&[sorted], fmt, false, !opts.sort_by.is_empty());
+        return render_items(&[sorted], fmt, false, &opts.sort_by);
     }
     let sorted = sort_json_keys(item);
     let raw_fmt = opts
@@ -624,7 +794,11 @@ pub fn format_single(item: &Value, opts: &DisplayOptions) -> String {
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
         .unwrap_or(opts.default_format.as_str());
-    let fmt_owned = resolve_effective_format(raw_fmt, &opts.default_format);
+    let def_aliases = extract_default_aliases(&opts.default_format);
+    let fmt_owned = expand_aliases_in_format(
+        &resolve_effective_format(raw_fmt, &opts.default_format),
+        &def_aliases,
+    );
     let fmt = fmt_owned.as_str();
     if fmt == "json" {
         return format!(
@@ -635,22 +809,161 @@ pub fn format_single(item: &Value, opts: &DisplayOptions) -> String {
     if fmt == "yaml" || fmt == "default" || fmt.is_empty() {
         return format_yaml_single(&sorted);
     }
-    render_items(&[sorted], fmt, false, false)
+    render_items(&[sorted], fmt, false, &[])
 }
 
-fn render_items(items: &[Value], fmt: &str, is_list: bool, explicit_sort: bool) -> String {
-    render_items_depth(items, fmt, is_list, explicit_sort, 0)
+fn json_decode_value(v: &Value) -> Value {
+    match v {
+        Value::String(s) => {
+            let t = s.trim();
+            if ((t.starts_with('{') && t.ends_with('}'))
+                || (t.starts_with('[') && t.ends_with(']')))
+                && let Ok(parsed) = serde_json::from_str::<Value>(t)
+            {
+                return json_decode_value(&parsed);
+            }
+            v.clone()
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(json_decode_value).collect()),
+        Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (k, val) in map {
+                out.insert(k.clone(), json_decode_value(val));
+            }
+            Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
+fn split_composed_formats(fmt: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let mut paren = 0usize;
+    let mut brack = 0usize;
+    let mut in_q: Option<char> = None;
+    let mut esc = false;
+    let chars: Vec<char> = fmt.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if let Some(q) = in_q {
+            cur.push(ch);
+            if esc {
+                esc = false;
+            } else if ch == '\\' {
+                esc = true;
+            } else if ch == q {
+                in_q = None;
+            }
+            i += 1;
+            continue;
+        }
+        match ch {
+            '"' | '\'' => {
+                in_q = Some(ch);
+                cur.push(ch);
+            }
+            '(' => {
+                paren += 1;
+                cur.push(ch);
+            }
+            ')' => {
+                paren = paren.saturating_sub(1);
+                cur.push(ch);
+            }
+            '[' => {
+                brack += 1;
+                cur.push(ch);
+            }
+            ']' => {
+                brack = brack.saturating_sub(1);
+                cur.push(ch);
+            }
+            c if c.is_whitespace() && paren == 0 && brack == 0 => {
+                // Only split into a composed format when the next non-whitespace token starts a
+                // new format name (not a `(` projection, `[` attribute, or `:` key-only modifier
+                // belonging to the current format, e.g. `table[no-heading] (a, b)`).
+                let mut j = i + 1;
+                while j < chars.len() && chars[j].is_whitespace() {
+                    j += 1;
+                }
+                if j < chars.len() && matches!(chars[j], '(' | '[' | ':') {
+                    cur.push(ch);
+                } else if !cur.trim().is_empty() {
+                    parts.push(std::mem::take(&mut cur));
+                }
+            }
+            _ => cur.push(ch),
+        }
+        i += 1;
+    }
+    if !cur.trim().is_empty() {
+        parts.push(cur);
+    }
+    parts
+}
+
+fn render_items(items: &[Value], fmt: &str, is_list: bool, sort_by: &[String]) -> String {
+    render_items_depth(items, fmt, is_list, sort_by, 0)
 }
 
 fn render_items_depth(
     items: &[Value],
     fmt: &str,
     is_list: bool,
-    explicit_sort: bool,
+    sort_by: &[String],
     depth: usize,
 ) -> String {
     if depth > MAX_FORMAT_DEPTH {
         return String::new();
+    }
+    // Composed format expressions (e.g. `table(name:alias=n) value(n)`): evaluate aliases and
+    // key-only modifiers from earlier expressions and merge them onto the final format!
+    let composed = split_composed_formats(fmt.trim());
+    if composed.len() > 1 {
+        let mut alias_map: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        let mut extra_sort: Vec<String> = sort_by.to_vec();
+        let mut cur_items: Vec<Value> = items.to_vec();
+        for seg in &composed[..composed.len() - 1] {
+            let (_, seg_attrs, seg_inner, seg_ko, _) = parse_format_expr_with_key_only(seg);
+            let do_json_decode = seg_attrs
+                .iter()
+                .rev()
+                .find_map(|a| match a.as_str() {
+                    "json-decode" => Some(true),
+                    "no-json-decode" => Some(false),
+                    _ => None,
+                })
+                .unwrap_or(false);
+            if do_json_decode {
+                cur_items = cur_items.iter().map(json_decode_value).collect();
+            }
+            for col_str in [&seg_inner, &seg_ko] {
+                if !col_str.is_empty() {
+                    for col in projection::parse_columns(col_str) {
+                        if let Some(a) = col.alias
+                            && !col.key.is_empty()
+                        {
+                            alias_map.insert(a, col.key.clone());
+                        }
+                        if col.sort_order.is_some() && !col.key.is_empty() {
+                            let sk = if col.reverse {
+                                format!("~{}", col.key)
+                            } else {
+                                col.key.clone()
+                            };
+                            if !extra_sort.contains(&sk) {
+                                extra_sort.push(sk);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let last_seg = expand_aliases_in_format(composed.last().unwrap(), &alias_map);
+        return render_items_depth(&cur_items, &last_seg, is_list, &extra_sort, depth + 1);
     }
     if fmt == "none" || fmt == "disable" {
         return String::new();
@@ -696,6 +1009,16 @@ fn render_items_depth(
                 Value::Null => out.push_str("---\n  null\n"),
                 Value::Object(m) if m.is_empty() => out.push_str("--- {}\n"),
                 Value::Array(a) if a.is_empty() => out.push_str("--- []\n"),
+                Value::Bool(_) | Value::Number(_) | Value::String(_) => {
+                    let rendered = format_yaml_single(item);
+                    let trimmed_r = rendered.trim_end_matches('\n');
+                    out.push_str("---\n");
+                    if trimmed_r.contains('\n') {
+                        out.push_str(&rendered);
+                    } else {
+                        out.push_str(&format!("  {trimmed_r}\n"));
+                    }
+                }
                 _ => {
                     out.push_str("---\n");
                     out.push_str(&format_yaml_single(&sort_json_keys(item)));
@@ -708,48 +1031,160 @@ fn render_items_depth(
         return render_flattened_unprojected(items, is_list);
     }
 
-    let (kind, attrs, inner) = parse_format_expr(fmt);
+    let (kind, attrs, inner, key_only, _) = parse_format_expr_with_key_only(fmt);
+    let no_transforms = attrs
+        .iter()
+        .rev()
+        .find_map(|a| match a.as_str() {
+            "no-transforms" => Some(true),
+            "transforms" => Some(false),
+            _ => None,
+        })
+        .unwrap_or(false);
+    let json_decode = attrs
+        .iter()
+        .rev()
+        .find_map(|a| match a.as_str() {
+            "json-decode" => Some(true),
+            "no-json-decode" => Some(false),
+            _ => None,
+        })
+        .unwrap_or(false);
+    let _no_tr_guard = projection::enter_no_transforms(no_transforms);
+    let mut working_owned: Option<Vec<Value>> = if json_decode {
+        Some(items.iter().map(json_decode_value).collect())
+    } else {
+        None
+    };
+    // Apply key-only `:sort=N:reverse` modifiers (`format:(key:sort=1:reverse)`)
+    let mut eff_sort_by: Vec<String> = sort_by.to_vec();
+    if !key_only.is_empty() {
+        let mut ko_sorts: Vec<(usize, String, bool)> = projection::parse_columns(&key_only)
+            .into_iter()
+            .filter_map(|c| {
+                if c.key.is_empty() {
+                    return None;
+                }
+                if let Some(ord) = c.sort_order {
+                    Some((ord, c.key, c.reverse))
+                } else if c.reverse {
+                    Some((usize::MAX, c.key, true))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        ko_sorts.sort_by_key(|x| x.0);
+        if !ko_sorts.is_empty() {
+            let mut sorted_vec = working_owned.take().unwrap_or_else(|| items.to_vec());
+            sorted_vec.sort_by(|a, b| {
+                // `--sort-by` takes precedence over key-only `:sort=N`
+                for key in sort_by {
+                    let (desc, field) = if let Some(k) = key.strip_prefix('~') {
+                        (true, k)
+                    } else {
+                        (false, key.as_str())
+                    };
+                    let va = projection::lookup_single(a, field)
+                        .map(|v| projection::scalar_to_string(&v))
+                        .unwrap_or_default();
+                    let vb = projection::lookup_single(b, field)
+                        .map(|v| projection::scalar_to_string(&v))
+                        .unwrap_or_default();
+                    let ord = compare_gcloud_sort_values(&va, &vb);
+                    let ord = if desc { ord.reverse() } else { ord };
+                    if ord != std::cmp::Ordering::Equal {
+                        return ord;
+                    }
+                }
+                for (_, k, rev) in &ko_sorts {
+                    let va = projection::lookup_single(a, k)
+                        .map(|v| projection::scalar_to_string(&v))
+                        .unwrap_or_default();
+                    let vb = projection::lookup_single(b, k)
+                        .map(|v| projection::scalar_to_string(&v))
+                        .unwrap_or_default();
+                    let ord = compare_gcloud_sort_values(&va, &vb);
+                    let ord = if *rev { ord.reverse() } else { ord };
+                    if ord != std::cmp::Ordering::Equal {
+                        return ord;
+                    }
+                }
+                std::cmp::Ordering::Equal
+            });
+            working_owned = Some(sorted_vec);
+            for (_, k, rev) in ko_sorts {
+                let sk = if rev { format!("~{k}") } else { k };
+                if !eff_sort_by.contains(&sk) {
+                    eff_sort_by.push(sk);
+                }
+            }
+        }
+    }
+    let eff_items: &[Value] = working_owned.as_deref().unwrap_or(items);
+
     match kind.as_str() {
         "none" | "disable" => String::new(),
-        "table" => render_table(items, &attrs, &inner, explicit_sort, depth),
-        "value" => render_value(items, &attrs, &inner),
-        "csv" => render_csv(items, &attrs, &inner),
-        "list" => render_bullet_list(items, &attrs, &inner),
-        "get" => render_value(items, &attrs, &inner),
-        "object" => render_python_object(items, &attrs, is_list),
-        "diff" => render_diff(items, &attrs, &inner, depth),
+        "table" => render_table(eff_items, &attrs, &inner, &eff_sort_by, depth),
+        "value" => render_value(eff_items, &attrs, &inner),
+        "csv" => render_csv(eff_items, &attrs, &inner),
+        "list" => render_bullet_list(eff_items, &attrs, &inner),
+        "get" => render_value(eff_items, &attrs, &inner),
+        "object" => render_python_object(eff_items, &attrs, is_list),
+        "diff" => render_diff(eff_items, &attrs, &inner, depth),
         "config" => {
             if inner.is_empty() {
-                render_config(items, &attrs)
+                render_config(eff_items, &attrs)
             } else {
-                let projected: Vec<Value> =
-                    items.iter().map(|it| project_object(it, &inner)).collect();
+                let projected: Vec<Value> = eff_items
+                    .iter()
+                    .map(|it| project_object(it, &inner))
+                    .collect();
                 render_config(&projected, &attrs)
             }
         }
-        "multi" => render_multi(items, &attrs, &inner, is_list, depth),
-        "text" | "flattened" => render_flattened_projected(items, &attrs, &inner, is_list),
+        "multi" => render_multi(eff_items, &attrs, &inner, is_list, depth),
+        "text" | "flattened" => render_flattened_projected(eff_items, &attrs, &inner, is_list),
         "json" => {
             let has_proj = !inner.is_empty();
             let base_items: Vec<Value> = if !has_proj {
-                items.to_vec()
+                eff_items.to_vec()
             } else {
-                items.iter().map(|it| project_object(it, &inner)).collect()
+                eff_items
+                    .iter()
+                    .map(|it| project_object(it, &inner))
+                    .collect()
             };
             let transformed = apply_json_yaml_attrs(base_items, &attrs, true, has_proj);
-            render_items(&transformed, "json", is_list, explicit_sort)
+            render_items(&transformed, "json", is_list, &eff_sort_by)
         }
         "yaml" | "default" | "" => {
             let has_proj = !inner.is_empty();
             let base_items: Vec<Value> = if !has_proj {
-                items.to_vec()
+                eff_items.to_vec()
             } else {
-                items.iter().map(|it| project_object(it, &inner)).collect()
+                eff_items
+                    .iter()
+                    .map(|it| project_object(it, &inner))
+                    .collect()
             };
             let transformed = apply_json_yaml_attrs(base_items, &attrs, false, has_proj);
-            render_items(&transformed, "yaml", is_list, explicit_sort)
+            let yaml_ver = extract_attr_value(&attrs, "version");
+            let body = render_items(&transformed, "yaml", is_list, &eff_sort_by);
+            if let Some(ver) = yaml_ver
+                && !ver.is_empty()
+                && !body.is_empty()
+            {
+                if body.starts_with("---\n") {
+                    format!("%YAML {ver}\n{body}")
+                } else {
+                    format!("%YAML {ver}\n---\n{body}")
+                }
+            } else {
+                body
+            }
         }
-        _ => render_items(items, "yaml", is_list, explicit_sort),
+        _ => render_items(eff_items, "yaml", is_list, &eff_sort_by),
     }
 }
 
@@ -1244,9 +1679,9 @@ fn render_multi(
             let val = projection::eval_column_value(item, col);
             if !is_python_falsy(&val) {
                 let rendered = if let Value::Array(arr) = val {
-                    render_items_depth(&arr, sub_fmt, true, false, depth + 1)
+                    render_items_depth(&arr, sub_fmt, true, &[], depth + 1)
                 } else {
-                    render_items_depth(&[val], sub_fmt, false, false, depth + 1)
+                    render_items_depth(&[val], sub_fmt, false, &[], depth + 1)
                 };
                 out.push_str(&rendered);
             }
@@ -1672,15 +2107,16 @@ fn find_matching_paren_delim(s: &str) -> Option<usize> {
     None
 }
 
-fn parse_format_expr_full(fmt: &str) -> (String, Vec<String>, String, String) {
+fn parse_format_expr_with_key_only(fmt: &str) -> (String, Vec<String>, String, String, String) {
     let mut name = String::new();
     let mut attrs = Vec::new();
     let mut inner = String::new();
+    let mut key_only = String::new();
 
     let mut rest = fmt.trim();
-    // Extract format name up to '[', '(', or whitespace
+    // Extract format name up to '[', '(', ':', or whitespace
     let split_idx = rest
-        .find(|c: char| c == '[' || c == '(' || c.is_whitespace())
+        .find(|c: char| c == '[' || c == '(' || c == ':' || c.is_whitespace())
         .unwrap_or(rest.len());
     name.push_str(rest[..split_idx].trim());
     rest = rest[split_idx..].trim_start();
@@ -1697,6 +2133,13 @@ fn parse_format_expr_full(fmt: &str) -> (String, Vec<String>, String, String) {
                     .filter(|s| !s.is_empty()),
             );
             rest = rest[close + 1..].trim();
+        } else if let Some(after_colon) = rest.strip_prefix(':')
+            && after_colon.starts_with('(')
+            && key_only.is_empty()
+            && let Some(close) = find_matching_paren_delim(after_colon)
+        {
+            key_only = after_colon[1..close].to_string();
+            rest = after_colon[close + 1..].trim();
         } else if rest.starts_with('(')
             && inner.is_empty()
             && let Some(close) = find_matching_paren_delim(rest)
@@ -1708,7 +2151,12 @@ fn parse_format_expr_full(fmt: &str) -> (String, Vec<String>, String, String) {
         }
     }
 
-    (name, attrs, inner, rest.to_string())
+    (name, attrs, inner, key_only, rest.to_string())
+}
+
+fn parse_format_expr_full(fmt: &str) -> (String, Vec<String>, String, String) {
+    let (n, a, i, _, t) = parse_format_expr_with_key_only(fmt);
+    (n, a, i, t)
 }
 
 fn find_matching_bracket(s: &str) -> Option<usize> {
@@ -1791,7 +2239,7 @@ fn render_diff(items: &[Value], attrs: &[String], inner: &str, depth: usize) -> 
                 };
                 format!(": {s}\n")
             } else {
-                render_items_depth(std::slice::from_ref(v), &sub_fmt, false, false, depth + 1)
+                render_items_depth(std::slice::from_ref(v), &sub_fmt, false, &[], depth + 1)
             }
         };
         let old_text = render_one(&v_old);
@@ -1893,7 +2341,7 @@ fn render_table(
     items: &[Value],
     attrs: &[String],
     inner: &str,
-    explicit_sort: bool,
+    sort_by: &[String],
     depth: usize,
 ) -> String {
     if items.is_empty() {
@@ -1934,13 +2382,7 @@ fn render_table(
                     }
                 }
                 if !agg.is_empty() {
-                    out.push_str(&render_items_depth(
-                        &agg,
-                        sf,
-                        true,
-                        explicit_sort,
-                        depth + 1,
-                    ));
+                    out.push_str(&render_items_depth(&agg, sf, true, sort_by, depth + 1));
                 }
             }
         }
@@ -2020,8 +2462,8 @@ fn render_table(
         return String::new();
     }
 
-    // Upstream `TablePrinter.Finish()` always applies column `:sort=N:reverse` ordering.
-    let _ = explicit_sort;
+    // Upstream `calliope/display.py` + `TablePrinter.Finish()`: `--sort-by` takes highest
+    // precedence, and column `:sort=N:reverse` acts as secondary tie-breaker!
     {
         let mut sort_cols: Vec<(usize, usize, bool)> = cols
             .iter()
@@ -2038,7 +2480,25 @@ fn render_table(
             .collect();
         sort_cols.sort_by_key(|x| x.0);
         if !sort_cols.is_empty() {
-            rows.sort_by(|(_, a), (_, b)| {
+            rows.sort_by(|(orig_a, a), (orig_b, b)| {
+                for key in sort_by {
+                    let (desc, field) = if let Some(k) = key.strip_prefix('~') {
+                        (true, k)
+                    } else {
+                        (false, key.as_str())
+                    };
+                    let va = projection::lookup_single(&items[*orig_a], field)
+                        .map(|v| projection::scalar_to_string(&v))
+                        .unwrap_or_default();
+                    let vb = projection::lookup_single(&items[*orig_b], field)
+                        .map(|v| projection::scalar_to_string(&v))
+                        .unwrap_or_default();
+                    let ord = compare_gcloud_sort_values(&va, &vb);
+                    let ord = if desc { ord.reverse() } else { ord };
+                    if ord != std::cmp::Ordering::Equal {
+                        return ord;
+                    }
+                }
                 for &(_, idx, rev) in &sort_cols {
                     let ord = compare_gcloud_sort_values(&a[idx], &b[idx]);
                     let ord = if rev { ord.reverse() } else { ord };
@@ -2059,9 +2519,9 @@ fn render_table(
                     continue;
                 }
                 let rendered = if let Value::Array(arr) = val {
-                    render_items_depth(&arr, sf, true, false, depth + 1)
+                    render_items_depth(&arr, sf, true, &[], depth + 1)
                 } else {
-                    render_items_depth(&[val], sf, false, false, depth + 1)
+                    render_items_depth(&[val], sf, false, &[], depth + 1)
                 };
                 for line in rendered.split('\n') {
                     if !line.is_empty() {
@@ -2889,13 +3349,37 @@ fn format_yaml_single(item: &Value) -> String {
             continue;
         }
 
-        let quoted = if ts_re.is_match(body) {
+        let mut quoted = if ts_re.is_match(body) {
             ts_re.replace(body, "$1'$2'").into_owned()
         } else if num_under_re.is_match(body) {
             num_under_re.replace(body, "$1'$2'").into_owned()
         } else {
             body.to_string()
         };
+        // PyYAML uses double quotes instead of single-quoted `''` escaping when a quoted scalar
+        // contains a single quote and no double quotes (e.g. `"'quoted'"` instead of `'''quoted'''`).
+        if let Some(colon_pos) = find_unquoted_colon_space(&quoted) {
+            let val_s = &quoted[colon_pos + 2..];
+            if val_s.starts_with('\'')
+                && val_s.ends_with('\'')
+                && val_s.len() >= 2
+                && val_s[1..val_s.len() - 1].contains("''")
+                && !val_s.contains('"')
+                && !val_s.contains('\\')
+            {
+                let unescaped = val_s[1..val_s.len() - 1].replace("''", "'");
+                quoted = format!("{}\"{}\"", &quoted[..colon_pos + 2], unescaped);
+            }
+        } else if quoted.starts_with('\'')
+            && quoted.ends_with('\'')
+            && quoted.len() >= 2
+            && quoted[1..quoted.len() - 1].contains("''")
+            && !quoted.contains('"')
+            && !quoted.contains('\\')
+        {
+            let unescaped = quoted[1..quoted.len() - 1].replace("''", "'");
+            quoted = format!("\"{unescaped}\"");
+        }
 
         let wrapped = wrap_yaml_single_line(&quoted);
         out.push_str(&wrapped);

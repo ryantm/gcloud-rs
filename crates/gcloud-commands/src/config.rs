@@ -45,7 +45,14 @@ fn cmd_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput>
                 command: ctx.command_dot_path.clone(),
                 message: "Commands with the `--all` flag must be in the format `gcloud config list <SECTION>/` without a property specified.".into(),
             });
-        } else if let Some((sec, prop)) = target.split_once('/') {
+        } else if let Some((raw_sec, prop)) = target.split_once('/') {
+            let sec = if raw_sec.is_empty() { "core" } else { raw_sec };
+            if !reg.is_valid_section(sec) {
+                return Err(GcloudError::CommandError {
+                    command: ctx.command_dot_path.clone(),
+                    message: format!("Section \"{sec}\" does not exist."),
+                });
+            }
             if !reg.is_valid_property(sec, prop) {
                 return Err(GcloudError::CommandError {
                     command: ctx.command_dot_path.clone(),
@@ -186,6 +193,12 @@ fn cmd_get(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> 
     }
     let (sec, prop) = PropertyRegistry::parse_property_name(raw);
     let reg = PropertyRegistry::new();
+    if !reg.is_valid_section(sec) {
+        return Err(GcloudError::CommandError {
+            command: ctx.command_dot_path.clone(),
+            message: format!("Section \"{sec}\" does not exist."),
+        });
+    }
     if !reg.is_valid_property(sec, prop) {
         return Err(GcloudError::CommandError {
             command: ctx.command_dot_path.clone(),
@@ -275,8 +288,21 @@ fn cmd_set(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> 
             usage: "Usage: gcloud config set SECTION/PROPERTY VALUE [optional flags]\n  optional flags may be  --help | --installation\n\nFor detailed information on this command and its flags, run:\n  gcloud config set --help".into(),
         });
     }
-    let (sec, prop) = PropertyRegistry::parse_property_name(&args.positionals[0]);
+    let raw_prop = &args.positionals[0];
+    if raw_prop.ends_with('/') {
+        return Err(GcloudError::CommandError {
+            command: ctx.command_dot_path.clone(),
+            message: "Invalid value for [property]: Must be in the form: [SECTION/]PROPERTY".into(),
+        });
+    }
+    let (sec, prop) = PropertyRegistry::parse_property_name(raw_prop);
     let reg = PropertyRegistry::new();
+    if !reg.is_valid_section(sec) {
+        return Err(GcloudError::CommandError {
+            command: ctx.command_dot_path.clone(),
+            message: format!("Section \"{sec}\" does not exist."),
+        });
+    }
     if !reg.is_valid_property(sec, prop) {
         return Err(GcloudError::CommandError {
             command: ctx.command_dot_path.clone(),
@@ -370,8 +396,20 @@ fn cmd_unset(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput
             usage: "Usage: gcloud config unset SECTION/PROPERTY [optional flags]\n  optional flags may be  --help | --installation\n\nFor detailed information on this command and its flags, run:\n  gcloud config unset --help".into(),
         }
     })?;
+    if raw.ends_with('/') {
+        return Err(GcloudError::CommandError {
+            command: ctx.command_dot_path.clone(),
+            message: "Invalid value for [property]: Must be in the form: [SECTION/]PROPERTY".into(),
+        });
+    }
     let (sec, prop) = PropertyRegistry::parse_property_name(raw);
     let reg = PropertyRegistry::new();
+    if !reg.is_valid_section(sec) {
+        return Err(GcloudError::CommandError {
+            command: ctx.command_dot_path.clone(),
+            message: format!("Section \"{sec}\" does not exist."),
+        });
+    }
     if !reg.is_valid_property(sec, prop) {
         return Err(GcloudError::CommandError {
             command: ctx.command_dot_path.clone(),
@@ -397,6 +435,9 @@ fn cmd_unset(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput
 }
 
 fn cmd_configs_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
+    ctx.config
+        .validate_active_config_ini()
+        .map_err(|e| wrap_config_err(ctx, e))?;
     let configs = ctx.config.list_configurations();
     let has_non_default_universe = configs.iter().any(|c| {
         c.properties
@@ -533,6 +574,9 @@ fn cmd_configs_activate(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Co
 }
 
 fn cmd_configs_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
+    ctx.config
+        .validate_active_config_ini()
+        .map_err(|e| wrap_config_err(ctx, e))?;
     let name = args
         .positionals
         .first()

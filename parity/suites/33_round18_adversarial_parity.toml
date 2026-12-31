@@ -1,0 +1,78 @@
+suite = "round18_adversarial_parity"
+
+[[cases]]
+name = "format_no_transforms_suppresses_yesno_and_size"
+args = ["config", "configurations", "list", "--format=value[no-transforms](name,is_active.yesno(yes=Y,no=N))"]
+check_stderr = true
+
+[[cases]]
+name = "format_key_only_json_sort_reverse"
+args = ["config", "configurations", "list", "--format=json:(name:sort=1:reverse)"]
+check_stderr = true
+
+[[cases]]
+name = "format_composed_two_formats"
+args = ["config", "configurations", "list", "--format=value(name) value(is_active)"]
+check_stderr = true
+
+[[cases]]
+name = "format_yaml_version_1_2"
+args = ["config", "configurations", "list", "--format=yaml[version=1.2](name,is_active)"]
+check_stderr = true
+
+[[cases]]
+name = "format_yaml_bare_scalar_indentation"
+args = ["config", "configurations", "list", "--format=yaml(name)"]
+check_stderr = true
+
+[[cases]]
+name = "format_duration_400_days_no_month_synthesis"
+args = ["projects", "list", "--format=value(createTime.sub('2020-01-01T00:00:00Z','').duration())"]
+use_mock = true
+check_stderr = false
+
+[[cases]]
+name = "format_size_default_min_zero"
+args = ["config", "configurations", "list", "--format=value(name.len().size())"]
+check_stderr = true
+
+[[cases]]
+name = "format_uri_non_object_returns_empty"
+args = ["config", "configurations", "list", "--format=value(name.uri())"]
+check_stderr = true
+
+[[cases]]
+name = "config_leading_slash_get_value_core"
+args = ["config", "get-value", "/project"]
+check_stderr = true
+
+[[cases]]
+name = "config_unknown_section_set_exit_1"
+args = ["config", "set", "bogus_section_r18/foo", "bar"]
+check_stderr = false
+
+[[cases]]
+name = "config_trailing_slash_set_exit_1"
+args = ["config", "set", "core/", "x"]
+check_stderr = false
+
+[[cases]]
+name = "filter_not_dash_negation_precedence"
+args = ["config", "configurations", "list", "--filter=NOT -name=nonexistent", "--format=json"]
+check_stderr = true
+
+[[cases]]
+name = "filter_bare_global_term_matches_name"
+args = ["config", "configurations", "list", "--filter=default", "--format=value(name)"]
+check_stderr = true
+
+[[cases]]
+name = "scheduler_jobs_list_missing_location_exit_1"
+args = ["scheduler", "jobs", "list", "--project=demo-project"]
+use_mock = true
+check_stderr = false
+
+[[cases]]
+name = "components_list_only_local_sorted_by_name"
+args = ["components", "list", "--only-local-state", "--filter=id:(core,bq,gsutil,gcloud-crc32c)", "--format=value(name)"]
+check_stderr = false

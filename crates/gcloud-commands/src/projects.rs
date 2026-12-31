@@ -364,6 +364,23 @@ fn projects_create(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Command
         &[("alt", "json")],
         Some(&Value::Object(body)),
     )?;
+    let op_name = val
+        .get("name")
+        .and_then(|n| n.as_str())
+        .unwrap_or("")
+        .to_string();
+    let crm_base = ctx.resolve_api_base_url("cloudresourcemanager", CRM_V1);
+    let op_uri = format!(
+        "{}v1/{}",
+        crm_base.trim_end_matches('/'),
+        op_name.trim_start_matches('/')
+    );
+    let mut stderr = String::new();
+    if ctx.user_output_enabled() {
+        stderr.push_str(&format!(
+            "Create in progress for [https://cloudresourcemanager.googleapis.com/v1/projects/{project_id}].\n"
+        ));
+    }
     if !args.bool_flag("async") {
         val = crate::poll_lro(ctx, "cloudresourcemanager", CRM_V1, val, |op| {
             op.get("name")
@@ -371,12 +388,49 @@ fn projects_create(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Command
                 .filter(|s| !s.is_empty())
                 .map(|n| format!("v1/{}", n.trim_start_matches('/')))
         })?;
+        if ctx.user_output_enabled() {
+            stderr.push_str(&format!("Waiting for [{op_uri}] to finish...\n.done.\n"));
+        }
+        // Enable `cloudapis.googleapis.com` by default unless `--no-enable-cloud-apis` is set
+        let enable_cloud_apis =
+            !args.has_flag("no-enable-cloud-apis") || args.bool_flag("enable-cloud-apis");
+        if enable_cloud_apis {
+            let su_base = "https://serviceusage.googleapis.com/";
+            let enable_path =
+                format!("v1/projects/{project_id}/services/cloudapis.googleapis.com:enable");
+            if let Ok(en_op) = api_mutate(
+                ctx,
+                "POST",
+                "serviceusage",
+                su_base,
+                &enable_path,
+                &[("alt", "json")],
+                Some(&json!({})),
+            ) {
+                let _ = crate::poll_lro(ctx, "serviceusage", su_base, en_op, |op| {
+                    op.get("name")
+                        .and_then(|n| n.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(|n| format!("v1/{}", n.trim_start_matches('/')))
+                });
+            }
+        }
     }
     if args.bool_flag("set-as-default") {
         let _ = ctx.config.set_property("core", "project", project_id);
+        if ctx.user_output_enabled() {
+            stderr.push_str(&format!(
+                "Updated property [core/project] to [{project_id}].\n"
+            ));
+        }
     }
-    let opts = make_display_options(ctx, "yaml");
-    Ok(CommandOutput::ok(format_single(&val, &opts)))
+    let stdout = if ctx.flags.format.is_some() {
+        let opts = make_display_options(ctx, "none");
+        format_single(&val, &opts)
+    } else {
+        String::new()
+    };
+    Ok(CommandOutput::with_stderr(stdout, stderr))
 }
 
 fn projects_delete(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {

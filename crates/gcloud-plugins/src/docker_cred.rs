@@ -161,6 +161,18 @@ pub fn run_docker_credential(args: &[String], is_gcr: bool) -> i32 {
     };
 
     match sub {
+        "-h" | "--help" => {
+            if is_gcr {
+                println!(
+                    "Usage: docker-credential-gcr <get|store|erase|list|version|configure-docker>"
+                );
+            } else {
+                println!(
+                    "NAME\n    gcloud auth docker-helper - a Docker credential helper to provide access to\n        GCR repositories\n\nSYNOPSIS\n    gcloud auth docker-helper METHOD [GCLOUD_WIDE_FLAG ...]\n"
+                );
+            }
+            0
+        }
         "version" if is_gcr => {
             println!(
                 "docker-credential-gcr (gcloud-rs {})",
@@ -174,6 +186,29 @@ pub fn run_docker_credential(args: &[String], is_gcr: bool) -> i32 {
             let server = input.trim();
             let ctx =
                 RuntimeContext::new(GlobalFlags::default(), "gcloud.auth.docker-helper".into());
+            // Upstream `docker_helper.py`: checks active account FIRST and prints the
+            // credential-helper error to stdout (as expected by Docker CLI) before checking the registry.
+            if !is_gcr
+                && ctx.account().is_none()
+                && ctx.flags.access_token_file.is_none()
+                && ctx
+                    .config
+                    .get_property("auth", "access_token_file", &ctx.flags)
+                    .is_none()
+                && ctx
+                    .config
+                    .get_property("auth", "impersonate_service_account", &ctx.flags)
+                    .is_none()
+                && std::env::var("CLOUDSDK_AUTH_ACCESS_TOKEN")
+                    .ok()
+                    .filter(|s| !s.is_empty())
+                    .is_none()
+            {
+                println!(
+                    "You do not currently have an active account selected. See https://cloud.google.com/sdk/docs/authorizing for more information."
+                );
+                return 1;
+            }
             let allow_unrecognized =
                 ctx.config
                     .get_bool("artifacts", "allow_unrecognized_registry", &ctx.flags);
@@ -205,7 +240,11 @@ pub fn run_docker_credential(args: &[String], is_gcr: bool) -> i32 {
                     0
                 }
                 Err(e) => {
-                    eprintln!("{e}");
+                    if !is_gcr {
+                        println!("{e}");
+                    } else {
+                        eprintln!("{e}");
+                    }
                     1
                 }
             }

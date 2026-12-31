@@ -794,6 +794,9 @@ fn format_bq_list_output(
         .as_deref()
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty());
+    if items.is_empty() {
+        return String::new();
+    }
     match explicit_fmt.as_deref() {
         Some("none") => String::new(),
         Some("json") => {
@@ -920,7 +923,7 @@ fn format_bq_show_output(ctx: &RuntimeContext, val: &Value) -> String {
                     ));
                 }
                 let tbl = render_kv_table(&cols);
-                format!("Dataset {id}\n\n{tbl}")
+                format!("Dataset {id}\n\n{tbl}\n")
             } else if kind == "bigquery#table" || val.get("tableReference").is_some() {
                 let str_num = |k: &str| -> String {
                     val.get(k)
@@ -985,7 +988,97 @@ fn format_bq_show_output(ctx: &RuntimeContext, val: &Value) -> String {
                     cols.push(("kmsKeyName", kms.to_string()));
                 }
                 let tbl = render_kv_table(&cols);
-                format!("Table {id}\n\n{tbl}")
+                format!("Table {id}\n\n{tbl}\n")
+            } else if kind == "bigquery#job" || val.get("jobReference").is_some() {
+                let job_id_display = if !id.is_empty() {
+                    id.to_string()
+                } else {
+                    let jp = val
+                        .pointer("/jobReference/projectId")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let jid = val
+                        .pointer("/jobReference/jobId")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let jloc = val
+                        .pointer("/jobReference/location")
+                        .and_then(|v| v.as_str());
+                    match jloc {
+                        Some(l) if !l.is_empty() => format!("{jp}:{l}.{jid}"),
+                        _ => format!("{jp}:{jid}"),
+                    }
+                };
+                let job_type = val
+                    .get("configuration")
+                    .and_then(|v| v.as_object())
+                    .and_then(|cfg| {
+                        ["query", "load", "extract", "copy"]
+                            .into_iter()
+                            .find(|k| cfg.contains_key(*k))
+                    })
+                    .unwrap_or("unknown")
+                    .to_string();
+                let raw_state = val
+                    .pointer("/status/state")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let state = if raw_state == "DONE" {
+                    if val.pointer("/status/errorResult").is_some() {
+                        "FAILURE".to_string()
+                    } else {
+                        "SUCCESS".to_string()
+                    }
+                } else {
+                    raw_state.to_string()
+                };
+                let start_ms = val.pointer("/statistics/startTime").and_then(|v| {
+                    v.as_i64()
+                        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+                });
+                let end_ms = val.pointer("/statistics/endTime").and_then(|v| {
+                    v.as_i64()
+                        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+                });
+                let start_time = val
+                    .pointer("/statistics/startTime")
+                    .map(bq_format_epoch_ms)
+                    .unwrap_or_default();
+                let duration = match (start_ms, end_ms) {
+                    (Some(s), Some(e)) => bq_format_timedelta_ms(e - s),
+                    _ => String::new(),
+                };
+                let user_email = val
+                    .get("user_email")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let str_ptr = |ptr: &str| -> String {
+                    val.pointer(ptr)
+                        .and_then(|v| {
+                            v.as_str()
+                                .map(str::to_string)
+                                .or_else(|| v.as_i64().map(|n| n.to_string()))
+                        })
+                        .unwrap_or_default()
+                };
+                let bytes_processed = str_ptr("/statistics/query/totalBytesProcessed");
+                let bytes_billed = str_ptr("/statistics/query/totalBytesBilled");
+                let billing_tier = str_ptr("/statistics/query/billingTier");
+                let labels = bq_format_labels(val.pointer("/configuration/labels"));
+                let cols: Vec<(&str, String)> = vec![
+                    ("Job Type", job_type),
+                    ("State", state),
+                    ("Start Time", start_time),
+                    ("Duration", duration),
+                    ("User Email", user_email),
+                    ("Bytes Processed", bytes_processed),
+                    ("Bytes Billed", bytes_billed),
+                    ("Billing Tier", billing_tier),
+                    ("Labels", labels),
+                ];
+                let tbl = render_kv_table(&cols);
+                format!("Job {job_id_display}\n\n{tbl}\n")
             } else {
                 let opts = bq_display_options(ctx, "json", "", "json");
                 format_single(val, &opts)
@@ -1206,9 +1299,24 @@ fn execute_bq(
                     "id:label=projectId,friendlyName",
                 ));
             }
-            let proj = ctx.require_project()?;
-
             let pos = bq_positionals(args, &ls_value_flags);
+            let explicit_proj_spec = if list_jobs {
+                pos.first()
+                    .copied()
+                    .map(|s| s.strip_suffix(':').unwrap_or(s))
+                    .is_some_and(|p| !p.is_empty())
+            } else {
+                pos.first().copied().is_some_and(|spec| {
+                    spec.rsplit_once(':')
+                        .map(|(p, _)| !p.is_empty())
+                        .unwrap_or(false)
+                })
+            };
+            let proj = if explicit_proj_spec {
+                String::new()
+            } else {
+                ctx.require_project()?
+            };
             let (target_proj, target_ds) = if list_jobs {
                 match pos.first().copied() {
                     Some(spec) => {
@@ -1479,12 +1587,16 @@ fn execute_bq(
                     message: "Must specify a dataset, table, or job to show.".into(),
                 }
             })?;
-            let proj = ctx.require_project()?;
+            let default_proj = if target.contains(':') {
+                String::new()
+            } else {
+                ctx.require_project()?
+            };
             let loc = bq_flag_val(args, &["--location"], &show_value_flags);
             let http = HttpClient::from_context(ctx)?;
             let tok = AuthManager::get_access_token(ctx, &http)?;
             let base = resolve_bq_base(ctx, api_override);
-            let (target_proj, clean) = split_bq_project_resource(target, &proj);
+            let (target_proj, clean) = split_bq_project_resource(target, &default_proj);
             let enc_proj = encode_bq_seg(target_proj, "bq.show", "PROJECT_ID")?;
             let url = if is_job {
                 let (job_loc, job_id) = match clean.split_once('.') {
@@ -1516,14 +1628,23 @@ fn execute_bq(
             }
             let val = resp.json()?;
             if want_schema {
-                let fields = val
-                    .pointer("/schema/fields")
-                    .cloned()
-                    .unwrap_or_else(|| json!([]));
-                return Ok(format!(
-                    "{}\n",
-                    serde_json::to_string(&fields).unwrap_or_else(|_| "[]".into())
-                ));
+                let Some(fields) = val.pointer("/schema/fields") else {
+                    return Err(gcloud_core::GcloudError::Message(
+                        "Unable to retrieve schema from specified table.".into(),
+                    ));
+                };
+                let is_pretty = ctx
+                    .flags
+                    .format
+                    .as_deref()
+                    .is_some_and(|f| f.trim().eq_ignore_ascii_case("prettyjson"));
+                let rendered = if is_pretty {
+                    let sorted = gcloud_format::sort_json_keys(fields);
+                    serde_json::to_string_pretty(&sorted).unwrap_or_else(|_| "[]".into())
+                } else {
+                    serde_json::to_string(fields).unwrap_or_else(|_| "[]".into())
+                };
+                return Ok(format!("{rendered}\n"));
             }
             Ok(format_bq_show_output(ctx, &val))
         }
@@ -2089,9 +2210,14 @@ fn execute_bq(
                     qparams_val = Some(qparams);
                 }
             }
-            let (url, body, mut needs_results_fetch) = if let Some(dt) = dest_tbl {
-                // BigQuery `jobs.query` (QueryRequest) does not support `destinationTable`;
-                // use `jobs.insert` (`POST .../jobs`) with `configuration.query.destinationTable`.
+            // Upstream `bq query` always submits a Query job via `jobs.insert` (`POST .../jobs`)
+            // and then polls `jobs.getQueryResults` (`GET .../queries/{jobId}`) when `!dry_run`.
+            let mut qcfg = serde_json::Map::new();
+            qcfg.insert("query".into(), json!(sql));
+            if let Some(uls) = use_legacy_sql_opt {
+                qcfg.insert("useLegacySql".into(), json!(uls));
+            }
+            if let Some(dt) = dest_tbl {
                 let (dp, dres) = split_bq_project_resource(dt, &proj);
                 let Some((dds, dtbl)) = dres.split_once('.') else {
                     return Err(gcloud_core::GcloudError::InvalidArgument {
@@ -2105,65 +2231,40 @@ fn execute_bq(
                 let _ = encode_bq_seg(dp, "bq.query", "PROJECT_ID")?;
                 let _ = encode_bq_seg(dds, "bq.query", "DATASET")?;
                 let _ = encode_bq_seg(dtbl, "bq.query", "TABLE")?;
-                let mut qcfg = serde_json::Map::new();
-                qcfg.insert("query".into(), json!(sql));
-                if let Some(uls) = use_legacy_sql_opt {
-                    qcfg.insert("useLegacySql".into(), json!(uls));
-                }
                 qcfg.insert(
                     "destinationTable".into(),
                     json!({"projectId": dp, "datasetId": dds, "tableId": dtbl}),
                 );
-                if let Some(ref qp) = qparams_val {
-                    qcfg.insert("parameterMode".into(), json!(param_mode));
-                    qcfg.insert("queryParameters".into(), json!(qp));
-                }
-                if let Some(mbb) = max_bytes_billed {
-                    qcfg.insert("maximumBytesBilled".into(), json!(mbb.to_string()));
-                }
-                let mut cfg_obj = serde_json::Map::new();
-                cfg_obj.insert("query".into(), Value::Object(qcfg));
-                if dry_run {
-                    cfg_obj.insert("dryRun".into(), json!(true));
-                }
-                let mut job_body = serde_json::Map::new();
-                job_body.insert("configuration".into(), Value::Object(cfg_obj));
-                if let Some(l) = loc {
-                    job_body.insert("jobReference".into(), json!({"location": l}));
-                }
-                (
-                    format!("{base}bigquery/v2/projects/{enc_proj}/jobs?alt=json"),
-                    serde_json::Value::Object(job_body),
-                    !dry_run,
-                )
-            } else {
-                let mut body_map = serde_json::Map::new();
-                body_map.insert("query".into(), json!(sql));
-                if let Some(uls) = use_legacy_sql_opt {
-                    body_map.insert("useLegacySql".into(), json!(uls));
-                }
-                if dry_run {
-                    body_map.insert("dryRun".into(), json!(true));
-                }
-                if let Some(mbb) = max_bytes_billed {
-                    body_map.insert("maximumBytesBilled".into(), json!(mbb.to_string()));
-                }
-                if let Some(mr) = max_rows {
-                    body_map.insert("maxResults".into(), json!(mr));
-                }
-                if let Some(l) = loc {
-                    body_map.insert("location".into(), json!(l));
-                }
-                if let Some(ref qp) = qparams_val {
-                    body_map.insert("parameterMode".into(), json!(param_mode));
-                    body_map.insert("queryParameters".into(), json!(qp));
-                }
-                (
-                    format!("{base}bigquery/v2/projects/{enc_proj}/queries?alt=json"),
-                    serde_json::Value::Object(body_map),
-                    false,
-                )
-            };
+            }
+            if let Some(ref qp) = qparams_val {
+                qcfg.insert("parameterMode".into(), json!(param_mode));
+                qcfg.insert("queryParameters".into(), json!(qp));
+            }
+            if let Some(mbb) = max_bytes_billed {
+                qcfg.insert("maximumBytesBilled".into(), json!(mbb.to_string()));
+            }
+            let mut cfg_obj = serde_json::Map::new();
+            cfg_obj.insert("query".into(), Value::Object(qcfg));
+            if dry_run {
+                cfg_obj.insert("dryRun".into(), json!(true));
+            }
+            let mut job_body = serde_json::Map::new();
+            job_body.insert("configuration".into(), Value::Object(cfg_obj));
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            let rand_job_id = format!("bqjob_r{:016x}_{now_ms:013x}_1", std::process::id() as u64 ^ (now_ms as u64));
+            let mut job_ref = serde_json::Map::new();
+            job_ref.insert("projectId".into(), json!(proj));
+            job_ref.insert("jobId".into(), json!(rand_job_id));
+            if let Some(l) = loc {
+                job_ref.insert("location".into(), json!(l));
+            }
+            job_body.insert("jobReference".into(), Value::Object(job_ref));
+            let url = format!("{base}bigquery/v2/projects/{enc_proj}/jobs?alt=json");
+            let body = serde_json::Value::Object(job_body);
+            let mut needs_results_fetch = !dry_run;
             let resp = http.api_request(ctx, "POST", &url, Some(&tok), Some(&body), None)?;
             if !resp.is_success() {
                 return Err(format_api_error("bq.query", &resp));

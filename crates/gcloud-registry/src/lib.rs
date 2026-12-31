@@ -155,6 +155,15 @@ pub struct GroupEntry {
     /// Exact non-hidden GA subcommands from `STATIC_COMPLETION_CLI_TREE`
     #[serde(default)]
     pub public_ga_subcommands: Vec<String>,
+    /// Exact non-hidden subgroups per release track from `STATIC_COMPLETION_CLI_TREE`
+    #[serde(default)]
+    pub public_track_subgroups: BTreeMap<ReleaseTrack, Vec<String>>,
+    /// Exact non-hidden subcommands per release track from `STATIC_COMPLETION_CLI_TREE`
+    #[serde(default)]
+    pub public_track_subcommands: BTreeMap<ReleaseTrack, Vec<String>>,
+    /// Release tracks where this group is non-hidden (present in `STATIC_COMPLETION_CLI_TREE`)
+    #[serde(default)]
+    pub public_tracks: Vec<ReleaseTrack>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -162,6 +171,9 @@ pub struct CommandEntry {
     /// Canonical space-separated command path without track prefix (e.g. "compute instances list")
     pub path: String,
     pub release_tracks: Vec<ReleaseTrack>,
+    /// Release tracks where this command is non-hidden (present in `STATIC_COMPLETION_CLI_TREE`)
+    #[serde(default)]
+    pub public_tracks: Vec<ReleaseTrack>,
     pub kind: CommandKind,
     pub brief: String,
     pub description: String,
@@ -239,6 +251,16 @@ pub struct DeclarativeCommandSpec {
     pub command_type: Option<String>,
     #[serde(default)]
     pub groups: Vec<ArgumentGroupConstraint>,
+    /// `request.resource_method_params` mapping API field -> `{attribute}` template.
+    #[serde(default)]
+    pub resource_method_params: BTreeMap<String, String>,
+    /// True when the `SET_IAM_POLICY` API request message has an `updateMask` field.
+    #[serde(default)]
+    pub set_iam_policy_has_update_mask: bool,
+    /// Inject resource name into request body `name` field (`short` for Compute `insert`,
+    /// `full` for `SetRunNameInBody` / AIP hooks).
+    #[serde(default)]
+    pub body_name_mode: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -597,12 +619,18 @@ impl<'a> ShardedRegistryView<'a> {
     }
 
     pub fn get_api(&self, api_name: &str, version: Option<&str>) -> Option<ApiSpec> {
+        // Upstream `api_lib/util/apis_util.py:59-62`: `_API_NAME_ALIASES`
+        let resolved_api = match api_name {
+            "sql" => "sqladmin",
+            "transfer" => "storagetransfer",
+            other => other,
+        };
         let ver = if let Some(v) = version {
             v.to_string()
         } else {
-            self.index.default_api_versions.get(api_name).cloned()?
+            self.index.default_api_versions.get(resolved_api).cloned()?
         };
-        let key = format!("{api_name}/{ver}");
+        let key = format!("{resolved_api}/{ver}");
         let span = *self.index.api_shards.get(&key)?;
         self.load_shard(span).ok()
     }

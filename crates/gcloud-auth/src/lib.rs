@@ -70,6 +70,16 @@ impl AuthManager {
         ctx.config.config_dir.join("access_tokens.db")
     }
 
+    /// Returns the well-known ADC file path (`<CLOUDSDK_CONFIG>/application_default_credentials.json`),
+    /// IGNORING `$GOOGLE_APPLICATION_CREDENTIALS`. Upstream `auth application-default revoke` and
+    /// `set-quota-project` ONLY ever touch this well-known file so user service-account key files
+    /// pointed to by `$GOOGLE_APPLICATION_CREDENTIALS` are NEVER deleted or mutated.
+    pub fn well_known_adc_path(ctx: &RuntimeContext) -> PathBuf {
+        ctx.config
+            .config_dir
+            .join("application_default_credentials.json")
+    }
+
     pub fn adc_path(ctx: &RuntimeContext) -> PathBuf {
         if let Ok(p) = std::env::var("GOOGLE_APPLICATION_CREDENTIALS")
             && !p.is_empty()
@@ -93,7 +103,9 @@ impl AuthManager {
         {
             return Ok((String::new(), None));
         }
-        http.set_token_refresher(std::sync::Arc::new(Self::force_refresh_access_token));
+        http.set_token_refresher(std::sync::Arc::new(
+            Self::force_refresh_effective_access_token,
+        ));
         Self::get_access_token_with_options(ctx, http, None, None)
     }
 
@@ -123,6 +135,51 @@ impl AuthManager {
             return Ok(None);
         }
         // Evict cached access token for active account so the next lookup performs a fresh exchange.
+        if let Some(account) = ctx.account() {
+            let tok_db = Self::access_tokens_db_path(ctx);
+            if tok_db.exists()
+                && let Ok(tconn) = Self::init_access_tokens_db(&tok_db)
+            {
+                let db_key = Self::format_db_account_id(ctx, &account);
+                let _ = tconn.execute(
+                    "DELETE FROM access_tokens WHERE account_id = ?1",
+                    params![db_key],
+                );
+            }
+        }
+        let (tok, _) = Self::get_base_access_token_with_expiry(ctx, http)?;
+        if tok.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(tok))
+        }
+    }
+
+    /// Force-refresh the effective access token (impersonated if configured, else base token)
+    /// used for HTTP 401 retry on normal API requests.
+    pub fn force_refresh_effective_access_token(
+        ctx: &RuntimeContext,
+        http: &HttpClient,
+    ) -> Result<Option<String>> {
+        if ctx
+            .config
+            .get_bool("auth", "disable_credentials", &ctx.flags)
+        {
+            return Ok(None);
+        }
+        if std::env::var("CLOUDSDK_AUTH_ACCESS_TOKEN")
+            .ok()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            return Ok(None);
+        }
+        if ctx
+            .config
+            .get_property("auth", "access_token_file", &ctx.flags)
+            .is_some_and(|s| !s.is_empty())
+        {
+            return Ok(None);
+        }
         if let Some(account) = ctx.account() {
             let tok_db = Self::access_tokens_db_path(ctx);
             if tok_db.exists()
@@ -418,6 +475,7 @@ impl AuthManager {
                 body_obj.insert("delegates".into(), serde_json::json!(delegates));
             }
             let body = serde_json::Value::Object(body_obj);
+            http.set_token_refresher(std::sync::Arc::new(Self::force_refresh_access_token));
             let resp = http.api_request_no_redirects_no_quota(
                 ctx,
                 "POST",
@@ -425,7 +483,11 @@ impl AuthManager {
                 Some(&base_token),
                 Some(&body),
                 None,
-            )?;
+            );
+            http.set_token_refresher(std::sync::Arc::new(
+                Self::force_refresh_effective_access_token,
+            ));
+            let resp = resp?;
             if !resp.is_success() {
                 return Err(gcloud_http::format_api_error(&ctx.command_dot_path, &resp));
             }
@@ -477,10 +539,15 @@ impl AuthManager {
             ));
         }
         // 1. Impersonation ALWAYS takes precedence (fail closed on invalid chain or API errors; never fall back)
-        if let Some(target_sa_chain) =
-            ctx.config
-                .get_explicit_property("auth", "impersonate_service_account", &ctx.flags)
-            && !target_sa_chain.is_empty()
+        // Upstream `surface/auth/print_identity_token.py:33-64`:
+        // `do_impersonation = args.IsSpecified('impersonate_service_account')` — ONLY CLI
+        // `--impersonate-service-account` triggers impersonation for print-identity-token
+        // (NOT config-only `auth/impersonate_service_account`).
+        if let Some(target_sa_chain) = ctx
+            .flags
+            .impersonate_service_account
+            .as_deref()
+            .filter(|s| !s.is_empty())
         {
             if gce_token_format.is_some() || gce_include_license {
                 return Err(GcloudError::CommandError {
@@ -493,9 +560,10 @@ impl AuthManager {
             let aud = audience
                 .filter(|s| !s.is_empty())
                 .unwrap_or(CLOUDSDK_CLIENT_ID);
-            let parts = Self::parse_impersonation_chain(&target_sa_chain)?;
+            let parts = Self::parse_impersonation_chain(target_sa_chain)?;
             let final_sa = *parts.last().expect("non-empty impersonation chain");
             Self::warn_impersonation_once(ctx, final_sa);
+            http.set_token_refresher(std::sync::Arc::new(Self::force_refresh_access_token));
             let (base_token, _) = Self::get_base_access_token_with_expiry(ctx, http)?;
             let base = ctx
                 .resolve_api_base_url("iamcredentials", "https://iamcredentials.googleapis.com/");
@@ -589,10 +657,16 @@ impl AuthManager {
                     return Self::exchange_service_account_id_token(ctx, http, &sa, aud);
                 }
                 "authorized_user" | "" => {
+                    if audience.is_some_and(|a| !a.is_empty()) {
+                        return Err(GcloudError::CommandError {
+                            command: ctx.command_dot_path.clone(),
+                            message: "Invalid account type for '--audiences'. Requires valid service account.".into(),
+                        });
+                    }
                     if include_email {
                         return Err(GcloudError::CommandError {
                             command: ctx.command_dot_path.clone(),
-                            message: "Invalid account type for '--include-email'. Can only be used for impersonated accounts or GCE accounts.".into(),
+                            message: "Invalid account type for '--include-email'. Can only be used for impersonated accounts.".into(),
                         });
                     }
                     if gce_token_format.is_some() || gce_include_license {
@@ -641,12 +715,16 @@ impl AuthManager {
                     let id_url = imp_url.replace(":generateAccessToken", ":generateIdToken");
                     validate_token_endpoint_url(&id_url)?;
                     let src_raw = serde_json::to_string(src).unwrap_or_default();
+                    let src_is_au = matches!(
+                        src.get("type").and_then(|v| v.as_str()).unwrap_or(""),
+                        "authorized_user" | ""
+                    );
                     let iam_scopes = vec!["https://www.googleapis.com/auth/iam".to_string()];
                     let (src_tok, _, _) = Self::exchange_credential_json_with_options(
                         ctx,
                         http,
                         &src_raw,
-                        Some(&iam_scopes),
+                        if src_is_au { None } else { Some(&iam_scopes) },
                         None,
                         true,
                     )?;
@@ -693,6 +771,18 @@ impl AuthManager {
         if let Some(account) = ctx.account() {
             let Some(cred_json) = Self::read_stored_credential(ctx, &account)? else {
                 // Allow GCE VM metadata account if explicitly matching
+                if include_email {
+                    return Err(GcloudError::CommandError {
+                        command: ctx.command_dot_path.clone(),
+                        message: "Invalid account type for '--include-email'. Can only be used for impersonated accounts.".into(),
+                    });
+                }
+                if gce_include_license && gce_token_format != Some("full") {
+                    return Err(GcloudError::CommandError {
+                        command: ctx.command_dot_path.clone(),
+                        message: "The '--include-license' flag can only be used when '--token-format=full' is specified.".into(),
+                    });
+                }
                 let gce_aud = audience
                     .filter(|s| !s.is_empty())
                     .unwrap_or(CLOUDSDK_CLIENT_ID);
@@ -718,7 +808,7 @@ impl AuthManager {
                 if include_email {
                     return Err(GcloudError::CommandError {
                         command: ctx.command_dot_path.clone(),
-                        message: "Invalid account type for '--include-email'. Can only be used for impersonated accounts or GCE accounts.".into(),
+                        message: "Invalid account type for '--include-email'. Can only be used for impersonated accounts.".into(),
                     });
                 }
                 if gce_token_format.is_some() || gce_include_license {
@@ -735,10 +825,18 @@ impl AuthManager {
                 })?;
                 return Self::exchange_service_account_id_token(ctx, http, &sa, aud);
             }
+            if audience.is_some_and(|a| !a.is_empty()) {
+                return Err(GcloudError::CommandError {
+                    command: ctx.command_dot_path.clone(),
+                    message:
+                        "Invalid account type for '--audiences'. Requires valid service account."
+                            .into(),
+                });
+            }
             if include_email {
                 return Err(GcloudError::CommandError {
                     command: ctx.command_dot_path.clone(),
-                    message: "Invalid account type for '--include-email'. Can only be used for impersonated accounts or GCE accounts.".into(),
+                    message: "Invalid account type for '--include-email'. Can only be used for impersonated accounts.".into(),
                 });
             }
             if gce_token_format.is_some() || gce_include_license {
@@ -780,6 +878,18 @@ impl AuthManager {
             )));
         }
         // 4. GCE metadata server (standard gcloud CLI never falls back to ADC / GOOGLE_APPLICATION_CREDENTIALS)
+        if include_email {
+            return Err(GcloudError::CommandError {
+                command: ctx.command_dot_path.clone(),
+                message: "Invalid account type for '--include-email'. Can only be used for impersonated accounts.".into(),
+            });
+        }
+        if gce_include_license && gce_token_format != Some("full") {
+            return Err(GcloudError::CommandError {
+                command: ctx.command_dot_path.clone(),
+                message: "The '--include-license' flag can only be used when '--token-format=full' is specified.".into(),
+            });
+        }
         let gce_aud = audience
             .filter(|s| !s.is_empty())
             .unwrap_or(CLOUDSDK_CLIENT_ID);
@@ -1536,9 +1646,11 @@ impl AuthManager {
             );
         }
 
-        // Set active account (and universe_domain when present on key) in configuration
-        if let Some(ref univ) = cred_universe {
-            ctx.config.set_property("core", "universe_domain", univ)?;
+        // Set active account (and update core/universe_domain when specified OR on conflict,
+        // matching upstream `HandleUniverseDomainConflict` default-yes behavior).
+        if cred_universe.is_some() || configured_universe != effective_universe {
+            ctx.config
+                .set_property("core", "universe_domain", &effective_universe)?;
         }
         ctx.config.set_property("core", "account", account)?;
         Ok(key)
@@ -1817,12 +1929,16 @@ impl AuthManager {
                     })?;
                 validate_token_endpoint_url(imp_url)?;
                 let src_raw = serde_json::to_string(src).unwrap_or_default();
+                let src_is_au = matches!(
+                    src.get("type").and_then(|v| v.as_str()).unwrap_or(""),
+                    "authorized_user" | ""
+                );
                 let iam_scope = vec!["https://www.googleapis.com/auth/iam".to_string()];
                 let (src_tok, _, _) = Self::exchange_credential_json_with_options(
                     ctx,
                     http,
                     &src_raw,
-                    Some(&iam_scope),
+                    if src_is_au { None } else { Some(&iam_scope) },
                     None,
                     true,
                 )?;
@@ -1997,11 +2113,15 @@ impl AuthManager {
                 ))
             })?;
             Self::extract_subject_token_from_raw(&raw, format_obj)?
-        } else if cred_src
-            .get("environment_id")
-            .and_then(|v| v.as_str())
-            .is_some_and(|e| e.starts_with("aws"))
+        } else if let Some(env_id) = cred_src.get("environment_id").and_then(|v| v.as_str())
+            && env_id.starts_with("aws")
         {
+            let ver = env_id.strip_prefix("aws").unwrap_or("");
+            if ver != "1" {
+                return Err(GcloudError::AuthError(format!(
+                    "aws version '{ver}' is not supported in the current build."
+                )));
+            }
             Self::retrieve_aws_subject_token(ctx, http, cred_src, audience)?
         } else if let Some(url) = cred_src.get("url").and_then(|v| v.as_str()) {
             let mut hdrs = IndexMap::new();
@@ -2151,10 +2271,26 @@ impl AuthManager {
                 Ok(tok)
             };
 
-            let cached_from_output_file = output_file
-                .and_then(|p| fs::read_to_string(p).ok())
-                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-                .and_then(|v| parse_exec_response(&v, true).ok());
+            // Upstream `pluggable.py:189-200`: if `output_file` exists and is non-empty,
+            // parse and validate schema strictly — fail closed on malformed JSON/missing version
+            // rather than swallowing errors and re-running the executable!
+            let cached_from_output_file = if let Some(of) = output_file
+                && let Ok(raw_of) = fs::read_to_string(of)
+                && !raw_of.trim().is_empty()
+            {
+                let v: Value = serde_json::from_str(&raw_of).map_err(|e| {
+                    GcloudError::AuthError(format!(
+                        "Failed to parse external_account executable output_file [{of}]: {e}"
+                    ))
+                })?;
+                match parse_exec_response(&v, true) {
+                    Ok(tok) => Some(tok),
+                    Err(GcloudError::AuthError(msg)) if msg.contains("is expired") => None,
+                    Err(e) => return Err(e),
+                }
+            } else {
+                None
+            };
 
             if let Some(cached) = cached_from_output_file {
                 cached
@@ -2187,7 +2323,8 @@ impl AuthManager {
                 if let Some(ref email) = imp_email {
                     cmd.env("GOOGLE_EXTERNAL_ACCOUNT_IMPERSONATED_EMAIL", email);
                     cmd.env("GOOGLE_EXTERNAL_ACCOUNT_ID", email);
-                } else if let Some(acct) = ctx.account() {
+                } else {
+                    let acct = ctx.account().unwrap_or_default();
                     cmd.env("GOOGLE_EXTERNAL_ACCOUNT_ID", acct);
                 }
                 if let Some(of) = output_file {
@@ -2329,6 +2466,16 @@ impl AuthManager {
             ("subject_token", subject_token),
             ("subject_token_type", subject_token_type.to_string()),
         ];
+        let wf_user_project = val
+            .get("workforce_pool_user_project")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty());
+        if wf_user_project.is_some() && !audience.contains("/workforcePools/") {
+            return Err(GcloudError::AuthError(
+                "InvalidValue: workforce_pool_user_project should not be set for non-workforce pool credentials."
+                    .into(),
+            ));
+        }
         let client_id = val
             .get("client_id")
             .and_then(|v| v.as_str())
@@ -2336,16 +2483,11 @@ impl AuthManager {
         let client_secret = val
             .get("client_secret")
             .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty());
-        let has_client_auth = client_id.is_some() && client_secret.is_some();
-        // Match `external_account.py:505` + `sts.py:158`: omit `options` when client_id is set,
-        // and pre-quote the Python-style JSON string before form-encoding when `options` is sent.
-        if !has_client_auth
-            && let Some(wf) = val
-                .get("workforce_pool_user_project")
-                .and_then(|v| v.as_str())
-            && !wf.is_empty()
-        {
+            .unwrap_or("");
+        // Match `external_account.py:505` + `sts.py:158`: any `client_id` (even public client
+        // without `client_secret`) sends `Authorization: Basic base64(cid:csec)` and omits `options`.
+        let has_client_auth = client_id.is_some();
+        if !has_client_auth && let Some(wf) = wf_user_project {
             const QUOTE_SET: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
                 .remove(b'-')
                 .remove(b'.')
@@ -2365,8 +2507,9 @@ impl AuthManager {
         let mut sts_hdrs = IndexMap::new();
         sts_hdrs.insert("user-agent".into(), ctx.build_user_agent());
         sts_hdrs.insert("accept".into(), "application/json".into());
-        if let (Some(cid), Some(csec)) = (client_id, client_secret) {
-            let b64 = base64::engine::general_purpose::STANDARD.encode(format!("{cid}:{csec}"));
+        if let Some(cid) = client_id {
+            let b64 =
+                base64::engine::general_purpose::STANDARD.encode(format!("{cid}:{client_secret}"));
             sts_hdrs.insert("authorization".into(), format!("Basic {b64}"));
         }
         sts_hdrs.insert(
@@ -3020,35 +3163,46 @@ impl AuthManager {
         cred_src: &Value,
         audience: &str,
     ) -> Result<String> {
-        let imds_token = if let Some(imds_url) = cred_src
+        // Upstream `google/auth/aws.py:452-485`: fetch IMDSv2 session token LAZILY only if EC2
+        // IMDS is actually contacted (never when AWS_REGION + AWS_ACCESS_KEY_ID/SECRET are in env).
+        let imds_url_opt = cred_src
             .get("imdsv2_session_token_url")
             .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-        {
-            let mut hdrs = IndexMap::new();
-            hdrs.insert("x-aws-ec2-metadata-token-ttl-seconds".into(), "300".into());
-            hdrs.insert("user-agent".into(), ctx.build_user_agent());
-            let resp = http.execute_no_redirects(&HttpRequest {
-                method: "PUT".into(),
-                url: imds_url.to_string(),
-                headers: hdrs,
-                body: Vec::new(),
-            })?;
-            if !resp.is_success() {
-                return Err(GcloudError::AuthError(format!(
-                    "Unable to retrieve AWS Session Token from [{imds_url}] (HTTP {}).",
-                    resp.status
-                )));
-            }
-            Some(resp.text().trim().to_string())
-        } else {
-            None
-        };
+            .filter(|s| !s.is_empty());
+        let imds_token_cache: std::cell::RefCell<Option<Option<String>>> =
+            std::cell::RefCell::new(None);
 
         let aws_get = |url: &str| -> Result<String> {
+            let imds_tok = {
+                let mut cache = imds_token_cache.borrow_mut();
+                if cache.is_none() {
+                    let fetched = if let Some(imds_url) = imds_url_opt {
+                        let mut hdrs = IndexMap::new();
+                        hdrs.insert("x-aws-ec2-metadata-token-ttl-seconds".into(), "300".into());
+                        hdrs.insert("user-agent".into(), ctx.build_user_agent());
+                        let resp = http.execute_no_redirects(&HttpRequest {
+                            method: "PUT".into(),
+                            url: imds_url.to_string(),
+                            headers: hdrs,
+                            body: Vec::new(),
+                        })?;
+                        if !resp.is_success() {
+                            return Err(GcloudError::AuthError(format!(
+                                "Unable to retrieve AWS Session Token from [{imds_url}] (HTTP {}).",
+                                resp.status
+                            )));
+                        }
+                        Some(resp.text().trim().to_string())
+                    } else {
+                        None
+                    };
+                    *cache = Some(fetched);
+                }
+                cache.clone().flatten()
+            };
             let mut hdrs = IndexMap::new();
             hdrs.insert("user-agent".into(), ctx.build_user_agent());
-            if let Some(ref tok) = imds_token {
+            if let Some(ref tok) = imds_tok {
                 hdrs.insert("x-aws-ec2-metadata-token".into(), tok.clone());
             }
             let resp = http.execute_no_redirects(&HttpRequest {
@@ -3066,29 +3220,29 @@ impl AuthManager {
             Ok(resp.text())
         };
 
-        let region = std::env::var("AWS_REGION")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                std::env::var("AWS_DEFAULT_REGION")
-                    .ok()
-                    .filter(|s| !s.is_empty())
-            })
-            .or_else(|| {
-                let rurl = cred_src.get("region_url").and_then(|v| v.as_str())?;
-                let az = aws_get(rurl).ok()?;
-                let t = az.trim();
-                if t.len() > 1 {
-                    Some(t[..t.len() - 1].to_string())
-                } else {
-                    None
-                }
-            })
-            .ok_or_else(|| {
-                GcloudError::AuthError(
-                    "Unable to determine AWS region (set AWS_REGION or region_url).".into(),
-                )
-            })?;
+        let region = if let Ok(r) = std::env::var("AWS_REGION")
+            && !r.is_empty()
+        {
+            r
+        } else if let Ok(r) = std::env::var("AWS_DEFAULT_REGION")
+            && !r.is_empty()
+        {
+            r
+        } else if let Some(rurl) = cred_src.get("region_url").and_then(|v| v.as_str()) {
+            let az = aws_get(rurl)?;
+            let t = az.trim();
+            if t.len() > 1 {
+                t[..t.len() - 1].to_string()
+            } else {
+                return Err(GcloudError::AuthError(
+                    "Unable to determine AWS region from region_url.".into(),
+                ));
+            }
+        } else {
+            return Err(GcloudError::AuthError(
+                "Unable to determine AWS region (set AWS_REGION or region_url).".into(),
+            ));
+        };
 
         let (access_key_id, secret_access_key, session_token) = if let (Ok(ak), Ok(sk)) = (
             std::env::var("AWS_ACCESS_KEY_ID"),
@@ -3142,6 +3296,11 @@ impl AuthManager {
                 "Invalid AWS regional_cred_verification_url [{verif_url}]: {e}"
             ))
         })?;
+        if parsed.scheme() != "https" {
+            return Err(GcloudError::AuthError(format!(
+                "Invalid AWS regional_cred_verification_url [{verif_url}]: must use https scheme."
+            )));
+        }
         let host = parsed.host_str().unwrap_or("sts.amazonaws.com");
         let canonical_uri = if parsed.path().is_empty() {
             "/"
@@ -3171,17 +3330,14 @@ impl AuthManager {
         let now = Utc::now();
         let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
         let date_stamp = now.format("%Y%m%d").to_string();
-        let target_resource = if audience.starts_with("//") {
-            format!("https:{audience}")
-        } else {
-            audience.to_string()
-        };
 
+        // Upstream `google/auth/aws.py:696-711`: sign ONLY `host`, `x-amz-date`, and optional
+        // `x-amz-security-token`; attach `x-goog-cloud-target-resource` (raw audience without
+        // `https:` prefix) and `Authorization` AFTER signing.
         let mut sig_hdrs: std::collections::BTreeMap<String, String> =
             std::collections::BTreeMap::new();
         sig_hdrs.insert("host".into(), host.to_string());
         sig_hdrs.insert("x-amz-date".into(), amz_date.clone());
-        sig_hdrs.insert("x-goog-cloud-target-resource".into(), target_resource);
         if let Some(ref st) = session_token {
             sig_hdrs.insert("x-amz-security-token".into(), st.clone());
         }
@@ -3209,6 +3365,7 @@ impl AuthManager {
         let auth_header = format!(
             "AWS4-HMAC-SHA256 Credential={access_key_id}/{credential_scope}, SignedHeaders={signed_headers}, Signature={sig_hex}"
         );
+        sig_hdrs.insert("x-goog-cloud-target-resource".into(), audience.to_string());
         sig_hdrs.insert("Authorization".into(), auth_header);
 
         let headers_arr: Vec<Value> = sig_hdrs
@@ -3221,12 +3378,14 @@ impl AuthManager {
             "headers": headers_arr,
         });
         let raw_json = serde_json::to_string(&token_obj).unwrap_or_default();
+        // Match Python `urllib.parse.quote(raw_json)` default `safe='/'` (preserves literal `/`).
         const AWS_SUBJECT_TOKEN_SET: &percent_encoding::AsciiSet =
             &percent_encoding::NON_ALPHANUMERIC
                 .remove(b'-')
                 .remove(b'.')
                 .remove(b'_')
-                .remove(b'~');
+                .remove(b'~')
+                .remove(b'/');
         Ok(percent_encoding::utf8_percent_encode(&raw_json, AWS_SUBJECT_TOKEN_SET).to_string())
     }
 }

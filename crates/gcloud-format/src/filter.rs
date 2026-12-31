@@ -489,15 +489,44 @@ fn ends_with_dangling_operator(w: &str) -> bool {
     }
 }
 
+/// Prune `null` entries from objects (and remove objects that become empty after pruning)
+/// matching upstream `resource_projector.MakeSerializable` before `--filter` evaluation.
+fn prune_serializable_nulls(val: &Value) -> Option<Value> {
+    match val {
+        Value::Null => None,
+        Value::Array(arr) => Some(Value::Array(
+            arr.iter().filter_map(prune_serializable_nulls).collect(),
+        )),
+        Value::Object(map) => {
+            if map.is_empty() {
+                return Some(Value::Object(serde_json::Map::new()));
+            }
+            let mut out = serde_json::Map::new();
+            for (k, v) in map {
+                if let Some(pv) = prune_serializable_nulls(v) {
+                    out.insert(k.clone(), pv);
+                }
+            }
+            if out.is_empty() {
+                None
+            } else {
+                Some(Value::Object(out))
+            }
+        }
+        other => Some(other.clone()),
+    }
+}
+
 /// Evaluate a gcloud `--filter` expression against a JSON resource.
 pub fn matches_filter(resource: &Value, expr: &str) -> bool {
     let trimmed = expr.trim();
     if trimmed.is_empty() {
         return true;
     }
+    let cleaned = prune_serializable_nulls(resource).unwrap_or(Value::Null);
     let tokens = merge_spaced_operators(tokenize(trimmed));
     let mut pos = 0;
-    eval_or(resource, &tokens, &mut pos, 0)
+    eval_or(&cleaned, &tokens, &mut pos, 0)
 }
 
 /// Merge spaced binary comparison tokens such as `name = default` or `count >= 5`,
@@ -668,14 +697,17 @@ enum Token {
 fn tokenize(input: &str) -> Vec<Token> {
     let mut out = Vec::new();
     let mut paren_is_in_list: Vec<bool> = Vec::new();
+    let mut last_was_dash_not = false;
     let chars: Vec<char> = input.chars().collect();
     let mut i = 0;
     while i < chars.len() {
         if chars[i].is_whitespace() {
+            last_was_dash_not = false;
             i += 1;
             continue;
         }
         if chars[i] == '(' {
+            last_was_dash_not = false;
             let is_in_list_paren = matches!(
                 out.last(),
                 Some(Token::Word(w))
@@ -692,13 +724,15 @@ fn tokenize(input: &str) -> Vec<Token> {
             continue;
         }
         if chars[i] == ')' {
+            last_was_dash_not = false;
             paren_is_in_list.pop();
             out.push(Token::RParen);
             i += 1;
             continue;
         }
-        // Leading `-` is a logical NOT except right after a comparison operator or inside an IN-list `key=(...)`.
-        // Inside grouping parentheses like `(-status=TERMINATED)`, `-` MUST remain logical NOT!
+        // Leading `-` is a logical NOT except right after a comparison operator, inside an IN-list
+        // `key=(...)`, or immediately after another `-` (`--key=val` is NOT double negation, whereas
+        // `NOT -key=val` IS double negation!).
         let in_value_list = paren_is_in_list.last().copied().unwrap_or(false);
         let prev_is_value_context = in_value_list
             || matches!(
@@ -707,12 +741,13 @@ fn tokenize(input: &str) -> Vec<Token> {
                     if matches!(w.as_str(), "=" | "!=" | ":" | "~" | "!~" | "<" | "<=" | ">" | ">=")
                         || ends_with_dangling_operator(w)
             );
-        let prev_is_not = matches!(out.last(), Some(Token::Not));
-        if chars[i] == '-' && !prev_is_value_context && !prev_is_not && i + 1 < chars.len() {
+        if chars[i] == '-' && !prev_is_value_context && !last_was_dash_not && i + 1 < chars.len() {
             out.push(Token::Not);
+            last_was_dash_not = true;
             i += 1;
             continue;
         }
+        last_was_dash_not = false;
         let mut word = String::new();
         while i < chars.len() && !chars[i].is_whitespace() && chars[i] != ')' {
             if chars[i] == '(' {
@@ -877,21 +912,23 @@ fn eval_atom(res: &Value, tokens: &[Token], pos: &mut usize, depth: usize) -> bo
     }
 }
 
-fn value_contains_scalar_substring(val: &Value, needle_lc: &str) -> bool {
+/// Upstream `resource_expr.py:EvaluateGlobalRestriction`: skip Python-falsy values
+/// (`None`, `False`, `0`, `0.0`, `""`, `[]`, `{}`), and match `re.escape(term)` case-insensitively
+/// with NO HTML stripping and NO NFKD diacritic folding.
+fn value_contains_global_term(val: &Value, re: &Regex) -> bool {
     match val {
         Value::Null => false,
-        Value::Bool(b) => {
-            let s = if *b { "true" } else { "false" };
-            s.contains(needle_lc)
+        Value::Bool(b) => *b && re.is_match("True"),
+        Value::Number(n) => {
+            if n.as_f64().is_none_or(|f| f == 0.0) {
+                false
+            } else {
+                re.is_match(&n.to_string())
+            }
         }
-        Value::Number(n) => n.to_string().to_ascii_lowercase().contains(needle_lc),
-        Value::String(s) => normalize_for_search(s).contains(needle_lc),
-        Value::Array(arr) => arr
-            .iter()
-            .any(|item| value_contains_scalar_substring(item, needle_lc)),
-        Value::Object(map) => map
-            .values()
-            .any(|v| value_contains_scalar_substring(v, needle_lc)),
+        Value::String(s) => !s.is_empty() && re.is_match(s),
+        Value::Array(arr) => arr.iter().any(|item| value_contains_global_term(item, re)),
+        Value::Object(map) => map.values().any(|v| value_contains_global_term(v, re)),
     }
 }
 
@@ -905,9 +942,15 @@ fn eval_term(res: &Value, term: &str) -> bool {
         let rhs_unescaped = unquote_unescape(rhs);
         return eval_comparison(res, lhs, op, &rhs_unescaped);
     }
-    // Global substring search matches leaf scalar values only (never JSON keys or punctuation)
-    let needle = normalize_for_search_impl(&unquote_unescape(term), false);
-    value_contains_scalar_substring(res, &needle)
+    // Global bare-term restriction: case-insensitive literal regex match on truthy leaf scalars
+    let raw_term = unquote_unescape(term);
+    if raw_term.is_empty() {
+        return true;
+    }
+    let pat = format!("(?i){}", regex::escape(&raw_term));
+    Regex::new(&pat)
+        .map(|re| value_contains_global_term(res, &re))
+        .unwrap_or(false)
 }
 
 fn unquote_unescape(s: &str) -> String {
@@ -1119,102 +1162,17 @@ fn normalize_for_search_impl(s: &str, strip_html: bool) -> String {
     if s.is_ascii() {
         return s.to_ascii_lowercase();
     }
+    // Full Unicode NFKD decomposition + NonspacingMark (Mn) stripping matching upstream
+    // `unicodedata.normalize('NFKD', s)` + `unicodedata.category(c) != 'Mn'`.
+    let nfkd = icu_normalizer::DecomposingNormalizerBorrowed::new_nfkd();
+    let gc = icu_properties::CodePointMapData::<icu_properties::props::GeneralCategory>::new();
     let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        // Strip Unicode combining diacritical marks (NFKD Mn category ranges)
-        let cp = ch as u32;
-        if (0x0300..=0x036F).contains(&cp)
-            || (0x1AB0..=0x1AFF).contains(&cp)
-            || (0x1DC0..=0x1DFF).contains(&cp)
-            || (0x20D0..=0x20FF).contains(&cp)
-            || (0xFE20..=0xFE2F).contains(&cp)
-        {
+    for ch in nfkd.normalize_iter(s.chars()) {
+        if gc.get(ch) == icu_properties::props::GeneralCategory::NonspacingMark {
             continue;
         }
-        // Fullwidth ASCII (U+FF01..=U+FF5E) -> ASCII
-        if (0xFF01..=0xFF5E).contains(&cp)
-            && let Some(asc) = char::from_u32(cp - 0xFEE0)
-        {
-            out.push(asc.to_ascii_lowercase());
-            continue;
-        }
-        // Precomposed NFKD base mapping (strictly characters that actually decompose under NFKD;
-        // excludes non-decomposing đ/Đ, ħ/Ħ, ı, ł/Ł).
-        let mapped: Option<&str> = match ch {
-            'À'..='Å'
-            | 'à'..='å'
-            | 'Ā'..='ą'
-            | 'Ǎ'
-            | 'ǎ'
-            | 'Ǟ'..='ǡ'
-            | 'Ǻ'
-            | 'ǻ'
-            | 'Ȁ'..='ȃ'
-            | 'Ȧ'
-            | 'ȧ'
-            | 'Ạ'..='ặ' => Some("a"),
-            'Æ' | 'æ' => Some("æ"),
-            'Ç' | 'ç' | 'Ć'..='č' => Some("c"),
-            'Ď' | 'ď' => Some("d"),
-            'È'..='Ë' | 'è'..='ë' | 'Ē'..='ě' | 'Ȅ'..='ȇ' | 'Ȩ' | 'ȩ' | 'Ẹ'..='ệ' => {
-                Some("e")
-            }
-            'Ĝ'..='ģ' | 'Ǧ' | 'ǧ' | 'Ǵ' | 'ǵ' => Some("g"),
-            'Ĥ' | 'ĥ' | 'Ȟ' | 'ȟ' => Some("h"),
-            'Ì'..='Ï' | 'ì'..='ï' | 'Ĩ'..='İ' | 'Ǐ' | 'ǐ' | 'Ȉ'..='ȋ' | 'Ị'..='ị' => {
-                Some("i")
-            }
-            'Ĵ' | 'ĵ' => Some("j"),
-            'Ķ' | 'ķ' | 'Ǩ' | 'ǩ' => Some("k"),
-            'Ĺ'..='ŀ' => Some("l"),
-            'Ñ' | 'ñ' | 'Ń'..='ň' | 'Ǹ' | 'ǹ' => Some("n"),
-            'Ò'..='Ö'
-            | 'ò'..='ö'
-            | 'Ō'..='ő'
-            | 'Ơ'
-            | 'ơ'
-            | 'Ǒ'
-            | 'ǒ'
-            | 'Ǫ'..='ǭ'
-            | 'Ȍ'..='ȏ'
-            | 'Ȫ'..='ȱ'
-            | 'Ọ'..='ợ' => Some("o"),
-            'Ŕ'..='ř' | 'Ȑ'..='ȓ' => Some("r"),
-            'Ś'..='š' | 'Ș' | 'ș' => Some("s"),
-            'Ţ'..='ť' | 'Ț' | 'ț' => Some("t"),
-            'Ù'..='Ü' | 'ù'..='ü' | 'Ũ'..='ų' | 'Ư' | 'ư' | 'Ǔ'..='ǜ' | 'Ȕ'..='ȗ' | 'Ụ'..='ự' => {
-                Some("u")
-            }
-            'Ŵ' | 'ŵ' => Some("w"),
-            'Ý' | 'ý' | 'ÿ' | 'Ŷ' | 'ŷ' | 'Ÿ' | 'Ȳ' | 'ȳ' | 'Ỳ'..='ỹ' => Some("y"),
-            'Ź'..='ž' => Some("z"),
-            'ﬁ' => Some("fi"),
-            'ﬂ' => Some("fl"),
-            'ﬀ' => Some("ff"),
-            'ﬃ' => Some("ffi"),
-            'ﬄ' => Some("ffl"),
-            '²' => Some("2"),
-            '³' => Some("3"),
-            '¹' => Some("1"),
-            'º' => Some("o"),
-            'ª' => Some("a"),
-            'Ё' | 'ё' => Some("е"),
-            'Й' | 'й' => Some("и"),
-            'Ά' | 'ά' => Some("α"),
-            'Έ' | 'έ' => Some("ε"),
-            'Ή' | 'ή' => Some("η"),
-            'Ί' | 'ί' | 'Ϊ' | 'ϊ' | 'ΐ' => Some("ι"),
-            'Ό' | 'ό' => Some("ο"),
-            'Ύ' | 'ύ' | 'Ϋ' | 'ϋ' | 'ΰ' => Some("υ"),
-            'Ώ' | 'ώ' => Some("ω"),
-            _ => None,
-        };
-        if let Some(m) = mapped {
-            out.push_str(m);
-        } else {
-            for lc in ch.to_lowercase() {
-                out.push(lc);
-            }
+        for lc in ch.to_lowercase() {
+            out.push(lc);
         }
     }
     out
@@ -1270,8 +1228,16 @@ fn value_matches_eq(val: &Value, rhs: &str) -> bool {
         }),
         Value::Array(arr) => arr.iter().any(|item| value_matches_eq(item, rhs)),
         Value::String(s) => {
-            if s.eq_ignore_ascii_case(rhs)
-                || normalize_for_search(s) == normalize_for_search_impl(rhs, false)
+            let norm_rhs = normalize_for_search_impl(rhs, false);
+            if s.eq_ignore_ascii_case(rhs) || normalize_for_search(s) == norm_rhs {
+                return true;
+            }
+            // Upstream `resource_expr.py`: `=` on multiline strings uses `re.MULTILINE` (`^rhs$`),
+            // matching any individual line as well as the full string.
+            if s.contains('\n')
+                && s.split('\n').any(|line| {
+                    line.eq_ignore_ascii_case(rhs) || normalize_for_search(line) == norm_rhs
+                })
             {
                 return true;
             }

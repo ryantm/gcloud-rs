@@ -92,10 +92,15 @@ fn parse_token_lifetime_and_scopes(
                 });
             }
         }
-        let parsed_secs = parse_duration_secs(lt.trim());
+        let parsed_secs = gcloud_core::parse_duration_seconds(lt.trim(), "s")
+            .ok()
+            .filter(|s| {
+                s.is_finite() && *s >= 0.0 && (*s - s.trunc()).abs() < 1e-9 && *s <= 43_200.0
+            })
+            .map(|s| s.round() as u64);
         match parsed_secs {
-            Some(secs) if secs <= 43_200 => Some(secs),
-            _ => {
+            Some(secs) => Some(secs),
+            None => {
                 return Err(GcloudError::InvalidArgument {
                     command: ctx.command_dot_path.clone(),
                     flag: "--lifetime".into(),
@@ -292,7 +297,9 @@ fn cmd_print_identity_token(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Resul
 }
 
 fn cmd_adc_revoke(ctx: &RuntimeContext) -> Result<CommandOutput> {
-    let adc_path = AuthManager::adc_path(ctx);
+    // CRITICAL: Upstream `auth application-default revoke` ONLY operates on the well-known
+    // ADC file under `<CLOUDSDK_CONFIG>`, NEVER `$GOOGLE_APPLICATION_CREDENTIALS`!
+    let adc_path = AuthManager::well_known_adc_path(ctx);
     if !adc_path.exists() {
         let stderr = if ctx.user_output_enabled() {
             "Application Default Credentials have not been set up, nothing to revoke.\n".to_string()
@@ -301,15 +308,43 @@ fn cmd_adc_revoke(ctx: &RuntimeContext) -> Result<CommandOutput> {
         };
         return Ok(CommandOutput::with_stderr(String::new(), stderr));
     }
-    if let Ok(raw) = std::fs::read_to_string(&adc_path)
-        && let Ok(doc) = serde_json::from_str::<serde_json::Value>(&raw)
-        && doc.get("type").and_then(|v| v.as_str()) == Some("service_account")
-    {
+    let raw = std::fs::read_to_string(&adc_path).map_err(|e| GcloudError::CommandError {
+        command: ctx.command_dot_path.clone(),
+        message: format!("Failed to read ADC file [{}]: {e}", adc_path.display()),
+    })?;
+    let doc: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|e| GcloudError::CommandError {
+            command: ctx.command_dot_path.clone(),
+            message: format!(
+                "The Application Default Credentials file [{}] is not valid JSON: {e}",
+                adc_path.display()
+            ),
+        })?;
+    let Some(obj) = doc.as_object() else {
+        return Err(GcloudError::CommandError {
+            command: ctx.command_dot_path.clone(),
+            message: format!(
+                "The Application Default Credentials file [{}] does not contain a valid credential object.",
+                adc_path.display()
+            ),
+        });
+    };
+    let cred_type = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    if cred_type == "service_account" {
         return Err(GcloudError::CommandError {
             command: ctx.command_dot_path.clone(),
             message:
                 "The given credential file is a service account credential, and cannot be revoked."
                     .into(),
+        });
+    }
+    if cred_type.is_empty() {
+        return Err(GcloudError::CommandError {
+            command: ctx.command_dot_path.clone(),
+            message: format!(
+                "The Application Default Credentials file [{}] is missing a valid credential type.",
+                adc_path.display()
+            ),
         });
     }
     std::fs::remove_file(&adc_path).map_err(|e| GcloudError::CommandError {
@@ -336,7 +371,9 @@ fn cmd_adc_set_quota_project(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Resu
             arg: "QUOTA_PROJECT_ID".into(),
             usage: "Usage: gcloud auth application-default set-quota-project QUOTA_PROJECT_ID [optional flags]\n  optional flags may be  --help\n\nFor detailed information on this command and its flags, run:\n  gcloud auth application-default set-quota-project --help".into(),
         })?;
-    let adc_path = AuthManager::adc_path(ctx);
+    // CRITICAL: Upstream `set-quota-project` ONLY operates on the well-known ADC file,
+    // NEVER `$GOOGLE_APPLICATION_CREDENTIALS`!
+    let adc_path = AuthManager::well_known_adc_path(ctx);
     if !adc_path.exists() {
         return Err(GcloudError::CommandError {
             command: ctx.command_dot_path.clone(),
@@ -383,69 +420,6 @@ fn cmd_adc_set_quota_project(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Resu
         String::new()
     };
     Ok(CommandOutput::with_stderr(String::new(), stderr))
-}
-
-fn parse_duration_secs(raw: &str) -> Option<u64> {
-    if raw.is_empty() {
-        return None;
-    }
-    if let Ok(v) = raw.parse::<f64>()
-        && v.is_finite()
-        && v >= 0.0
-        && v <= u64::MAX as f64
-    {
-        return Some(v.round() as u64);
-    }
-    let up = raw.to_ascii_uppercase();
-    let mut rem = up.as_str();
-    let is_iso = if let Some(after_p) = rem.strip_prefix('P') {
-        rem = after_p;
-        true
-    } else {
-        false
-    };
-    let mut in_time = !is_iso;
-    let mut total = 0.0f64;
-    let mut saw_part = false;
-    while !rem.is_empty() {
-        if is_iso
-            && !in_time
-            && let Some(after_t) = rem.strip_prefix('T')
-        {
-            in_time = true;
-            rem = after_t;
-            continue;
-        }
-        let num_end = rem
-            .find(|c: char| !c.is_ascii_digit() && c != '.')
-            .unwrap_or(rem.len());
-        if num_end == 0 || num_end == rem.len() {
-            return None;
-        }
-        let val: f64 = rem[..num_end].parse().ok()?;
-        if !val.is_finite() || val < 0.0 {
-            return None;
-        }
-        let unit = rem[num_end..].chars().next()?;
-        let mult: f64 = match unit {
-            'D' if !is_iso || !in_time => 86_400.0,
-            'H' if in_time => 3_600.0,
-            'M' if in_time => 60.0,
-            'S' if in_time => 1.0,
-            _ => return None,
-        };
-        total += val * mult;
-        if !total.is_finite() || total > u64::MAX as f64 {
-            return None;
-        }
-        rem = &rem[num_end + 1..];
-        saw_part = true;
-    }
-    if saw_part {
-        Some(total.round() as u64)
-    } else {
-        None
-    }
 }
 
 fn cmd_configure_docker(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {

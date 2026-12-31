@@ -717,17 +717,13 @@ pub fn execute_declarative(
         } else {
             format!("--{}", param.arg_name)
         };
-        let effective_vals: Vec<&str> = if param.append {
-            pos_vals.iter().map(|s| s.as_str()).collect()
-        } else {
-            pos_vals.last().map(|s| s.as_str()).into_iter().collect()
-        };
+        let all_vals: Vec<&str> = pos_vals.iter().map(|s| s.as_str()).collect();
         if is_file_contents_param(&param.param_type) {
             let is_binary = param.param_type.contains("binary=True")
                 || param.param_type.contains("binary=true");
             let is_yaml = param.param_type.contains("YAML") || param.param_type.contains("yaml");
             let mut vals = Vec::new();
-            for raw_path in &effective_vals {
+            for raw_path in &all_vals {
                 let bytes =
                     read_file_or_stdin(raw_path).map_err(|e| GcloudError::InvalidArgument {
                         command: ctx.command_dot_path.clone(),
@@ -749,17 +745,20 @@ pub fn execute_declarative(
                 } else {
                     Value::String(String::from_utf8_lossy(&bytes).into_owned())
                 };
+                if !param.append {
+                    vals.clear();
+                }
                 vals.push(v);
             }
             let out_v = if param.repeated {
                 Value::Array(vals)
             } else {
-                vals.into_iter().next().unwrap_or(Value::Null)
+                vals.into_iter().last().unwrap_or(Value::Null)
             };
             precomputed_param_values.insert(param.arg_name.clone(), out_v);
         } else if is_arg_json_param(&param.param_type) {
             let mut vals = Vec::new();
-            for raw in &effective_vals {
+            for raw in &all_vals {
                 let parsed: Value =
                     serde_json::from_str(raw).map_err(|e| GcloudError::InvalidArgument {
                         command: ctx.command_dot_path.clone(),
@@ -773,17 +772,20 @@ pub fn execute_declarative(
                         message: format!("Invalid JSON object/array value: '{raw}'"),
                     });
                 }
+                if !param.append {
+                    vals.clear();
+                }
                 vals.push(parsed);
             }
             let out_v = if param.repeated {
                 Value::Array(vals)
             } else {
-                vals.into_iter().next().unwrap_or(Value::Null)
+                vals.into_iter().last().unwrap_or(Value::Null)
             };
             precomputed_param_values.insert(param.arg_name.clone(), out_v);
         } else if is_arg_object_param(&param.param_type) {
             let mut vals = Vec::new();
-            for raw in &effective_vals {
+            for raw in &all_vals {
                 let parsed = parse_gcloud_arg_object(raw, param.repeated).map_err(|msg| {
                     GcloudError::InvalidArgument {
                         command: ctx.command_dot_path.clone(),
@@ -791,6 +793,9 @@ pub fn execute_declarative(
                         message: msg,
                     }
                 })?;
+                if !param.append {
+                    vals.clear();
+                }
                 if param.repeated {
                     match parsed {
                         Value::Array(arr) => vals.extend(arr),
@@ -803,7 +808,7 @@ pub fn execute_declarative(
             let out_v = if param.repeated {
                 Value::Array(vals)
             } else {
-                vals.into_iter().next().unwrap_or(Value::Null)
+                vals.into_iter().last().unwrap_or(Value::Null)
             };
             precomputed_param_values.insert(param.arg_name.clone(), out_v);
         } else if is_duration_param(&param.param_type) {
@@ -812,7 +817,7 @@ pub fn execute_declarative(
                 .to_ascii_lowercase()
                 .contains("arg_parsers");
             let mut vals = Vec::new();
-            for raw in &effective_vals {
+            for raw in &all_vals {
                 let secs = gcloud_core::parse_duration_seconds(raw, "s").map_err(|msg| {
                     if is_arg_parser_dur {
                         GcloudError::InvalidArgument {
@@ -827,12 +832,15 @@ pub fn execute_declarative(
                         }
                     }
                 })?;
+                if !param.append {
+                    vals.clear();
+                }
                 vals.push(Value::String(format_protobuf_duration(secs)));
             }
             let out_v = if param.repeated {
                 Value::Array(vals)
             } else {
-                vals.into_iter().next().unwrap_or(Value::Null)
+                vals.into_iter().last().unwrap_or(Value::Null)
             };
             precomputed_param_values.insert(param.arg_name.clone(), out_v);
         } else if is_datetime_param(&param.param_type) {
@@ -841,7 +849,7 @@ pub fn execute_declarative(
                 .to_ascii_lowercase()
                 .contains("arg_parsers");
             let mut vals = Vec::new();
-            for raw in &effective_vals {
+            for raw in &all_vals {
                 let rfc = parse_declarative_datetime(raw).map_err(|msg| {
                     if is_arg_parser_dt {
                         GcloudError::InvalidArgument {
@@ -856,12 +864,15 @@ pub fn execute_declarative(
                         }
                     }
                 })?;
+                if !param.append {
+                    vals.clear();
+                }
                 vals.push(Value::String(rfc));
             }
             let out_v = if param.repeated {
                 Value::Array(vals)
             } else {
-                vals.into_iter().next().unwrap_or(Value::Null)
+                vals.into_iter().last().unwrap_or(Value::Null)
             };
             precomputed_param_values.insert(param.arg_name.clone(), out_v);
         } else if is_binary_size_param(&param.param_type) {
@@ -870,7 +881,7 @@ pub fn execute_declarative(
                 .as_deref()
                 .is_some_and(|p| p.contains("convert_to_gb"));
             let mut vals = Vec::new();
-            for raw in &effective_vals {
+            for raw in &all_vals {
                 let bytes =
                     parse_binary_size_bytes(raw).map_err(|msg| GcloudError::InvalidArgument {
                         command: ctx.command_dot_path.clone(),
@@ -882,12 +893,15 @@ pub fn execute_declarative(
                 } else {
                     bytes
                 };
+                if !param.append {
+                    vals.clear();
+                }
                 vals.push(Value::String(num.to_string()));
             }
             let out_v = if param.repeated {
                 Value::Array(vals)
             } else {
-                vals.into_iter().next().unwrap_or(Value::Null)
+                vals.into_iter().last().unwrap_or(Value::Null)
             };
             precomputed_param_values.insert(param.arg_name.clone(), out_v);
         }
@@ -1077,6 +1091,70 @@ pub fn execute_declarative(
         }
     };
 
+    // Validate IAM binding flags & mutexes BEFORE acquiring auth tokens so invalid/missing
+    // arguments fail closed with exit 2 even when unauthenticated.
+    if matches!(
+        spec.command_type.as_deref(),
+        Some("ADD_IAM_POLICY_BINDING" | "REMOVE_IAM_POLICY_BINDING")
+    ) {
+        let is_add = spec.command_type.as_deref() == Some("ADD_IAM_POLICY_BINDING");
+        if args.flag("member").is_none() {
+            return Err(GcloudError::InvalidArgument {
+                command: ctx.command_dot_path.clone(),
+                flag: "--member".into(),
+                message: "Must be specified.".into(),
+            });
+        }
+        if args.flag("role").is_none() {
+            return Err(GcloudError::InvalidArgument {
+                command: ctx.command_dot_path.clone(),
+                flag: "--role".into(),
+                message: "Must be specified.".into(),
+            });
+        }
+        let cond_raw = args.flag("condition");
+        let cond_file = args.flag("condition-from-file");
+        let remove_all = !is_add && args.bool_flag("all");
+        if cond_raw.is_some() && cond_file.is_some() {
+            return Err(GcloudError::InvalidArgument {
+                command: ctx.command_dot_path.clone(),
+                flag: "--condition".into(),
+                message: "At most one of --condition | --condition-from-file can be specified."
+                    .into(),
+            });
+        }
+        if remove_all && (cond_raw.is_some() || cond_file.is_some()) {
+            return Err(GcloudError::InvalidArgument {
+                command: ctx.command_dot_path.clone(),
+                flag: "--all".into(),
+                message:
+                    "At most one of --all | --condition | --condition-from-file can be specified."
+                        .into(),
+            });
+        }
+        if let Some(raw) = cond_raw {
+            let mut has_expr = false;
+            let mut has_title = false;
+            for pair in split_gcloud_list_value(raw) {
+                if let Some((k, _)) = pair.split_once('=') {
+                    let kt = k.trim();
+                    if kt == "expression" {
+                        has_expr = true;
+                    } else if kt == "title" {
+                        has_title = true;
+                    }
+                }
+            }
+            if !has_expr || !has_title {
+                return Err(GcloudError::InvalidArgument {
+                    command: ctx.command_dot_path.clone(),
+                    flag: "--condition".into(),
+                    message: "Must specify both 'expression' and 'title'.".into(),
+                });
+            }
+        }
+    }
+
     // Validate path resolution BEFORE acquiring auth tokens so missing required flags exit 2 cleanly
     let mut resolved_path = resolve_path(&path_vars)?;
 
@@ -1142,6 +1220,76 @@ pub fn execute_declarative(
             &mut query_pairs,
             &mut body_root,
         );
+    }
+
+    // Apply YAML `request.resource_method_params` (e.g. `foo.bar: '{__relative_name__}'` or `{attr}`).
+    if !spec.resource_method_params.is_empty() {
+        let rel_no_ver = {
+            let trimmed = resolved_path.trim_start_matches('/');
+            if let Some((first, rest)) = trimmed.split_once('/')
+                && first.starts_with('v')
+                && first.len() >= 2
+                && first.as_bytes()[1].is_ascii_digit()
+            {
+                rest.to_string()
+            } else {
+                trimmed.to_string()
+            }
+        };
+        let leaf_short = args
+            .positionals
+            .first()
+            .map(|p| p.rsplit('/').next().unwrap_or(p).to_string())
+            .or_else(|| {
+                res_spec.as_ref().and_then(|rs| {
+                    rs.attributes
+                        .last()
+                        .and_then(|a| {
+                            lookup_path_var(&path_vars, &a.parameter_name)
+                                .or_else(|| lookup_path_var(&path_vars, &a.attribute_name))
+                        })
+                        .map(|s| s.rsplit('/').next().unwrap_or(s).to_string())
+                })
+            });
+        for (api_field, tpl) in &spec.resource_method_params {
+            let mut rendered = String::new();
+            let mut rest = tpl.as_str();
+            let mut all_ok = true;
+            while let Some(open) = rest.find('{') {
+                rendered.push_str(&rest[..open]);
+                let after = &rest[open + 1..];
+                let Some(close) = after.find('}') else {
+                    all_ok = false;
+                    break;
+                };
+                let key = &after[..close];
+                let resolved_var = match key {
+                    "__relative_name__" => Some(rel_no_ver.clone()),
+                    "__name__" => leaf_short.clone(),
+                    other => lookup_path_var(&path_vars, other).map(|s| s.to_string()),
+                };
+                if let Some(v) = resolved_var {
+                    rendered.push_str(&v);
+                } else {
+                    all_ok = false;
+                    break;
+                }
+                rest = &after[close + 1..];
+            }
+            if all_ok {
+                rendered.push_str(rest);
+                if !rendered.is_empty() {
+                    apply_param(
+                        api_field,
+                        &rendered,
+                        "string",
+                        method,
+                        &mut query_pairs,
+                        &mut body_root,
+                    );
+                }
+            }
+        }
     }
 
     // Route active-track static_fields to query_pairs when listed in method.query_params (so GET/LIST/DELETE don't drop them!)
@@ -1247,7 +1395,9 @@ pub fn execute_declarative(
                     format!("{req_prefix}.policy")
                 };
                 insert_dotted_json(&mut body_root, &policy_path_str, parsed);
-                if spec.iam_policy_version.is_some() && !mask_fields.is_empty() {
+                if (spec.set_iam_policy_has_update_mask || spec.iam_policy_version.is_some())
+                    && !mask_fields.is_empty()
+                {
                     let mask_path_str = if req_prefix.is_empty() {
                         "updateMask".to_string()
                     } else {
@@ -1332,6 +1482,19 @@ pub fn execute_declarative(
                 pos_vals.last().into_iter().collect()
             };
             for raw in src_vals {
+                if raw.trim_start().starts_with('{')
+                    && let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(raw)
+                {
+                    for (k, v) in obj {
+                        let s = match v {
+                            Value::String(st) => st,
+                            Value::Null => String::new(),
+                            other => other.to_string(),
+                        };
+                        map_obj.insert(k, Value::String(s));
+                    }
+                    continue;
+                }
                 for entry in split_gcloud_list_value(raw) {
                     if let Some((k, v)) = entry.split_once('=') {
                         map_obj.insert(k.trim().to_string(), Value::String(v.trim().to_string()));
@@ -1467,6 +1630,19 @@ pub fn execute_declarative(
                     vals.last().into_iter().collect()
                 };
                 for raw in src {
+                    if raw.trim_start().starts_with('{')
+                        && let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(raw)
+                    {
+                        for (k, v) in obj {
+                            let s = match v {
+                                Value::String(st) => st,
+                                Value::Null => String::new(),
+                                other => other.to_string(),
+                            };
+                            entry.update_pairs.push((k, s));
+                        }
+                        continue;
+                    }
                     for pair in split_gcloud_list_value(raw) {
                         if let Some((k, v)) = pair.split_once('=') {
                             entry
@@ -1763,6 +1939,62 @@ pub fn execute_declarative(
         .collect();
     let qs = build_query_string(&qrefs);
     let url = format!("{}?{}", join_declarative_url(&base, &resolved_path), qs);
+
+    // Inject resource `name` into mutation body when requested by hook (`SetRunNameInBody`,
+    // `add_name_to_payload`, or Compute `insert`), unless already explicitly set.
+    if let Some(ref mode) = spec.body_name_mode
+        && matches!(method.http_method.as_str(), "POST" | "PUT" | "PATCH")
+    {
+        let name_val = match mode.as_str() {
+            "short" => args
+                .positionals
+                .first()
+                .map(|p| p.rsplit('/').next().unwrap_or(p).to_string())
+                .or_else(|| {
+                    res_spec.as_ref().and_then(|rs| {
+                        rs.attributes
+                            .last()
+                            .and_then(|a| {
+                                lookup_path_var(&path_vars, &a.parameter_name)
+                                    .or_else(|| lookup_path_var(&path_vars, &a.attribute_name))
+                            })
+                            .map(|s| s.rsplit('/').next().unwrap_or(s).to_string())
+                    })
+                }),
+            "full" => {
+                let trimmed = resolved_path.trim_start_matches('/');
+                let rel = if let Some((first, rest)) = trimmed.split_once('/')
+                    && first.starts_with('v')
+                    && first.len() >= 2
+                    && first.as_bytes()[1].is_ascii_digit()
+                {
+                    rest
+                } else {
+                    trimmed
+                };
+                if !rel.is_empty() {
+                    Some(rel.to_string())
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some(nv) = name_val
+            && !nv.is_empty()
+        {
+            let target_field = if let Some(rf) = &method.request_field {
+                format!("{rf}.name")
+            } else {
+                "name".to_string()
+            };
+            if lookup_dotted_json(&body_root, &target_field).is_none()
+                && lookup_dotted_json(&body_root, "name").is_none()
+            {
+                insert_dotted_json(&mut body_root, &target_field, Value::String(nv));
+            }
+        }
+    }
 
     let body_to_send = if matches!(method.http_method.as_str(), "POST" | "PUT" | "PATCH") {
         // Unwrap request_field if body_root contains it, preserving any sibling top-level keys
@@ -2497,6 +2729,11 @@ fn validate_dict_arg_value(command: &str, flag_name: &str, raw: &str) -> Result<
     if raw.is_empty() {
         return Ok(());
     }
+    if raw.trim_start().starts_with('{')
+        && let Ok(Value::Object(_)) = serde_json::from_str::<Value>(raw)
+    {
+        return Ok(());
+    }
     let mut parts = split_gcloud_list_value(raw);
     if parts.len() > 1 && parts.last().is_some_and(|s| s.is_empty()) {
         parts.pop();
@@ -2994,10 +3231,12 @@ fn find_top_level_char(s: &str, target: char) -> Option<usize> {
 
 fn parse_typed_value(s: &str, param_type: &str) -> Value {
     match param_type {
-        "int" | "long" | "int32" | "int64" | "uint32" | "uint64" => s
+        "int" | "int32" | "uint32" => s
             .parse::<i64>()
             .map(|n| Value::Number(n.into()))
             .unwrap_or_else(|_| Value::String(s.to_string())),
+        // Proto3 JSON encodes 64-bit integers (`int64`, `uint64`, `long`) as JSON strings
+        "long" | "int64" | "uint64" => Value::String(s.to_string()),
         "float" | "double" => s
             .parse::<f64>()
             .ok()
@@ -3106,7 +3345,29 @@ fn parse_declarative_datetime(raw: &str) -> std::result::Result<String, String> 
     if s.is_empty() {
         return Err("Failed to parse date/time value: empty string.".to_string());
     }
-    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
+    // Normalize trailing ` UTC` / ` GMT` and colonless offsets (`+0530` -> `+05:30`) before RFC3339 parse
+    let normalized_owned: String = if let Some(prefix) = s
+        .strip_suffix(" UTC")
+        .or_else(|| s.strip_suffix(" utc"))
+        .or_else(|| s.strip_suffix(" GMT"))
+        .or_else(|| s.strip_suffix(" gmt"))
+    {
+        format!("{}Z", prefix.trim_end())
+    } else if s.len() >= 15 {
+        let bytes = s.as_bytes();
+        let n = bytes.len();
+        if (bytes[n - 5] == b'+' || bytes[n - 5] == b'-')
+            && bytes[n - 4..n].iter().all(|b| b.is_ascii_digit())
+        {
+            format!("{}:{}{}", &s[..n - 2], &s[n - 2..n - 1], &s[n - 1..])
+        } else {
+            s.to_string()
+        }
+    } else {
+        s.to_string()
+    };
+    let s_norm = normalized_owned.as_str();
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s_norm) {
         return Ok(dt.to_rfc3339_opts(
             chrono::SecondsFormat::Millis,
             dt.offset().local_minus_utc() == 0,
@@ -3124,7 +3385,10 @@ fn parse_declarative_datetime(raw: &str) -> std::result::Result<String, String> 
         if let Ok(ndt) = chrono::NaiveDateTime::parse_from_str(s, fmt) {
             use chrono::TimeZone;
             if let Some(ldt) = chrono::Local.from_local_datetime(&ndt).earliest() {
-                return Ok(ldt.to_rfc3339_opts(chrono::SecondsFormat::Millis, false));
+                return Ok(ldt.to_rfc3339_opts(
+                    chrono::SecondsFormat::Millis,
+                    ldt.offset().local_minus_utc() == 0,
+                ));
             }
             return Ok(ndt
                 .and_utc()
@@ -3136,7 +3400,10 @@ fn parse_declarative_datetime(raw: &str) -> std::result::Result<String, String> 
     {
         use chrono::TimeZone;
         if let Some(ldt) = chrono::Local.from_local_datetime(&ndt).earliest() {
-            return Ok(ldt.to_rfc3339_opts(chrono::SecondsFormat::Millis, false));
+            return Ok(ldt.to_rfc3339_opts(
+                chrono::SecondsFormat::Millis,
+                ldt.offset().local_minus_utc() == 0,
+            ));
         }
         return Ok(ndt
             .and_utc()

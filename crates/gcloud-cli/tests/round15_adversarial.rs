@@ -701,23 +701,34 @@ fn r15_s4_compute_storage_dict_region_and_plugin_fixes() {
 fn r15_s4_bq_query_default_pretty_table_and_gsutil_ls_b() {
     let cfg = temp_dir("bq_gs_mock");
 
-    // bq query default pretty ASCII table
-    let (base, _cap, handle) = spawn_capture_server(vec![(
-        200,
-        serde_json::json!({
-            "jobComplete": true,
-            "schema": {
-                "fields": [
-                    {"name": "x", "type": "INTEGER"},
-                    {"name": "label", "type": "STRING"}
+    // bq query default pretty ASCII table (jobs.insert + getQueryResults)
+    let (base, _cap, handle) = spawn_capture_server(vec![
+        (
+            200,
+            serde_json::json!({
+                "kind": "bigquery#job",
+                "jobReference": {"projectId": "p1", "jobId": "job-r15", "location": "US"},
+                "status": {"state": "DONE"}
+            })
+            .to_string(),
+        ),
+        (
+            200,
+            serde_json::json!({
+                "jobComplete": true,
+                "schema": {
+                    "fields": [
+                        {"name": "x", "type": "INTEGER"},
+                        {"name": "label", "type": "STRING"}
+                    ]
+                },
+                "rows": [
+                    {"f": [{"v": "42"}, {"v": "hello"}]}
                 ]
-            },
-            "rows": [
-                {"f": [{"v": "42"}, {"v": "hello"}]}
-            ]
-        })
-        .to_string(),
-    )]);
+            })
+            .to_string(),
+        ),
+    ]);
     let bq_out = Command::new(gcloud_bin())
         .env("CLOUDSDK_CONFIG", &cfg)
         .env("CLOUDSDK_AUTH_ACCESS_TOKEN", "ya29.tok")

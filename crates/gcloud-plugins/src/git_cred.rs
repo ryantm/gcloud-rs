@@ -54,14 +54,14 @@ pub fn run_git_credential(args: &[String]) -> i32 {
     let mut input = String::new();
     let _ = std::io::stdin().read_to_string(&mut input);
 
-    // Upstream `git_helper.py:_ParseInput`: strict `key=value` lines (stopping on blank line),
+    // Upstream `git_helper.py:_ParseInput`: strict `key=value` lines (skipping blank lines),
     // requiring `protocol=https` and `host` on BOTH `get` and `store` (exiting 1 on invalid input).
     let mut protocol: Option<String> = None;
     let mut host: Option<String> = None;
     for raw_line in input.lines() {
         let line = raw_line.trim_end_matches('\r');
-        if line.is_empty() {
-            break;
+        if line.trim().is_empty() {
+            continue;
         }
         let Some((k, v)) = line.split_once('=') else {
             eprintln!("ERROR: (gcloud.auth.git-helper) Invalid input line [{line}].");
@@ -105,10 +105,6 @@ pub fn run_git_credential(args: &[String]) -> i32 {
         return 1;
     };
 
-    if action == "store" {
-        return 0;
-    }
-
     let ctx = RuntimeContext::new(GlobalFlags::default(), "gcloud.auth.git-helper".into());
     let extra_domains = ctx
         .config
@@ -128,6 +124,14 @@ pub fn run_git_credential(args: &[String]) -> i32 {
         || clean_host.ends_with(".developerconnect.dev")
         || matches_extra_domain;
     if !is_google_git_host {
+        if !ignore_unknown {
+            eprintln!("ERROR: (gcloud.auth.git-helper) Unknown host [{raw_host}].");
+            return 1;
+        }
+        return 0;
+    }
+
+    if action == "store" {
         return 0;
     }
 
@@ -141,8 +145,6 @@ pub fn run_git_credential(args: &[String]) -> i32 {
     let account = if clean_host == "googlesource.com" || clean_host.ends_with(".googlesource.com") {
         // Upstream git_helper.py:156-165: *.googlesource.com OAuth2 Basic auth requires `git-account`
         "git-account".to_string()
-    } else if use_adc {
-        "adc-account".to_string()
     } else {
         ctx.account().unwrap_or_else(|| "None".to_string())
     };

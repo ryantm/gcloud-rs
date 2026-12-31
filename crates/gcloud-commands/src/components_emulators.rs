@@ -248,9 +248,13 @@ fn components_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Command
         other => other,
     };
 
-    let items: Vec<Value> = OFFICIAL_COMPONENTS
+    let mut sorted_comps: Vec<_> = OFFICIAL_COMPONENTS
         .iter()
         .filter(|c| !only_local || is_native_builtin(c.id) || extras.contains(c.id))
+        .collect();
+    sorted_comps.sort_by(|a, b| a.display_name.cmp(b.display_name).then(a.id.cmp(b.id)));
+    let items: Vec<Value> = sorted_comps
+        .into_iter()
         .map(|c| {
             let installed = is_native_builtin(c.id) || extras.contains(c.id);
             let status = if installed {
@@ -316,10 +320,17 @@ fn components_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Command
     let stderr = if ctx.user_output_enabled() {
         if only_local {
             if ctx.flags.format.is_none() {
-                format!(
-                    "\nYour current Google Cloud CLI version is: {}\n\nTo install or remove components at your current Google Cloud CLI version [{}], run:\n  $ gcloud components install COMPONENT_ID\n  $ gcloud components remove COMPONENT_ID\n\nTo update your Google Cloud CLI installation to the latest version [{}], run:\n  $ gcloud components update\n\n",
-                    ctx.sdk_version, ctx.sdk_version, ctx.sdk_version
-                )
+                if stdout.is_empty() {
+                    format!(
+                        "\nYour current Google Cloud CLI version is: {}\nNo updates.\n\nTo install or remove components at your current Google Cloud CLI version [{}], run:\n  $ gcloud components install COMPONENT_ID\n  $ gcloud components remove COMPONENT_ID\n\nTo update your Google Cloud CLI installation to the latest version, run:\n  $ gcloud components update\n\n",
+                        ctx.sdk_version, ctx.sdk_version
+                    )
+                } else {
+                    format!(
+                        "\nYour current Google Cloud CLI version is: {}\nTo install or remove components at your current Google Cloud CLI version [{}], run:\n  $ gcloud components install COMPONENT_ID\n  $ gcloud components remove COMPONENT_ID\n\nTo update your Google Cloud CLI installation to the latest version, run:\n  $ gcloud components update\n\n",
+                        ctx.sdk_version, ctx.sdk_version
+                    )
+                }
             } else {
                 format!(
                     "\nYour current Google Cloud CLI version is: {}\n",

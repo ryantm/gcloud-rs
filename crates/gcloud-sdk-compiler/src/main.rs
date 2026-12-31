@@ -241,46 +241,46 @@ fn compile_sdk(sdk_root: &Path) -> Result<SdkRegistry> {
     }
     infer_implicit_param_types(&mut reg, &msg_types, &explicit_no_repeat);
 
-    // 4. Build command group tree & overlay exact public GA tree from STATIC_COMPLETION_CLI_TREE
-    let (mut hidden_ga_paths, mut regional_ep_groups) =
+    // 4. Build command group tree & overlay exact public track trees from STATIC_COMPLETION_CLI_TREE
+    let (mut hidden_ga_paths, mut hidden_ga_groups, mut regional_ep_groups, mut not_regional_paths) =
         scan_surface_hidden_ga_and_regional_endpoints(&surface_dir);
     for (src_pfx, dst_pfx, track_filter) in &aliases {
         let allow_ga = track_filter
             .as_ref()
             .is_none_or(|ts| ts.contains(&ReleaseTrack::Ga));
         let src_space = format!("{src_pfx} ");
-        let extra_hidden: Vec<String> = hidden_ga_paths
-            .iter()
-            .filter_map(|p| {
-                if !allow_ga {
-                    return None;
-                }
-                if p == src_pfx {
-                    Some(dst_pfx.to_string())
-                } else {
-                    p.strip_prefix(&src_space).map(|r| format!("{dst_pfx} {r}"))
-                }
-            })
-            .collect();
-        for p in extra_hidden {
-            hidden_ga_paths.insert(p);
-        }
-        let extra_reg: Vec<String> = regional_ep_groups
-            .iter()
-            .filter_map(|p| {
-                if p == src_pfx {
-                    Some(dst_pfx.to_string())
-                } else {
-                    p.strip_prefix(&src_space).map(|r| format!("{dst_pfx} {r}"))
-                }
-            })
-            .collect();
-        for p in extra_reg {
-            regional_ep_groups.insert(p);
-        }
+        let propagate = |set: &mut BTreeSet<String>, check_ga: bool| {
+            if check_ga && !allow_ga {
+                return;
+            }
+            let extra: Vec<String> = set
+                .iter()
+                .filter_map(|p| {
+                    if p == src_pfx {
+                        Some(dst_pfx.to_string())
+                    } else {
+                        p.strip_prefix(&src_space).map(|r| format!("{dst_pfx} {r}"))
+                    }
+                })
+                .collect();
+            for p in extra {
+                set.insert(p);
+            }
+        };
+        propagate(&mut hidden_ga_paths, true);
+        propagate(&mut hidden_ga_groups, true);
+        propagate(&mut regional_ep_groups, false);
+        propagate(&mut not_regional_paths, false);
     }
     build_groups(&mut reg);
-    parse_static_completion_cli_tree(sdk_root, &hidden_ga_paths, &regional_ep_groups, &mut reg);
+    parse_static_completion_cli_tree(
+        sdk_root,
+        &hidden_ga_paths,
+        &hidden_ga_groups,
+        &regional_ep_groups,
+        &not_regional_paths,
+        &mut reg,
+    );
 
     // 5. Compute stats
     let unique_apis: BTreeSet<&str> = reg.apis.values().map(|a| a.name.as_str()).collect();
@@ -1468,6 +1468,7 @@ fn parse_surface(
                     .or_insert_with(|| CommandEntry {
                         path: cmd_path.clone(),
                         release_tracks: tracks,
+                        public_tracks: Vec::new(),
                         kind,
                         brief,
                         description,
@@ -1572,6 +1573,7 @@ fn parse_surface(
                     CommandEntry {
                         path: cmd_path,
                         release_tracks: tracks,
+                        public_tracks: Vec::new(),
                         kind,
                         brief: py_brief,
                         description: py_desc,
@@ -2186,8 +2188,15 @@ fn extract_declarative(
                     false,
                     "str",
                     false,
-                    cond_param_tracks,
+                    cond_param_tracks.clone(),
                 );
+                groups.push(ArgumentGroupConstraint {
+                    mutex: true,
+                    required: false,
+                    branches: vec![vec!["condition".into()], vec!["condition-from-file".into()]],
+                    release_tracks: cond_param_tracks,
+                    required_when_active: Vec::new(),
+                });
             }
         } else if ct == "REMOVE_IAM_POLICY_BINDING" {
             push_implicit(&mut params, "member", "", true, "str", false, Vec::new());
@@ -2218,8 +2227,19 @@ fn extract_declarative(
                     false,
                     "bool",
                     false,
-                    cond_param_tracks,
+                    cond_param_tracks.clone(),
                 );
+                groups.push(ArgumentGroupConstraint {
+                    mutex: true,
+                    required: false,
+                    branches: vec![
+                        vec!["all".into()],
+                        vec!["condition".into()],
+                        vec!["condition-from-file".into()],
+                    ],
+                    release_tracks: cond_param_tracks,
+                    required_when_active: Vec::new(),
+                });
             }
         } else if ct == "IMPORT" || cmd_leaf == "import" {
             push_implicit(&mut params, "source", "", false, "str", false, Vec::new());
@@ -2256,11 +2276,127 @@ fn extract_declarative(
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
 
+    // R18-S2-3: Honor YAML `request.regional_endpoint_compatibility: SUPPORTED|REQUIRED`
+    if let Some(compat) = lookup_req_track_or_top(req, tracks, "regional_endpoint_compatibility")
+        .and_then(|v| v.as_str())
+        && matches!(compat, "SUPPORTED" | "REQUIRED")
+        && !params.iter().any(|p| p.arg_name == "endpoint-mode")
+    {
+        let mut ep_choices = BTreeMap::new();
+        for c in ["global", "regional", "regional-preferred"] {
+            ep_choices.insert(c.to_string(), c.to_string());
+        }
+        params.push(DeclarativeParam {
+            arg_name: "endpoint-mode".to_string(),
+            api_field: String::new(),
+            help_text: "Endpoint mode for regional endpoints.".to_string(),
+            required: false,
+            repeated: false,
+            param_type: "str".to_string(),
+            is_positional: false,
+            default_value: None,
+            choices: ep_choices,
+            append: false,
+            release_tracks: Vec::new(),
+            hidden: false,
+            secondary_collection: None,
+            secondary_resource_method_param: None,
+            processor: None,
+        });
+    }
+
+    // R18-S2-13: Emit upstream mutex groups for every `clearable: true` param family
+    // (`--clear-X` vs `--remove-X`, and `--X` vs `--clear-X`/`--remove-X`/`--update-X`/`--add-X`).
+    {
+        let param_names: BTreeSet<String> = params.iter().map(|p| p.arg_name.clone()).collect();
+        let clear_bases: Vec<(String, Vec<ReleaseTrack>)> = params
+            .iter()
+            .filter_map(|p| {
+                p.arg_name
+                    .strip_prefix("clear-")
+                    .filter(|_| p.api_field.starts_with("__clear_"))
+                    .map(|base| (base.to_string(), p.release_tracks.clone()))
+            })
+            .collect();
+        for (base, rtracks) in clear_bases {
+            let clr = format!("clear-{base}");
+            let rem = format!("remove-{base}");
+            let upd = format!("update-{base}");
+            let add = format!("add-{base}");
+            if param_names.contains(&rem) {
+                groups.push(ArgumentGroupConstraint {
+                    mutex: true,
+                    required: false,
+                    branches: vec![vec![clr.clone()], vec![rem.clone()]],
+                    release_tracks: rtracks.clone(),
+                    required_when_active: Vec::new(),
+                });
+            }
+            if param_names.contains(&base) {
+                for other in [&clr, &rem, &upd, &add] {
+                    if param_names.contains(other) {
+                        groups.push(ArgumentGroupConstraint {
+                            mutex: true,
+                            required: false,
+                            branches: vec![vec![base.clone()], vec![other.clone()]],
+                            release_tracks: rtracks.clone(),
+                            required_when_active: Vec::new(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // R18-S2-16: Extract `request.resource_method_params` (present in 463+ YAML files)
+    let mut resource_method_params: BTreeMap<String, String> = BTreeMap::new();
+    if let Some(rmp) =
+        lookup_req_track_or_top(req, tracks, "resource_method_params").and_then(|v| v.as_mapping())
+    {
+        for (k, v) in rmp {
+            if let (Some(ks), Some(vs)) = (k.as_str(), v.as_str()) {
+                resource_method_params.insert(ks.to_string(), vs.to_string());
+            }
+        }
+    }
+
+    // R18-S2-12 & R18-S2-16: Inspect `request.modify_request_hooks` for
+    // `UseMaxRequestedPolicyVersion`, `add_name_to_payload`, and `SetRunNameInBody`.
+    let mut hook_max_iam_ver: Option<u8> = None;
+    let mut body_name_mode: Option<String> = None;
+    if let Some(hooks) =
+        lookup_req_track_or_top(req, tracks, "modify_request_hooks").and_then(|v| v.as_sequence())
+    {
+        for h in hooks {
+            if let Some(hs) = h.as_str() {
+                if hs.contains("UseMaxRequestedPolicyVersion") {
+                    hook_max_iam_ver = Some(3);
+                }
+                if hs.contains("SetRunNameInBody") {
+                    body_name_mode = Some("full".to_string());
+                } else if hs.contains("add_name_to_payload")
+                    || hs.contains("AddNameToPayload")
+                    || hs.contains("SetNameInRequest")
+                {
+                    body_name_mode = Some("short".to_string());
+                }
+            }
+        }
+    }
+    if body_name_mode.is_none()
+        && collection.starts_with("compute.")
+        && method == "insert"
+        && resource_is_positional
+    {
+        body_name_mode = Some("short".to_string());
+    }
+
     let iam_map_top = map.get("iam").and_then(|v| v.as_mapping());
     let iam_policy_version = iam_map_top
         .and_then(|m| lookup_req_track_or_top(m, tracks, "policy_version"))
         .and_then(|v| v.as_u64())
-        .map(|n| n as u8);
+        .map(|n| n as u8)
+        .or(hook_max_iam_ver);
     let iam_get_policy_version_path = iam_map_top
         .and_then(|m| lookup_req_track_or_top(m, tracks, "get_iam_policy_version_path"))
         .and_then(|v| v.as_str())
@@ -2390,6 +2526,9 @@ fn extract_declarative(
         disable_paging_flags,
         command_type,
         groups,
+        resource_method_params,
+        set_iam_policy_has_update_mask: false,
+        body_name_mode,
     })
 }
 
@@ -3212,24 +3351,33 @@ fn build_groups(reg: &mut SdkRegistry) {
                 release_tracks,
                 public_ga_subgroups: Vec::new(),
                 public_ga_subcommands: Vec::new(),
+                public_track_subgroups: BTreeMap::new(),
+                public_track_subcommands: BTreeMap::new(),
+                public_tracks: Vec::new(),
             },
         );
     }
 }
 
 /// Scan `lib/surface` for:
-/// 1) `@base.Hidden` / `hidden: true` commands & groups that are available in GA (so
-///    `parse_static_completion_cli_tree` keeps `ReleaseTrack::Ga` on them while leaving them
-///    hidden from `public_ga_subcommands`/`public_ga_subgroups`), and
-/// 2) `@base.RegionalEndpointsSupported` / `@base.RegionalEndpointsRequired` groups (including
-///    hidden groups absent from `STATIC_COMPLETION_CLI_TREE`, e.g. `saas-runtime`).
+/// 1) `@base.Hidden` / top-level `hidden: true` commands & groups available in GA (including
+///    `hidden_ga_groups` so all descendants of a hidden GA group keep `ReleaseTrack::Ga`),
+/// 2) `@base.RegionalEndpointsSupported` / `@base.RegionalEndpointsRequired` groups, and
+/// 3) `@base.RegionalEndpointsNotSupported` overrides so they do NOT inherit `--endpoint-mode`.
 fn scan_surface_hidden_ga_and_regional_endpoints(
     surface_dir: &Path,
-) -> (BTreeSet<String>, BTreeSet<String>) {
+) -> (
+    BTreeSet<String>,
+    BTreeSet<String>,
+    BTreeSet<String>,
+    BTreeSet<String>,
+) {
     let mut hidden_ga = BTreeSet::new();
+    let mut hidden_ga_groups = BTreeSet::new();
     let mut regional_groups = BTreeSet::new();
+    let mut not_regional = BTreeSet::new();
     if !surface_dir.exists() {
-        return (hidden_ga, regional_groups);
+        return (hidden_ga, hidden_ga_groups, regional_groups, not_regional);
     }
     for entry in WalkDir::new(surface_dir).into_iter().filter_map(|e| e.ok()) {
         if !entry.file_type().is_file() {
@@ -3284,27 +3432,28 @@ fn scan_surface_hidden_ga_and_regional_endpoints(
         }
         let cmd_path = segs.join(" ");
         if ext == "py" {
-            if fname == "__init__.py"
+            if src.contains("RegionalEndpointsNotSupported") {
+                not_regional.insert(cmd_path.clone());
+            } else if fname == "__init__.py"
                 && (src.contains("RegionalEndpointsSupported")
                     || src.contains("RegionalEndpointsRequired"))
             {
                 regional_groups.insert(cmd_path.clone());
             }
-            if src.contains("@base.Hidden") || src.contains("base.Hidden(") {
-                let tracks = extract_python_release_tracks(&src);
-                let has_ga = tracks
-                    .as_ref()
-                    .is_none_or(|ts| ts.contains(&ReleaseTrack::Ga));
-                if has_ga {
-                    for depth in 1..=segs.len() {
-                        hidden_ga.insert(segs[..depth].join(" "));
-                    }
+            if python_has_hidden_ga_class(&src) {
+                for depth in 1..=segs.len() {
+                    hidden_ga.insert(segs[..depth].join(" "));
+                }
+                if fname == "__init__.py" {
+                    hidden_ga_groups.insert(cmd_path.clone());
                 }
             }
         } else if ext == "yaml" {
-            let is_hidden_yaml = src
-                .lines()
-                .any(|l| l.trim() == "hidden: true" || l.trim() == "is_hidden: true");
+            // Only match TOP-LEVEL `hidden: true` / `is_hidden: true` (column 0, never indented param-level!)
+            let is_hidden_yaml = src.lines().any(|l| {
+                let no_cr = l.trim_end_matches('\r');
+                no_cr == "hidden: true" || no_cr == "is_hidden: true"
+            });
             if is_hidden_yaml {
                 let mentions_tracks = src.contains("release_tracks:");
                 let has_ga = !mentions_tracks
@@ -3319,15 +3468,83 @@ fn scan_surface_hidden_ga_and_regional_endpoints(
             }
         }
     }
-    (hidden_ga, regional_groups)
+    (hidden_ga, hidden_ga_groups, regional_groups, not_regional)
+}
+
+/// Returns true iff a Python surface module defines at least one `class` whose OWN decorator
+/// block includes `@base.Hidden` (or `base.Hidden(`) AND either has no `@base.ReleaseTracks(...)`
+/// decorator or includes `ReleaseTrack.GA`.
+fn python_has_hidden_ga_class(src: &str) -> bool {
+    if !src.contains("Hidden") {
+        return false;
+    }
+    let mut decorators = String::new();
+    let mut in_decorator = false;
+    let mut paren_depth: i32 = 0;
+    for line in src.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if !in_decorator && trimmed.starts_with('@') {
+            in_decorator = true;
+            decorators.push_str(trimmed);
+            decorators.push('\n');
+            for ch in trimmed.chars() {
+                if ch == '(' {
+                    paren_depth += 1;
+                } else if ch == ')' {
+                    paren_depth -= 1;
+                }
+            }
+            if paren_depth <= 0 {
+                in_decorator = false;
+                paren_depth = 0;
+            }
+            continue;
+        }
+        if in_decorator {
+            decorators.push_str(trimmed);
+            decorators.push('\n');
+            for ch in trimmed.chars() {
+                if ch == '(' {
+                    paren_depth += 1;
+                } else if ch == ')' {
+                    paren_depth -= 1;
+                }
+            }
+            if paren_depth <= 0 {
+                in_decorator = false;
+                paren_depth = 0;
+            }
+            continue;
+        }
+        if trimmed.starts_with("class ") {
+            if decorators.contains("@base.Hidden") || decorators.contains("base.Hidden(") {
+                let tracks = extract_python_release_tracks(&decorators);
+                let has_ga = tracks
+                    .as_ref()
+                    .is_none_or(|ts| ts.contains(&ReleaseTrack::Ga));
+                if has_ga {
+                    return true;
+                }
+            }
+            decorators.clear();
+        } else {
+            decorators.clear();
+        }
+    }
+    false
 }
 
 /// Parse `$SDK_ROOT/data/cli/gcloud_completions.py` (`STATIC_COMPLETION_CLI_TREE`)
-/// to populate exact non-hidden GA subgroups and subcommands on every `GroupEntry`.
+/// to populate exact non-hidden subgroups and subcommands per release track on every `GroupEntry`.
 fn parse_static_completion_cli_tree(
     sdk_root: &Path,
     hidden_ga_paths: &BTreeSet<String>,
+    hidden_ga_groups: &BTreeSet<String>,
     regional_ep_groups: &BTreeSet<String>,
+    not_regional_paths: &BTreeSet<String>,
     reg: &mut SdkRegistry,
 ) {
     let comp_path = sdk_root.join("data/cli/gcloud_completions.py");
@@ -3343,13 +3560,28 @@ fn parse_static_completion_cli_tree(
         return;
     };
 
-    fn walk_node(prefix: &str, node: &serde_json::Value, reg: &mut SdkRegistry) {
+    fn walk_track_node(
+        track: ReleaseTrack,
+        prefix: &str,
+        node: &serde_json::Value,
+        skip_root_tracks: bool,
+        reg: &mut SdkRegistry,
+    ) {
         let Some(cmds) = node.get("commands").and_then(|v| v.as_object()) else {
             return;
         };
         let mut subgroups = Vec::new();
         let mut subcommands = Vec::new();
         for (name, child) in cmds {
+            if skip_root_tracks
+                && prefix.is_empty()
+                && matches!(name.as_str(), "alpha" | "beta" | "preview")
+            {
+                if track == ReleaseTrack::Ga {
+                    subgroups.push(name.clone());
+                }
+                continue;
+            }
             let child_cmds = child.get("commands").and_then(|v| v.as_object());
             let is_group = child_cmds.map(|m| !m.is_empty()).unwrap_or(false)
                 || (prefix.is_empty() && matches!(name.as_str(), "alpha" | "beta" | "preview"));
@@ -3361,7 +3593,7 @@ fn parse_static_completion_cli_tree(
                     } else {
                         format!("{prefix} {name}")
                     };
-                    walk_node(&child_path, child, reg);
+                    walk_track_node(track, &child_path, child, skip_root_tracks, reg);
                 }
             } else {
                 subcommands.push(name.clone());
@@ -3378,15 +3610,39 @@ fn parse_static_completion_cli_tree(
                 brief: String::new(),
                 subcommands: subcommands.clone(),
                 subgroups: subgroups.clone(),
-                release_tracks: vec![ReleaseTrack::Ga],
+                release_tracks: vec![track],
                 public_ga_subgroups: Vec::new(),
                 public_ga_subcommands: Vec::new(),
+                public_track_subgroups: BTreeMap::new(),
+                public_track_subcommands: BTreeMap::new(),
+                public_tracks: Vec::new(),
             });
-        entry.public_ga_subgroups = subgroups;
-        entry.public_ga_subcommands = subcommands;
+        entry
+            .public_track_subgroups
+            .insert(track, subgroups.clone());
+        entry
+            .public_track_subcommands
+            .insert(track, subcommands.clone());
+        if track == ReleaseTrack::Ga {
+            entry.public_ga_subgroups = subgroups;
+            entry.public_ga_subcommands = subcommands;
+        }
     }
 
-    walk_node("", &root_val, reg);
+    for &(track, root_key) in &[
+        (ReleaseTrack::Ga, None),
+        (ReleaseTrack::Beta, Some("beta")),
+        (ReleaseTrack::Alpha, Some("alpha")),
+        (ReleaseTrack::Preview, Some("preview")),
+    ] {
+        let sub_node = match root_key {
+            None => Some(&root_val),
+            Some(k) => root_val.get("commands").and_then(|c| c.get(k)),
+        };
+        if let Some(node) = sub_node {
+            walk_track_node(track, "", node, root_key.is_none(), reg);
+        }
+    }
 
     // Synchronize ALL 4 release tracks (GA, Beta, Alpha, Preview) against STATIC_COMPLETION_CLI_TREE
     // so every command and group has 100% exact upstream track membership!
@@ -3453,27 +3709,38 @@ fn parse_static_completion_cli_tree(
         }
     }
 
+    let is_direct_hidden_ga =
+        |p: &str| -> bool { p == "meta" || p.starts_with("meta ") || hidden_ga_paths.contains(p) };
+    let is_under_hidden_ga_group = |p: &str| -> bool {
+        hidden_ga_groups
+            .iter()
+            .any(|g| p == g || p.starts_with(&format!("{g} ")))
+    };
+
     if !track_trees.is_empty() {
         for (cmd_path, entry) in &mut reg.commands {
+            let had_ga_originally = entry.release_tracks.contains(&ReleaseTrack::Ga);
             let mut synced_tracks = Vec::new();
             for (track, leaves, _) in &track_trees {
                 if leaves.contains(cmd_path) {
                     synced_tracks.push(*track);
                 }
             }
+            entry.public_tracks = synced_tracks.clone();
+            let preserve_hidden_ga = is_direct_hidden_ga(cmd_path)
+                || (had_ga_originally && is_under_hidden_ga_group(cmd_path));
             if !synced_tracks.is_empty() {
                 entry.release_tracks = synced_tracks;
-            } else if cmd_path == "meta"
-                || cmd_path.starts_with("meta ")
-                || hidden_ga_paths.contains(cmd_path)
-            {
-                // Hidden GA commands (e.g. `auth describe`, `meta *`, hidden GA YAMLs)
-                // remain executable in GA while staying omitted from `public_ga_subcommands`.
+                // R18-S2-1: Even when public in Alpha/Beta, preserve hidden GA when directly
+                // marked hidden GA or originally GA under a hidden GA parent group!
+                if preserve_hidden_ga && !entry.release_tracks.contains(&ReleaseTrack::Ga) {
+                    entry.release_tracks.push(ReleaseTrack::Ga);
+                }
+            } else if preserve_hidden_ga {
                 if !entry.release_tracks.contains(&ReleaseTrack::Ga) {
                     entry.release_tracks.push(ReleaseTrack::Ga);
                 }
             } else {
-                // Command is hidden or absent from all public completion trees: strip GA so public GA rejects it
                 entry.release_tracks.retain(|t| *t != ReleaseTrack::Ga);
                 if entry.release_tracks.is_empty() {
                     entry.release_tracks.push(ReleaseTrack::Alpha);
@@ -3484,18 +3751,22 @@ fn parse_static_completion_cli_tree(
             if grp_path.is_empty() {
                 continue;
             }
+            let had_ga_originally = group.release_tracks.contains(&ReleaseTrack::Ga);
             let mut synced_tracks = Vec::new();
             for (track, _, groups) in &track_trees {
                 if groups.contains(grp_path) {
                     synced_tracks.push(*track);
                 }
             }
+            group.public_tracks = synced_tracks.clone();
+            let preserve_hidden_ga = is_direct_hidden_ga(grp_path)
+                || (had_ga_originally && is_under_hidden_ga_group(grp_path));
             if !synced_tracks.is_empty() {
                 group.release_tracks = synced_tracks;
-            } else if grp_path == "meta"
-                || grp_path.starts_with("meta ")
-                || hidden_ga_paths.contains(grp_path)
-            {
+                if preserve_hidden_ga && !group.release_tracks.contains(&ReleaseTrack::Ga) {
+                    group.release_tracks.push(ReleaseTrack::Ga);
+                }
+            } else if preserve_hidden_ga {
                 if !group.release_tracks.contains(&ReleaseTrack::Ga) {
                     group.release_tracks.push(ReleaseTrack::Ga);
                 }
@@ -3508,10 +3779,16 @@ fn parse_static_completion_cli_tree(
         }
     }
 
-    // R17-S2-7: Propagate `--endpoint-mode` from `@base.RegionalEndpointsSupported`/`Required`
-    // groups (including hidden groups absent from `STATIC_COMPLETION_CLI_TREE`, e.g. `saas-runtime`).
+    // R17-S2-7 & R18-S2-3: Propagate `--endpoint-mode` from `@base.RegionalEndpointsSupported`/`Required`
+    // groups, respecting `@base.RegionalEndpointsNotSupported` exclusions.
     if !regional_ep_groups.is_empty() {
         for (cmd_path, entry) in &mut reg.commands {
+            let excluded = not_regional_paths
+                .iter()
+                .any(|nr| cmd_path == nr || cmd_path.starts_with(&format!("{nr} ")));
+            if excluded {
+                continue;
+            }
             let under_regional = regional_ep_groups
                 .iter()
                 .any(|g| cmd_path == g || cmd_path.starts_with(&format!("{g} ")));
@@ -4315,6 +4592,9 @@ fn synthesize_python_command(
             disable_paging_flags: false,
             command_type: None,
             groups: Vec::new(),
+            resource_method_params: BTreeMap::new(),
+            set_iam_policy_has_update_mask: false,
+            body_name_mode: None,
         }
     });
 
@@ -4491,7 +4771,8 @@ fn resolve_candidate_apis(
 #[derive(Debug, Clone)]
 enum MsgFieldKind {
     Bool,
-    Int,
+    Int32,
+    Int64,
     Float,
     Other,
     Message(String),
@@ -4550,10 +4831,19 @@ fn parse_all_message_types(apis_dir: &Path) -> ApiMessageTypes {
             let mut pending_field: Option<(String, String, i32)> = None;
             for line in src.lines() {
                 if let Some((ref cls, ref fld, ref mut paren_bal)) = pending_field {
-                    if line.contains("repeated=True")
-                        && let Some(info) = api_msgs.get_mut(cls).and_then(|m| m.get_mut(fld))
-                    {
-                        info.repeated = true;
+                    if let Some(info) = api_msgs.get_mut(cls).and_then(|m| m.get_mut(fld)) {
+                        if line.contains("repeated=True") {
+                            info.repeated = true;
+                        }
+                        if matches!(info.kind, MsgFieldKind::Int64)
+                            && (line.contains("Variant.INT32")
+                                || line.contains("Variant.UINT32")
+                                || line.contains("Variant.SINT32")
+                                || line.contains("Variant.FIXED32")
+                                || line.contains("Variant.SFIXED32"))
+                        {
+                            info.kind = MsgFieldKind::Int32;
+                        }
                     }
                     *paren_bal += line.bytes().filter(|&b| b == b'(').count() as i32
                         - line.bytes().filter(|&b| b == b')').count() as i32;
@@ -4589,7 +4879,19 @@ fn parse_all_message_types(apis_dir: &Path) -> ApiMessageTypes {
                     let field_name = cap[1].to_string();
                     let kind = match &cap[2] {
                         "BooleanField" => MsgFieldKind::Bool,
-                        "IntegerField" => MsgFieldKind::Int,
+                        "IntegerField" => {
+                            // Upstream apitools default `IntegerField` variant is INT64 (Proto3 JSON string!).
+                            if line.contains("Variant.INT32")
+                                || line.contains("Variant.UINT32")
+                                || line.contains("Variant.SINT32")
+                                || line.contains("Variant.FIXED32")
+                                || line.contains("Variant.SFIXED32")
+                            {
+                                MsgFieldKind::Int32
+                            } else {
+                                MsgFieldKind::Int64
+                            }
+                        }
                         "FloatField" => MsgFieldKind::Float,
                         _ => MsgFieldKind::Other,
                     };
@@ -4635,11 +4937,40 @@ fn infer_implicit_param_types(
         let Some((api_name, _)) = spec.collection.split_once('.') else {
             continue;
         };
+        let resolved_api_name = match api_name {
+            "sql" => "sqladmin",
+            "transfer" => "storagetransfer",
+            other => other,
+        };
         let default_ver = spec
             .api_version
             .clone()
-            .or_else(|| reg.default_api_versions.get(api_name).cloned());
+            .or_else(|| reg.default_api_versions.get(resolved_api_name).cloned());
         let method_id = format!("{}.{}", spec.collection, spec.method);
+        // R18-S2-12: Infer whether `SET_IAM_POLICY`'s SetIamPolicyRequest message has `updateMask`
+        if spec.command_type.as_deref() == Some("SET_IAM_POLICY")
+            && let Some(ref ver) = default_ver
+            && let Some(api) = reg.apis.get(&format!("{resolved_api_name}/{ver}"))
+            && let Some(method) = api.methods.get(&method_id)
+            && let Some(req_type) = method.request_type_name.as_deref()
+            && let Some(api_msgs) = msg_types.get(&(resolved_api_name.to_string(), ver.clone()))
+        {
+            let target_msg = method
+                .request_field
+                .as_deref()
+                .and_then(|rf| api_msgs.get(req_type).and_then(|m| m.get(rf)))
+                .and_then(|fi| match &fi.kind {
+                    MsgFieldKind::Message(m) => Some(m.as_str()),
+                    _ => None,
+                })
+                .unwrap_or(req_type);
+            if api_msgs
+                .get(target_msg)
+                .is_some_and(|m| m.contains_key("updateMask"))
+            {
+                spec.set_iam_policy_has_update_mask = true;
+            }
+        }
         for param in &mut spec.params {
             let param_ver = param
                 .release_tracks
@@ -4649,7 +4980,7 @@ fn infer_implicit_param_types(
             let Some(ver) = param_ver else {
                 continue;
             };
-            let api_key = format!("{api_name}/{ver}");
+            let api_key = format!("{resolved_api_name}/{ver}");
             let Some(api) = reg.apis.get(&api_key) else {
                 continue;
             };
@@ -4659,7 +4990,7 @@ fn infer_implicit_param_types(
             if !param.api_field.is_empty()
                 && !param.api_field.starts_with("__")
                 && let Some(req_type) = method.request_type_name.as_deref()
-                && let Some(api_msgs) = msg_types.get(&(api_name.to_string(), ver))
+                && let Some(api_msgs) = msg_types.get(&(resolved_api_name.to_string(), ver))
             {
                 let mut cur_msg = req_type;
                 let segs: Vec<&str> = param.api_field.split('.').collect();
@@ -4676,7 +5007,8 @@ fn infer_implicit_param_types(
                         resolved_repeated = fi.repeated;
                         resolved_type = match fi.kind {
                             MsgFieldKind::Bool => Some("bool"),
-                            MsgFieldKind::Int => Some("int"),
+                            MsgFieldKind::Int32 => Some("int"),
+                            MsgFieldKind::Int64 => Some("int64"),
                             MsgFieldKind::Float => Some("float"),
                             MsgFieldKind::Other | MsgFieldKind::Message(_) => None,
                         };
@@ -4686,9 +5018,10 @@ fn infer_implicit_param_types(
                         break;
                     }
                 }
-                if param.param_type == "str"
-                    && param.choices.is_empty()
+                if param.choices.is_empty()
                     && let Some(ty) = resolved_type
+                    && (param.param_type == "str"
+                        || (ty == "int64" && matches!(param.param_type.as_str(), "int" | "long")))
                 {
                     param.param_type = ty.to_string();
                 }

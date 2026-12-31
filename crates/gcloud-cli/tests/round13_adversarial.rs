@@ -512,8 +512,11 @@ fn round13_slice4_commands_and_plugins() {
         String::from_utf8_lossy(&bq_dry.stderr)
     );
     let bq_body: serde_json::Value = serde_json::from_str(&cap4.lock().unwrap()[0].3).unwrap();
-    assert_eq!(bq_body["dryRun"], serde_json::json!(true));
-    assert_eq!(bq_body["maximumBytesBilled"], serde_json::json!("1048576"));
+    assert_eq!(bq_body["configuration"]["dryRun"], serde_json::json!(true));
+    assert_eq!(
+        bq_body["configuration"]["query"]["maximumBytesBilled"],
+        serde_json::json!("1048576")
+    );
 
     // 6. cbt rejects colon in table/instance name
     let cbt_bad = Command::new(gcloud_bin())

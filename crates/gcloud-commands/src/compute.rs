@@ -70,6 +70,51 @@ fn require_zone(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<String> {
     })
 }
 
+/// Parse a Compute self-link URI (`https://.../compute/<ver>/projects/<p>/{zones/<z>|regions/<r>|global}/<coll>/<name>`
+/// or `projects/<p>/...`) into `(project, scope_kind, scope_val, name)`.
+#[allow(clippy::type_complexity)]
+fn parse_compute_self_link(raw: &str) -> Option<(String, Option<(&'static str, String)>, String)> {
+    let rel = if let Some(after_scheme) = raw
+        .strip_prefix("https://")
+        .or_else(|| raw.strip_prefix("http://"))
+    {
+        let slash = after_scheme.find('/')?;
+        let path_part = after_scheme[slash + 1..].split(['?', '#']).next()?;
+        let idx = path_part.find("projects/")?;
+        &path_part[idx..]
+    } else if raw.starts_with("projects/") {
+        raw.split(['?', '#']).next()?
+    } else {
+        return None;
+    };
+    let parts: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
+    if parts.len() == 6 && parts[0] == "projects" && parts[2] == "zones" {
+        return Some((
+            parts[1].to_string(),
+            Some(("zones", parts[3].to_string())),
+            parts[5].to_string(),
+        ));
+    }
+    if parts.len() == 6 && parts[0] == "projects" && parts[2] == "regions" {
+        return Some((
+            parts[1].to_string(),
+            Some(("regions", parts[3].to_string())),
+            parts[5].to_string(),
+        ));
+    }
+    if parts.len() == 5 && parts[0] == "projects" && parts[2] == "global" {
+        return Some((
+            parts[1].to_string(),
+            Some(("global", String::new())),
+            parts[4].to_string(),
+        ));
+    }
+    if parts.len() == 4 && parts[0] == "projects" {
+        return Some((parts[1].to_string(), None, parts[3].to_string()));
+    }
+    None
+}
+
 fn flatten_aggregated_items(resp: Value, field: &str) -> Vec<Value> {
     let mut items = Vec::new();
     if let Some(map) = resp.get("items").and_then(|v| v.as_object()) {
@@ -307,11 +352,7 @@ fn instances_action(
             message: "Must be specified.".into(),
         });
     }
-    let zone = require_zone(ctx, args)?;
-    let project = ctx.require_project()?;
     let (ver, hdrs) = compute_version_and_headers(ctx);
-    gcloud_http::validate_path_segment(&project, "project")?;
-    crate::validate_resource_id(&zone, "zone")?;
     let is_async = args.bool_flag("async");
     let mut query_owned: Vec<(&str, String)> = vec![("alt", "json".to_string())];
     if action == "stop" {
@@ -330,8 +371,20 @@ fn instances_action(
     let query_refs: Vec<(&str, &str)> = query_owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
     let mut vals = Vec::new();
     let mut stderr = String::new();
-    for name in &args.positionals {
-        crate::validate_resource_id(name, "INSTANCE_NAME")?;
+    for raw_name in &args.positionals {
+        let (project, zone, name) =
+            if let Some((p, Some(("zones", z)), n)) = parse_compute_self_link(raw_name) {
+                (p, z, n)
+            } else {
+                (
+                    ctx.require_project()?,
+                    require_zone(ctx, args)?,
+                    raw_name.clone(),
+                )
+            };
+        gcloud_http::validate_path_segment(&project, "project")?;
+        crate::validate_resource_id(&zone, "zone")?;
+        crate::validate_resource_id(&name, "INSTANCE_NAME")?;
         let op = crate::api_mutate_with_headers(
             ctx,
             "POST",
@@ -370,13 +423,14 @@ fn instances_action(
             }
             op
         } else {
-            let done_op = crate::poll_lro(ctx, "compute", COMPUTE_V1, op, |v| {
-                let op_name = v.get("name")?.as_str()?;
-                crate::validate_resource_id(op_name, "operation").ok()?;
-                Some(format!(
-                    "compute/{ver}/projects/{project}/zones/{zone}/operations/{op_name}"
-                ))
-            })?;
+            let done_op =
+                crate::poll_compute_lro(ctx, "compute", COMPUTE_V1, op, hdrs.as_ref(), |v| {
+                    let op_name = v.get("name")?.as_str()?;
+                    crate::validate_resource_id(op_name, "operation").ok()?;
+                    Some(format!(
+                        "compute/{ver}/projects/{project}/zones/{zone}/operations/{op_name}"
+                    ))
+                })?;
             let fallback_link = format!(
                 "https://www.googleapis.com/compute/{ver}/projects/{project}/zones/{zone}/instances/{name}"
             );
@@ -449,11 +503,49 @@ fn instances_delete(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comman
             message: "Must be specified.".into(),
         });
     }
-    let zone = require_zone(ctx, args)?;
-    let project = ctx.require_project()?;
+    let delete_disks = args.flag("delete-disks");
+    let keep_disks = args.flag("keep-disks");
+    crate::reject_mutex_flags(
+        ctx,
+        &[
+            ("--delete-disks", delete_disks.is_some()),
+            ("--keep-disks", keep_disks.is_some()),
+        ],
+    )?;
+    let disk_auto_delete_policy: Option<(bool, &'static str)> = if let Some(v) = delete_disks {
+        match v.to_ascii_lowercase().as_str() {
+            "all" => Some((true, "all")),
+            "boot" => Some((true, "boot")),
+            "data" => Some((true, "data")),
+            other => {
+                return Err(GcloudError::InvalidArgument {
+                    command: ctx.command_dot_path.clone(),
+                    flag: "--delete-disks".into(),
+                    message: format!(
+                        "Invalid choice: '{other}'. Expected one of: all, boot, data."
+                    ),
+                });
+            }
+        }
+    } else if let Some(v) = keep_disks {
+        match v.to_ascii_lowercase().as_str() {
+            "all" => Some((false, "all")),
+            "boot" => Some((false, "boot")),
+            "data" => Some((false, "data")),
+            other => {
+                return Err(GcloudError::InvalidArgument {
+                    command: ctx.command_dot_path.clone(),
+                    flag: "--keep-disks".into(),
+                    message: format!(
+                        "Invalid choice: '{other}'. Expected one of: all, boot, data."
+                    ),
+                });
+            }
+        }
+    } else {
+        None
+    };
     let (ver, hdrs) = compute_version_and_headers(ctx);
-    gcloud_http::validate_path_segment(&project, "project")?;
-    crate::validate_resource_id(&zone, "zone")?;
     let is_async = args.bool_flag("async");
     let mut del_q: Vec<(&str, &str)> = vec![("alt", "json")];
     if args.bool_flag("no-graceful-shutdown") {
@@ -461,8 +553,83 @@ fn instances_delete(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comman
     }
     let mut vals = Vec::new();
     let mut stderr = String::new();
-    for name in &args.positionals {
-        crate::validate_resource_id(name, "INSTANCE_NAME")?;
+    for raw_name in &args.positionals {
+        let (project, zone, name) =
+            if let Some((p, Some(("zones", z)), n)) = parse_compute_self_link(raw_name) {
+                (p, z, n)
+            } else {
+                (
+                    ctx.require_project()?,
+                    require_zone(ctx, args)?,
+                    raw_name.clone(),
+                )
+            };
+        gcloud_http::validate_path_segment(&project, "project")?;
+        crate::validate_resource_id(&zone, "zone")?;
+        crate::validate_resource_id(&name, "INSTANCE_NAME")?;
+        // Upstream `compute instances delete --delete-disks/--keep-disks`: GET instance, then
+        // call `POST .../setDiskAutoDelete?alt=json&autoDelete=...&deviceName=...` for each matching disk.
+        if let Some((want_auto_delete, scope)) = disk_auto_delete_policy {
+            let inst = api_get_with_headers(
+                ctx,
+                "compute",
+                COMPUTE_V1,
+                &format!("compute/{ver}/projects/{project}/zones/{zone}/instances/{name}"),
+                &[("alt", "json")],
+                hdrs.as_ref(),
+            )?;
+            if let Some(disks) = inst.get("disks").and_then(|d| d.as_array()) {
+                for disk in disks {
+                    let is_boot = disk.get("boot").and_then(|b| b.as_bool()).unwrap_or(false);
+                    let cur_ad = disk
+                        .get("autoDelete")
+                        .and_then(|b| b.as_bool())
+                        .unwrap_or(false);
+                    let applies = match scope {
+                        "all" => true,
+                        "boot" => is_boot,
+                        "data" => !is_boot,
+                        _ => false,
+                    };
+                    if applies
+                        && cur_ad != want_auto_delete
+                        && let Some(dev_name) = disk.get("deviceName").and_then(|v| v.as_str())
+                    {
+                        let ad_str = if want_auto_delete { "True" } else { "False" };
+                        let ad_op = crate::api_mutate_with_headers(
+                            ctx,
+                            "POST",
+                            "compute",
+                            COMPUTE_V1,
+                            &format!(
+                                "compute/{ver}/projects/{project}/zones/{zone}/instances/{name}/setDiskAutoDelete"
+                            ),
+                            &[
+                                ("alt", "json"),
+                                ("autoDelete", ad_str),
+                                ("deviceName", dev_name),
+                            ],
+                            None,
+                            hdrs.as_ref(),
+                        )?;
+                        let _ = crate::poll_compute_lro(
+                            ctx,
+                            "compute",
+                            COMPUTE_V1,
+                            ad_op,
+                            hdrs.as_ref(),
+                            |v| {
+                                let op_name = v.get("name")?.as_str()?;
+                                crate::validate_resource_id(op_name, "operation").ok()?;
+                                Some(format!(
+                                    "compute/{ver}/projects/{project}/zones/{zone}/operations/{op_name}"
+                                ))
+                            },
+                        )?;
+                    }
+                }
+            }
+        }
         let op = crate::api_mutate_with_headers(
             ctx,
             "DELETE",
@@ -476,7 +643,7 @@ fn instances_delete(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comman
         let val = if is_async {
             op
         } else {
-            crate::poll_lro(ctx, "compute", COMPUTE_V1, op, |v| {
+            crate::poll_compute_lro(ctx, "compute", COMPUTE_V1, op, hdrs.as_ref(), |v| {
                 let op_name = v.get("name")?.as_str()?;
                 crate::validate_resource_id(op_name, "operation").ok()?;
                 Some(format!(
@@ -611,6 +778,25 @@ fn disks_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandO
             ("--region", args.flag("region").is_some()),
         ],
     )?;
+    if let Some(raw_name) = args.positionals.first()
+        && let Some((project, Some((scope_kind, scope_val)), name)) =
+            parse_compute_self_link(raw_name)
+    {
+        gcloud_http::validate_path_segment(&project, "project")?;
+        crate::validate_resource_id(&scope_val, scope_kind)?;
+        crate::validate_resource_id(&name, "NAME")?;
+        let (ver, hdrs) = compute_version_and_headers(ctx);
+        let val = api_get_with_headers(
+            ctx,
+            "compute",
+            COMPUTE_V1,
+            &format!("compute/{ver}/projects/{project}/{scope_kind}/{scope_val}/disks/{name}"),
+            &[("alt", "json")],
+            hdrs.as_ref(),
+        )?;
+        let opts = make_display_options(ctx, "yaml");
+        return Ok(CommandOutput::ok(format_single(&val, &opts)));
+    }
     // Resolve scope: explicit --region / --zone first, then compute/zone, then compute/region
     let resolved_region = if let Some(r) = args.flag("region") {
         Some(r.to_string())
@@ -761,7 +947,7 @@ fn networks_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOu
 }
 
 fn networks_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
-    let name = args
+    let raw_name = args
         .positionals
         .first()
         .ok_or_else(|| GcloudError::InvalidArgument {
@@ -769,8 +955,12 @@ fn networks_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comma
             flag: "NAME".into(),
             message: "Must be specified.".into(),
         })?;
-    crate::validate_resource_id(name, "NAME")?;
-    let project = ctx.require_project()?;
+    let (project, name) = if let Some((p, _, n)) = parse_compute_self_link(raw_name) {
+        (p, n)
+    } else {
+        (ctx.require_project()?, raw_name.clone())
+    };
+    crate::validate_resource_id(&name, "NAME")?;
     let (ver, hdrs) = compute_version_and_headers(ctx);
     gcloud_http::validate_path_segment(&project, "project")?;
     let mut val = api_get_with_headers(
@@ -1126,7 +1316,7 @@ fn operations_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Command
 }
 
 fn simple_get(ctx: &RuntimeContext, args: &ParsedCmdArgs, resource: &str) -> Result<CommandOutput> {
-    let name = args
+    let raw_name = args
         .positionals
         .first()
         .ok_or_else(|| GcloudError::InvalidArgument {
@@ -1134,8 +1324,12 @@ fn simple_get(ctx: &RuntimeContext, args: &ParsedCmdArgs, resource: &str) -> Res
             flag: "NAME".into(),
             message: "Must be specified.".into(),
         })?;
-    crate::validate_resource_id(name, "NAME")?;
-    let project = ctx.require_project()?;
+    let (project, name) = if let Some((p, _, n)) = parse_compute_self_link(raw_name) {
+        (p, n)
+    } else {
+        (ctx.require_project()?, raw_name.clone())
+    };
+    crate::validate_resource_id(&name, "NAME")?;
     let (ver, hdrs) = compute_version_and_headers(ctx);
     gcloud_http::validate_path_segment(&project, "project")?;
     let mut val = api_get_with_headers(
@@ -1152,7 +1346,7 @@ fn simple_get(ctx: &RuntimeContext, args: &ParsedCmdArgs, resource: &str) -> Res
 }
 
 fn global_get(ctx: &RuntimeContext, args: &ParsedCmdArgs, resource: &str) -> Result<CommandOutput> {
-    let name = args
+    let raw_name = args
         .positionals
         .first()
         .ok_or_else(|| GcloudError::InvalidArgument {
@@ -1160,8 +1354,12 @@ fn global_get(ctx: &RuntimeContext, args: &ParsedCmdArgs, resource: &str) -> Res
             flag: "NAME".into(),
             message: "Must be specified.".into(),
         })?;
-    crate::validate_resource_id(name, "NAME")?;
-    let project = ctx.require_project()?;
+    let (project, name) = if let Some((p, _, n)) = parse_compute_self_link(raw_name) {
+        (p, n)
+    } else {
+        (ctx.require_project()?, raw_name.clone())
+    };
+    crate::validate_resource_id(&name, "NAME")?;
     let (ver, hdrs) = compute_version_and_headers(ctx);
     gcloud_http::validate_path_segment(&project, "project")?;
     let val = api_get_with_headers(
@@ -1177,7 +1375,7 @@ fn global_get(ctx: &RuntimeContext, args: &ParsedCmdArgs, resource: &str) -> Res
 }
 
 fn zonal_get(ctx: &RuntimeContext, args: &ParsedCmdArgs, resource: &str) -> Result<CommandOutput> {
-    let name = args
+    let raw_name = args
         .positionals
         .first()
         .ok_or_else(|| GcloudError::InvalidArgument {
@@ -1185,10 +1383,18 @@ fn zonal_get(ctx: &RuntimeContext, args: &ParsedCmdArgs, resource: &str) -> Resu
             flag: "NAME".into(),
             message: "Must be specified.".into(),
         })?;
-    crate::validate_resource_id(name, "NAME")?;
-    let zone = require_zone(ctx, args)?;
+    let (project, zone, name) =
+        if let Some((p, Some(("zones", z)), n)) = parse_compute_self_link(raw_name) {
+            (p, z, n)
+        } else {
+            (
+                ctx.require_project()?,
+                require_zone(ctx, args)?,
+                raw_name.clone(),
+            )
+        };
+    crate::validate_resource_id(&name, "NAME")?;
     crate::validate_resource_id(&zone, "zone")?;
-    let project = ctx.require_project()?;
     let (ver, hdrs) = compute_version_and_headers(ctx);
     gcloud_http::validate_path_segment(&project, "project")?;
     let val = api_get_with_headers(

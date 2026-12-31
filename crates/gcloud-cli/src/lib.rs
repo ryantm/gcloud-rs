@@ -116,8 +116,9 @@ fn execute_args(raw: &[String]) -> gcloud_core::Result<CommandOutput> {
         && cfg_check
             .get_explicit_property("core", "user_output_enabled", &global_flags)
             .is_some();
+    let is_help_request = global_flags.help || global_flags.short_help;
     let mut out = execute_parsed(global_flags, track, cmd_tokens, cmd_args, meta)?;
-    if suppress_output {
+    if suppress_output && !is_help_request {
         out.stdout.clear();
         out.stdout_bytes = None;
         if out.exit_code == 0 {
@@ -398,17 +399,17 @@ fn execute_parsed(
         return Ok(render_help(&cmd_tokens, track));
     }
     if cmd_tokens.is_empty() {
+        let root_dot = match track {
+            ReleaseTrack::Ga => "gcloud",
+            ReleaseTrack::Beta => "gcloud.beta",
+            ReleaseTrack::Alpha => "gcloud.alpha",
+            ReleaseTrack::Preview => "gcloud.preview",
+        };
         if meta.saw_double_dash
             || !meta.unknown_short_flags.is_empty()
             || !cmd_args.flags.is_empty()
             || !cmd_args.positionals.is_empty()
         {
-            let root_dot = match track {
-                ReleaseTrack::Ga => "gcloud",
-                ReleaseTrack::Beta => "gcloud.beta",
-                ReleaseTrack::Alpha => "gcloud.alpha",
-                ReleaseTrack::Preview => "gcloud.preview",
-            };
             let mut bad = meta.unknown_short_flags.clone();
             for k in cmd_args.flags.keys() {
                 bad.push(format!("--{k}"));
@@ -423,6 +424,7 @@ fn execute_parsed(
                 args: bad.join(" "),
             });
         }
+        validate_global_flags(root_dot, None, &global_flags, &meta, None)?;
         // Bare `gcloud` (no args) exits 2 with exact upstream stderr listing.
         if track == ReleaseTrack::Ga
             && let Some(bare) = get_help_archive().get_page("__bare__")
@@ -434,12 +436,6 @@ fn execute_parsed(
                 exit_code: 2,
             });
         }
-        let root_dot = match track {
-            ReleaseTrack::Ga => "gcloud",
-            ReleaseTrack::Beta => "gcloud.beta",
-            ReleaseTrack::Alpha => "gcloud.alpha",
-            ReleaseTrack::Preview => "gcloud.preview",
-        };
         let help = render_help(&cmd_tokens, track);
         return Ok(CommandOutput {
             stdout: String::new(),
@@ -499,6 +495,18 @@ fn execute_parsed(
                 });
             }
         }
+        // Validate topic existence BEFORE rejecting unknown flags (`gcloud topic bogus --flag` -> Invalid choice)
+        let topic_key = format!("topic {}", cmd_tokens[1]);
+        let page = match get_help_archive().get_page(&topic_key) {
+            Some(p) => p,
+            None => {
+                return Err(GcloudError::InvalidChoice {
+                    command: track_dot,
+                    choice: cmd_tokens[1].clone(),
+                    detail: String::new(),
+                });
+            }
+        };
         let topic_dot = format!("{track_dot}.{}", cmd_tokens[1]);
         validate_global_flags(&topic_dot, Some(&cmd_tokens[1]), &global_flags, &meta, None)?;
         if !meta.unknown_short_flags.is_empty()
@@ -521,18 +529,7 @@ fn execute_parsed(
                 args: bad.join(" "),
             });
         }
-        let key = cmd_tokens.join(" ");
-        if let Some(page) = get_help_archive().get_page(&key) {
-            return Ok(CommandOutput::ok(apply_console_bullets(page)));
-        }
-        if cmd_tokens.len() > 1 {
-            let bad = &cmd_tokens[1];
-            return Err(GcloudError::InvalidChoice {
-                command: track_dot,
-                choice: bad.clone(),
-                detail: String::new(),
-            });
-        }
+        return Ok(CommandOutput::ok(apply_console_bullets(page)));
     }
     if cmd_tokens.first().map(|s| s.as_str()) == Some("help") {
         let help_dot = match track {
@@ -790,7 +787,7 @@ fn execute_parsed(
     };
     if let Some(group) = reg.get_group(&full_key) {
         if !group.release_tracks.contains(&track) {
-            let alt = format_alternate_tracks(&cmd_tokens, &group.release_tracks);
+            let alt = format_alternate_tracks(&cmd_tokens, &group.public_tracks);
             let parent = if token_refs.len() > 1 {
                 format!(
                     "{track_prefix}.{}",
@@ -853,7 +850,7 @@ fn execute_parsed(
                 track_prefix.to_string()
             };
             let leaf = token_refs[split - 1];
-            let alt = format_alternate_tracks(&cmd_tokens[..split], &grp.release_tracks);
+            let alt = format_alternate_tracks(&cmd_tokens[..split], &grp.public_tracks);
             return Err(GcloudError::InvalidChoice {
                 command: parent,
                 choice: leaf.to_string(),
@@ -872,7 +869,7 @@ fn execute_parsed(
                 track_prefix.to_string()
             };
             let leaf = token_refs[split - 1];
-            let alt = format_alternate_tracks(&cmd_tokens[..split], &entry.release_tracks);
+            let alt = format_alternate_tracks(&cmd_tokens[..split], &entry.public_tracks);
             return Err(GcloudError::InvalidChoice {
                 command: parent,
                 choice: leaf.to_string(),
@@ -881,9 +878,20 @@ fn execute_parsed(
         }
     }
 
-    // Build authentic Usage block for invalid choice (exit code 2)
-    let parent_key = if token_refs.len() > 1 {
-        token_refs[..token_refs.len() - 1].join(" ")
+    // Walk from index 0 to find the deepest valid group on this track and blame the FIRST invalid token
+    let mut deepest_valid = 0usize;
+    for split in 1..token_refs.len() {
+        let cand = token_refs[..split].join(" ");
+        if let Some(grp) = reg.get_group(&cand)
+            && (grp.release_tracks.is_empty() || grp.release_tracks.contains(&track))
+        {
+            deepest_valid = split;
+        } else {
+            break;
+        }
+    }
+    let parent_key = if deepest_valid > 0 {
+        token_refs[..deepest_valid].join(" ")
     } else {
         String::new()
     };
@@ -898,7 +906,7 @@ fn execute_parsed(
     } else {
         format!("{track_prefix}.{}", parent_key.replace(' ', "."))
     };
-    let bad_choice = token_refs.last().copied().unwrap_or("");
+    let bad_choice = token_refs.get(deepest_valid).copied().unwrap_or("");
     let usage = format_invalid_choice_usage(reg, &parent_key, track);
     Err(GcloudError::InvalidChoice {
         command: parent_dot,
@@ -1771,14 +1779,22 @@ fn prescan_cmd_tokens(args: &[String]) -> Vec<String> {
                         && out[0] == "storage"
                         && out[1] == "buckets"
                         && out[2] == "create")
-                    || (tok == "-e" && out.len() >= 2 && out[0] == "storage" && out[1] == "du")
+                    || (matches!(tok.as_str(), "-e" | "-X")
+                        && out.len() >= 2
+                        && out[0] == "storage"
+                        && out[1] == "du")
+                    || (tok == "-s"
+                        && out.len() >= 3
+                        && out[0] == "app"
+                        && out[1] == "versions"
+                        && out[2] == "list")
                     || (tok == "-x" && out.len() >= 2 && out[0] == "storage" && out[1] == "rsync")
                     || (tok == "-s"
                         && out.len() >= 3
                         && out[0] == "storage"
                         && out[1] == "objects"
                         && out[2] == "update")
-                    || (matches!(tok.as_str(), "-s" | "-a" | "-z")
+                    || (matches!(tok.as_str(), "-s" | "-a" | "-z" | "-j" | "-L")
                         && out.len() >= 2
                         && out[0] == "storage"
                         && matches!(out[1].as_str(), "cp" | "mv")));
@@ -1860,7 +1876,10 @@ fn parse_argv(
             i += 1;
             continue;
         }
-        if tok == "-v" || tok == "--version" {
+        let is_storage_cp_mv_toks = cmd_tokens.len() >= 2
+            && cmd_tokens[0] == "storage"
+            && matches!(cmd_tokens[1].as_str(), "cp" | "mv");
+        if (tok == "-v" && !is_storage_cp_mv_toks) || tok == "--version" {
             let version_is_value_param = !cmd_tokens.is_empty()
                 && lookup_declarative_flag_is_bool(&cmd_tokens, track, "version")
                     .or_else(|| lookup_declarative_flag_is_bool(&prescanned, track, "version"))
@@ -2066,10 +2085,29 @@ fn parse_argv(
                 | "user-output-enabled"
                 | "no-user-output-enabled"
                 | "no-uri"
-                | "help" => {
+                | "help"
+                | "version" => {
                     if let Some(v) = inline_val {
+                        let cmd_prefix = {
+                            let base = match track {
+                                ReleaseTrack::Ga => "gcloud",
+                                ReleaseTrack::Beta => "gcloud.beta",
+                                ReleaseTrack::Alpha => "gcloud.alpha",
+                                ReleaseTrack::Preview => "gcloud.preview",
+                            };
+                            let toks = if !cmd_tokens.is_empty() {
+                                &cmd_tokens
+                            } else {
+                                &prescanned
+                            };
+                            if toks.is_empty() {
+                                base.to_string()
+                            } else {
+                                format!("{base}.{}", toks.join("."))
+                            }
+                        };
                         return Err(GcloudError::InvalidArgument {
-                            command: "gcloud".into(),
+                            command: cmd_prefix,
                             flag: format!("--{name}"),
                             message: format!("ignored explicit argument '{v}'"),
                         });
@@ -2090,8 +2128,26 @@ fn parse_argv(
                         ) != Some(false) =>
                 {
                     let v = inline_val.unwrap();
+                    let cmd_prefix = {
+                        let base = match track {
+                            ReleaseTrack::Ga => "gcloud",
+                            ReleaseTrack::Beta => "gcloud.beta",
+                            ReleaseTrack::Alpha => "gcloud.alpha",
+                            ReleaseTrack::Preview => "gcloud.preview",
+                        };
+                        let toks = if !cmd_tokens.is_empty() {
+                            &cmd_tokens
+                        } else {
+                            &prescanned
+                        };
+                        if toks.is_empty() {
+                            base.to_string()
+                        } else {
+                            format!("{base}.{}", toks.join("."))
+                        }
+                    };
                     return Err(GcloudError::InvalidArgument {
-                        command: "gcloud".into(),
+                        command: cmd_prefix,
                         flag: "--uri".into(),
                         message: format!("ignored explicit argument '{v}'"),
                     });
@@ -2111,8 +2167,26 @@ fn parse_argv(
                     };
                     let val = if let Some(v) = inline_val {
                         if is_bool {
+                            let cmd_prefix = {
+                                let base = match track {
+                                    ReleaseTrack::Ga => "gcloud",
+                                    ReleaseTrack::Beta => "gcloud.beta",
+                                    ReleaseTrack::Alpha => "gcloud.alpha",
+                                    ReleaseTrack::Preview => "gcloud.preview",
+                                };
+                                let toks = if !cmd_tokens.is_empty() {
+                                    &cmd_tokens
+                                } else {
+                                    &prescanned
+                                };
+                                if toks.is_empty() {
+                                    base.to_string()
+                                } else {
+                                    format!("{base}.{}", toks.join("."))
+                                }
+                            };
                             return Err(GcloudError::InvalidArgument {
-                                command: "gcloud".into(),
+                                command: cmd_prefix,
                                 flag: format!("--{name}"),
                                 message: format!("ignored explicit argument '{v}'"),
                             });
@@ -2201,9 +2275,17 @@ fn parse_argv(
                 && effective_tokens[0] == "storage"
                 && effective_tokens[1] == "objects"
                 && effective_tokens[2] == "update";
-            let is_storage_cp_mv = effective_tokens.len() >= 2
+            let is_storage_cp = effective_tokens.len() >= 2
                 && effective_tokens[0] == "storage"
-                && matches!(effective_tokens[1].as_str(), "cp" | "mv");
+                && effective_tokens[1] == "cp";
+            let is_storage_mv = effective_tokens.len() >= 2
+                && effective_tokens[0] == "storage"
+                && effective_tokens[1] == "mv";
+            let is_storage_cp_mv = is_storage_cp || is_storage_mv;
+            let is_app_versions_list = effective_tokens.len() >= 3
+                && effective_tokens[0] == "app"
+                && effective_tokens[1] == "versions"
+                && effective_tokens[2] == "list";
             // Value-taking single-char short flags (`-x VAL` or `-x=VAL`)
             let short_val_flag: Option<(&'static str, Option<&str>)> = if is_storage_cat {
                 if tok == "-r" {
@@ -2229,6 +2311,16 @@ fn parse_argv(
                 };
                 match head {
                     "-e" => Some(("exclude-name-pattern", eq_val)),
+                    "-X" => Some(("exclude-name-pattern-file", eq_val)),
+                    _ => None,
+                }
+            } else if is_app_versions_list {
+                let (head, eq_val) = match tok.split_once('=') {
+                    Some((h, v)) => (h, Some(v)),
+                    None => (tok.as_str(), None),
+                };
+                match head {
+                    "-s" => Some(("service", eq_val)),
                     _ => None,
                 }
             } else if is_storage_rsync {
@@ -2313,6 +2405,7 @@ fn parse_argv(
                 } else if is_storage_du {
                     match ch {
                         'a' => Some("all-versions"),
+                        'c' => Some("total"),
                         's' => Some("summarize"),
                         '0' => Some("zero-terminator"),
                         'r' => Some("readable-sizes"),
@@ -2335,7 +2428,7 @@ fn parse_argv(
                     }
                 } else if is_storage_cp_mv {
                     match ch {
-                        'r' | 'R' => Some("recursive"),
+                        'r' | 'R' if is_storage_cp => Some("recursive"),
                         'n' => Some("no-clobber"),
                         'I' => Some("read-paths-from-stdin"),
                         'c' => Some("continue-on-error"),
@@ -2837,46 +2930,7 @@ fn format_missing_subcommand_error(
     };
     let mut out = format!("ERROR: ({dot_path}) Command name argument expected.\n");
 
-    let subgroups: Vec<String> =
-        if track == ReleaseTrack::Ga && !group.public_ga_subgroups.is_empty() {
-            group.public_ga_subgroups.clone()
-        } else {
-            group
-                .subgroups
-                .iter()
-                .filter(|name| {
-                    let full = if group_key.is_empty() {
-                        (*name).clone()
-                    } else {
-                        format!("{group_key} {name}")
-                    };
-                    reg.get_group(&full)
-                        .map(|g| g.release_tracks.is_empty() || g.release_tracks.contains(&track))
-                        .unwrap_or(true)
-                })
-                .cloned()
-                .collect()
-        };
-    let subcommands: Vec<String> =
-        if track == ReleaseTrack::Ga && !group.public_ga_subcommands.is_empty() {
-            group.public_ga_subcommands.clone()
-        } else {
-            group
-                .subcommands
-                .iter()
-                .filter(|name| {
-                    let full = if group_key.is_empty() {
-                        (*name).clone()
-                    } else {
-                        format!("{group_key} {name}")
-                    };
-                    reg.get_command(&full)
-                        .map(|c| c.release_tracks.is_empty() || c.release_tracks.contains(&track))
-                        .unwrap_or(true)
-                })
-                .cloned()
-                .collect()
-        };
+    let (subgroups, subcommands) = filter_track_group_children(reg, group_key, group, track);
 
     if !subgroups.is_empty() {
         out.push_str(&format!("\nAvailable groups for {cmd_str}:\n\n"));
@@ -3225,6 +3279,43 @@ fn filter_track_group_children(
     g: &gcloud_registry::GroupEntry,
     track: ReleaseTrack,
 ) -> (Vec<String>, Vec<String>) {
+    // Prefer exact per-track public child lists from `STATIC_COMPLETION_CLI_TREE` (never fall back
+    // to hidden commands when the track is present in `public_track_*`!).
+    if let (Some(pub_sg), Some(pub_sc)) = (
+        g.public_track_subgroups.get(&track),
+        g.public_track_subcommands.get(&track),
+    ) {
+        let subgroups: Vec<String> = pub_sg
+            .iter()
+            .filter(|s| {
+                if parent_key.is_empty() {
+                    if track != ReleaseTrack::Ga {
+                        if matches!(
+                            s.as_str(),
+                            "alpha" | "beta" | "preview" | "components" | "info" | "version"
+                        ) {
+                            return false;
+                        }
+                    } else if s.as_str() == "preview" {
+                        return false;
+                    }
+                }
+                true
+            })
+            .cloned()
+            .collect();
+        let subcommands: Vec<String> = pub_sc
+            .iter()
+            .filter(|s| {
+                !(parent_key.is_empty()
+                    && track != ReleaseTrack::Ga
+                    && matches!(s.as_str(), "components" | "info" | "version"))
+            })
+            .cloned()
+            .collect();
+        return (subgroups, subcommands);
+    }
+
     let raw_subgroups = if track == ReleaseTrack::Ga && !g.public_ga_subgroups.is_empty() {
         &g.public_ga_subgroups
     } else {
@@ -3254,8 +3345,8 @@ fn filter_track_group_children(
                 format!("{parent_key} {s}")
             };
             reg.get_group(&full)
-                .map(|sg| sg.release_tracks.is_empty() || sg.release_tracks.contains(&track))
-                .unwrap_or(true)
+                .map(|sg| sg.public_tracks.contains(&track))
+                .unwrap_or(false)
         })
         .cloned()
         .collect();
@@ -3283,8 +3374,8 @@ fn filter_track_group_children(
                 format!("{parent_key} {s}")
             };
             reg.get_command(&full)
-                .map(|sc| sc.release_tracks.is_empty() || sc.release_tracks.contains(&track))
-                .unwrap_or(true)
+                .map(|sc| sc.public_tracks.contains(&track))
+                .unwrap_or(false)
         })
         .cloned()
         .collect();
@@ -3293,21 +3384,33 @@ fn filter_track_group_children(
 }
 
 fn format_invalid_help_choice_output(cmd_tokens: &[String], track: ReleaseTrack) -> CommandOutput {
+    let reg = get_registry();
     let track_prefix = match track {
         ReleaseTrack::Ga => "gcloud",
         ReleaseTrack::Beta => "gcloud.beta",
         ReleaseTrack::Alpha => "gcloud.alpha",
         ReleaseTrack::Preview => "gcloud.preview",
     };
-    let parent = if cmd_tokens.len() > 1 {
-        format!(
-            "{track_prefix}.{}",
-            cmd_tokens[..cmd_tokens.len() - 1].join(".")
-        )
+    let mut deepest_valid = 0usize;
+    for split in 1..cmd_tokens.len() {
+        let cand = cmd_tokens[..split].join(" ");
+        if let Some(grp) = reg.get_group(&cand)
+            && (grp.release_tracks.is_empty() || grp.release_tracks.contains(&track))
+        {
+            deepest_valid = split;
+        } else {
+            break;
+        }
+    }
+    let parent = if deepest_valid > 0 {
+        format!("{track_prefix}.{}", cmd_tokens[..deepest_valid].join("."))
     } else {
         track_prefix.to_string()
     };
-    let bad = cmd_tokens.last().map(|s| s.as_str()).unwrap_or("");
+    let bad = cmd_tokens
+        .get(deepest_valid)
+        .map(|s| s.as_str())
+        .unwrap_or("");
     CommandOutput {
         stdout: String::new(),
         stdout_bytes: None,
@@ -3361,7 +3464,7 @@ fn validate_help_track(
                 track_prefix.to_string()
             };
             let leaf = &cmd_tokens[split - 1];
-            let alt = format_alternate_tracks(&cmd_tokens[..split], &grp.release_tracks);
+            let alt = format_alternate_tracks(&cmd_tokens[..split], &grp.public_tracks);
             return Some(CommandOutput {
                 stdout: String::new(),
                 stdout_bytes: None,
@@ -3383,7 +3486,7 @@ fn validate_help_track(
             track_prefix.to_string()
         };
         let leaf = cmd_tokens.last().map(|s| s.as_str()).unwrap_or("");
-        let alt = format_alternate_tracks(cmd_tokens, &entry.release_tracks);
+        let alt = format_alternate_tracks(cmd_tokens, &entry.public_tracks);
         return Some(CommandOutput {
             stdout: String::new(),
             stdout_bytes: None,
@@ -3404,7 +3507,7 @@ fn validate_help_track(
             track_prefix.to_string()
         };
         let leaf = cmd_tokens.last().map(|s| s.as_str()).unwrap_or("");
-        let alt = format_alternate_tracks(cmd_tokens, &group.release_tracks);
+        let alt = format_alternate_tracks(cmd_tokens, &group.public_tracks);
         return Some(CommandOutput {
             stdout: String::new(),
             stdout_bytes: None,
@@ -3662,13 +3765,24 @@ fn render_short_help(cmd_tokens: &[String], track: ReleaseTrack) -> CommandOutpu
     } else if let Some(entry) = reg.get_command(&key)
         && let Some(ref spec) = entry.declarative
     {
+        let had_ga_reqs = !req_tokens.is_empty();
         for p in &spec.params {
-            if !p.is_positional
-                && !p.hidden
-                && !p.required
-                && (p.release_tracks.is_empty() || p.release_tracks.contains(&track))
-            {
-                opt_flags.insert(format!("--{}", p.arg_name));
+            if !p.hidden && (p.release_tracks.is_empty() || p.release_tracks.contains(&track)) {
+                if p.is_positional {
+                    if !had_ga_reqs && p.required {
+                        req_tokens.push(p.arg_name.to_uppercase().replace('-', "_"));
+                    }
+                } else if p.required {
+                    if !had_ga_reqs {
+                        req_tokens.push(format!(
+                            "--{}={}",
+                            p.arg_name,
+                            p.arg_name.to_uppercase().replace('-', "_")
+                        ));
+                    }
+                } else {
+                    opt_flags.insert(format!("--{}", p.arg_name));
+                }
             }
         }
         if let Some(rs) = spec
@@ -3693,14 +3807,34 @@ fn render_short_help(cmd_tokens: &[String], track: ReleaseTrack) -> CommandOutpu
                     .as_deref()
                     .map(|l| l == attr.attribute_name)
                     .unwrap_or(idx + 1 == rs.attributes.len());
-                if is_leaf && spec.resource_is_positional {
-                    continue;
-                }
                 let fname = attr.attribute_name.replace('_', "-");
+                if is_leaf {
+                    if spec.resource_is_positional {
+                        if !had_ga_reqs {
+                            req_tokens.push(attr.attribute_name.to_uppercase());
+                        }
+                        continue;
+                    }
+                    if !spec.is_list
+                        && attr.property.is_none()
+                        && attr.default_value.is_none()
+                        && fname != "project"
+                        && !spec.removed_flags.contains(&fname)
+                    {
+                        if !had_ga_reqs {
+                            req_tokens
+                                .push(format!("--{fname}={}", attr.attribute_name.to_uppercase()));
+                        }
+                        continue;
+                    }
+                }
                 if fname != "project" && !spec.removed_flags.contains(&fname) {
                     opt_flags.insert(format!("--{fname}"));
                 }
             }
+        }
+        if spec.async_collection.is_some() || spec.track_async_collections.contains_key(&track) {
+            opt_flags.insert("--async".to_string());
         }
         if spec.is_list && !spec.disable_paging_flags {
             opt_flags.insert("--filter".to_string());
@@ -3766,6 +3900,7 @@ fn render_help(cmd_tokens: &[String], track: ReleaseTrack) -> CommandOutput {
         ReleaseTrack::Ga => Some(key.clone()),
         ReleaseTrack::Alpha if key.is_empty() => Some("alpha".to_string()),
         ReleaseTrack::Beta if key.is_empty() => Some("beta".to_string()),
+        _ if key.starts_with("topic ") => Some(key.clone()),
         _ => None,
     };
     if let Some(ak) = archive_key
@@ -3827,6 +3962,11 @@ fn render_help(cmd_tokens: &[String], track: ReleaseTrack) -> CommandOutput {
                         p.arg_name.to_uppercase().replace('-', "_")
                     ));
                 }
+                if spec.async_collection.is_some()
+                    || spec.track_async_collections.contains_key(&track)
+                {
+                    out.push_str(" [--async]");
+                }
             }
             out.push_str(" [GCLOUD_WIDE_FLAG ...]\n\n");
         }
@@ -3873,8 +4013,13 @@ fn render_help(cmd_tokens: &[String], track: ReleaseTrack) -> CommandOutput {
                     out.push('\n');
                 }
             }
-            if !flag_params.is_empty() {
+            let has_async = spec.async_collection.is_some()
+                || spec.track_async_collections.contains_key(&track);
+            if !flag_params.is_empty() || has_async {
                 out.push_str("FLAGS\n");
+                if has_async {
+                    out.push_str("     --async\n        Return immediately, without waiting for the operation in progress to complete.\n\n");
+                }
                 for p in &flag_params {
                     let req = if p.required { " (REQUIRED)" } else { "" };
                     out.push_str(&format!("     --{}{}\n", p.arg_name, req));
@@ -3893,23 +4038,28 @@ fn render_help(cmd_tokens: &[String], track: ReleaseTrack) -> CommandOutput {
         out.push_str(GCLOUD_WIDE_FLAGS_SECTION);
 
         let alt_tracks: Vec<&str> = [
+            ReleaseTrack::Ga,
             ReleaseTrack::Alpha,
             ReleaseTrack::Beta,
             ReleaseTrack::Preview,
         ]
         .into_iter()
-        .filter(|t| *t != track && entry.release_tracks.contains(t))
+        .filter(|t| *t != track && entry.public_tracks.contains(t))
         .map(|t| match t {
+            ReleaseTrack::Ga => "",
             ReleaseTrack::Alpha => "alpha",
             ReleaseTrack::Beta => "beta",
             ReleaseTrack::Preview => "preview",
-            ReleaseTrack::Ga => "",
         })
         .collect();
         if !alt_tracks.is_empty() {
             out.push_str("\nNOTES\n    These variants are also available:\n");
             for t in alt_tracks {
-                out.push_str(&format!("\n        $ gcloud {t} {key}\n"));
+                if t.is_empty() {
+                    out.push_str(&format!("\n        $ gcloud {key}\n"));
+                } else {
+                    out.push_str(&format!("\n        $ gcloud {t} {key}\n"));
+                }
             }
         }
         return CommandOutput::ok(out);

@@ -235,7 +235,10 @@ pub fn run_gsutil(args: &[String]) -> i32 {
             0
         }
         Err(e) => {
-            eprintln!("{e}");
+            let msg = e.to_string();
+            if !msg.is_empty() {
+                eprintln!("{msg}");
+            }
             1
         }
     }
@@ -557,12 +560,22 @@ fn execute_gsutil(
                         .and_then(|v| v.as_str())
                         .unwrap_or("");
                     let ts = format_gsutil_ls_timestamp(raw_ts);
+                    let mut line = format!("{sz_s:>10}  {ts}  {uri}");
+                    if ls_all_versions
+                        && let Some(mg) = o.get("metageneration").and_then(|v| {
+                            v.as_str()
+                                .map(|s| s.to_string())
+                                .or_else(|| v.as_i64().map(|n| n.to_string()))
+                        })
+                    {
+                        line.push_str(&format!("  metageneration={mg}"));
+                    }
                     if ls_etag {
                         let et = o.get("etag").and_then(|v| v.as_str()).unwrap_or("");
-                        out.push_str(&format!("{sz_s:>10}  {ts}  {uri}  etag={et}\n"));
-                    } else {
-                        out.push_str(&format!("{sz_s:>10}  {ts}  {uri}\n"));
+                        line.push_str(&format!("  etag={et}"));
                     }
+                    line.push('\n');
+                    out.push_str(&line);
                 } else if ls_etag {
                     let et = o.get("etag").and_then(|v| v.as_str()).unwrap_or("");
                     out.push_str(&format!("{uri}  etag={et}\n"));
@@ -878,6 +891,10 @@ fn execute_gsutil(
                 }
                 extra_hdrs.insert("Range".into(), format!("bytes={r}"));
             }
+            enum CatTarget<'a> {
+                Direct(&'a str, String, String, Option<&'a str>),
+                Wildcard(&'a str, &'a str, String, &'a str),
+            }
             let mut parsed_targets = Vec::with_capacity(targets.len());
             for t in &targets {
                 let (b, obj) = parse_gs_url("cat", t)?;
@@ -888,8 +905,12 @@ fn execute_gsutil(
                     ))
                 })?;
                 let (o, obj_gen) = split_obj_gen(o_raw);
-                let enc = encode_gs_object(o)?;
-                parsed_targets.push((*t, enc_b, enc, obj_gen));
+                if o.contains('*') || o.contains('?') {
+                    parsed_targets.push(CatTarget::Wildcard(t, b, enc_b, o));
+                } else {
+                    let enc = encode_gs_object(o)?;
+                    parsed_targets.push(CatTarget::Direct(t, enc_b, enc, obj_gen));
+                }
             }
             let http = HttpClient::from_context(ctx)?;
             let tok = AuthManager::get_access_token(ctx, &http)?;
@@ -900,22 +921,94 @@ fn execute_gsutil(
                 Some(&extra_hdrs)
             };
             let mut out: Vec<u8> = Vec::new();
-            for (t, enc_b, enc, obj_gen) in parsed_targets {
-                let mut q = vec![("alt", "media")];
-                if let Some(g) = obj_gen {
-                    q.push(("generation", g));
+            let mut printed_one = false;
+            for ct in parsed_targets {
+                let objs_to_fetch: Vec<(String, String, String, Option<String>)> = match ct {
+                    CatTarget::Direct(t, enc_b, enc, obj_gen) => {
+                        vec![(t.to_string(), enc_b, enc, obj_gen.map(str::to_string))]
+                    }
+                    CatTarget::Wildcard(raw_t, b, enc_b, pat) => {
+                        let pre = {
+                            let b1 = pat.split('*').next().unwrap_or(pat);
+                            b1.split('?').next().unwrap_or(b1)
+                        };
+                        let mut matched_objs = Vec::new();
+                        let mut page_token: Option<String> = None;
+                        let mut seen_tokens: std::collections::HashSet<String> =
+                            std::collections::HashSet::new();
+                        for _page in 0..10_000usize {
+                            let mut q = vec![("alt", "json"), ("projection", "noAcl")];
+                            if !pre.is_empty() {
+                                q.push(("prefix", pre));
+                            }
+                            if let Some(ref pt) = page_token {
+                                q.push(("pageToken", pt.as_str()));
+                            }
+                            let qs = build_query_string(&q);
+                            let url = format!(
+                                "{}?{qs}",
+                                join_gcs_url(&base, &format!("storage/v1/b/{enc_b}/o"))
+                            );
+                            let resp =
+                                http.api_request(ctx, "GET", &url, Some(&tok), None, None)?;
+                            if !resp.is_success() {
+                                return Err(format_api_error("gsutil.cat", &resp));
+                            }
+                            let val = resp.json()?;
+                            if let Some(items) = val.get("items").and_then(|v| v.as_array()) {
+                                for o in items {
+                                    if let Some(n) = o.get("name").and_then(|v| v.as_str())
+                                        && gs_glob_match(pat, n)
+                                    {
+                                        let enc_n = encode_gs_object(n)?;
+                                        matched_objs.push((
+                                            format!("gs://{b}/{n}"),
+                                            enc_b.clone(),
+                                            enc_n,
+                                            None,
+                                        ));
+                                    }
+                                }
+                            }
+                            match val.get("nextPageToken").and_then(|v| v.as_str()) {
+                                Some(pt) if !pt.is_empty() && seen_tokens.insert(pt.to_string()) => {
+                                    page_token = Some(pt.to_string());
+                                }
+                                _ => break,
+                            }
+                        }
+                        if matched_objs.is_empty() {
+                            return Err(gcloud_core::GcloudError::Message(format!(
+                                "CommandException: No URLs matched: {raw_t}"
+                            )));
+                        }
+                        matched_objs
+                    }
+                };
+                for (display_t, enc_b, enc, obj_gen) in objs_to_fetch {
+                    let mut q = vec![("alt", "media")];
+                    if let Some(ref g) = obj_gen {
+                        q.push(("generation", g.as_str()));
+                    }
+                    let qs = build_query_string(&q);
+                    let url = format!(
+                        "{}?{qs}",
+                        join_gcs_url(&base, &format!("storage/v1/b/{enc_b}/o/{enc}"))
+                    );
+                    let resp = http.api_request(ctx, "GET", &url, Some(&tok), None, hdrs_opt)?;
+                    if !resp.is_success() {
+                        return Err(format_api_error("gsutil.cat", &resp));
+                    }
+                    if show_header {
+                        if printed_one {
+                            eprintln!();
+                        }
+                        eprintln!("==> {display_t} <==");
+                        printed_one = true;
+                    }
+                    // Preserve exact raw bytes — never transcode binary payloads through from_utf8_lossy!
+                    out.extend_from_slice(&resp.body);
                 }
-                let qs = build_query_string(&q);
-                let url = format!("{}?{qs}", join_gcs_url(&base, &format!("storage/v1/b/{enc_b}/o/{enc}")));
-                let resp = http.api_request(ctx, "GET", &url, Some(&tok), None, hdrs_opt)?;
-                if !resp.is_success() {
-                    return Err(format_api_error("gsutil.cat", &resp));
-                }
-                if show_header {
-                    out.extend_from_slice(format!("==> {t} <==\n").as_bytes());
-                }
-                // Preserve exact raw bytes — never transcode binary payloads through from_utf8_lossy!
-                out.extend_from_slice(&resp.body);
             }
             Ok(out)
         }
@@ -1403,7 +1496,7 @@ fn execute_gsutil(
                                 grand_total += sz_u64;
                                 if !du_summary {
                                     let sz_s = fmt_sz(sz_u64);
-                                    out.push_str(&format!("{sz_s:<12} {full_uri}{term}"));
+                                    out.push_str(&format!("{sz_s:<11}  {full_uri}{term}"));
                                 }
                             }
                         }
@@ -1417,12 +1510,17 @@ fn execute_gsutil(
                 }
                 if du_summary {
                     let sz_s = fmt_sz(target_sum);
-                    out.push_str(&format!("{sz_s:<12} {raw_t}{term}"));
+                    let display_t = if pref.is_none() {
+                        raw_t.trim_end_matches('/')
+                    } else {
+                        raw_t.as_str()
+                    };
+                    out.push_str(&format!("{sz_s:<11}  {display_t}{term}"));
                 }
             }
             if du_grand_total {
                 let sz_s = fmt_sz(grand_total);
-                out.push_str(&format!("{sz_s:<12} total{term}"));
+                out.push_str(&format!("{sz_s:<11}  total{term}"));
             }
             Ok(out.into_bytes())
         }
@@ -1639,7 +1737,10 @@ fn execute_gsutil(
                 }
                 for ch in a[1..].chars() {
                     match (sub, ch) {
-                        ("rm", 'r' | 'R') => recursive = true,
+                        ("rm", 'r' | 'R') => {
+                            recursive = true;
+                            all_versions = true;
+                        }
                         ("rm", 'a') => all_versions = true,
                         ("rm" | "rb", 'f') => force = true,
                         _ => {
@@ -1714,7 +1815,7 @@ fn execute_gsutil(
                             first_err = Some(err);
                         }
                     } else {
-                        out.push_str(&format!("Removing {t}...\n"));
+                        out.push_str(&format!("Removing gs://{b}/...\n"));
                     }
                     continue;
                 }
@@ -1913,7 +2014,7 @@ fn execute_gsutil(
                             first_err = Some(err);
                         }
                     } else {
-                        out.push_str(&format!("Removing {t}...\n"));
+                        out.push_str(&format!("Removing gs://{b}/...\n"));
                     }
                 }
             }
@@ -1946,8 +2047,8 @@ fn execute_gsutil(
                 ));
             }
             enum StatTarget<'a> {
-                Direct(&'a str, String, &'a str, String, Option<&'a str>),
-                Wildcard(&'a str, String, &'a str),
+                Direct(&'a str, &'a str, String, &'a str, String, Option<&'a str>),
+                Wildcard(&'a str, &'a str, String, &'a str),
             }
             let mut parsed_targets = Vec::with_capacity(targets.len());
             for t in &targets {
@@ -1960,19 +2061,20 @@ fn execute_gsutil(
                 })?;
                 let (o, obj_gen) = split_obj_gen(o_raw);
                 if o.contains('*') || o.contains('?') {
-                    parsed_targets.push(StatTarget::Wildcard(b, enc_b, o));
+                    parsed_targets.push(StatTarget::Wildcard(t, b, enc_b, o));
                 } else {
                     let enc = encode_gs_object(o)?;
-                    parsed_targets.push(StatTarget::Direct(b, enc_b, o, enc, obj_gen));
+                    parsed_targets.push(StatTarget::Direct(t, b, enc_b, o, enc, obj_gen));
                 }
             }
             let http = HttpClient::from_context(ctx)?;
             let tok = AuthManager::get_access_token(ctx, &http)?;
             let base = resolve_storage_base(ctx);
             let mut out = String::new();
+            let mut found_nonmatching_arg = false;
             for st in parsed_targets {
                 match st {
-                    StatTarget::Direct(b, enc_b, o, enc, obj_gen) => {
+                    StatTarget::Direct(raw_t, b, enc_b, o, enc, obj_gen) => {
                         let mut q = vec![("alt", "json")];
                         if let Some(g) = obj_gen {
                             q.push(("generation", g));
@@ -1983,19 +2085,37 @@ fn execute_gsutil(
                             join_gcs_url(&base, &format!("storage/v1/b/{enc_b}/o/{enc}"))
                         );
                         let resp = http.api_request(ctx, "GET", &url, Some(&tok), None, None)?;
+                        if resp.status == 404 {
+                            if !stat_quiet {
+                                eprintln!("No URLs matched: {raw_t}");
+                            }
+                            found_nonmatching_arg = true;
+                            continue;
+                        }
+                        if resp.status == 403 {
+                            if !stat_quiet {
+                                eprintln!("You aren't authorized to read {raw_t} - skipping");
+                                eprintln!("No URLs matched: {raw_t}");
+                            }
+                            found_nonmatching_arg = true;
+                            continue;
+                        }
                         if !resp.is_success() {
+                            if !out.is_empty() {
+                                let _ = std::io::stdout().write_all(out.as_bytes());
+                            }
                             return Err(format_api_error("gsutil.stat", &resp));
                         }
                         let v = resp.json()?;
                         if !stat_quiet {
-                            out.push_str(&format_gsutil_stat_object(
-                                &format!("gs://{b}/{o}"),
-                                &v,
-                                false,
-                            ));
+                            let display_uri = match obj_gen {
+                                Some(g) => format!("gs://{b}/{o}#{g}"),
+                                None => format!("gs://{b}/{o}"),
+                            };
+                            out.push_str(&format_gsutil_stat_object(&display_uri, &v, false));
                         }
                     }
-                    StatTarget::Wildcard(b, enc_b, pat) => {
+                    StatTarget::Wildcard(raw_t, b, enc_b, pat) => {
                         let pre = {
                             let b1 = pat.split('*').next().unwrap_or(pat);
                             b1.split('?').next().unwrap_or(b1)
@@ -2004,6 +2124,7 @@ fn execute_gsutil(
                         let mut page_token: Option<String> = None;
                         let mut seen_tokens: std::collections::HashSet<String> =
                             std::collections::HashSet::new();
+                        let mut not_found = false;
                         for _page in 0..10_000usize {
                             let mut q = vec![("alt", "json"), ("projection", "noAcl")];
                             if !pre.is_empty() {
@@ -2019,7 +2140,14 @@ fn execute_gsutil(
                             );
                             let resp =
                                 http.api_request(ctx, "GET", &url, Some(&tok), None, None)?;
+                            if resp.status == 404 {
+                                not_found = true;
+                                break;
+                            }
                             if !resp.is_success() {
+                                if !out.is_empty() {
+                                    let _ = std::io::stdout().write_all(out.as_bytes());
+                                }
                                 return Err(format_api_error("gsutil.stat", &resp));
                             }
                             let val = resp.json()?;
@@ -2046,13 +2174,20 @@ fn execute_gsutil(
                                 _ => break,
                             }
                         }
-                        if matched == 0 {
-                            return Err(gcloud_core::GcloudError::Message(format!(
-                                "No URLs matched: gs://{b}/{pat}"
-                            )));
+                        if not_found || matched == 0 {
+                            if !stat_quiet {
+                                eprintln!("No URLs matched: {raw_t}");
+                            }
+                            found_nonmatching_arg = true;
                         }
                     }
                 }
+            }
+            if found_nonmatching_arg {
+                if !out.is_empty() {
+                    let _ = std::io::stdout().write_all(out.as_bytes());
+                }
+                return Err(gcloud_core::GcloudError::Message(String::new()));
             }
             Ok(out.into_bytes())
         }
@@ -2270,22 +2405,72 @@ fn format_gsutil_bucket_full(name: &str, b: &serde_json::Value) -> String {
     out
 }
 
+fn make_gsutil_meta_line(label: &str, value: &str, indent: usize) -> String {
+    let prefix = format!("{}{label}:", " ".repeat(indent * 4));
+    if prefix.len() < 28 {
+        format!("{prefix:<28}{value}\n")
+    } else {
+        format!("{prefix}{value}\n")
+    }
+}
+
 fn format_gsutil_stat_object(uri: &str, v: &serde_json::Value, incl_acl: bool) -> String {
+    // Exact port of `platform/gsutil/gslib/utils/ls_helper.py:PrintFullInfoAboutObject`.
     let mut out = format!("{uri}:\n");
-    if let Some(t) = v.get("timeCreated").and_then(|x| x.as_str()) {
-        out.push_str(&format!(
-            "    Creation time:          {}\n",
-            format_gsutil_rfc2822_gmt(t)
+    let created = v.get("timeCreated").and_then(|x| x.as_str());
+    if let Some(t) = created {
+        out.push_str(&make_gsutil_meta_line(
+            "Creation time",
+            &format_gsutil_rfc2822_gmt(t),
+            1,
         ));
     }
     if let Some(t) = v.get("updated").and_then(|x| x.as_str()) {
-        out.push_str(&format!(
-            "    Update time:            {}\n",
-            format_gsutil_rfc2822_gmt(t)
+        out.push_str(&make_gsutil_meta_line(
+            "Update time",
+            &format_gsutil_rfc2822_gmt(t),
+            1,
+        ));
+    }
+    if let Some(t) = v.get("timeStorageClassUpdated").and_then(|x| x.as_str())
+        && Some(t) != created
+    {
+        out.push_str(&make_gsutil_meta_line(
+            "Storage class update time",
+            &format_gsutil_rfc2822_gmt(t),
+            1,
         ));
     }
     if let Some(sc) = v.get("storageClass").and_then(|x| x.as_str()) {
-        out.push_str(&format!("    Storage class:          {sc}\n"));
+        out.push_str(&make_gsutil_meta_line("Storage class", sc, 1));
+    }
+    if v.get("temporaryHold").and_then(|x| x.as_bool()) == Some(true) {
+        out.push_str(&make_gsutil_meta_line("Temporary Hold", "Enabled", 1));
+    }
+    if v.get("eventBasedHold").and_then(|x| x.as_bool()) == Some(true) {
+        out.push_str(&make_gsutil_meta_line("Event-Based Hold", "Enabled", 1));
+    }
+    if let Some(t) = v.get("retentionExpirationTime").and_then(|x| x.as_str()) {
+        out.push_str(&make_gsutil_meta_line(
+            "Retention Expiration",
+            &format_gsutil_rfc2822_gmt(t),
+            1,
+        ));
+    }
+    if let Some(kms) = v.get("kmsKeyName").and_then(|x| x.as_str()) {
+        out.push_str(&make_gsutil_meta_line("KMS key", kms, 1));
+    }
+    if let Some(cc) = v.get("cacheControl").and_then(|x| x.as_str()) {
+        out.push_str(&make_gsutil_meta_line("Cache-Control", cc, 1));
+    }
+    if let Some(cd) = v.get("contentDisposition").and_then(|x| x.as_str()) {
+        out.push_str(&make_gsutil_meta_line("Content-Disposition", cd, 1));
+    }
+    if let Some(ce) = v.get("contentEncoding").and_then(|x| x.as_str()) {
+        out.push_str(&make_gsutil_meta_line("Content-Encoding", ce, 1));
+    }
+    if let Some(cl) = v.get("contentLanguage").and_then(|x| x.as_str()) {
+        out.push_str(&make_gsutil_meta_line("Content-Language", cl, 1));
     }
     let sz = v
         .get("size")
@@ -2295,32 +2480,65 @@ fn format_gsutil_stat_object(uri: &str, v: &serde_json::Value, incl_acl: bool) -
                 .or_else(|| x.as_i64().map(|n| n.to_string()))
         })
         .unwrap_or_else(|| "0".to_string());
-    out.push_str(&format!("    Content-Length:         {sz}\n"));
+    out.push_str(&make_gsutil_meta_line("Content-Length", &sz, 1));
     if let Some(ct) = v.get("contentType").and_then(|x| x.as_str()) {
-        out.push_str(&format!("    Content-Type:           {ct}\n"));
+        out.push_str(&make_gsutil_meta_line("Content-Type", ct, 1));
+    }
+    if let Some(cc) = v.get("componentCount").and_then(|x| {
+        x.as_str()
+            .map(|s| s.to_string())
+            .or_else(|| x.as_i64().map(|n| n.to_string()))
+    }) {
+        out.push_str(&make_gsutil_meta_line("Component-Count", &cc, 1));
+    }
+    if let Some(ct) = v.get("customTime").and_then(|x| x.as_str()) {
+        out.push_str(&make_gsutil_meta_line("Custom-Time", ct, 1));
+    }
+    if let Some(t) = v.get("timeDeleted").and_then(|x| x.as_str()) {
+        out.push_str(&make_gsutil_meta_line(
+            "Noncurrent time",
+            &format_gsutil_rfc2822_gmt(t),
+            1,
+        ));
+    }
+    if let Some(meta) = v.get("metadata").and_then(|x| x.as_object())
+        && !meta.is_empty()
+    {
+        out.push_str(&make_gsutil_meta_line("Metadata", "", 1));
+        for (mk, mv) in meta {
+            let mvs = mv
+                .as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| mv.to_string());
+            out.push_str(&make_gsutil_meta_line(mk, &mvs, 2));
+        }
     }
     if let Some(c) = v.get("crc32c").and_then(|x| x.as_str()) {
-        out.push_str(&format!("    Hash (crc32c):          {c}\n"));
+        out.push_str(&make_gsutil_meta_line("Hash (crc32c)", c, 1));
     }
     if let Some(m) = v.get("md5Hash").and_then(|x| x.as_str()) {
-        out.push_str(&format!("    Hash (md5):             {m}\n"));
+        out.push_str(&make_gsutil_meta_line("Hash (md5)", m, 1));
     }
     if let Some(e) = v.get("etag").and_then(|x| x.as_str()) {
-        out.push_str(&format!("    ETag:                   {e}\n"));
+        out.push_str(&make_gsutil_meta_line(
+            "ETag",
+            e.trim_matches(&['"', '\''][..]),
+            1,
+        ));
     }
     if let Some(g) = v.get("generation").and_then(|x| {
         x.as_str()
             .map(|s| s.to_string())
             .or_else(|| x.as_i64().map(|n| n.to_string()))
     }) {
-        out.push_str(&format!("    Generation:             {g}\n"));
+        out.push_str(&make_gsutil_meta_line("Generation", &g, 1));
     }
     if let Some(mg) = v.get("metageneration").and_then(|x| {
         x.as_str()
             .map(|s| s.to_string())
             .or_else(|| x.as_i64().map(|n| n.to_string()))
     }) {
-        out.push_str(&format!("    Metageneration:         {mg}\n"));
+        out.push_str(&make_gsutil_meta_line("Metageneration", &mg, 1));
     }
     if incl_acl {
         let acl_s = v
@@ -2328,7 +2546,7 @@ fn format_gsutil_stat_object(uri: &str, v: &serde_json::Value, incl_acl: bool) -
             .filter(|x| !x.is_null())
             .map(|acl| serde_json::to_string(acl).unwrap_or_else(|_| "[]".into()))
             .unwrap_or_else(|| "[]".into());
-        out.push_str(&format!("    ACL:                    {acl_s}\n"));
+        out.push_str(&make_gsutil_meta_line("ACL", &acl_s, 1));
     }
     out
 }

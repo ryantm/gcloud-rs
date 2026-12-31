@@ -138,12 +138,8 @@ pub fn dispatch_spanner(
             if !args.bool_flag("async") {
                 val = poll_spanner_lro(ctx, val)?;
             }
-            let stderr = if ctx.user_output_enabled() {
-                if args.bool_flag("async") {
-                    "Create in progress for spanner instance.\n".to_string()
-                } else {
-                    "Creating instance...done.\n".to_string()
-                }
+            let stderr = if ctx.user_output_enabled() && !args.bool_flag("async") {
+                "Creating instance...done.\n".to_string()
             } else {
                 String::new()
             };
@@ -278,12 +274,8 @@ pub fn dispatch_spanner(
             if !args.bool_flag("async") {
                 val = poll_spanner_lro(ctx, val)?;
             }
-            let stderr = if ctx.user_output_enabled() {
-                if args.bool_flag("async") {
-                    "Create in progress for spanner database.\n".to_string()
-                } else {
-                    "Creating database...done.\n".to_string()
-                }
+            let stderr = if ctx.user_output_enabled() && !args.bool_flag("async") {
+                "Creating database...done.\n".to_string()
             } else {
                 String::new()
             };
@@ -758,6 +750,16 @@ pub fn dispatch_dataflow(
             if let Some(region) = args.flag("region") {
                 crate::validate_resource_id(region, "region")?;
             }
+            let created_after = if let Some(raw) = args.flag("created-after") {
+                Some(crate::parse_gcloud_datetime(ctx, "--created-after", raw)?)
+            } else {
+                None
+            };
+            let created_before = if let Some(raw) = args.flag("created-before") {
+                Some(crate::parse_gcloud_datetime(ctx, "--created-before", raw)?)
+            } else {
+                None
+            };
             let project = ctx.require_project()?;
             gcloud_http::validate_path_segment(&project, "project")?;
             let mut warn_stderr = String::new();
@@ -785,6 +787,29 @@ pub fn dispatch_dataflow(
                 "jobs",
                 "pageToken",
             )?;
+            if created_after.is_some() || created_before.is_some() {
+                items.retain(|item| {
+                    let Some(ts) = item
+                        .get("createTime")
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                        .map(|dt| dt.with_timezone(&chrono::Utc))
+                    else {
+                        return false;
+                    };
+                    if let Some(after) = created_after
+                        && ts <= after
+                    {
+                        return false;
+                    }
+                    if let Some(before) = created_before
+                        && ts >= before
+                    {
+                        return false;
+                    }
+                    true
+                });
+            }
             if ctx.flags.format.is_none() {
                 for item in &mut items {
                     let jtype = match item.get("type").and_then(|v| v.as_str()) {
@@ -949,7 +974,12 @@ pub fn dispatch_scheduler(
     const SCHED_V1: &str = "https://cloudscheduler.googleapis.com/";
     match sub {
         ["jobs", "list"] => {
-            let loc = req_flag(ctx, args, "location")?;
+            let loc = args
+                .flag("location")
+                .ok_or_else(|| GcloudError::CommandError {
+                    command: ctx.command_dot_path.clone(),
+                    message: "Please use the location flag to manually specify a location.".into(),
+                })?;
             crate::validate_resource_id(loc, "location")?;
             let project = ctx.require_project()?;
             gcloud_http::validate_path_segment(&project, "project")?;
