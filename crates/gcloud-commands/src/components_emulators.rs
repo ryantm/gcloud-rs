@@ -65,13 +65,27 @@ pub fn dispatch_emulators(
                 .flag("host-port")
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| format!("localhost:{port}"));
-            let env_yaml_map: Option<serde_json::Map<String, Value>> = args
+            let data_dir = args
                 .flag("data-dir")
-                .map(|d| PathBuf::from(d).join("env.yaml"))
-                .filter(|p| p.is_file())
-                .and_then(|p| fs::read_to_string(p).ok())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| ctx.config.config_dir.join("emulators").join(svc));
+            let env_yaml_path = data_dir.join("env.yaml");
+            let uses_env_yaml = matches!(*svc, "pubsub" | "datastore");
+            let env_yaml_map: Option<serde_json::Map<String, Value>> = env_yaml_path
+                .is_file()
+                .then(|| fs::read_to_string(&env_yaml_path).ok())
+                .flatten()
                 .and_then(|raw| serde_yaml_ng::from_str::<Value>(&raw).ok())
                 .and_then(|v| v.as_object().cloned());
+            if uses_env_yaml && env_yaml_map.is_none() {
+                return Err(GcloudError::CommandError {
+                    command: ctx.command_dot_path.clone(),
+                    message: format!(
+                        "Unable to find env.yaml in the data_dir [{}]. Please ensure you have started the appropriate emulator.",
+                        data_dir.display()
+                    ),
+                });
+            }
             let env_map: serde_json::Map<String, Value> = if let Some(m) = env_yaml_map {
                 m
             } else {
@@ -128,13 +142,27 @@ pub fn dispatch_emulators(
                     detail: String::new(),
                 });
             }
-            let env_yaml_map: Option<serde_json::Map<String, Value>> = args
+            let data_dir = args
                 .flag("data-dir")
-                .map(|d| PathBuf::from(d).join("env.yaml"))
-                .filter(|p| p.is_file())
-                .and_then(|p| fs::read_to_string(p).ok())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| ctx.config.config_dir.join("emulators").join(svc));
+            let env_yaml_path = data_dir.join("env.yaml");
+            let uses_env_yaml = matches!(*svc, "pubsub" | "datastore");
+            let env_yaml_map: Option<serde_json::Map<String, Value>> = env_yaml_path
+                .is_file()
+                .then(|| fs::read_to_string(&env_yaml_path).ok())
+                .flatten()
                 .and_then(|raw| serde_yaml_ng::from_str::<Value>(&raw).ok())
                 .and_then(|v| v.as_object().cloned());
+            if uses_env_yaml && env_yaml_map.is_none() {
+                return Err(GcloudError::CommandError {
+                    command: ctx.command_dot_path.clone(),
+                    message: format!(
+                        "Unable to find env.yaml in the data_dir [{}]. Please ensure you have started the appropriate emulator.",
+                        data_dir.display()
+                    ),
+                });
+            }
             let default_vars: &[&str] = match *svc {
                 "pubsub" => &["PUBSUB_EMULATOR_HOST"],
                 "firestore" => &["FIRESTORE_EMULATOR_HOST"],

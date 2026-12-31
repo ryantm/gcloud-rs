@@ -127,6 +127,10 @@ pub fn run_bq(args: &[String]) -> i32 {
         } else if a == "--version" && sub_args.is_empty() {
             println!("This is BigQuery CLI 2.1.42");
             return 0;
+        } else if !seen_sub && a.starts_with('-') && a != "-" && a != "--" {
+            let clean = a.trim_start_matches('-').split('=').next().unwrap_or(a);
+            eprintln!("FATAL Flags parsing error: Unknown command line flag '{clean}'");
+            return 1;
         } else {
             if !a.starts_with('-') {
                 seen_sub = true;
@@ -1267,6 +1271,8 @@ fn execute_bq(
                 bq_bool_flag(args, &["-a", "--all"], &ls_value_flags)?.unwrap_or(false);
             let list_projects =
                 bq_bool_flag(args, &["-p", "--projects"], &ls_value_flags)?.unwrap_or(false);
+            let list_datasets =
+                bq_bool_flag(args, &["-d", "--datasets"], &ls_value_flags)?.unwrap_or(false);
             let list_models =
                 bq_bool_flag(args, &["--models"], &ls_value_flags)?.unwrap_or(false);
             let list_routines =
@@ -1348,7 +1354,7 @@ fn execute_bq(
                 ));
             }
             let pos = bq_positionals(args, &ls_value_flags);
-            let explicit_proj_spec = if list_jobs {
+            let explicit_proj_spec = if list_jobs || list_datasets {
                 pos.first()
                     .copied()
                     .map(|s| s.strip_suffix(':').unwrap_or(s))
@@ -1365,7 +1371,7 @@ fn execute_bq(
             } else {
                 ctx.require_project()?
             };
-            let (target_proj, target_ds) = if list_jobs {
+            let (target_proj, target_ds) = if list_jobs || list_datasets {
                 match pos.first().copied() {
                     Some(spec) => {
                         let p = spec.strip_suffix(':').unwrap_or(spec);
@@ -1776,6 +1782,19 @@ fn execute_bq(
             };
             let want_schema =
                 bq_bool_flag(args, &["--schema"], &show_value_flags)?.unwrap_or(false);
+            let want_view =
+                bq_bool_flag(args, &["--view"], &show_value_flags)?.unwrap_or(false);
+            let want_mat_view = bq_bool_flag(args, &["--materialized_view"], &show_value_flags)?
+                .unwrap_or(false);
+            if want_schema
+                && let Some(fmt) = ctx.flags.format.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                && !fmt.eq_ignore_ascii_case("json")
+                && !fmt.eq_ignore_ascii_case("prettyjson")
+            {
+                return Err(gcloud_core::GcloudError::Message(
+                    "Table schema output format must be json or prettyjson.".into(),
+                ));
+            }
             let resp = http.api_request(ctx, "GET", &url, Some(&tok), None, None)?;
             if !resp.is_success() {
                 return Err(format_api_error("bq.show", &resp));
@@ -1799,6 +1818,25 @@ fn execute_bq(
                     serde_json::to_string(fields).unwrap_or_else(|_| "[]".into())
                 };
                 return Ok(format!("{rendered}\n"));
+            }
+            if want_view || want_mat_view {
+                let query_ptr = if want_mat_view {
+                    "/materializedView/query"
+                } else {
+                    "/view/query"
+                };
+                let query_str = val
+                    .pointer(query_ptr)
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let id_s = val.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                let heading = if want_mat_view {
+                    format!("Materialized View {id_s}")
+                } else {
+                    format!("View {id_s}")
+                };
+                let tbl = render_bq_sparse_table(&["Query"], &[vec![query_str.to_string()]]);
+                return Ok(format!("{heading}\n\n{tbl}\n"));
             }
             Ok(format_bq_show_output(ctx, &val))
         }
@@ -1936,8 +1974,7 @@ fn execute_bq(
                     message: "Must specify a dataset or table name.".into(),
                 }
             })?;
-            let use_legacy_sql =
-                bq_bool_flag(args, &["--use_legacy_sql"], &mk_value_flags)?.unwrap_or(false);
+            let use_legacy_sql = bq_bool_flag(args, &["--use_legacy_sql"], &mk_value_flags)?;
             let mk_force =
                 bq_bool_flag(args, &["-f", "--force"], &mk_value_flags)?.unwrap_or(false);
             let require_partition_filter =
@@ -2011,10 +2048,12 @@ fn execute_bq(
                     }
                 }
                 if let Some(vsql) = view_sql {
-                    body.insert(
-                        "view".into(),
-                        json!({"query": vsql, "useLegacySql": use_legacy_sql}),
-                    );
+                    let mut view_obj = serde_json::Map::new();
+                    view_obj.insert("query".into(), json!(vsql));
+                    if let Some(uls) = use_legacy_sql {
+                        view_obj.insert("useLegacySql".into(), json!(uls));
+                    }
+                    body.insert("view".into(), Value::Object(view_obj));
                 }
                 if let Some(e) = tbl_exp {
                     let secs = e.trim().parse::<u64>().map_err(|_| {
@@ -2098,7 +2137,11 @@ fn execute_bq(
                 if !resp.is_success() {
                     return Err(format_api_error("bq.mk", &resp));
                 }
-                Ok(format!("Table '{target_proj}:{ds}.{tbl}' successfully created.\n"))
+                if view_sql.is_some() {
+                    Ok(format!("View '{target_proj}:{ds}.{tbl}' successfully created.\n"))
+                } else {
+                    Ok(format!("Table '{target_proj}:{ds}.{tbl}' successfully created.\n"))
+                }
             } else {
                 let _ = encode_bq_seg(res, "bq.mk", "DATASET")?;
                 let url = format!("{base}bigquery/v2/projects/{enc_proj}/datasets?alt=json");
@@ -2675,6 +2718,23 @@ fn execute_bq(
                     .collect();
                 return Ok(render_bq_sparse_table(&hdrs, &srows));
             }
+            if explicit_fmt.as_deref() == Some("csv")
+                && let Some(fields) = val.pointer("/schema/fields").and_then(|f| f.as_array())
+            {
+                for f in fields {
+                    let mode = f.get("mode").and_then(|v| v.as_str()).unwrap_or("");
+                    let ftype = f.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                    if mode.eq_ignore_ascii_case("REPEATED")
+                        || ftype.eq_ignore_ascii_case("RECORD")
+                        || ftype.eq_ignore_ascii_case("STRUCT")
+                    {
+                        let fname = f.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                        return Err(gcloud_core::GcloudError::Message(format!(
+                            "Error printing table: Cannot print repeated/record field \"{fname}\" in CSV format."
+                        )));
+                    }
+                }
+            }
             let table_spec = if col_names.is_empty() {
                 "table".to_string()
             } else {
@@ -2689,16 +2749,51 @@ fn execute_bq(
     }
 }
 
+fn format_bq_timestamp_cell(s: &str) -> String {
+    if let Ok(epoch_f) = s.trim().parse::<f64>()
+        && epoch_f.is_finite()
+    {
+        let mut secs = epoch_f.floor() as i64;
+        let mut micros = ((epoch_f - epoch_f.floor()) * 1e6).round() as u32;
+        if micros >= 1_000_000 {
+            secs = secs.saturating_add(1);
+            micros = 0;
+        }
+        if let Some(dt) = chrono::DateTime::from_timestamp(secs, micros * 1000) {
+            if micros == 0 {
+                return dt.format("%Y-%m-%d %H:%M:%S").to_string();
+            } else {
+                let frac = format!("{micros:06}");
+                let trimmed = frac.trim_end_matches('0');
+                return format!("{}.{}", dt.format("%Y-%m-%d %H:%M:%S"), trimmed);
+            }
+        }
+    }
+    s.to_string()
+}
+
 fn render_bq_pretty_table(col_names: &[String], col_types: &[String], rows: &[Value]) -> String {
     if col_names.is_empty() || rows.is_empty() {
         return String::new();
     }
-    let cell_str = |v: Option<&Value>| -> String {
+    let cell_str = |v: Option<&Value>, col_ty: &str| -> String {
         match v {
             None | Some(Value::Null) => "NULL".to_string(),
-            Some(Value::String(s)) => s.clone(),
+            Some(Value::String(s)) => {
+                if col_ty == "TIMESTAMP" {
+                    format_bq_timestamp_cell(s)
+                } else {
+                    s.clone()
+                }
+            }
             Some(Value::Bool(b)) => b.to_string(),
-            Some(Value::Number(n)) => n.to_string(),
+            Some(Value::Number(n)) => {
+                if col_ty == "TIMESTAMP" {
+                    format_bq_timestamp_cell(&n.to_string())
+                } else {
+                    n.to_string()
+                }
+            }
             Some(other) => other.to_string(),
         }
     };
@@ -2707,7 +2802,8 @@ fn render_bq_pretty_table(col_names: &[String], col_types: &[String], rows: &[Va
     for row in rows {
         let mut rcells = Vec::with_capacity(col_names.len());
         for (i, col) in col_names.iter().enumerate() {
-            let s = cell_str(row.get(col));
+            let col_ty = col_types.get(i).map(|s| s.as_str()).unwrap_or("");
+            let s = cell_str(row.get(col), col_ty);
             for line in s.lines() {
                 widths[i] = widths[i].max(line.chars().count());
             }

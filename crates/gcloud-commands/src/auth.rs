@@ -78,20 +78,6 @@ fn parse_token_lifetime_and_scopes(
     require_cli_impersonation_for_lifetime: bool,
 ) -> Result<(Option<u64>, Option<Vec<String>>)> {
     let lifetime_secs: Option<u64> = if let Some(lt) = args.flag("lifetime") {
-        if require_cli_impersonation_for_lifetime {
-            let has_cli_imp = ctx
-                .flags
-                .impersonate_service_account
-                .as_deref()
-                .is_some_and(|s| !s.is_empty());
-            if !has_cli_imp {
-                return Err(GcloudError::CommandError {
-                    command: ctx.command_dot_path.clone(),
-                    message: "Invalid value for [--lifetime]: Lifetime can only be specified when using --impersonate-service-account."
-                        .into(),
-                });
-            }
-        }
         let parsed_secs = gcloud_core::parse_duration_seconds(lt.trim(), "s")
             .ok()
             .filter(|s| {
@@ -99,7 +85,25 @@ fn parse_token_lifetime_and_scopes(
             })
             .map(|s| s.round() as u64);
         match parsed_secs {
-            Some(secs) => Some(secs),
+            Some(secs) => {
+                // Upstream `print_access_token.py`: `if args.lifetime` is falsy for `0s`,
+                // so only require `--impersonate-service-account` when lifetime > 0.
+                if require_cli_impersonation_for_lifetime && secs > 0 {
+                    let has_cli_imp = ctx
+                        .flags
+                        .impersonate_service_account
+                        .as_deref()
+                        .is_some_and(|s| !s.is_empty());
+                    if !has_cli_imp {
+                        return Err(GcloudError::CommandError {
+                            command: ctx.command_dot_path.clone(),
+                            message: "Invalid value for [--lifetime]: Lifetime can only be specified when using --impersonate-service-account."
+                                .into(),
+                        });
+                    }
+                }
+                if secs == 0 { None } else { Some(secs) }
+            }
             None => {
                 return Err(GcloudError::InvalidArgument {
                     command: ctx.command_dot_path.clone(),
@@ -158,8 +162,8 @@ fn cmd_print_access_token(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<
         .map(|s| s.trim())
         .is_some_and(|s| !s.is_empty())
     {
-        let val = json!({ "id_token": tok });
-        let opts = make_display_options(ctx, "value(id_token)");
+        let val = json!({ "token": tok });
+        let opts = make_display_options(ctx, "value(token)");
         return Ok(CommandOutput::ok(gcloud_format::format_single(&val, &opts)));
     }
     Ok(CommandOutput::ok(format!("{tok}\n")))
@@ -183,8 +187,8 @@ fn cmd_adc_print_token(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Com
         .map(|s| s.trim())
         .is_some_and(|s| !s.is_empty())
     {
-        let val = json!({ "id_token": tok });
-        let opts = make_display_options(ctx, "value(id_token)");
+        let val = json!({ "token": tok });
+        let opts = make_display_options(ctx, "value(token)");
         return Ok(CommandOutput::ok(gcloud_format::format_single(&val, &opts)));
     }
     Ok(CommandOutput::ok(format!("{tok}\n")))
@@ -410,14 +414,47 @@ fn cmd_adc_revoke(ctx: &RuntimeContext) -> Result<CommandOutput> {
                     .into(),
         });
     }
-    if cred_type.is_empty() {
+    if !matches!(
+        cred_type,
+        "authorized_user"
+            | "external_account"
+            | "external_account_authorized_user"
+            | "impersonated_service_account"
+    ) {
         return Err(GcloudError::CommandError {
             command: ctx.command_dot_path.clone(),
             message: format!(
-                "The Application Default Credentials file [{}] is missing a valid credential type.",
+                "The Application Default Credentials file [{}] has an unrecognized credential type [{cred_type}].",
                 adc_path.display()
             ),
         });
+    }
+    // Upstream `auth/application_default/revoke.py`: requires `--quiet` / `disable_prompts`
+    // or interactive TTY confirmation before revoking and deleting the ADC file.
+    if !ctx.flags.quiet && !ctx.config.get_bool("core", "disable_prompts", &ctx.flags) {
+        use std::io::{IsTerminal, Write};
+        let _ = writeln!(
+            std::io::stderr(),
+            "You are about to revoke the credentials stored in: [{}]",
+            adc_path.display()
+        );
+        if !std::io::stdin().is_terminal() {
+            return Err(GcloudError::CommandError {
+                command: ctx.command_dot_path.clone(),
+                message: "This prompt could not be answered because you are not in an interactive session. You can re-run the command with the --quiet flag to accept default answers for all prompts.".into(),
+            });
+        }
+        let _ = write!(std::io::stderr(), "\nDo you want to continue (Y/n)?  ");
+        let _ = std::io::stderr().flush();
+        let mut answer = String::new();
+        let n = std::io::stdin().read_line(&mut answer).unwrap_or(0);
+        let low = answer.trim().to_ascii_lowercase();
+        if n == 0 || (!low.is_empty() && !matches!(low.as_str(), "y" | "yes")) {
+            return Err(GcloudError::CommandError {
+                command: ctx.command_dot_path.clone(),
+                message: "Aborted by user.".into(),
+            });
+        }
     }
     std::fs::remove_file(&adc_path).map_err(|e| GcloudError::CommandError {
         command: ctx.command_dot_path.clone(),

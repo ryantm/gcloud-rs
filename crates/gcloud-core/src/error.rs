@@ -51,11 +51,15 @@ pub enum GcloudError {
 
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+
+    #[error("")]
+    DryRun,
 }
 
 impl GcloudError {
     pub fn exit_code(&self) -> i32 {
         match self {
+            GcloudError::DryRun => 0,
             GcloudError::UnrecognizedArguments { .. }
             | GcloudError::InvalidChoice { .. }
             | GcloudError::MissingRequiredArg { .. }

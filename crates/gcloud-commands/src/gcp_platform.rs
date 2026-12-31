@@ -82,15 +82,47 @@ pub fn dispatch_tasks(
         }
         ["queues", "describe"] => {
             let q_raw = req_pos(ctx, args, "QUEUE")?;
-            let (project, loc, q) = crate::parse_regional_resource(
-                ctx,
-                args,
-                q_raw,
-                "queues",
-                "locations",
-                "--location",
-                None,
-            )?;
+            let (project, loc, q) =
+                if q_raw.starts_with("projects/") || args.flag("location").is_some() {
+                    crate::parse_regional_resource(
+                        ctx,
+                        args,
+                        q_raw,
+                        "queues",
+                        "locations",
+                        "--location",
+                        None,
+                    )?
+                } else {
+                    let project = ctx.require_project()?;
+                    gcloud_http::validate_path_segment(&project, "project")?;
+                    crate::validate_resource_id(q_raw, "QUEUE")?;
+                    let locs_resp = api_get(
+                        ctx,
+                        "cloudtasks",
+                        TASKS_V2,
+                        &format!("v2/projects/{project}/locations"),
+                        &[("alt", "json"), ("pageSize", "100")],
+                    )?;
+                    let locs = locs_resp
+                        .get("locations")
+                        .and_then(|v| v.as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                    if locs.len() == 1
+                        && let Some(id) = locs[0]
+                            .get("locationId")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                    {
+                        (project, id.to_string(), q_raw.to_string())
+                    } else {
+                        return Err(GcloudError::CommandError {
+                            command: ctx.command_dot_path.clone(),
+                            message: "Please specify --location.".into(),
+                        });
+                    }
+                };
             let val = api_get(
                 ctx,
                 "cloudtasks",
@@ -568,7 +600,7 @@ pub fn dispatch_app(
         ["services", "list"] => {
             let project = ctx.require_project()?;
             gcloud_http::validate_path_segment(&project, "project")?;
-            let mut services = api_list_paginated(
+            let raw_services = crate::api_list_paginated_all(
                 ctx,
                 "appengine",
                 APPENGINE_V1,
@@ -577,7 +609,8 @@ pub fn dispatch_app(
                 "services",
                 "pageToken",
             )?;
-            for svc in &mut services {
+            let mut projected: Vec<serde_json::Value> = Vec::with_capacity(raw_services.len());
+            for svc in raw_services {
                 if let Some(sid) = svc.get("id").and_then(|v| v.as_str()).map(str::to_string) {
                     let vers = crate::api_list_paginated_all(
                         ctx,
@@ -589,16 +622,23 @@ pub fn dispatch_app(
                         "pageToken",
                     )
                     .unwrap_or_default();
-                    if let Some(obj) = svc.as_object_mut() {
-                        obj.insert("versions".into(), serde_json::Value::Array(vers));
-                    }
+                    projected.push(serde_json::json!({
+                        "id": sid,
+                        "versions": vers,
+                    }));
                 }
             }
+            projected.sort_by(|a, b| {
+                a.get("id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .cmp(b.get("id").and_then(|v| v.as_str()).unwrap_or(""))
+            });
             let opts = make_display_options(
                 ctx,
                 "table(id:label=SERVICE:sort=1, versions.len():label=NUM_VERSIONS)",
             );
-            Ok(Some(format_list_with_opts(ctx, services, &opts)))
+            Ok(Some(format_list_with_opts(ctx, projected, &opts)))
         }
         ["versions", "list"] => {
             let project = ctx.require_project()?;
@@ -851,6 +891,12 @@ pub fn dispatch_security_and_apis(
             let mut q = vec![("alt", "json")];
             if let Some(query) = args.flag("query") {
                 q.push(("query", query));
+            }
+            if let Some(order_by) = args.flag("order-by") {
+                q.push(("orderBy", order_by));
+            }
+            if let Some(read_mask) = args.flag("read-mask") {
+                q.push(("readMask", read_mask));
             }
             let asset_types = args.flag_values("asset-types");
             let mut at_entries: Vec<&str> = Vec::new();

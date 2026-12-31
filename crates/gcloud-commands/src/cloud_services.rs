@@ -999,11 +999,19 @@ pub fn dispatch_pubsub(
                 let project = ctx.require_project()?;
                 full_resource(ctx, &format!("projects/{project}/subscriptions"), sub_name)?
             };
+            if parsed_mm.is_some() {
+                eprintln!("WARNING: `--max-messages` is deprecated. Please use --limit instead.");
+            }
+            if ctx.flags.limit.is_some() && parsed_mm.is_some() {
+                return Err(GcloudError::CommandError {
+                    command: ctx.command_dot_path.clone(),
+                    message: "arguments not allowed simultaneously: --max-messages, --limit".into(),
+                });
+            }
             let max_messages = match (ctx.flags.limit, parsed_mm) {
-                (Some(lim), Some(mm)) => lim.min(mm),
                 (Some(lim), None) => lim,
                 (None, Some(mm)) => mm,
-                (None, None) => 1,
+                _ => 1,
             };
             let auto_ack = args.bool_flag("auto-ack");
             let val = api_mutate(
@@ -1063,11 +1071,26 @@ pub fn dispatch_secrets(
         ["list"] => {
             let project = ctx.require_project()?;
             gcloud_http::validate_path_segment(&project, "project")?;
+            let loc_opt = args
+                .flag("location")
+                .filter(|l| !l.is_empty() && *l != "global");
+            let (base_url, rel_path) = if let Some(loc) = loc_opt {
+                crate::validate_resource_id(loc, "location")?;
+                (
+                    format!("https://secretmanager.{loc}.rep.googleapis.com/"),
+                    format!("v1/projects/{project}/locations/{loc}/secrets"),
+                )
+            } else {
+                (
+                    SECRETS_V1.to_string(),
+                    format!("v1/projects/{project}/secrets"),
+                )
+            };
             let items = api_list_paginated(
                 ctx,
                 "secretmanager",
-                SECRETS_V1,
-                &format!("v1/projects/{project}/secrets"),
+                &base_url,
+                &rel_path,
                 &[("alt", "json"), ("pageSize", "100")],
                 "secrets",
                 "pageToken",
@@ -1080,16 +1103,16 @@ pub fn dispatch_secrets(
         }
         ["describe"] => {
             let name = req_pos(ctx, args, "SECRET")?;
-            let secret_path = if name.starts_with("projects/") {
-                parse_secret_resource_path(ctx, "", name)?
-            } else {
-                let project = ctx.require_project()?;
-                parse_secret_resource_path(ctx, &project, name)?
+            let (secret_path, regional_loc) =
+                parse_secret_resource_path_with_loc(ctx, name, args.flag("location"))?;
+            let base_url = match regional_loc {
+                Some(ref loc) => format!("https://secretmanager.{loc}.rep.googleapis.com/"),
+                None => SECRETS_V1.to_string(),
             };
             let val = api_get(
                 ctx,
                 "secretmanager",
-                SECRETS_V1,
+                &base_url,
                 &format!("v1/{secret_path}"),
                 &[("alt", "json")],
             )?;
@@ -1098,16 +1121,16 @@ pub fn dispatch_secrets(
         }
         ["versions", "list"] => {
             let secret = req_pos(ctx, args, "SECRET")?;
-            let secret_path = if secret.starts_with("projects/") {
-                parse_secret_resource_path(ctx, "", secret)?
-            } else {
-                let project = ctx.require_project()?;
-                parse_secret_resource_path(ctx, &project, secret)?
+            let (secret_path, regional_loc) =
+                parse_secret_resource_path_with_loc(ctx, secret, args.flag("location"))?;
+            let base_url = match regional_loc {
+                Some(ref loc) => format!("https://secretmanager.{loc}.rep.googleapis.com/"),
+                None => SECRETS_V1.to_string(),
             };
             let items = api_list_paginated(
                 ctx,
                 "secretmanager",
-                SECRETS_V1,
+                &base_url,
                 &format!("v1/{secret_path}/versions"),
                 &[("alt", "json"), ("pageSize", "0")],
                 "versions",
@@ -1329,7 +1352,12 @@ pub fn dispatch_logging(
         }
         ["read"] => {
             let user_filter = args.positionals.first().map(|s| s.as_str()).unwrap_or("");
-            let order = match args.flag("order").unwrap_or("desc") {
+            let order = match args
+                .flag("order")
+                .unwrap_or("desc")
+                .to_ascii_lowercase()
+                .as_str()
+            {
                 "asc" => "timestamp asc",
                 "desc" => "timestamp desc",
                 other => {
@@ -1920,15 +1948,9 @@ pub fn dispatch_artifacts(
             };
             let opts = make_display_options(
                 ctx,
-                "table(name.basename():label=REPOSITORY, format, mode, description, name.segment(3):label=LOCATION, labels, kmsKeyName.yesno(yes='Customer-managed key', no='Google-managed key'):label=ENCRYPTION, createTime.date():label=CREATE_TIME, updateTime:label=UPDATE_TIME, sizeBytes.size(zero='0', precision=3, units_out=M):label='SIZE (MB)')",
+                "table[title='ARTIFACT_REGISTRY'](name.basename():label=REPOSITORY, format:label=FORMAT, mode.basename(undefined=STANDARD_REPOSITORY):label=MODE, description:label=DESCRIPTION, name.segment(3):label=LOCATION, labels.list():label=LABELS, kmsKeyName.yesno(yes='Customer-managed key', no='Google-managed key'):label=ENCRYPTION, createTime.date(tz=LOCAL), updateTime.date(tz=LOCAL), sizeBytes.size(zero='0', precision=3, units_out=M):label='SIZE (MB)')",
             );
-            let mut stdout = format_list(items, &opts);
-            if crate::uses_default_table_format(ctx) && !stdout.is_empty() {
-                let first_line_len = stdout.lines().next().map(|l| l.len()).unwrap_or(0);
-                let title = "ARTIFACT_REGISTRY";
-                let pad = first_line_len.saturating_sub(title.len()) / 2;
-                stdout = format!("{}{title}\n{stdout}", " ".repeat(pad));
-            }
+            let stdout = format_list(items, &opts);
             let mut final_stderr = stderr;
             if stdout.is_empty() && ctx.flags.format.is_none() && ctx.user_output_enabled() {
                 final_stderr.push_str("Listed 0 items.\n");
@@ -1989,6 +2011,14 @@ pub fn dispatch_builds(
                 "builds",
                 "pageToken",
             )?;
+            // Upstream `gcloud builds list` sets default `--limit=50`.
+            if ctx.flags.limit.is_none()
+                && ctx.flags.filter.is_none()
+                && ctx.flags.sort_by.is_empty()
+                && items.len() > 50
+            {
+                items.truncate(50);
+            }
             if crate::uses_default_table_format(ctx) {
                 for item in &mut items {
                     let dur_str = match (
@@ -2308,25 +2338,54 @@ pub fn dispatch_functions(
     }
 }
 
-fn parse_secret_resource_path(ctx: &RuntimeContext, project: &str, name: &str) -> Result<String> {
+fn parse_secret_resource_path_with_loc(
+    ctx: &RuntimeContext,
+    name: &str,
+    loc_flag: Option<&str>,
+) -> Result<(String, Option<String>)> {
     if name.starts_with("projects/") {
         let parts: Vec<&str> = name.split('/').collect();
-        if parts.len() != 4 || parts[0] != "projects" || parts[2] != "secrets" {
-            return Err(GcloudError::InvalidArgument {
-                command: ctx.command_dot_path.clone(),
-                flag: "SECRET".into(),
-                message: format!(
-                    "Invalid secret resource name [{name}]: expected projects/<project>/secrets/<secret> or a secret ID."
+        if parts.len() == 6
+            && parts[0] == "projects"
+            && parts[2] == "locations"
+            && parts[4] == "secrets"
+        {
+            gcloud_http::validate_path_segment(parts[1], "project")?;
+            crate::validate_resource_id(parts[3], "location")?;
+            crate::validate_resource_id(parts[5], "SECRET")?;
+            let loc = parts[3].to_string();
+            return Ok((
+                format!(
+                    "projects/{}/locations/{}/secrets/{}",
+                    parts[1], parts[3], parts[5]
                 ),
-            });
+                if loc == "global" { None } else { Some(loc) },
+            ));
         }
-        gcloud_http::validate_path_segment(parts[1], "project")?;
-        crate::validate_resource_id(parts[3], "SECRET")?;
-        Ok(format!("projects/{}/secrets/{}", parts[1], parts[3]))
+        if parts.len() == 4 && parts[0] == "projects" && parts[2] == "secrets" {
+            gcloud_http::validate_path_segment(parts[1], "project")?;
+            crate::validate_resource_id(parts[3], "SECRET")?;
+            return Ok((format!("projects/{}/secrets/{}", parts[1], parts[3]), None));
+        }
+        return Err(GcloudError::InvalidArgument {
+            command: ctx.command_dot_path.clone(),
+            flag: "SECRET".into(),
+            message: format!(
+                "Invalid secret resource name [{name}]: expected projects/<project>/[locations/<loc>/]secrets/<secret> or a secret ID."
+            ),
+        });
+    }
+    let project = ctx.require_project()?;
+    gcloud_http::validate_path_segment(&project, "project")?;
+    crate::validate_resource_id(name, "SECRET")?;
+    if let Some(loc) = loc_flag.filter(|l| !l.is_empty() && *l != "global") {
+        crate::validate_resource_id(loc, "location")?;
+        Ok((
+            format!("projects/{project}/locations/{loc}/secrets/{name}"),
+            Some(loc.to_string()),
+        ))
     } else {
-        gcloud_http::validate_path_segment(project, "project")?;
-        crate::validate_resource_id(name, "SECRET")?;
-        Ok(format!("projects/{project}/secrets/{name}"))
+        Ok((format!("projects/{project}/secrets/{name}"), None))
     }
 }
 

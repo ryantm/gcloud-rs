@@ -1151,6 +1151,7 @@ fn parse_surface(
     reg: &mut SdkRegistry,
 ) -> Result<()> {
     let mut seen_yaml_cmds: BTreeSet<String> = BTreeSet::new();
+    let mut prior_py_decls: BTreeMap<String, DeclarativeCommandSpec> = BTreeMap::new();
     // Pre-index all `lib/surface/**/__init__.yaml` files for `_COMMON_` inheritance resolution
     let mut common_yamls: BTreeMap<PathBuf, serde_yaml_ng::Value> = BTreeMap::new();
     for entry in WalkDir::new(surface_dir)
@@ -1452,6 +1453,12 @@ fn parse_surface(
                             existing.declarative = Some(primary);
                             existing.kind = CommandKind::DeclarativeYaml;
                         } else if should_replace_decl {
+                            if !already_seen_yaml
+                                && existing.kind == CommandKind::SynthesizedPython
+                                && let Some(old_py) = existing.declarative.take()
+                            {
+                                prior_py_decls.insert(cmd_path.clone(), old_py);
+                            }
                             existing.declarative = declarative.clone();
                             existing.kind = CommandKind::DeclarativeYaml;
                         } else if is_py && let Some(ref mut current) = existing.declarative {
@@ -1488,6 +1495,30 @@ fn parse_surface(
                             for g in &mut current.groups {
                                 if g.release_tracks.is_empty() {
                                     g.release_tracks = decl_tracks.clone();
+                                }
+                            }
+                            // R21-S2-14: If the sibling `.py` was processed BEFORE this `.yaml`,
+                            // restore its synthesized API version/collection/params onto the
+                            // `is_python_command: true` tracks so GA/BETA never inherit ALPHA's version.
+                            if let Some(py_saved) = prior_py_decls.get(&cmd_path) {
+                                let py_only_tracks: Vec<ReleaseTrack> = tracks
+                                    .iter()
+                                    .copied()
+                                    .filter(|t| !decl_tracks.contains(t))
+                                    .collect();
+                                for &t in &py_only_tracks {
+                                    if let Some(ref v) = py_saved.api_version {
+                                        current.track_api_versions.insert(t, v.clone());
+                                    }
+                                    current
+                                        .track_collections
+                                        .insert(t, py_saved.collection.clone());
+                                }
+                                if !py_only_tracks.is_empty() {
+                                    for mut p in py_saved.params.clone() {
+                                        p.release_tracks = py_only_tracks.clone();
+                                        push_or_merge_param(&mut current.params, p);
+                                    }
                                 }
                             }
                         }
@@ -2071,6 +2102,7 @@ fn extract_declarative(
                 &mut aux_params,
                 &mut groups,
                 &mut arg_dict_specs,
+                &mut removed_flags,
             );
             for ap in aux_params {
                 if !params.iter().any(|p| p.arg_name == ap.arg_name) {
@@ -2711,6 +2743,7 @@ fn collect_params(
     aux_params: &mut Vec<DeclarativeParam>,
     groups: &mut Vec<ArgumentGroupConstraint>,
     arg_dict_specs: &mut BTreeMap<String, Vec<ArgDictSpecField>>,
+    removed_flags: &mut Vec<String>,
 ) {
     if depth > 32 {
         return;
@@ -2734,6 +2767,7 @@ fn collect_params(
                     aux_params,
                     groups,
                     arg_dict_specs,
+                    removed_flags,
                 );
             } else {
                 collect_params(
@@ -2749,6 +2783,7 @@ fn collect_params(
                     aux_params,
                     groups,
                     arg_dict_specs,
+                    removed_flags,
                 );
             }
             continue;
@@ -2773,6 +2808,7 @@ fn collect_params(
                             aux_params,
                             groups,
                             arg_dict_specs,
+                            removed_flags,
                         );
                         continue;
                     }
@@ -2922,6 +2958,7 @@ fn collect_params(
                         aux_params,
                         groups,
                         arg_dict_specs,
+                        removed_flags,
                     );
                     let mut branch_flags: Vec<String> = Vec::new();
                     for p in &out[child_start..] {
@@ -3088,27 +3125,24 @@ fn collect_params(
                     .get("required")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(is_positional);
+            // R21-S2-12: Handle mapping-valued `action: { deprecated: { removed: true, ... } }`
+            if pmap
+                .get("action")
+                .and_then(|v| v.as_mapping())
+                .and_then(|m| m.get("deprecated"))
+                .and_then(|v| v.as_mapping())
+                .and_then(|dm| dm.get("removed"))
+                .and_then(|v| v.as_bool())
+                == Some(true)
+            {
+                let rm = arg_name.replace('_', "-");
+                if !removed_flags.contains(&rm) {
+                    removed_flags.push(rm);
+                }
+                continue;
+            }
             let action = pmap.get("action").and_then(|v| v.as_str()).unwrap_or("");
             let raw_type = pmap.get("type").and_then(|v| v.as_str()).unwrap_or("");
-            // Autogenerated map params use `spec: [{api_field: key}, {api_field: value}]`
-            let spec_is_kv_map =
-                pmap.get("spec")
-                    .and_then(|v| v.as_sequence())
-                    .is_some_and(|seq| {
-                        seq.len() == 2
-                            && seq.iter().any(|s| {
-                                s.as_mapping()
-                                    .and_then(|m| m.get("api_field"))
-                                    .and_then(|v| v.as_str())
-                                    == Some("key")
-                            })
-                            && seq.iter().any(|s| {
-                                s.as_mapping()
-                                    .and_then(|m| m.get("api_field"))
-                                    .and_then(|v| v.as_str())
-                                    == Some("value")
-                            })
-                    });
             let arg_dict_map = pmap
                 .get("type")
                 .and_then(|v| v.as_mapping())
@@ -3118,9 +3152,35 @@ fn collect_params(
                 .and_then(|m| m.get("flatten"))
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
-            let structured_spec_fields: Vec<ArgDictSpecField> = arg_dict_map
+            // Inspect BOTH `type.arg_dict.spec` AND top-level `spec:` (R21-S2-5 & R21-S2-6).
+            let spec_seq = arg_dict_map
                 .and_then(|m| m.get("spec"))
-                .and_then(|v| v.as_sequence())
+                .or_else(|| pmap.get("spec"))
+                .and_then(|v| v.as_sequence());
+            let spec_is_kv_map = spec_seq.is_some_and(|seq| {
+                seq.len() == 2
+                    && seq.iter().all(|s| {
+                        matches!(
+                            s.as_mapping()
+                                .and_then(|m| m.get("api_field"))
+                                .and_then(|v| v.as_str()),
+                            Some("key" | "value")
+                        )
+                    })
+                    && seq.iter().any(|s| {
+                        s.as_mapping()
+                            .and_then(|m| m.get("api_field"))
+                            .and_then(|v| v.as_str())
+                            == Some("key")
+                    })
+                    && seq.iter().any(|s| {
+                        s.as_mapping()
+                            .and_then(|m| m.get("api_field"))
+                            .and_then(|v| v.as_str())
+                            == Some("value")
+                    })
+            });
+            let structured_spec_fields: Vec<ArgDictSpecField> = spec_seq
                 .map(|seq| {
                     seq.iter()
                         .filter_map(|entry| {
@@ -3150,16 +3210,12 @@ fn collect_params(
                         .collect()
                 })
                 .unwrap_or_default();
-            let is_structured_arg_dict = !spec_is_kv_map
-                && !structured_spec_fields.is_empty()
-                && (!arg_dict_flatten
-                    || structured_spec_fields
-                        .iter()
-                        .any(|f| f.arg_name != f.api_field || f.api_field != "key"));
+            let is_structured_arg_dict = !spec_is_kv_map && !structured_spec_fields.is_empty();
             let type_is_dict = raw_type.eq_ignore_ascii_case("arg_dict")
                 || raw_type.contains("ArgDict")
                 || api_field.ends_with(".additionalProperties")
                 || spec_is_kv_map
+                || is_structured_arg_dict
                 || arg_dict_map.is_some();
             let type_is_list = raw_type.eq_ignore_ascii_case("arg_list")
                 || raw_type.contains("ArgList")
@@ -3170,8 +3226,16 @@ fn collect_params(
                         .and_then(|m| m.get("arg_list"))
                         .is_some());
             let explicit_repeated = pmap.get("repeated").and_then(|v| v.as_bool());
+            let is_typed_repeatable = is_structured_arg_dict
+                || raw_type.contains("ArgObject")
+                || raw_type.contains("arg_object")
+                || raw_type.contains("ArgJSON")
+                || raw_type.contains("FileContents")
+                || raw_type.contains("Duration")
+                || raw_type.contains("DateTime")
+                || raw_type.contains("BinarySize");
             let append =
-                action == "append" || (is_structured_arg_dict && explicit_repeated == Some(true));
+                action == "append" || (explicit_repeated == Some(true) && is_typed_repeatable);
             let repeated = if is_structured_arg_dict {
                 explicit_repeated.unwrap_or(!arg_dict_flatten) || append
             } else {
@@ -3647,10 +3711,19 @@ fn scan_surface_hidden_ga_and_regional_endpoints(
                 }
             }
         } else if ext == "yaml" {
-            // Only match TOP-LEVEL `hidden: true` / `is_hidden: true` (column 0, never indented param-level!)
+            // Match top-level and list-doc-level `hidden: true` / `is_hidden: true`
+            // (indent 0 or 2 spaces, never 4+ space param-level `hidden: true`).
             let is_hidden_yaml = src.lines().any(|l| {
                 let no_cr = l.trim_end_matches('\r');
-                no_cr == "hidden: true" || no_cr == "is_hidden: true"
+                matches!(
+                    no_cr,
+                    "hidden: true"
+                        | "is_hidden: true"
+                        | "  hidden: true"
+                        | "  is_hidden: true"
+                        | "- hidden: true"
+                        | "- is_hidden: true"
+                )
             });
             if is_hidden_yaml {
                 let mentions_tracks = src.contains("release_tracks:");
@@ -4289,15 +4362,16 @@ fn parse_static_completion_cli_tree(
                             | "flags-file"
                             | "trace-token"
                             | "universe-domain"
+                            | "async"
                     ) {
                         continue;
                     }
                     let is_bool = fval.as_str() == Some("bool");
                     fvec.push((stripped.to_string(), is_bool));
                 }
-                if !fvec.is_empty() {
-                    out.insert((path, track), fvec);
-                }
+                // Record even zero-flag commands so SynthesizedPython zero-flag commands set
+                // `tree_flags_validated = true` and reject bogus flags with exit 2.
+                out.insert((path, track), fvec);
             }
         }
     }
@@ -4369,9 +4443,23 @@ fn parse_static_completion_cli_tree(
                             existing.param_type = "bool".to_string();
                         }
                     } else {
+                        let backfilled_api_field = if matches!(
+                            fname.as_str(),
+                            "location"
+                                | "zone"
+                                | "region"
+                                | "update-labels"
+                                | "remove-labels"
+                                | "clear-labels"
+                                | "async"
+                        ) {
+                            String::new()
+                        } else {
+                            to_camel_case(&fname)
+                        };
                         decl.params.push(DeclarativeParam {
                             arg_name: fname.clone(),
-                            api_field: to_camel_case(&fname),
+                            api_field: backfilled_api_field,
                             required: false,
                             repeated: false,
                             append: false,
@@ -4408,11 +4496,25 @@ fn parse_static_completion_cli_tree(
                             && (p.release_tracks.is_empty() || p.release_tracks.contains(&t))
                     });
                     if !already {
+                        let backfilled_api_field = if matches!(
+                            fname.as_str(),
+                            "location"
+                                | "zone"
+                                | "region"
+                                | "update-labels"
+                                | "remove-labels"
+                                | "clear-labels"
+                                | "async"
+                        ) {
+                            String::new()
+                        } else {
+                            to_camel_case(fname)
+                        };
                         push_or_merge_param(
                             &mut decl.params,
                             DeclarativeParam {
                                 arg_name: fname.clone(),
-                                api_field: to_camel_case(fname),
+                                api_field: backfilled_api_field,
                                 required: false,
                                 repeated: false,
                                 append: false,
@@ -4838,6 +4940,31 @@ fn synthesize_python_command(
             || method == "aggregatedList"
             || method == "search"
             || method.starts_with("list");
+        let is_set_iam = leaf == "set-iam-policy" || method.eq_ignore_ascii_case("setIamPolicy");
+        let mut synth_params = params.clone();
+        if is_set_iam
+            && !synth_params
+                .iter()
+                .any(|p| p.api_field == "__policy_file__")
+        {
+            synth_params.push(DeclarativeParam {
+                arg_name: "policy-file".to_string(),
+                api_field: "__policy_file__".to_string(),
+                required: true,
+                repeated: false,
+                append: false,
+                param_type: "str".to_string(),
+                default_value: None,
+                help_text: String::new(),
+                choices: BTreeMap::new(),
+                is_positional: true,
+                hidden: false,
+                secondary_collection: None,
+                secondary_resource_method_param: None,
+                processor: None,
+                release_tracks: Vec::new(),
+            });
+        }
         DeclarativeCommandSpec {
             api_version: Some(ver),
             track_api_versions: BTreeMap::new(),
@@ -4854,7 +4981,7 @@ fn synthesize_python_command(
             resource_ref: None,
             resource_inline: None,
             resource_is_positional: true,
-            params: params.clone(),
+            params: synth_params,
             output_format: output_format.clone(),
             response_id_field: None,
             response_result_attribute: None,
@@ -4870,7 +4997,11 @@ fn synthesize_python_command(
             is_list,
             request_id_field: None,
             disable_paging_flags: false,
-            command_type: None,
+            command_type: if is_set_iam {
+                Some("SET_IAM_POLICY".to_string())
+            } else {
+                None
+            },
             groups: Vec::new(),
             resource_method_params: BTreeMap::new(),
             set_iam_policy_has_update_mask: false,
@@ -5318,8 +5449,9 @@ fn infer_implicit_param_types(
                 }
             }
         }
-        // R19-S2-6: Mark paginated `command_type: GENERIC` commands as `is_list = true`
-        // when their API method supports `pageToken` and `!disable_paging_flags`.
+        // R19-S2-6 + R21-S2-13: Mark paginated `command_type: GENERIC` commands as `is_list = true`
+        // ONLY when their API method BOTH accepts `pageToken` AND its response message has a
+        // repeated list-item field (matching upstream `HasTokenizedRequest` + `ListItemField`).
         if !spec.disable_paging_flags
             && !spec.is_list
             && spec.command_type.as_deref() == Some("GENERIC")
@@ -5327,8 +5459,71 @@ fn infer_implicit_param_types(
             && let Some(api) = reg.apis.get(&format!("{resolved_api_name}/{ver}"))
             && let Some(method) = api.methods.get(&method_id)
             && method.query_params.iter().any(|q| q == "pageToken")
+            && let Some(resp_type) = method.response_type_name.as_deref()
+            && let Some(api_msgs) = msg_types.get(&(resolved_api_name.to_string(), ver.clone()))
+            && api_msgs
+                .get(resp_type)
+                .is_some_and(|m| m.values().any(|fi| fi.repeated))
         {
             spec.is_list = true;
+        }
+        // R21-S2-6: Distinguish repeated key/value message lists from protobuf maps on
+        // `clearable: true` params: if `<base_field>` is directly a repeated MessageField
+        // (not a protobuf `additionalProperties` map wrapper), rename `--update-<name>` to
+        // `--add-<name>` (`__add_list__:<base_field>`).
+        if let Some(ref ver) = default_ver
+            && let Some(api) = reg.apis.get(&format!("{resolved_api_name}/{ver}"))
+            && let Some(method) = api.methods.get(&method_id)
+            && let Some(req_type) = method.request_type_name.as_deref()
+            && let Some(api_msgs) = msg_types.get(&(resolved_api_name.to_string(), ver.clone()))
+        {
+            let mut repeated_kv_bases: BTreeSet<String> = BTreeSet::new();
+            for p in &spec.params {
+                if let Some(base_field) = p.api_field.strip_prefix("__update_map__:") {
+                    let mut cur_msg = req_type;
+                    let segs: Vec<&str> = base_field.split('.').collect();
+                    for (idx, &seg) in segs.iter().enumerate() {
+                        let Some(fields) = api_msgs.get(cur_msg) else {
+                            break;
+                        };
+                        let Some(fi) = fields.get(seg) else {
+                            break;
+                        };
+                        if idx + 1 == segs.len() {
+                            if fi.repeated
+                                && matches!(fi.kind, MsgFieldKind::Message(_))
+                                && seg != "additionalProperties"
+                            {
+                                repeated_kv_bases.insert(base_field.to_string());
+                            }
+                        } else if let MsgFieldKind::Message(ref next_msg) = fi.kind {
+                            cur_msg = next_msg.as_str();
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+            if !repeated_kv_bases.is_empty() {
+                for p in &mut spec.params {
+                    if let Some(bf) = p.api_field.strip_prefix("__update_map__:")
+                        && repeated_kv_bases.contains(bf)
+                        && let Some(rest) = p.arg_name.strip_prefix("update-")
+                    {
+                        p.arg_name = format!("add-{rest}");
+                        p.api_field = format!("__add_list__:{bf}");
+                        p.repeated = true;
+                    } else if let Some(bf) = p.api_field.strip_prefix("__remove_map__:")
+                        && repeated_kv_bases.contains(bf)
+                    {
+                        p.api_field = format!("__remove_list__:{bf}");
+                    } else if let Some(bf) = p.api_field.strip_prefix("__clear_map__:")
+                        && repeated_kv_bases.contains(bf)
+                    {
+                        p.api_field = format!("__clear_list__:{bf}");
+                    }
+                }
+            }
         }
         // R19-S2-13: Record intermediate repeated `MessageField` prefixes (e.g. `requests`,
         // `requests.features`) for both `params` and `static_fields` so `insert_dotted_json`

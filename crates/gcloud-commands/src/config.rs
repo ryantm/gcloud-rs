@@ -179,6 +179,12 @@ fn cmd_get(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> 
             ),
         }
     })?;
+    if raw.is_empty() {
+        return Err(GcloudError::CommandError {
+            command: ctx.command_dot_path.clone(),
+            message: "Invalid value for [property]: Must be in the form: [SECTION/]PROPERTY".into(),
+        });
+    }
     if raw.ends_with('/') {
         return Err(GcloudError::CommandError {
             command: ctx.command_dot_path.clone(),
@@ -210,12 +216,22 @@ fn cmd_get(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> 
         {
             Ok(v) => v,
             Err(GcloudError::CommandError { message, .. })
-                if !(sec == "builds" && prop == "timeout") =>
+                if !(sec == "builds" && prop == "timeout")
+                    && !(sec == "core" && prop == "project") =>
             {
                 // Match upstream `surface/config/get.py:86-90`: catch `properties.InvalidValueError`,
                 // print WARNING to stderr, and return the raw unvalidated value (exit 0).
+                // Note: `InvalidProjectError` does NOT inherit from `InvalidValueError`, so it propagates.
                 validation_warning = Some(message);
                 ctx.config.get_property(sec, prop, &ctx.flags)
+            }
+            Err(GcloudError::CommandError { message, .. })
+                if sec == "core" && prop == "project" =>
+            {
+                return Err(GcloudError::CommandError {
+                    command: ctx.command_dot_path.clone(),
+                    message,
+                });
             }
             Err(e) => return Err(e),
         }
@@ -283,7 +299,7 @@ fn cmd_set(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> 
         });
     }
     let raw_prop = &args.positionals[0];
-    if raw_prop.ends_with('/') {
+    if raw_prop.is_empty() || raw_prop.ends_with('/') {
         return Err(GcloudError::CommandError {
             command: ctx.command_dot_path.clone(),
             message: "Invalid value for [property]: Must be in the form: [SECTION/]PROPERTY".into(),
@@ -402,7 +418,7 @@ fn cmd_unset(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput
             usage: "Usage: gcloud config unset SECTION/PROPERTY [optional flags]\n  optional flags may be  --help | --installation\n\nFor detailed information on this command and its flags, run:\n  gcloud config unset --help".into(),
         }
     })?;
-    if raw.ends_with('/') {
+    if raw.is_empty() || raw.ends_with('/') {
         return Err(GcloudError::CommandError {
             command: ctx.command_dot_path.clone(),
             message: "Invalid value for [property]: Must be in the form: [SECTION/]PROPERTY".into(),

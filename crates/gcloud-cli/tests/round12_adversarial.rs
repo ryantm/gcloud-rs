@@ -389,10 +389,16 @@ fn round12_format_and_filter_regressions() {
 #[test]
 fn round12_emulators_env_init_shell_quoting() {
     let cfg = temp_config_dir("emu_quote");
+    let ds_dir = cfg.join("emulators/datastore");
+    std::fs::create_dir_all(&ds_dir).unwrap();
+    std::fs::write(
+        ds_dir.join("env.yaml"),
+        "DATASTORE_PROJECT_ID: \"p';touch /tmp/pwned;'\"\n",
+    )
+    .unwrap();
     let out = Command::new(gcloud_bin())
         .args(["beta", "emulators", "datastore", "env-init"])
         .env("CLOUDSDK_CONFIG", &cfg)
-        .env("CLOUDSDK_CORE_PROJECT", "p';touch /tmp/pwned;'")
         .output()
         .unwrap();
     assert!(out.status.success());

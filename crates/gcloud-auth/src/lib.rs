@@ -278,6 +278,7 @@ impl AuthManager {
                         lifetime_secs,
                         false,
                         true,
+                        false,
                     )?;
                     return Ok((tok, Some(exp)));
                 }
@@ -324,6 +325,7 @@ impl AuthManager {
                     &raw_ext,
                     Some(&scope_list),
                     lifetime_secs,
+                    false,
                     false,
                     false,
                 )?;
@@ -795,6 +797,7 @@ impl AuthManager {
                         None,
                         true,
                         false,
+                        false,
                     )?;
                     let mut body_obj = serde_json::Map::new();
                     body_obj.insert("audience".into(), serde_json::json!(aud));
@@ -915,12 +918,9 @@ impl AuthManager {
                             .into(),
                 });
             }
-            // Authorized user: check cached id_token first, then refresh via OAuth2 token endpoint
-            if let Some(id_tok) = Self::read_cached_id_token(ctx, &account)?
-                && audience.is_none_or(|a| jwt_id_token_valid_for_audience(&id_tok, a))
-            {
-                return Ok(id_tok);
-            }
+            // Upstream `print_identity_token.py`: `refresh_user_account_credentials=True`
+            // always refreshes authorized_user credentials via POST /token instead of reusing
+            // a stale cached id_token.
             if matches!(cred_type, "authorized_user" | "") {
                 let au: AuthorizedUserCreds = serde_json::from_value(val).map_err(|e| {
                     GcloudError::AuthError(format!("Invalid authorized_user JSON: {e}"))
@@ -1030,7 +1030,7 @@ impl AuthManager {
                 ))
             })?;
             let (token, expiry, _) = Self::exchange_credential_json_with_options(
-                ctx, http, &raw, None, None, false, true,
+                ctx, http, &raw, None, None, false, true, false,
             )?;
             return Ok((token, Some(expiry)));
         }
@@ -1118,6 +1118,7 @@ impl AuthManager {
                     None,
                     true,
                     false,
+                    false,
                 )?;
                 return Self::maybe_impersonate(
                     ctx,
@@ -1137,6 +1138,7 @@ impl AuthManager {
                 exch_lifetime,
                 true,
                 false,
+                true,
             )?;
             Self::maybe_impersonate(ctx, http, token, Some(expiry), lifetime_secs, scopes, true)
         };
@@ -1522,6 +1524,33 @@ impl AuthManager {
                 return Ok(Some(String::from_utf8_lossy(&b).into_owned()));
             }
         }
+        // Upstream `creds.py:Load`: if the account exists under other universe domains in
+        // credentials.db, fail closed with the universe-domain mismatch error instead of
+        // silently falling through to GCE metadata or "does not have valid credentials".
+        let base_acct = account.split('#').next().unwrap_or(account);
+        if let Ok(mut all_stmt) = conn.prepare("SELECT account_id FROM credentials")
+            && let Ok(mut all_rows) = all_stmt.query([])
+        {
+            let mut found_universes: Vec<String> = Vec::new();
+            while let Ok(Some(r)) = all_rows.next() {
+                if let Ok(aid) = r.get::<_, String>(0) {
+                    let (a_base, a_univ) = match aid.split_once('#') {
+                        Some((b, u)) => (b, u.to_string()),
+                        None => (aid.as_str(), "googleapis.com".to_string()),
+                    };
+                    if a_base == base_acct && !found_universes.contains(&a_univ) {
+                        found_universes.push(a_univ);
+                    }
+                }
+            }
+            if !found_universes.is_empty() {
+                let cur_univ = ctx.universe_domain();
+                let list_str = found_universes.join(", ");
+                return Err(GcloudError::AuthError(format!(
+                    "The account [{base_acct}] is available in the following universe domain(s): [{list_str}], but it is not available in [{cur_univ}] which is specified by the [core/universe_domain] property. Update your active account to an account from {cur_univ} or update the [core/universe_domain] property to one of [{list_str}]."
+                )));
+            }
+        }
         Ok(None)
     }
 
@@ -1565,6 +1594,7 @@ impl AuthManager {
         Ok(Self::read_cached_token_with_expiry(ctx, account)?.map(|(t, _)| t))
     }
 
+    #[allow(dead_code)]
     fn read_cached_id_token(ctx: &RuntimeContext, account: &str) -> Result<Option<String>> {
         let db_path = Self::access_tokens_db_path(ctx);
         if !db_path.exists() {
@@ -2019,9 +2049,12 @@ impl AuthManager {
         http: &HttpClient,
         raw_json: &str,
     ) -> Result<(String, DateTime<Utc>, Option<String>)> {
-        Self::exchange_credential_json_with_options(ctx, http, raw_json, None, None, false, false)
+        Self::exchange_credential_json_with_options(
+            ctx, http, raw_json, None, None, false, false, false,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn exchange_credential_json_with_options(
         ctx: &RuntimeContext,
         http: &HttpClient,
@@ -2030,6 +2063,7 @@ impl AuthManager {
         lifetime_secs: Option<u64>,
         is_adc: bool,
         is_credential_file_override: bool,
+        append_adc_openid_scopes: bool,
     ) -> Result<(String, DateTime<Utc>, Option<String>)> {
         let val: Value = serde_json::from_str(raw_json)
             .map_err(|e| GcloudError::AuthError(format!("Malformed credentials JSON: {e}")))?;
@@ -2052,7 +2086,7 @@ impl AuthManager {
                         let mut list: Vec<String> = s.to_vec();
                         // Upstream `surface/auth/application_default/print_access_token.py:169,187-192`
                         // appends `openid` and `userinfo.email` when `--scopes` is specified for ADC SA.
-                        if is_adc && !s.iter().any(|x| x == "https://www.googleapis.com/auth/iam") {
+                        if append_adc_openid_scopes {
                             for extra in
                                 ["openid", "https://www.googleapis.com/auth/userinfo.email"]
                             {
@@ -2099,6 +2133,7 @@ impl AuthManager {
                     if src_is_au { None } else { Some(&iam_scope) },
                     None,
                     true,
+                    false,
                     false,
                 )?;
                 let mut body_obj = serde_json::Map::new();
@@ -2236,7 +2271,7 @@ impl AuthManager {
                 )));
             }
             Ok(tok)
-        } else {
+        } else if fmt_type.eq_ignore_ascii_case("text") {
             let tok = raw.trim().to_string();
             if tok.is_empty() {
                 return Err(GcloudError::AuthError(
@@ -2244,6 +2279,10 @@ impl AuthManager {
                 ));
             }
             Ok(tok)
+        } else {
+            Err(GcloudError::AuthError(format!(
+                "Invalid credential_source format type [{fmt_type}]; expected 'text' or 'json'."
+            )))
         }
     }
 
@@ -2266,16 +2305,36 @@ impl AuthManager {
             .ok_or_else(|| {
                 GcloudError::AuthError("external_account missing subject_token_type".into())
             })?;
+        let eff_universe = val
+            .get("universe_domain")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| ctx.universe_domain());
+        let default_token_url = format!("https://sts.{eff_universe}/v1/token");
         let token_url = val
             .get("token_url")
             .and_then(|v| v.as_str())
-            .ok_or_else(|| GcloudError::AuthError("external_account missing token_url".into()))?;
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default_token_url.as_str());
         validate_token_endpoint_url(token_url)?;
 
         let cred_src = val.get("credential_source").ok_or_else(|| {
             GcloudError::AuthError("external_account missing credential_source".into())
         })?;
         let format_obj = cred_src.get("format");
+
+        // Upstream `identity_pool.py` / `aws.py` / `pluggable.py`: reject ambiguous credential_source
+        // specifying more than one source key among file, url, environment_id, executable.
+        let src_count = ["file", "url", "environment_id", "executable"]
+            .iter()
+            .filter(|&&k| cred_src.get(k).is_some_and(|v| !v.is_null()))
+            .count();
+        if src_count > 1 {
+            return Err(GcloudError::AuthError(
+                "Ambiguous credential_source: only one of 'file', 'url', 'environment_id', or 'executable' may be specified.".into(),
+            ));
+        }
 
         let subject_token = if let Some(file_path) = cred_src.get("file").and_then(|v| v.as_str()) {
             let raw = fs::read_to_string(file_path).map_err(|e| {
@@ -2670,14 +2729,15 @@ impl AuthManager {
             .get("client_secret")
             .and_then(|v| v.as_str())
             .unwrap_or("");
-        // Upstream `store.py:864-879`: `auth/credential_file_override` injects gcloud's own
-        // OAuth client auth on non-impersonated external accounts when not provided in the file.
-        let (client_id, client_secret) = match file_client_id {
-            Some(cid) => (Some(cid), file_client_secret),
-            None if is_credential_file_override && !has_impersonation_url => {
-                (Some(CLOUDSDK_CLIENT_ID), CLOUDSDK_CLIENT_NOTSOSECRET)
+        // Upstream `store.py:864-880`: `auth/credential_file_override` unconditionally overrides
+        // `client_id`/`client_secret` with gcloud's OAuth client on non-impersonated external accounts.
+        let (client_id, client_secret) = if is_credential_file_override && !has_impersonation_url {
+            (Some(CLOUDSDK_CLIENT_ID), CLOUDSDK_CLIENT_NOTSOSECRET)
+        } else {
+            match file_client_id {
+                Some(cid) => (Some(cid), file_client_secret),
+                None => (None, ""),
             }
-            None => (None, ""),
         };
         // Match `external_account.py:505` + `sts.py:158`: any `client_id` (even public client
         // without `client_secret`) sends `Authorization: Basic base64(cid:csec)` and omits `options`.
@@ -2844,15 +2904,16 @@ impl AuthManager {
             .get("client_secret")
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty());
-        let (cid, csec) = match (file_cid, file_csec) {
-            (Some(c), Some(s)) => (c, s),
-            (None, None) if is_credential_file_override => {
-                (CLOUDSDK_CLIENT_ID, CLOUDSDK_CLIENT_NOTSOSECRET)
-            }
-            _ => {
-                return Err(GcloudError::AuthError(
-                    "external_account_authorized_user cannot refresh without client_id and client_secret".into(),
-                ));
+        let (cid, csec) = if is_credential_file_override {
+            (CLOUDSDK_CLIENT_ID, CLOUDSDK_CLIENT_NOTSOSECRET)
+        } else {
+            match (file_cid, file_csec) {
+                (Some(c), Some(s)) => (c, s),
+                _ => {
+                    return Err(GcloudError::AuthError(
+                        "external_account_authorized_user cannot refresh without client_id and client_secret".into(),
+                    ));
+                }
             }
         };
         let params_vec: Vec<(&str, &str)> = vec![

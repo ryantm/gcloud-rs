@@ -308,6 +308,91 @@ pub fn cmd_info(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
         })
         .collect();
 
+    let has_gcloud_proxy = props.get("proxy").is_some_and(|pm| {
+        pm.contains_key("address") && pm.contains_key("port") && pm.contains_key("type")
+    });
+    let env_proxy_val: serde_json::Value = if has_gcloud_proxy {
+        json!({})
+    } else {
+        let pick_env = |lo: &str, hi: &str| -> Option<String> {
+            match std::env::var(lo) {
+                Ok(v) => Some(v),
+                Err(_) => std::env::var(hi).ok(),
+            }
+        };
+        let raw_proxy = pick_env("https_proxy", "HTTPS_PROXY")
+            .or_else(|| pick_env("http_proxy", "HTTP_PROXY"))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if let Some(raw_p) = raw_proxy {
+            let (scheme, rest) = match raw_p.split_once("://") {
+                Some((sc, r)) => (sc.to_ascii_lowercase(), r),
+                None => ("http".to_string(), raw_p.as_str()),
+            };
+            let authority = rest.split('/').next().unwrap_or(rest);
+            let (creds, hostport) = match authority.rsplit_once('@') {
+                Some((c, hp)) => (Some(c), hp),
+                None => (None, authority),
+            };
+            let (username, password) = match creds {
+                Some(c) => match c.split_once(':') {
+                    Some((u, p)) => (
+                        json!(if anonymize {
+                            anon_word(u)
+                        } else {
+                            u.to_string()
+                        }),
+                        json!(if anonymize {
+                            if p.is_empty() {
+                                String::new()
+                            } else {
+                                "PASSWORD".to_string()
+                            }
+                        } else {
+                            p.to_string()
+                        }),
+                    ),
+                    None => (
+                        json!(if anonymize {
+                            anon_word(c)
+                        } else {
+                            c.to_string()
+                        }),
+                        serde_json::Value::Null,
+                    ),
+                },
+                None => (serde_json::Value::Null, serde_json::Value::Null),
+            };
+            let (addr, port) = if hostport.starts_with('[') {
+                if let Some(end) = hostport.find(']') {
+                    let a = &hostport[1..end];
+                    let p = hostport[end + 1..]
+                        .strip_prefix(':')
+                        .and_then(|ps| ps.parse::<u16>().ok());
+                    (a.to_string(), p)
+                } else {
+                    (hostport.to_string(), None)
+                }
+            } else if let Some((a, ps)) = hostport.rsplit_once(':') {
+                (a.to_string(), ps.parse::<u16>().ok())
+            } else {
+                (hostport.to_string(), None)
+            };
+            let mut m = serde_json::Map::new();
+            m.insert("address".into(), json!(addr));
+            m.insert("password".into(), password);
+            m.insert(
+                "port".into(),
+                port.map(|p| json!(p)).unwrap_or(serde_json::Value::Null),
+            );
+            m.insert("type".into(), json!(scheme));
+            m.insert("username".into(), username);
+            serde_json::Value::Object(m)
+        } else {
+            json!({})
+        }
+    };
+
     if ctx
         .flags
         .format
@@ -380,63 +465,6 @@ pub fn cmd_info(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
                 }
             }
             pp
-        };
-        let env_proxy_val: serde_json::Value = {
-            let pick_env = |lo: &str, hi: &str| -> Option<String> {
-                match std::env::var(lo) {
-                    Ok(v) => Some(v),
-                    Err(_) => std::env::var(hi).ok(),
-                }
-            };
-            let raw_proxy = pick_env("https_proxy", "HTTPS_PROXY")
-                .or_else(|| pick_env("http_proxy", "HTTP_PROXY"))
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
-            if let Some(raw_p) = raw_proxy {
-                let (scheme, rest) = match raw_p.split_once("://") {
-                    Some((sc, r)) => (sc.to_ascii_lowercase(), r),
-                    None => ("http".to_string(), raw_p.as_str()),
-                };
-                let authority = rest.split('/').next().unwrap_or(rest);
-                let (creds, hostport) = match authority.rsplit_once('@') {
-                    Some((c, hp)) => (Some(c), hp),
-                    None => (None, authority),
-                };
-                let (username, password) = match creds {
-                    Some(c) => match c.split_once(':') {
-                        Some((u, p)) => (json!(u), json!(p)),
-                        None => (json!(c), serde_json::Value::Null),
-                    },
-                    None => (serde_json::Value::Null, serde_json::Value::Null),
-                };
-                let (addr, port) = if hostport.starts_with('[') {
-                    if let Some(end) = hostport.find(']') {
-                        let a = &hostport[1..end];
-                        let p = hostport[end + 1..]
-                            .strip_prefix(':')
-                            .and_then(|ps| ps.parse::<u16>().ok());
-                        (a.to_string(), p)
-                    } else {
-                        (hostport.to_string(), None)
-                    }
-                } else if let Some((a, ps)) = hostport.rsplit_once(':') {
-                    (a.to_string(), ps.parse::<u16>().ok())
-                } else {
-                    (hostport.to_string(), None)
-                };
-                let mut m = serde_json::Map::new();
-                m.insert("address".into(), json!(addr));
-                m.insert("password".into(), password);
-                m.insert(
-                    "port".into(),
-                    port.map(|p| json!(p)).unwrap_or(serde_json::Value::Null),
-                );
-                m.insert("type".into(), json!(scheme));
-                m.insert("username".into(), username);
-                serde_json::Value::Object(m)
-            } else {
-                json!({})
-            }
         };
         let val = json!({
             "basic": {
@@ -552,6 +580,22 @@ pub fn cmd_info(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
             stdout.push_str(&format!("  [{sec}]\n"));
             for (k, (v, _, src_human)) in map {
                 stdout.push_str(&format!("    {k}: [{v}] ({src_human})\n"));
+            }
+        }
+    }
+    if let Some(ep) = env_proxy_val.as_object()
+        && !ep.is_empty()
+    {
+        stdout.push_str("\nEnvironmental Proxy Settings:\n");
+        for k in ["type", "address", "port", "username", "password"] {
+            if let Some(v) = ep.get(k)
+                && !v.is_null()
+            {
+                let vs = match v {
+                    serde_json::Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                };
+                stdout.push_str(&format!("  {k}: [{vs}]\n"));
             }
         }
     }

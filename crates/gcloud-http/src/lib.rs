@@ -74,6 +74,7 @@ pub struct HttpClient {
     gcloud_proxy: Option<ProxyConfig>,
     log_http: bool,
     log_http_redact_token: bool,
+    dry_run: bool,
     timeout: Duration,
     tls_pool: Mutex<HashMap<(String, u16), StreamOwned<ClientConnection, TcpStream>>>,
     token_refresher: Mutex<Option<TokenRefresher>>,
@@ -96,6 +97,17 @@ impl HttpClient {
                 &ctx.command_dot_path,
             )?;
         }
+        if ctx.config.get_validated_bool(
+            "context_aware",
+            "use_client_certificate",
+            &ctx.flags,
+            false,
+        )? {
+            return Err(GcloudError::CommandError {
+                command: ctx.command_dot_path.clone(),
+                message: "Use of client certificate requires endpoint verification agent. Run `gcloud topic client-certificate` for installation guide.".into(),
+            });
+        }
         let custom_ca = ctx
             .config
             .get_property("core", "custom_ca_certs_file", &ctx.flags);
@@ -109,6 +121,7 @@ impl HttpClient {
             .get_validated_bool("core", "log_http", &ctx.flags, false)?;
         let log_http_redact_token =
             parse_strict_bool_prop(ctx, "core", "log_http_redact_token", true)?;
+        let dry_run = std::env::var("CLOUDSDK_CORE_DRY_RUN").as_deref() == Ok("1");
         let timeout_secs = match ctx.config.get_property("core", "http_timeout", &ctx.flags) {
             Some(raw) if !raw.trim().is_empty() => {
                 let parsed = raw
@@ -141,6 +154,7 @@ impl HttpClient {
             gcloud_proxy,
             log_http,
             log_http_redact_token,
+            dry_run,
             timeout: Duration::from_secs_f64(timeout_secs),
             tls_pool: Mutex::new(HashMap::new()),
             token_refresher: Mutex::new(None),
@@ -348,6 +362,12 @@ impl HttpClient {
             }
             eprintln!("== body end ==");
             eprintln!("==== request end ====");
+        }
+
+        // Upstream `core/transport.py`: `CLOUDSDK_CORE_DRY_RUN=1` blocks outbound HTTP after
+        // request logging (so `--log-http` still prints) and aborts cleanly with `DryRun`.
+        if self.dry_run {
+            return Err(GcloudError::DryRun);
         }
 
         let req_closes = req.headers.iter().any(|(k, v)| {
@@ -1703,6 +1723,22 @@ fn build_tls_config(
     custom_ca_file: Option<&str>,
     disable_ssl_validation: bool,
 ) -> Result<ClientConfig> {
+    // Upstream validates `core/custom_ca_certs_file` (ExistingAbsoluteFilepathValidator)
+    // before considering `auth/disable_ssl_validation`.
+    if let Some(ca_path) = custom_ca_file
+        && !ca_path.is_empty()
+    {
+        if !Path::new(ca_path).is_absolute() {
+            return Err(GcloudError::Message(format!(
+                "Invalid value [{ca_path}] for property [core/custom_ca_certs_file]: The provided path must be absolute."
+            )));
+        }
+        if !Path::new(ca_path).exists() {
+            return Err(GcloudError::Message(format!(
+                "Custom CA certificates file not found: {ca_path}"
+            )));
+        }
+    }
     if disable_ssl_validation {
         let config =
             ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
@@ -1717,16 +1753,6 @@ fn build_tls_config(
     if let Some(ca_path) = custom_ca_file
         && !ca_path.is_empty()
     {
-        if !Path::new(ca_path).is_absolute() {
-            return Err(GcloudError::Message(format!(
-                "Invalid value [{ca_path}] for property [core/custom_ca_certs_file]: The provided path must be absolute."
-            )));
-        }
-        if !Path::new(ca_path).exists() {
-            return Err(GcloudError::Message(format!(
-                "Custom CA certificates file not found: {ca_path}"
-            )));
-        }
         let file = File::open(ca_path)?;
         let mut reader = BufReader::new(file);
         for cert in rustls_pemfile::certs(&mut reader) {
@@ -1791,7 +1817,6 @@ fn resolve_gcloud_proxy_config(ctx: &RuntimeContext) -> Result<Option<ProxyConfi
     let proxy_type_raw = ctx
         .config
         .get_property("proxy", "type", &ctx.flags)
-        .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
     // Upstream `proxy_config.py:37-60`: validate individual proxy properties BEFORE

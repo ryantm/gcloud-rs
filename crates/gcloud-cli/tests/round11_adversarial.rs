@@ -376,7 +376,9 @@ fn round11_cli_auth_http_and_compiler_regressions() {
         );
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
-            stderr.contains("not allowed") || stderr.contains("Expected cloud bucket URL"),
+            stderr.contains("not allowed")
+                || stderr.contains("Expected cloud bucket URL")
+                || stderr.contains("not a valid project ID"),
             "Expected local validation error for {:?}, got: {stderr}",
             argv
         );
@@ -426,6 +428,13 @@ fn round11_cli_auth_http_and_compiler_regressions() {
         std::env::consts::ARCH
     );
 
+    let ds_dir = tmp.path().join("emulators/datastore");
+    std::fs::create_dir_all(&ds_dir).unwrap();
+    std::fs::write(
+        ds_dir.join("env.yaml"),
+        "DATASTORE_DATASET: local-project\nDATASTORE_EMULATOR_HOST: localhost:8081\nDATASTORE_EMULATOR_HOST_PATH: localhost:8081/datastore\nDATASTORE_HOST: http://localhost:8081\nDATASTORE_PROJECT_ID: local-project\n",
+    )
+    .unwrap();
     let out = Command::new(gcloud_bin())
         .args([
             "beta",

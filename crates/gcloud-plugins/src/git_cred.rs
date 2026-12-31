@@ -91,25 +91,20 @@ pub fn run_git_credential(args: &[String]) -> i32 {
         eprintln!("ERROR: (gcloud.auth.git-helper) Required key [host] missing.");
         return 1;
     };
-    if raw_host
-        .chars()
-        .any(|c| matches!(c, '@' | '/' | '\\' | '?' | '#') || c.is_whitespace())
-    {
-        eprintln!("ERROR: (gcloud.auth.git-helper) Invalid host [{raw_host}].");
-        return 1;
+    // Upstream `git_helper.py`: match `host` verbatim (never parse via URL which strips `:port`
+    // and normalizes case, preventing port-smuggling or host confusion).
+    if raw_host.chars().any(|c| {
+        matches!(c, '@' | '/' | '\\' | '?' | '#' | ':')
+            || c.is_whitespace()
+            || c.is_ascii_uppercase()
+            || c.is_control()
+    }) {
+        if !ignore_unknown {
+            eprintln!("ERROR: (gcloud.auth.git-helper) Unknown host [{raw_host}].");
+            return 1;
+        }
+        return 0;
     }
-    let Ok(parsed) = url::Url::parse(&format!("https://{raw_host}")) else {
-        eprintln!("ERROR: (gcloud.auth.git-helper) Invalid host [{raw_host}].");
-        return 1;
-    };
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        eprintln!("ERROR: (gcloud.auth.git-helper) Invalid host [{raw_host}].");
-        return 1;
-    }
-    let Some(clean_host) = parsed.host_str().map(|h| h.to_ascii_lowercase()) else {
-        eprintln!("ERROR: (gcloud.auth.git-helper) Invalid host [{raw_host}].");
-        return 1;
-    };
 
     let ctx = RuntimeContext::new(GlobalFlags::default(), "gcloud.auth.git-helper".into());
     let extra_domains = ctx
@@ -120,16 +115,21 @@ pub fn run_git_credential(args: &[String]) -> i32 {
     // (never wildcard subdomains, preventing credential leakage to attacker subdomains).
     let matches_extra_domain = extra_domains
         .split(',')
-        .map(|d| d.trim().to_ascii_lowercase())
+        .map(|d| d.trim())
         .filter(|d| !d.is_empty())
-        .any(|d| clean_host == d);
+        .any(|d| raw_host == d);
+    let has_valid_sub = |suffix: &str| -> bool {
+        raw_host
+            .strip_suffix(suffix)
+            .is_some_and(|pre| !pre.is_empty() && !pre.starts_with('.') && !pre.ends_with('.'))
+    };
     // Exact upstream `git_helper.py` credentialed domains (note: `source.cloud.google.com` is NOT allowed!).
-    let is_google_git_host = clean_host == "source.developers.google.com"
-        || clean_host == "googlesource.com"
-        || clean_host.ends_with(".googlesource.com")
-        || clean_host.ends_with(".sourcemanager.dev")
-        || clean_host.ends_with(".blueoryx.dev")
-        || clean_host.ends_with(".developerconnect.dev")
+    let is_google_git_host = raw_host == "source.developers.google.com"
+        || raw_host == "googlesource.com"
+        || has_valid_sub(".googlesource.com")
+        || has_valid_sub(".sourcemanager.dev")
+        || has_valid_sub(".blueoryx.dev")
+        || has_valid_sub(".developerconnect.dev")
         || matches_extra_domain;
     if !is_google_git_host {
         if !ignore_unknown {
@@ -150,7 +150,7 @@ pub fn run_git_credential(args: &[String]) -> i32 {
     let use_adc = ctx
         .config
         .get_bool("auth", "git_helper_use_adc", &ctx.flags);
-    let account = if clean_host == "googlesource.com" || clean_host.ends_with(".googlesource.com") {
+    let account = if raw_host == "googlesource.com" || raw_host.ends_with(".googlesource.com") {
         // Upstream git_helper.py:156-165: *.googlesource.com OAuth2 Basic auth requires `git-account`
         "git-account".to_string()
     } else {

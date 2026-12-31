@@ -825,7 +825,7 @@ pub fn execute_declarative(
                 } else {
                     Value::String(String::from_utf8_lossy(&bytes).into_owned())
                 };
-                if !param.append {
+                if !param.append && !param.repeated {
                     vals.clear();
                 }
                 vals.push(v);
@@ -852,7 +852,7 @@ pub fn execute_declarative(
                         message: format!("Invalid JSON object/array value: '{raw}'"),
                     });
                 }
-                if !param.append {
+                if !param.append && !param.repeated {
                     vals.clear();
                 }
                 vals.push(parsed);
@@ -873,7 +873,7 @@ pub fn execute_declarative(
                         message: msg,
                     }
                 })?;
-                if !param.append {
+                if !param.append && !param.repeated {
                     vals.clear();
                 }
                 if param.repeated {
@@ -912,7 +912,7 @@ pub fn execute_declarative(
                         }
                     }
                 })?;
-                if !param.append {
+                if !param.append && !param.repeated {
                     vals.clear();
                 }
                 vals.push(Value::String(format_protobuf_duration(secs)));
@@ -944,7 +944,7 @@ pub fn execute_declarative(
                         }
                     }
                 })?;
-                if !param.append {
+                if !param.append && !param.repeated {
                     vals.clear();
                 }
                 vals.push(Value::String(rfc));
@@ -973,7 +973,7 @@ pub fn execute_declarative(
                 } else {
                     bytes
                 };
-                if !param.append {
+                if !param.append && !param.repeated {
                     vals.clear();
                 }
                 vals.push(Value::String(num.to_string()));
@@ -1105,8 +1105,9 @@ pub fn execute_declarative(
     } else {
         api.base_url.clone()
     };
-    if matches!(eff_ep_mode, Some("regional" | "regional-preferred"))
-        && matches!(rep_compat, Some("SUPPORTED" | "REQUIRED"))
+    if ((eff_ep_mode.is_none() && rep_compat == Some("REQUIRED"))
+        || (matches!(eff_ep_mode, Some("regional" | "regional-preferred"))
+            && matches!(rep_compat, Some("SUPPORTED" | "REQUIRED"))))
         && let Some(loc) = path_vars
             .get("locationsId")
             .or_else(|| path_vars.get("location"))
@@ -1306,6 +1307,41 @@ pub fn execute_declarative(
 
     // Validate path resolution BEFORE acquiring auth tokens so missing required flags exit 2 cleanly
     let mut resolved_path = resolve_path(&path_vars)?;
+
+    // R21-S2-9: Read & validate `SET_IAM_POLICY` `POLICY_FILE` BEFORE auth/network I/O
+    // so missing, unreadable, or non-object policy files fail closed locally.
+    let preloaded_policy_obj: Option<Value> = if let Some(policy_param) = active_params
+        .iter()
+        .find(|p| p.api_field == "__policy_file__")
+    {
+        let pvals = resolve_param_vals(policy_param);
+        if let Some(policy_path) = pvals.last() {
+            let raw =
+                std::fs::read_to_string(policy_path).map_err(|e| GcloudError::CommandError {
+                    command: ctx.command_dot_path.clone(),
+                    message: format!("Unable to read policy file [{policy_path}]: {e}"),
+                })?;
+            let parsed: Value = serde_json::from_str(&raw)
+                .or_else(|_| serde_yaml_ng::from_str(&raw))
+                .map_err(|e| GcloudError::CommandError {
+                    command: ctx.command_dot_path.clone(),
+                    message: format!("Failed to parse policy file [{policy_path}]: {e}"),
+                })?;
+            if !parsed.is_object() {
+                return Err(GcloudError::CommandError {
+                    command: ctx.command_dot_path.clone(),
+                    message: format!(
+                        "Failed to parse policy file [{policy_path}]: Policy file must contain a YAML or JSON object."
+                    ),
+                });
+            }
+            Some(parsed)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
 
     // R20-S2-4: Read & parse declarative `IMPORT` `--source` BEFORE auth/network I/O so missing
     // or malformed source files fail closed locally before contacting auth/APIs.
@@ -1606,21 +1642,9 @@ pub fn execute_declarative(
             }
             continue;
         }
-        // Handle implicit `SET_IAM_POLICY` positional `POLICY_FILE` (JSON or YAML)
+        // Handle implicit `SET_IAM_POLICY` positional `POLICY_FILE` (JSON or YAML, preloaded before auth)
         if param.api_field == "__policy_file__" {
-            if let Some(policy_path) = pos_vals.last() {
-                let raw = std::fs::read_to_string(policy_path).map_err(|e| {
-                    GcloudError::CommandError {
-                        command: ctx.command_dot_path.clone(),
-                        message: format!("Unable to read policy file [{policy_path}]: {e}"),
-                    }
-                })?;
-                let mut parsed: Value = serde_json::from_str(&raw)
-                    .or_else(|_| serde_yaml_ng::from_str(&raw))
-                    .map_err(|e| GcloudError::CommandError {
-                        command: ctx.command_dot_path.clone(),
-                        message: format!("Failed to parse policy file [{policy_path}]: {e}"),
-                    })?;
+            if let Some(mut parsed) = preloaded_policy_obj.clone() {
                 let mut mask_fields: Vec<String> = parsed
                     .as_object()
                     .map(|m| m.keys().cloned().collect())
@@ -2337,8 +2361,10 @@ pub fn execute_declarative(
         }
     }
 
-    // R20-S2-4: Declarative `IMPORT` uses preloaded `--source`, honors `abort_if_equivalent`
-    // and `create_if_not_exists` (GET first -> 404 fallback to create_request, or abort if equal).
+    // R20-S2-4 + R21-S2-10: Declarative `IMPORT` uses preloaded `--source`, honors
+    // `abort_if_equivalent` (two-way mutable equivalence, exit 0) and `create_if_not_exists`
+    // (GET first -> 404 fallback to create_request, flowing into the shared LRO polling path).
+    let mut import_fallback_resp: Option<gcloud_http::HttpResponse> = None;
     if let Some(import_map) = preloaded_import_obj {
         let import_val = Value::Object(import_map.clone());
         if spec.import_create_if_not_exists || spec.import_abort_if_equivalent {
@@ -2392,38 +2418,43 @@ pub fn execute_declarative(
                         Some(&import_val),
                         None,
                     )?;
-                    if !c_resp.is_success() {
-                        return Err(format_api_error(&ctx.command_dot_path, &c_resp));
-                    }
-                    let c_json = c_resp.json().unwrap_or(Value::Object(Map::new()));
-                    let disp = DisplayOptions {
-                        format: ctx.flags.format.clone(),
-                        default_format: spec
-                            .output_format
-                            .clone()
-                            .unwrap_or_else(|| "yaml".to_string()),
-                        filter: ctx.flags.filter.clone(),
-                        flatten: ctx.flags.flatten.clone(),
-                        sort_by: ctx.flags.sort_by.clone(),
-                        limit: ctx.flags.limit,
-                        page_size: ctx.flags.page_size,
-                        uri: ctx.flags.uri,
-                    };
-                    return Ok(format_single(&c_json, &disp));
+                    import_fallback_resp = Some(c_resp);
                 }
             } else if get_resp.is_success()
                 && spec.import_abort_if_equivalent
                 && let Ok(existing) = get_resp.json()
                 && existing.as_object().is_some_and(|ex_map| {
-                    import_map
+                    const OUTPUT_ONLY_FIELDS: &[&str] = &[
+                        "name",
+                        "uid",
+                        "etag",
+                        "createTime",
+                        "updateTime",
+                        "deleteTime",
+                        "expireTime",
+                        "selfLink",
+                        "state",
+                        "reconciling",
+                        "satisfiesPzs",
+                        "satisfiesPzi",
+                    ];
+                    let import_subset = import_map
                         .iter()
-                        .all(|(k, v)| ex_map.get(k).is_some_and(|ev| ev == v))
+                        .all(|(k, v)| ex_map.get(k).is_some_and(|ev| ev == v));
+                    let existing_subset = ex_map.iter().all(|(k, ev)| {
+                        OUTPUT_ONLY_FIELDS.contains(&k.as_str())
+                            || import_map.get(k).is_some_and(|v| v == ev)
+                    });
+                    import_subset && existing_subset
                 })
             {
-                return Err(GcloudError::CommandError {
-                    command: ctx.command_dot_path.clone(),
-                    message: "Request not sent for resource: No changes detected.".into(),
-                });
+                let res_label = args
+                    .positionals
+                    .first()
+                    .map(|s| s.as_str())
+                    .unwrap_or("resource");
+                eprintln!("Request not sent for [{res_label}]: No changes detected.");
+                return Ok(String::new());
             }
         }
         if let Some(rf) = method.request_field.as_deref().filter(|f| !f.is_empty()) {
@@ -2891,14 +2922,18 @@ pub fn execute_declarative(
         }
         Ok(format_list(all_items, &disp))
     } else {
-        let resp = http.api_request(
-            ctx,
-            &method.http_method,
-            &url,
-            Some(&token),
-            body_to_send.as_ref(),
-            extra_headers.as_ref(),
-        )?;
+        let resp = if let Some(fb) = import_fallback_resp {
+            fb
+        } else {
+            http.api_request(
+                ctx,
+                &method.http_method,
+                &url,
+                Some(&token),
+                body_to_send.as_ref(),
+                extra_headers.as_ref(),
+            )?
+        };
         if !resp.is_success() {
             return Err(format_api_error(&ctx.command_dot_path, &resp));
         }

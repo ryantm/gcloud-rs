@@ -1,0 +1,83 @@
+suite = "round21_adversarial_parity"
+
+[[cases]]
+name = "r21_verbosity_validated_before_help"
+args = ["--verbosity=bogus", "--help"]
+
+[[cases]]
+name = "r21_format_deferred_on_help"
+args = ["help", "--format=bogusformat()"]
+
+[[cases]]
+name = "r21_config_get_empty_property_rejected"
+args = ["config", "get-value", ""]
+
+[[cases]]
+name = "r21_config_invalid_project_rejected_locally"
+args = ["config", "get-value", "core/project"]
+extra_env = { CLOUDSDK_CORE_PROJECT = "BAD_UPPER" }
+
+[[cases]]
+name = "r21_filter_container_ord_false"
+args = ["config", "configurations", "list", "--filter=properties>0", "--format=value(name)", "--verbosity=none"]
+
+[[cases]]
+name = "r21_filter_mid_token_quotes"
+args = ["config", "configurations", "list", "--filter=name=def\"ault\"", "--format=value(name)"]
+
+[[cases]]
+name = "r21_format_py_repr_single_quote_in_string"
+args = ["config", "configurations", "list", "--format=value(name.sub('default', \"bob's\").format('{0!r}'))"]
+
+[[cases]]
+name = "r21_format_table_title_escaped_quote"
+args = ["config", "configurations", "list", "--format=table[title='Bob\\'s Configs'](name)"]
+
+[[cases]]
+name = "r21_format_firstof_no_match_empty_string"
+args = ["config", "configurations", "list", "--format=json(firstof(missing_a, missing_b))"]
+
+[[cases]]
+name = "r21_format_double_tilde_sort_by"
+args = ["projects", "list", "--sort-by=~~projectId", "--format=value(projectId)"]
+use_token_file = true
+
+[[cases]]
+name = "r21_auth_print_access_token_json_uses_token_key"
+args = ["auth", "print-access-token", "--format=json"]
+use_token_file = true
+
+[[cases]]
+name = "r21_logging_read_uppercase_order"
+args = ["logging", "read", "--order=ASC", "--limit=2", "--format=json"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "r21_storage_ls_mutex_long_json"
+args = ["storage", "ls", "--long", "--json"]
+seed_project = "demo-proj"
+check_stderr = false
+
+[[cases]]
+name = "r21_pubsub_pull_mutex_limit_max_messages"
+args = ["beta", "pubsub", "subscriptions", "pull", "sub1", "--limit=2", "--max-messages=5"]
+seed_project = "demo-proj"
+
+[[cases]]
+name = "r21_asset_search_order_by_read_mask_page_size"
+args = ["asset", "search-all-resources", "--order-by=name", "--read-mask=name,assetType", "--page-size=5", "--format=json"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "r21_compute_subnets_list_network_limit"
+args = ["compute", "networks", "subnets", "list", "--network=default", "--limit=1", "--format=json"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "r21_dry_run_exits_zero_no_http"
+args = ["projects", "list"]
+extra_env = { CLOUDSDK_CORE_DRY_RUN = "1" }
+use_token_file = true

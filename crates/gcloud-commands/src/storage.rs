@@ -237,10 +237,22 @@ fn format_storage_ls_utc(rfc3339: &str) -> String {
     }
 }
 
+fn has_glob_meta(s: &str) -> bool {
+    s.contains('*') || s.contains('?') || (s.contains('[') && s.contains(']'))
+}
+
 fn storage_ls(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
     let want_json = args.bool_flag("json");
     let want_long = args.bool_flag("long");
     let want_full = args.bool_flag("full");
+    crate::reject_mutex_flags(
+        ctx,
+        &[
+            ("--long", want_long),
+            ("--full", want_full),
+            ("--json", want_json),
+        ],
+    )?;
     let want_buckets = args.bool_flag("buckets");
     let want_etag = args.bool_flag("etag");
     let readable_sizes = args.bool_flag("readable-sizes");
@@ -311,7 +323,7 @@ fn storage_ls(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
     let mut has_bucket_wildcard = false;
     for target in &args.positionals {
         let (bucket, prefix_opt) = strip_gs_bucket(ctx, target)?;
-        let is_b_wild = bucket.contains('*') || bucket.contains('?');
+        let is_b_wild = has_glob_meta(bucket);
         if is_b_wild {
             has_bucket_wildcard = true;
             parsed_targets.push((
@@ -1053,7 +1065,7 @@ fn buckets_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
                     message: format!("Expected cloud bucket URL, got: [{raw}]"),
                 });
             }
-            let is_wild = bucket.contains('*') || bucket.contains('?');
+            let is_wild = has_glob_meta(bucket);
             if is_wild {
                 has_wildcard = true;
             } else {
@@ -1205,6 +1217,66 @@ fn buckets_create(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandO
         if let Some(sc) = args.flag("default-storage-class") {
             body.insert("storageClass".into(), json!(sc));
         }
+        if let Some(kms) = args.flag("default-encryption-key") {
+            body.insert("encryption".into(), json!({ "defaultKmsKeyName": kms }));
+        }
+        if let Some(rp_raw) = args.flag("retention-period") {
+            let secs = gcloud_core::parse_duration_seconds(rp_raw, "s").map_err(|msg| {
+                GcloudError::InvalidArgument {
+                    command: ctx.command_dot_path.clone(),
+                    flag: "--retention-period".into(),
+                    message: msg,
+                }
+            })?;
+            body.insert(
+                "retentionPolicy".into(),
+                json!({ "retentionPeriod": (secs.round() as i64).to_string() }),
+            );
+        }
+        if let Some(place_raw) = args.flag("placement") {
+            let locs: Vec<&str> = place_raw
+                .split(',')
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !locs.is_empty() {
+                body.insert(
+                    "customPlacementConfig".into(),
+                    json!({ "dataLocations": locs }),
+                );
+            }
+        }
+        if let Some(rpo) = args.flag("recovery-point-objective") {
+            body.insert("rpo".into(), json!(rpo));
+        }
+        if args.has_flag("enable-autoclass") || args.has_flag("no-enable-autoclass") {
+            body.insert(
+                "autoclass".into(),
+                json!({ "enabled": args.bool_flag("enable-autoclass") }),
+            );
+        }
+        if let Some(sd_raw) = args.flag("soft-delete-duration") {
+            let secs = gcloud_core::parse_duration_seconds(sd_raw, "s").map_err(|msg| {
+                GcloudError::InvalidArgument {
+                    command: ctx.command_dot_path.clone(),
+                    flag: "--soft-delete-duration".into(),
+                    message: msg,
+                }
+            })?;
+            body.insert(
+                "softDeletePolicy".into(),
+                json!({ "retentionDurationSeconds": (secs.round() as i64).to_string() }),
+            );
+        }
+        let mut labels_map = serde_json::Map::new();
+        for raw_lbl in args.flag_values("labels") {
+            for (k, v) in crate::parse_dict_flag(ctx, "--labels", &raw_lbl)? {
+                labels_map.insert(k, json!(v));
+            }
+        }
+        if !labels_map.is_empty() {
+            body.insert("labels".into(), serde_json::Value::Object(labels_map));
+        }
         if !iam_cfg.is_empty() {
             body.insert(
                 "iamConfiguration".into(),
@@ -1281,14 +1353,15 @@ fn objects_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
             None => (None, false, None, None),
             Some(p) => {
                 if p.contains("**") {
-                    let pre = &p[..p.find(['*', '?']).unwrap_or(p.len())];
+                    let pre = &p[..p.find(['*', '?', '[']).unwrap_or(p.len())];
                     (
                         if pre.is_empty() { None } else { Some(pre) },
                         true,
                         None,
                         Some(p),
                     )
-                } else if let Some(wild_pos) = p.find(['*', '?']) {
+                } else if has_glob_meta(p) {
+                    let wild_pos = p.find(['*', '?', '[']).unwrap_or(p.len());
                     let pre = &p[..wild_pos];
                     let has_slash_after_wild = p[wild_pos..].contains('/');
                     (
@@ -1501,7 +1574,7 @@ fn storage_cat(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutp
         })?;
         let (obj_name, generation) = split_object_generation(obj);
         let enc_bucket = validate_and_encode_bucket(ctx, bucket)?;
-        if obj_name.contains('*') || obj_name.contains('?') {
+        if has_glob_meta(obj_name) {
             planned.push(CatTarget::Wildcard {
                 bucket: bucket.to_string(),
                 enc_bucket,

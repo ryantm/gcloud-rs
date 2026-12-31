@@ -205,7 +205,21 @@ fn validate_format_depth(fmt: &str, depth: usize) -> Result<(), String> {
             "Unexpected trailing characters [{trailing}] in format [{trimmed}]."
         ));
     }
-    let _ = parsed_key_only;
+    if !parsed_key_only.trim().is_empty() {
+        let ko_cols = split_top_level_preserving_empty(&parsed_key_only, ',');
+        if ko_cols.is_empty() || ko_cols.iter().any(|c| c.trim().is_empty()) {
+            return Err(format!("Non-empty key name expected [{trimmed}]."));
+        }
+        for raw_col in &ko_cols {
+            validate_key_attributes(raw_col, trimmed)?;
+            let expr_part = projection::split_top_level(raw_col, ':')
+                .into_iter()
+                .next()
+                .unwrap_or_default();
+            projection::validate_transform_calls_in_expr(&expr_part)
+                .map_err(|e| format!("{e} in format [{trimmed}]."))?;
+        }
+    }
     for attr in &parsed_attrs {
         if let Some((k, v)) = attr.split_once('=')
             && matches!(k.trim(), "terminator" | "separator" | "delimiter")
@@ -246,7 +260,24 @@ fn validate_format_depth(fmt: &str, depth: usize) -> Result<(), String> {
         if raw_cols.is_empty() || raw_cols.iter().any(|c| c.trim().is_empty()) {
             return Err(format!("Non-empty key name expected [{trimmed}]."));
         }
-        if parsed_name != "multi" {
+        if parsed_name == "multi" {
+            for raw_col in &raw_cols {
+                let segs = projection::split_top_level(raw_col, ':');
+                let expr_part = segs.first().cloned().unwrap_or_default();
+                projection::validate_transform_calls_in_expr(&expr_part)
+                    .map_err(|e| format!("{e} in format [{trimmed}]."))?;
+                // Validate any key attributes other than `format=...` on multi() columns.
+                let non_fmt_segs: Vec<String> = segs
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(idx, s)| *idx == 0 || !s.trim().starts_with("format="))
+                    .map(|(_, s)| s)
+                    .collect();
+                if non_fmt_segs.len() > 1 {
+                    validate_key_attributes(&non_fmt_segs.join(":"), trimmed)?;
+                }
+            }
+        } else {
             for raw_col in &raw_cols {
                 validate_key_attributes(raw_col, trimmed)?;
                 let expr_part = projection::split_top_level(raw_col, ':')
@@ -541,7 +572,7 @@ fn expand_aliases_in_filter(
     }
     let mut out = expr.to_string();
     for (alias, entry) in aliases {
-        let real_expr = &entry.expr;
+        let real_expr = &entry.key;
         // Replace bare alias identifiers followed by optional whitespace + filter operator, or `.`
         let mut rebuilt = String::with_capacity(out.len());
         let bytes = out.as_bytes();
@@ -608,6 +639,7 @@ fn expand_aliases_in_format(
     if !trailing.trim().is_empty() || (inner.is_empty() && key_only.is_empty()) {
         return fmt.to_string();
     }
+    let is_structured_fmt = matches!(name.as_str(), "json" | "yaml");
     let rewrite_cols = |cols_str: &str| -> String {
         projection::split_top_level(cols_str, ',')
             .into_iter()
@@ -619,12 +651,19 @@ fn expand_aliases_in_format(
                 let trimmed_first = first.trim();
                 let has_explicit_label =
                     segs.iter().skip(1).any(|s| s.trim().starts_with("label="));
+                let pick_alias_expr = |mapped: &DefaultAlias| -> String {
+                    if is_structured_fmt && !mapped.expr.contains(".always()") {
+                        mapped.key.clone()
+                    } else {
+                        mapped.expr.clone()
+                    }
+                };
                 let (expanded, inherited_label) = if let Some(mapped) = aliases.get(trimmed_first) {
-                    (mapped.expr.clone(), mapped.label.clone())
+                    (pick_alias_expr(mapped), mapped.label.clone())
                 } else if let Some((head, tail)) = trimmed_first.split_once('.')
                     && let Some(mapped) = aliases.get(head)
                 {
-                    (format!("{}.{tail}", mapped.expr), None)
+                    (format!("{}.{tail}", pick_alias_expr(mapped)), None)
                 } else {
                     return raw;
                 };
@@ -795,10 +834,17 @@ pub fn format_list(mut items: Vec<Value>, opts: &DisplayOptions) -> String {
         .sort_by
         .iter()
         .map(|k| {
-            if let Some(stripped) = k.strip_prefix('~') {
-                format!("~{}", expand_aliases_in_key(stripped, &def_aliases))
+            let desc = k.starts_with('~');
+            let base = k.trim_start_matches('~').replace("[]", "[0]");
+            let expanded = if is_table_fmt {
+                expand_aliases_in_key(&base, &def_aliases)
             } else {
-                expand_aliases_in_key(k, &def_aliases)
+                base
+            };
+            if desc {
+                format!("~{expanded}")
+            } else {
+                expanded
             }
         })
         .collect();
@@ -1125,21 +1171,23 @@ fn render_items_depth(
                             } else {
                                 col.key.clone()
                             };
+                            let alias_entry = DefaultAlias {
+                                expr: expr_part.clone(),
+                                key: base_key.clone(),
+                                label: if col.explicit_label {
+                                    Some(col.label.clone())
+                                } else {
+                                    None
+                                },
+                            };
+                            if col.explicit_label && !col.label.is_empty() && !expr_part.is_empty()
+                            {
+                                alias_map.insert(col.label.clone(), alias_entry.clone());
+                            }
                             if let Some(a) = col.alias
                                 && !expr_part.is_empty()
                             {
-                                alias_map.insert(
-                                    a,
-                                    DefaultAlias {
-                                        expr: expr_part.clone(),
-                                        key: base_key.clone(),
-                                        label: if col.explicit_label {
-                                            Some(col.label.clone())
-                                        } else {
-                                            None
-                                        },
-                                    },
-                                );
+                                alias_map.insert(a, alias_entry);
                             }
                             if col.sort_order.is_some() && !col.key.is_empty() {
                                 let sk = if col.reverse {
@@ -1760,13 +1808,22 @@ fn py_repr_value(v: &Value) -> String {
         Value::Bool(b) => if *b { "True" } else { "False" }.to_string(),
         Value::Number(n) => n.to_string(),
         Value::String(s) => {
-            let escaped = s
-                .replace('\\', "\\\\")
-                .replace('\'', "\\'")
-                .replace('\n', "\\n")
-                .replace('\r', "\\r")
-                .replace('\t', "\\t");
-            format!("'{escaped}'")
+            if s.contains('\'') && !s.contains('"') {
+                let escaped = s
+                    .replace('\\', "\\\\")
+                    .replace('\n', "\\n")
+                    .replace('\r', "\\r")
+                    .replace('\t', "\\t");
+                format!("\"{escaped}\"")
+            } else {
+                let escaped = s
+                    .replace('\\', "\\\\")
+                    .replace('\'', "\\'")
+                    .replace('\n', "\\n")
+                    .replace('\r', "\\r")
+                    .replace('\t', "\\t");
+                format!("'{escaped}'")
+            }
         }
         Value::Array(arr) => {
             let parts: Vec<String> = arr.iter().map(py_repr_value).collect();
@@ -2176,9 +2233,7 @@ fn collect_flattened_triples(val: &Value, prefix: &str, out: &mut Vec<(String, S
         }
         other => {
             let s = projection::scalar_to_string(other);
-            if !s.is_empty() {
-                out.push((camel_to_snake_key(prefix), prefix.to_string(), s));
-            }
+            out.push((camel_to_snake_key(prefix), prefix.to_string(), s));
         }
     }
 }
@@ -2210,7 +2265,7 @@ fn render_flattened_projected(
         for item in items {
             let mut pairs: Vec<(String, String)> = Vec::new();
             collect_flattened_pairs(item, "", &mut pairs);
-            pairs.sort_by(|a, b| a.0.cmp(&b.0));
+            pairs.sort_by(|a, b| compare_flattened_keys(&a.0, &b.0));
             if pairs.is_empty() {
                 continue;
             }
@@ -2277,7 +2332,7 @@ fn render_flattened_projected(
                 }
             }
         }
-        triples.sort_by(|a, b| a.0.cmp(&b.0));
+        triples.sort_by(|a, b| compare_flattened_keys(&a.0, &b.0));
         if triples.is_empty() {
             if is_list {
                 out.push_str("---\n");
@@ -2660,7 +2715,7 @@ fn render_table(
                 Some(None)
             } else {
                 a.strip_prefix("title=")
-                    .map(|s| Some(strip_one_quote_pair(s).to_string()))
+                    .map(|s| Some(unescape_format_attr(s)))
             }
         })
         .flatten();
@@ -2714,7 +2769,7 @@ fn render_table(
             })
             .collect();
         sort_cols.sort_by_key(|x| x.0);
-        if !sort_cols.is_empty() {
+        if !sort_cols.is_empty() || !sort_by.is_empty() {
             rows.sort_by(|(orig_a, a), (orig_b, b)| {
                 for key in sort_by {
                     let (desc, field) = if let Some(k) = key.strip_prefix('~') {
@@ -3161,6 +3216,8 @@ fn unescape_format_attr(s: &str) -> String {
                 Some('t') => out.push('\t'),
                 Some('r') => out.push('\r'),
                 Some('\\') => out.push('\\'),
+                Some('\'') => out.push('\''),
+                Some('"') => out.push('"'),
                 Some(other) => {
                     out.push('\\');
                     out.push(other);
@@ -3753,12 +3810,44 @@ fn escape_flattened_value(s: &str) -> String {
     out
 }
 
+fn compare_flattened_keys(a: &str, b: &str) -> std::cmp::Ordering {
+    let mut ia = 0usize;
+    let mut ib = 0usize;
+    let ba = a.as_bytes();
+    let bb = b.as_bytes();
+    while ia < ba.len() && ib < bb.len() {
+        if ba[ia] == b'[' && bb[ib] == b'[' {
+            let ea = a[ia + 1..].find(']').map(|p| ia + 1 + p);
+            let eb = b[ib + 1..].find(']').map(|p| ib + 1 + p);
+            if let (Some(ea), Some(eb)) = (ea, eb)
+                && let (Ok(na), Ok(nb)) =
+                    (a[ia + 1..ea].parse::<u64>(), b[ib + 1..eb].parse::<u64>())
+            {
+                let ord = na.cmp(&nb);
+                if ord != std::cmp::Ordering::Equal {
+                    return ord;
+                }
+                ia = ea + 1;
+                ib = eb + 1;
+                continue;
+            }
+        }
+        let ord = ba[ia].cmp(&bb[ib]);
+        if ord != std::cmp::Ordering::Equal {
+            return ord;
+        }
+        ia += 1;
+        ib += 1;
+    }
+    ba.len().cmp(&bb.len())
+}
+
 fn render_flattened_unprojected(items: &[Value], is_list: bool) -> String {
     let mut out = String::new();
     for item in items {
         let mut pairs: Vec<(String, String)> = Vec::new();
         collect_flattened_pairs(item, "", &mut pairs);
-        pairs.sort_by(|a, b| a.0.cmp(&b.0));
+        pairs.sort_by(|a, b| compare_flattened_keys(&a.0, &b.0));
         if pairs.is_empty() {
             continue;
         }

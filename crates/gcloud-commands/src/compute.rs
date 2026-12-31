@@ -136,7 +136,13 @@ fn api_list_aggregated_with_headers(
     hdrs: Option<&IndexMap<String, String>>,
 ) -> Result<Vec<Value>> {
     const MAX_LIST_PAGES: usize = 10_000;
-    let max_results = ctx.flags.page_size.unwrap_or(500).min(500).to_string();
+    let max_results = match (ctx.flags.page_size, ctx.flags.limit) {
+        (Some(ps), Some(lim)) => ps.min(lim).min(500),
+        (Some(ps), None) => ps.min(500),
+        (None, Some(lim)) => lim.min(500),
+        (None, None) => 500,
+    }
+    .to_string();
     let allow_partial_error = ctx
         .config
         .get_validated_bool("compute", "allow_partial_error", &ctx.flags, true)
@@ -145,7 +151,8 @@ fn api_list_aggregated_with_headers(
         && ctx.flags.sort_by.is_empty()
         && ctx.flags.flatten.is_empty()
         && args.positionals.is_empty()
-        && args.flag("regexp").is_none();
+        && args.flag("regexp").is_none()
+        && args.flag("network").is_none();
     let mut all = Vec::new();
     let mut page_token: Option<String> = None;
     let mut seen_tokens: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -1150,6 +1157,9 @@ fn firewalls_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandO
     );
     let mut out = format_compute_list(ctx, args, re.as_ref(), items, &opts);
     if is_default_table && ctx.user_output_enabled() {
+        if out.stdout.is_empty() {
+            out.stderr.clear();
+        }
         out.stderr.push_str(
             "\nTo show all fields of the firewall, please show in JSON format: --format=json\nTo show all fields in table format, please see the examples in --help.\n",
         );

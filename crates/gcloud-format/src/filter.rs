@@ -955,28 +955,34 @@ fn eval_term(res: &Value, term: &str) -> bool {
 
 fn unquote_unescape(s: &str) -> String {
     let s = s.trim();
-    let quote = if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
-        Some('"')
-    } else if s.len() >= 2 && s.starts_with('\'') && s.ends_with('\'') {
-        Some('\'')
-    } else {
-        None
-    };
-    let Some(q) = quote else {
-        return s.to_string();
-    };
-    let inner = &s[1..s.len() - 1];
-    let mut out = String::with_capacity(inner.len());
-    let mut chars = inner.chars();
+    // Upstream `core/resource/lexer.py:Token`: supports mid-token quotes (`al"pha"`),
+    // adjacent quoted segments (`"al""pha"`), and backslash escapes both inside and outside quotes.
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    let mut in_quote: Option<char> = None;
     while let Some(c) = chars.next() {
-        if c == '\\' {
-            if let Some(next_c) = chars.next() {
-                if next_c == q || next_c == '\\' {
-                    out.push(next_c);
+        if let Some(q) = in_quote {
+            if c == '\\' {
+                if let Some(next_c) = chars.next() {
+                    if next_c == q || next_c == '\\' {
+                        out.push(next_c);
+                    } else {
+                        out.push('\\');
+                        out.push(next_c);
+                    }
                 } else {
                     out.push('\\');
-                    out.push(next_c);
                 }
+            } else if c == q {
+                in_quote = None;
+            } else {
+                out.push(c);
+            }
+        } else if c == '"' || c == '\'' {
+            in_quote = Some(c);
+        } else if c == '\\' {
+            if let Some(next_c) = chars.next() {
+                out.push(next_c);
             } else {
                 out.push('\\');
             }
@@ -1250,10 +1256,21 @@ fn value_matches_eq(val: &Value, rhs: &str) -> bool {
             }
             numeric_operand_matches(val, rhs)
         }
-        Value::Object(map) => map.iter().any(|(k, v)| {
-            normalize_for_search(k) == normalize_for_search_impl(rhs, false)
-                || value_matches_eq(v, rhs)
-        }),
+        Value::Object(map) => {
+            let norm_rhs = normalize_for_search_impl(rhs, false);
+            map.iter().any(|(k, v)| {
+                if normalize_for_search(k) == norm_rhs {
+                    return true;
+                }
+                match v {
+                    Value::Object(_) | Value::Array(_) => {
+                        let s = value_to_string(v);
+                        s.eq_ignore_ascii_case(rhs) || normalize_for_search(&s) == norm_rhs
+                    }
+                    _ => value_matches_eq(v, rhs),
+                }
+            })
+        }
         Value::Array(arr) => arr.iter().any(|item| value_matches_eq(item, rhs)),
         Value::String(s) => {
             let norm_rhs = normalize_for_search_impl(rhs, false);
@@ -1434,6 +1451,7 @@ fn compare_ord(val: &Value, rhs: &str, op: &str) -> bool {
                 value_to_string(val).as_str().cmp(rhs)
             }
         }
+        Value::Object(_) | Value::Array(_) => return false,
         _ => {
             let s = value_to_string(val);
             if let (Ok(a), Some(bv)) = (s.parse::<i128>(), parse_bool_i128(rhs)) {

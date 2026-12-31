@@ -85,6 +85,7 @@ where
             }
             out.exit_code
         }
+        Err(GcloudError::DryRun) => 0,
         Err(err) => {
             let _ = writeln!(std::io::stderr(), "{err}");
             err.exit_code()
@@ -134,6 +135,7 @@ fn validate_global_flags(
     global: &GlobalFlags,
     meta: &ParseMeta,
     spec: Option<&gcloud_registry::DeclarativeCommandSpec>,
+    check_format: bool,
 ) -> gcloud_core::Result<()> {
     let active_track = if dot_path.starts_with("gcloud.alpha.") {
         ReleaseTrack::Alpha
@@ -352,7 +354,8 @@ fn validate_global_flags(
             args: format!("--filter={flt}"),
         });
     }
-    if let Some(ref fmt) = global.format
+    if check_format
+        && let Some(ref fmt) = global.format
         && let Err(msg) = gcloud_format::validate_format(fmt)
     {
         return Err(GcloudError::CommandError {
@@ -430,7 +433,7 @@ fn execute_parsed(
                 args: bad.join(" "),
             });
         }
-        validate_global_flags(root_dot, None, &global_flags, &meta, None)?;
+        validate_global_flags(root_dot, None, &global_flags, &meta, None, false)?;
         // Bare `gcloud` (no args) exits 2 with exact upstream stderr listing.
         if track == ReleaseTrack::Ga
             && let Some(bare) = get_help_archive().get_page("__bare__")
@@ -488,7 +491,7 @@ fn execute_parsed(
                     args: bad.join(" "),
                 });
             }
-            validate_global_flags(&track_dot, Some("topic"), &global_flags, &meta, None)?;
+            validate_global_flags(&track_dot, Some("topic"), &global_flags, &meta, None, false)?;
             let reg = get_registry();
             if let Some(group) = reg.get_group("topic") {
                 return Ok(CommandOutput {
@@ -514,7 +517,14 @@ fn execute_parsed(
             }
         };
         let topic_dot = format!("{track_dot}.{}", cmd_tokens[1]);
-        validate_global_flags(&topic_dot, Some(&cmd_tokens[1]), &global_flags, &meta, None)?;
+        validate_global_flags(
+            &topic_dot,
+            Some(&cmd_tokens[1]),
+            &global_flags,
+            &meta,
+            None,
+            false,
+        )?;
         if !meta.unknown_short_flags.is_empty()
             || !cmd_args.flags.is_empty()
             || !cmd_args.positionals.is_empty()
@@ -554,7 +564,7 @@ fn execute_parsed(
                 args: bad.join(" "),
             });
         }
-        validate_global_flags(help_dot, Some("help"), &global_flags, &meta, None)?;
+        validate_global_flags(help_dot, Some("help"), &global_flags, &meta, None, false)?;
         // Support `gcloud help -- SEARCH_TERMS` advertised in every CLI error
         if cmd_tokens.len() == 1 && !cmd_args.positionals.is_empty() {
             return Ok(search_help_terms(&cmd_args.positionals));
@@ -612,6 +622,7 @@ fn execute_parsed(
             &global_flags,
             &meta,
             None,
+            true,
         )?;
         validate_native_flags(&effective_dot, track, &token_refs[..native_len], &full_args)?;
         validate_native_arity(
@@ -703,6 +714,7 @@ fn execute_parsed(
                     &global_flags,
                     &meta,
                     Some(spec),
+                    true,
                 )?;
                 validate_declarative_flags(
                     &effective_dot,
@@ -781,6 +793,7 @@ fn execute_parsed(
                     &global_flags,
                     &meta,
                     None,
+                    true,
                 )?;
                 return Err(GcloudError::CommandError {
                     command: effective_dot,
@@ -844,6 +857,7 @@ fn execute_parsed(
             &global_flags,
             &meta,
             None,
+            false,
         )?;
         return Ok(CommandOutput {
             stdout: String::new(),
@@ -1264,6 +1278,9 @@ fn validate_native_flags(
                     }
                 }
             }
+        } else if (1..cmd.len()).any(|k| is_group_level_flag(&cmd[..k].join(" "), flag)) {
+            // Ancestor group-level flags (e.g. `run services --platform`, `components --sdk-root-override`)
+            // are inherited by every subcommand both before and after the leaf command.
         } else if m.find_flag_any_track(flag).is_some() {
             return Err(GcloudError::UnrecognizedArguments {
                 command: dot_path.to_string(),
@@ -1798,6 +1815,77 @@ fn split_gcloud_list(raw: &str) -> Vec<String> {
         .collect()
 }
 
+/// Map upstream single-character short flags across non-storage commands and groups
+/// (extracted from SDK 594.0.0 `surface/` and `command_lib/`). Returns `(long_name, is_bool)`.
+fn lookup_non_storage_short_flag(
+    cmd: &[String],
+    track: ReleaseTrack,
+    ch: char,
+) -> Option<(&'static str, bool)> {
+    let top = cmd.first().map(|s| s.as_str())?;
+    let second = cmd.get(1).map(|s| s.as_str());
+    let third = cmd.get(2).map(|s| s.as_str());
+    let accepts_flag = |flag_name: &str| -> bool {
+        lookup_native_flag_is_bool(cmd, track, flag_name).is_some()
+            || lookup_declarative_flag_is_bool(cmd, track, flag_name).is_some()
+            || (1..=cmd.len()).any(|k| is_group_level_flag(&cmd[..k].join(" "), flag_name))
+    };
+    match (top, ch) {
+        ("compute", 'r')
+            if lookup_declarative_flag_is_bool(cmd, track, "regexp") == Some(false) =>
+        {
+            Some(("regexp", false))
+        }
+        ("dns", 'z') => Some(("zone", false)),
+        ("container", 'z') => Some(("zone", false)),
+        ("container", 'm') if accepts_flag("machine-type") => Some(("machine-type", false)),
+        ("container", 'u') if accepts_flag("username") => Some(("username", false)),
+        ("sql", 'i') if accepts_flag("instance") => Some(("instance", false)),
+        ("sql", 'd') if accepts_flag("database") => Some(("database", false)),
+        ("sql", 'u') if second == Some("connect") || accepts_flag("user") => Some(("user", false)),
+        ("sql", 'p') if second == Some("instances") && third == Some("patch") => {
+            Some(("pricing-plan", false))
+        }
+        ("sql", 't') if second == Some("export") || third == Some("export") => {
+            Some(("table", false))
+        }
+        ("sql", 't') if accepts_flag("tier") => Some(("tier", false)),
+        ("app", 's') if accepts_flag("service") => Some(("service", false)),
+        ("app", 'v')
+            if second == Some("deploy")
+                || second == Some("browse")
+                || second == Some("open-console")
+                || second == Some("instances")
+                || (second == Some("services") && third == Some("browse"))
+                || accepts_flag("version") =>
+        {
+            Some(("version", false))
+        }
+        ("app", 'l') if second == Some("open-console") => Some(("logs", true)),
+        ("dataproc", 'z') if accepts_flag("zone") => Some(("zone", false)),
+        ("dataproc", 'e') if second == Some("jobs") && third == Some("submit") => {
+            Some(("execute", false))
+        }
+        ("dataproc", 'f') if second == Some("jobs") && third == Some("submit") => {
+            Some(("file", false))
+        }
+        ("builds", 't') if second == Some("submit") || accepts_flag("tag") => Some(("tag", false)),
+        ("alloydb", 'd') if second == Some("connect") || accepts_flag("database") => {
+            Some(("database", false))
+        }
+        ("alloydb", 'u') if second == Some("connect") || accepts_flag("user") => {
+            Some(("user", false))
+        }
+        ("docker", 'a') => Some(("authorize-only", true)),
+        ("docker", 's') => Some(("server", false)),
+        ("endpoints", 'f') if second == Some("services") && third == Some("deploy") => {
+            Some(("force", true))
+        }
+        ("run", 'd') if accepts_flag("debug") => Some(("debug", true)),
+        _ => None,
+    }
+}
+
 /// Pre-scan non-flag tokens so declarative boolean flags appearing before command tokens
 /// (including via `--flags-file`) can still look up their schema arity without swallowing the group token.
 fn prescan_cmd_tokens(args: &[String]) -> Vec<String> {
@@ -1850,61 +1938,70 @@ fn prescan_cmd_tokens(args: &[String]) -> Vec<String> {
             continue;
         }
         if tok.starts_with('-') && tok.len() >= 2 {
-            let takes_short_val = !tok.contains('=')
-                && ((tok == "-r"
-                    && out.len() >= 2
-                    && out[0] == "compute"
-                    && out.last().map(|s| s.as_str()) == Some("list"))
-                    || (tok == "-r" && out.len() >= 2 && out[0] == "storage" && out[1] == "cat")
-                    || (matches!(tok.as_str(), "-l" | "-c" | "-s" | "-k")
-                        && out.len() >= 3
-                        && out[0] == "storage"
-                        && out[1] == "buckets"
-                        && out[2] == "create")
-                    || (matches!(tok.as_str(), "-e" | "-X")
+            let short_non_storage_takes_val = !tok.contains('=')
+                && tok.len() == 2
+                && lookup_non_storage_short_flag(&out, track, tok.as_bytes()[1] as char)
+                    .is_some_and(|(_, is_bool)| !is_bool);
+            let takes_short_val = short_non_storage_takes_val
+                || (!tok.contains('=')
+                    && ((tok == "-r"
                         && out.len() >= 2
-                        && out[0] == "storage"
-                        && out[1] == "du")
-                    || (tok == "-s"
-                        && out.len() >= 3
-                        && out[0] == "app"
-                        && out[1] == "versions"
-                        && out[2] == "list")
-                    || (tok == "-x" && out.len() >= 2 && out[0] == "storage" && out[1] == "rsync")
-                    || (tok == "-s"
-                        && out.len() >= 3
-                        && out[0] == "storage"
-                        && out[1] == "objects"
-                        && out[2] == "update")
-                    || (matches!(tok.as_str(), "-s" | "-a" | "-z" | "-j" | "-L")
-                        && out.len() >= 2
-                        && out[0] == "storage"
-                        && matches!(out[1].as_str(), "cp" | "mv"))
-                    || (tok == "-u"
-                        && out.len() >= 3
-                        && out[0] == "storage"
-                        && out[1] == "hmac"
-                        && out[2] == "list")
-                    || (tok == "-e"
-                        && out.len() >= 3
-                        && out[0] == "storage"
-                        && out[1] == "hmac"
-                        && out[2] == "update")
-                    || (matches!(tok.as_str(), "-d" | "-m" | "-p" | "-r")
-                        && out.len() >= 2
-                        && out[0] == "storage"
-                        && out[1] == "sign-url")
-                    || (matches!(tok.as_str(), "-m" | "-e" | "-p" | "-f" | "-t")
-                        && out.len() >= 4
-                        && out[0] == "storage"
-                        && out[1] == "buckets"
-                        && out[2] == "notifications"
-                        && out[3] == "create")
-                    || (tok == "-e"
-                        && out.len() >= 3
-                        && out[0] == "storage"
-                        && matches!(out[1].as_str(), "buckets" | "objects" | "managed-folders")
-                        && out[2] == "set-iam-policy"));
+                        && out[0] == "compute"
+                        && out.last().map(|s| s.as_str()) == Some("list"))
+                        || (tok == "-r"
+                            && out.len() >= 2
+                            && out[0] == "storage"
+                            && out[1] == "cat")
+                        || (matches!(tok.as_str(), "-l" | "-c" | "-s" | "-k")
+                            && out.len() >= 3
+                            && out[0] == "storage"
+                            && out[1] == "buckets"
+                            && out[2] == "create")
+                        || (matches!(tok.as_str(), "-e" | "-X")
+                            && out.len() >= 2
+                            && out[0] == "storage"
+                            && out[1] == "du")
+                        || (tok == "-x"
+                            && out.len() >= 2
+                            && out[0] == "storage"
+                            && out[1] == "rsync")
+                        || (tok == "-s"
+                            && out.len() >= 3
+                            && out[0] == "storage"
+                            && out[1] == "objects"
+                            && out[2] == "update")
+                        || (matches!(tok.as_str(), "-s" | "-a" | "-z" | "-j" | "-L")
+                            && out.len() >= 2
+                            && out[0] == "storage"
+                            && matches!(out[1].as_str(), "cp" | "mv"))
+                        || (tok == "-u"
+                            && out.len() >= 3
+                            && out[0] == "storage"
+                            && out[1] == "hmac"
+                            && out[2] == "list")
+                        || (tok == "-e"
+                            && out.len() >= 3
+                            && out[0] == "storage"
+                            && out[1] == "hmac"
+                            && out[2] == "update")
+                        || (matches!(tok.as_str(), "-d" | "-m" | "-p" | "-r")
+                            && out.len() >= 2
+                            && out[0] == "storage"
+                            && out[1] == "sign-url")
+                        || (matches!(tok.as_str(), "-m" | "-e" | "-p" | "-f" | "-t")
+                            && out.len() >= 4
+                            && out[0] == "storage"
+                            && out[1] == "buckets"
+                            && out[2] == "notifications"
+                            && out[3] == "create")
+                        || (tok == "-e"
+                            && out.len() >= 3
+                            && out[0] == "storage"
+                            && matches!(
+                                out[1].as_str(),
+                                "buckets" | "objects" | "managed-folders"
+                            )
+                            && out[2] == "set-iam-policy")));
             if takes_short_val {
                 i += 2;
                 continue;
@@ -1986,7 +2083,12 @@ fn parse_argv(
         let is_storage_cp_mv_toks = cmd_tokens.len() >= 2
             && cmd_tokens[0] == "storage"
             && matches!(cmd_tokens[1].as_str(), "cp" | "mv");
-        if (tok == "-v" && !is_storage_cp_mv_toks) || tok == "--version" {
+        let short_v_is_cmd_flag = tok == "-v"
+            && !cmd_tokens.is_empty()
+            && lookup_non_storage_short_flag(&cmd_tokens, track, 'v')
+                .or_else(|| lookup_non_storage_short_flag(&prescanned, track, 'v'))
+                .is_some();
+        if (tok == "-v" && !is_storage_cp_mv_toks && !short_v_is_cmd_flag) || tok == "--version" {
             let version_is_value_param = !cmd_tokens.is_empty()
                 && lookup_declarative_flag_is_bool(&cmd_tokens, track, "version")
                     .or_else(|| lookup_declarative_flag_is_bool(&prescanned, track, "version"))
@@ -2386,6 +2488,42 @@ fn parse_argv(
                 && effective_tokens[0] == "app"
                 && effective_tokens[1] == "versions"
                 && effective_tokens[2] == "list";
+            // Non-storage command/group short flags (`-z`, `-i`, `-d`, `-t`, `-u`, `-p`, `-m`, `-s`, `-v`, `-l`, `-e`, `-f`, `-a`, `-r`)
+            let (short_head, short_eq_val) = match tok.split_once('=') {
+                Some((h, v)) => (h, Some(v)),
+                None => (tok.as_str(), None),
+            };
+            if short_head.len() == 2
+                && let Some((long_name, is_bool)) = lookup_non_storage_short_flag(
+                    effective_tokens,
+                    track,
+                    short_head.as_bytes()[1] as char,
+                )
+            {
+                let err_cmd = resolve_command_dot_path(track, &cmd_tokens, &prescanned);
+                if is_bool {
+                    if let Some(v) = short_eq_val {
+                        return Err(GcloudError::InvalidArgument {
+                            command: err_cmd,
+                            flag: short_head.to_string(),
+                            message: format!("ignored explicit argument '{v}'"),
+                        });
+                    }
+                    meta.cmd_flag_positions
+                        .push((cmd_tokens.len(), long_name.to_string()));
+                    cmd_args.push_flag(long_name.to_string(), "true".to_string());
+                } else {
+                    let v = match short_eq_val {
+                        Some(v) => v.to_string(),
+                        None => take_flag_val(&err_cmd, long_name, None, args, &mut i)?,
+                    };
+                    meta.cmd_flag_positions
+                        .push((cmd_tokens.len(), long_name.to_string()));
+                    cmd_args.push_flag(long_name.to_string(), v);
+                }
+                i += 1;
+                continue;
+            }
             // Value-taking single-char short flags (`-x VAL` or `-x=VAL`)
             let is_compute_list_with_regexp = effective_tokens.len() >= 2
                 && effective_tokens[0] == "compute"

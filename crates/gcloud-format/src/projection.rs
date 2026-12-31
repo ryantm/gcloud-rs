@@ -119,6 +119,7 @@ pub enum Transform {
         replacement: String,
         count: usize,
         ignorecase: bool,
+        invalid_count: bool,
     },
     Split {
         sep: String,
@@ -355,9 +356,9 @@ pub fn column_enabled_by_if(col: &ColumnSpec) -> bool {
                     && inner
                         .chars()
                         .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.');
-                let matched = if is_bare_key {
+                let final_ok = if is_bare_key {
                     let norm = inner.replace('-', "_");
-                    lookup_single(&flags, inner)
+                    let matched = lookup_single(&flags, inner)
                         .or_else(|| lookup_single(&flags, &norm))
                         .is_some_and(|v| match v {
                             Value::Null => false,
@@ -366,11 +367,11 @@ pub fn column_enabled_by_if(col: &ColumnSpec) -> bool {
                             Value::Array(a) => !a.is_empty(),
                             Value::Object(m) => !m.is_empty(),
                             Value::Number(n) => n.as_f64().unwrap_or(0.0) != 0.0,
-                        })
+                        });
+                    if neg { !matched } else { matched }
                 } else {
-                    crate::filter::matches_filter(&flags, inner)
+                    crate::filter::matches_filter(&flags, e)
                 };
-                let final_ok = if neg { !matched } else { matched };
                 if !final_ok {
                     return false;
                 }
@@ -980,6 +981,7 @@ fn parse_transform(s: &str) -> Option<Transform> {
             let mut replacement = String::new();
             let mut count = 0usize;
             let mut ignorecase = true;
+            let mut invalid_count = false;
             let mut pos_idx = 0usize;
             for kv in split_top_level(args_str, ',') {
                 let kv = kv.trim();
@@ -991,7 +993,13 @@ fn parse_transform(s: &str) -> Option<Transform> {
                 } else if let Some(v) = kv.strip_prefix("replacement=") {
                     replacement = unquote_unescape(v);
                 } else if let Some(v) = kv.strip_prefix("count=") {
-                    count = unquote(v).parse::<usize>().unwrap_or(0);
+                    let uq = unquote(v);
+                    if !uq.is_empty() {
+                        match uq.parse::<usize>() {
+                            Ok(n) => count = n,
+                            Err(_) => invalid_count = true,
+                        }
+                    }
                 } else if let Some(v) = kv.strip_prefix("ignorecase=") {
                     let low = unquote(v).to_ascii_lowercase();
                     ignorecase = !matches!(low.as_str(), "false" | "0" | "no");
@@ -999,7 +1007,15 @@ fn parse_transform(s: &str) -> Option<Transform> {
                     match pos_idx {
                         0 => pattern = unquote_unescape(kv),
                         1 => replacement = unquote_unescape(kv),
-                        2 => count = unquote(kv).parse::<usize>().unwrap_or(0),
+                        2 => {
+                            let uq = unquote(kv);
+                            if !uq.is_empty() {
+                                match uq.parse::<usize>() {
+                                    Ok(n) => count = n,
+                                    Err(_) => invalid_count = true,
+                                }
+                            }
+                        }
                         3 => {
                             let low = unquote(kv).to_ascii_lowercase();
                             ignorecase = !matches!(low.as_str(), "false" | "0" | "no");
@@ -1014,6 +1030,7 @@ fn parse_transform(s: &str) -> Option<Transform> {
                 replacement,
                 count,
                 ignorecase,
+                invalid_count,
             })
         }
         "split" => {
@@ -1095,22 +1112,14 @@ fn parse_transform(s: &str) -> Option<Transform> {
                 } else if let Some(v) = kv.strip_prefix("zero=") {
                     zero = Some(unquote(v).to_string());
                 } else if let Some(v) = kv.strip_prefix("min=") {
-                    min = unquote(v)
-                        .parse::<f64>()
-                        .ok()
-                        .filter(|x| x.is_finite() && *x >= 0.0);
+                    min = unquote(v).parse::<f64>().ok().filter(|x| x.is_finite());
                 } else if !kv.contains('=') {
                     match pos_idx {
                         0 => zero = Some(unquote(kv).to_string()),
                         1 => precision = unquote(kv).parse::<usize>().ok().map(|p| p.min(20)),
                         2 => units_in = Some(unquote(kv).to_string()),
                         3 => units_out = Some(unquote(kv).to_string()),
-                        4 => {
-                            min = unquote(kv)
-                                .parse::<f64>()
-                                .ok()
-                                .filter(|x| x.is_finite() && *x >= 0.0)
-                        }
+                        4 => min = unquote(kv).parse::<f64>().ok().filter(|x| x.is_finite()),
                         _ => {}
                     }
                     pos_idx += 1;
@@ -1555,7 +1564,7 @@ fn eval_column_value_depth(res: &Value, col: &ColumnSpec, depth: usize) -> Value
     if col.key.is_empty()
         && let Some(Transform::FirstOf(keys)) = col.transforms.first()
     {
-        let mut chosen = Value::Null;
+        let mut chosen = Value::String(String::new());
         for k in keys {
             let key_expr = unquote(k.trim());
             let sub_col = parse_single_column(key_expr);
@@ -1603,7 +1612,9 @@ fn apply_transform_maybe_mapped(
                     .map(|el| apply_transform_maybe_mapped(el, t, depth, map_depth - 1))
                     .collect(),
             ),
-            // Upstream `TransformMap` ONLY maps over lists (never dicts or scalars!)
+            // Upstream `TransformMap` ONLY maps over lists (never dicts or scalars!),
+            // and skips invoking the mapped transform on falsy non-list values.
+            other if is_python_falsy_val(&other) => other,
             other => apply_transform(other, t, depth),
         }
     } else {
@@ -1829,6 +1840,20 @@ fn format_py_value_with_spec(val: &Value, fmt_spec: &str) -> String {
                 let s = apply_float_grouping(s, grouping_char);
                 format!("{}{s}%", sign_prefix(f.is_sign_negative()))
             } else {
+                record_transform_error(
+                    false,
+                    format!(
+                        "Unknown format code '%' for object of type '{}'",
+                        match val {
+                            Value::Null => "NoneType",
+                            Value::Bool(_) => "bool",
+                            Value::Number(_) => "int",
+                            Value::String(_) => "str",
+                            Value::Array(_) => "list",
+                            Value::Object(_) => "dict",
+                        }
+                    ),
+                );
                 raw_str
             }
         }
@@ -1852,6 +1877,21 @@ fn format_py_value_with_spec(val: &Value, fmt_spec: &str) -> String {
                 };
                 format!("{}{s}", sign_prefix(f.is_sign_negative()))
             } else {
+                record_transform_error(
+                    false,
+                    format!(
+                        "Unknown format code '{}' for object of type '{}'",
+                        ty.unwrap_or('e'),
+                        match val {
+                            Value::Null => "NoneType",
+                            Value::Bool(_) => "bool",
+                            Value::Number(_) => "int",
+                            Value::String(_) => "str",
+                            Value::Array(_) => "list",
+                            Value::Object(_) => "dict",
+                        }
+                    ),
+                );
                 raw_str
             }
         }
@@ -1872,6 +1912,21 @@ fn format_py_value_with_spec(val: &Value, fmt_spec: &str) -> String {
                 }
                 format!("{}{s}", sign_prefix(f.is_sign_negative()))
             } else {
+                record_transform_error(
+                    false,
+                    format!(
+                        "Unknown format code '{}' for object of type '{}'",
+                        ty.unwrap_or('g'),
+                        match val {
+                            Value::Null => "NoneType",
+                            Value::Bool(_) => "bool",
+                            Value::Number(_) => "int",
+                            Value::String(_) => "str",
+                            Value::Array(_) => "list",
+                            Value::Object(_) => "dict",
+                        }
+                    ),
+                );
                 raw_str
             }
         }
@@ -2004,9 +2059,13 @@ fn apply_format_transform(root: &Value, fmt: &str, args: &[String], depth: usize
                 }
                 spec.push(nc);
             }
-            let (idx_part, fmt_spec) = match spec.split_once(':') {
+            let (idx_and_conv, fmt_spec) = match spec.split_once(':') {
                 Some((a, b)) => (a.trim(), b),
                 None => (spec.trim(), ""),
+            };
+            let (idx_part, conv) = match idx_and_conv.split_once('!') {
+                Some((a, c)) => (a.trim(), Some(c.trim())),
+                None => (idx_and_conv, None),
             };
             let idx = if idx_part.is_empty() {
                 let i = auto_idx;
@@ -2018,7 +2077,19 @@ fn apply_format_transform(root: &Value, fmt: &str, args: &[String], depth: usize
             if let Some(i) = idx
                 && let Some(v) = vals.get(i)
             {
-                out.push_str(&format_py_value_with_spec(v, fmt_spec));
+                let converted_val;
+                let target_v = match conv {
+                    Some("r") | Some("a") => {
+                        converted_val = Value::String(crate::py_repr_value(v));
+                        &converted_val
+                    }
+                    Some("s") => {
+                        converted_val = Value::String(scalar_to_string(v));
+                        &converted_val
+                    }
+                    _ => v,
+                };
+                out.push_str(&format_py_value_with_spec(target_v, fmt_spec));
             }
         } else if ch == '}' && chars.peek() == Some(&'}') {
             chars.next();
@@ -2400,10 +2471,14 @@ fn apply_transform(val: Value, t: &Transform, depth: usize) -> Value {
             replacement,
             count,
             ignorecase,
+            invalid_count,
         } => {
             let Value::String(s) = val else {
                 return val;
             };
+            if *invalid_count {
+                return Value::String(s);
+            }
             if let Ok(re) = regex::RegexBuilder::new(pattern)
                 .case_insensitive(*ignorecase)
                 .multi_line(true)
@@ -2578,7 +2653,7 @@ fn apply_transform(val: Value, t: &Transform, depth: usize) -> Value {
             let units = ["bytes", "KiB", "MiB", "GiB", "TiB", "PiB"];
             let mut v = bytes;
             let mut u = 0;
-            while v.abs() >= 1024.0 && u + 1 < units.len() {
+            while v >= 1024.0 && u + 1 < units.len() {
                 v /= 1024.0;
                 u += 1;
             }
@@ -2729,6 +2804,11 @@ fn apply_transform(val: Value, t: &Transform, depth: usize) -> Value {
             }
         },
         Transform::Uri { undefined } => {
+            if let Value::String(s) = &val
+                && s.starts_with("https://")
+            {
+                return Value::String(s.clone());
+            }
             if let Value::Object(map) = &val
                 && let Some(u) = map
                     .get("selfLink")
@@ -3849,7 +3929,47 @@ fn format_date_value(
     unit: f64,
     undefined: &str,
 ) -> Value {
-    let s = scalar_to_string(val);
+    // Support structured datetime dicts: `{datetime: ...}` or `{year, month, day, hours?, minutes?, seconds?, nanos?}`
+    let owned_dict_str: Option<String> = if let Value::Object(map) = val {
+        if let Some(ds) = map.get("datetime").and_then(|v| v.as_str()) {
+            Some(ds.to_string())
+        } else if let (Some(y), Some(m), Some(d)) = (
+            map.get("year").and_then(|v| v.as_i64()),
+            map.get("month").and_then(|v| v.as_u64()),
+            map.get("day").and_then(|v| v.as_u64()),
+        ) {
+            let hh = map
+                .get("hours")
+                .or_else(|| map.get("hour"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let mm = map
+                .get("minutes")
+                .or_else(|| map.get("minute"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let ss = map
+                .get("seconds")
+                .or_else(|| map.get("second"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let base = format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}");
+            if let Some(tz_off) = map
+                .get("utcOffset")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                Some(format!("{base}{tz_off}"))
+            } else {
+                Some(base)
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let s = owned_dict_str.unwrap_or_else(|| scalar_to_string(val));
     if s.is_empty() {
         return Value::String(undefined.to_string());
     }
@@ -3903,10 +4023,13 @@ fn format_date_value(
             (dt, false)
         } else if let Some(raw_num) = s.trim().parse::<f64>().ok().filter(|x| x.is_finite()) {
             let epoch_f = if unit > 0.0 { raw_num / unit } else { raw_num };
-            let secs = epoch_f.trunc() as i64;
-            let nanos = ((epoch_f.fract().abs()) * 1e9).round() as u32;
-            let dt = chrono::DateTime::from_timestamp(secs, nanos.min(999_999_999))
-                .map(|utc| utc.fixed_offset());
+            let mut secs = epoch_f.floor() as i64;
+            let mut nanos = ((epoch_f - epoch_f.floor()) * 1e9).round() as u32;
+            if nanos >= 1_000_000_000 {
+                secs = secs.saturating_add(1);
+                nanos = 0;
+            }
+            let dt = chrono::DateTime::from_timestamp(secs, nanos).map(|utc| utc.fixed_offset());
             (dt, true)
         } else {
             (None, false)

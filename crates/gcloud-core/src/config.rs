@@ -580,9 +580,41 @@ impl ConfigStore {
             }
         }
 
-        // 4. Property callbacks (e.g., `metrics/agent_name` -> `GetAgentName`)
-        if section == "metrics" && name == "agent_name" {
-            return detect_ai_agent();
+        // 4. Property callbacks (e.g., `metrics/agent_name`, dynamic storage dirs, `app/runtime_root`)
+        match (section, name) {
+            ("metrics", "agent_name") => return detect_ai_agent(),
+            ("storage", "rsync_files_directory") => {
+                return Some(
+                    self.config_dir
+                        .join("surface_data/storage/rsync_files")
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+            }
+            ("storage", "symlink_placeholder_directory") => {
+                return Some(
+                    self.config_dir
+                        .join("surface_data/storage/symlink_placeholders")
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+            }
+            ("storage", "tracker_files_directory") => {
+                return Some(
+                    self.config_dir
+                        .join("surface_data/storage/tracker_files")
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+            }
+            ("app", "runtime_root") => {
+                return Self::find_sdk_root().map(|r| {
+                    r.join("platform/ext-runtime")
+                        .to_string_lossy()
+                        .into_owned()
+                });
+            }
+            _ => {}
         }
 
         // 5. Default from registry
@@ -924,15 +956,8 @@ impl ConfigStore {
         };
         match validator {
             PV::Project => {
-                if value.is_empty() {
-                    return Err(err(
-                        "The project property is set to the empty string, which is invalid.".into(),
-                    ));
-                }
-                if !is_valid_project_id(value) {
-                    return Err(err(format!(
-                        "Invalid value [{value}] for property [core/project]: Project IDs must be lowercase letters, digits, or hyphens (with optional domain prefix)."
-                    )));
+                if let Err(msg) = validate_project_id_message(value) {
+                    return Err(err(msg));
                 }
             }
             PV::EndpointOverride => {
@@ -1381,9 +1406,17 @@ impl ConfigStore {
                 .insert("disable_prompts".into(), Some("True".into()));
         }
 
-        // Strip any internal properties that may have been persisted in INI
+        // Strip any internal, unregistered, or [DEFAULT]-inherited unknown properties
+        // that may have been persisted in INI files (keep dynamic override sections).
         for (sec, m) in &mut props {
-            m.retain(|k, _| self.registry.get(sec, k).is_none_or(|d| !d.is_internal));
+            if sec == "api_endpoint_overrides" || sec == "api_client_overrides" {
+                continue;
+            }
+            m.retain(|k, _| {
+                self.registry
+                    .get(sec, k)
+                    .is_some_and(|d| d.section == sec.as_str() && !d.is_internal)
+            });
         }
 
         if include_all {
@@ -1570,6 +1603,33 @@ impl ConfigStore {
     }
 }
 
+const SET_PROJECT_HELP: &str = "To set your project, run:\n\n  $ gcloud config set project PROJECT_ID\n\nor to unset it, run:\n\n  $ gcloud config unset project";
+
+fn validate_project_id_message(value: &str) -> std::result::Result<(), String> {
+    if value.is_empty() {
+        return Err(format!(
+            "The project property is set to the empty string, which is invalid.\n{SET_PROJECT_HELP}"
+        ));
+    }
+    if is_valid_project_id(value) {
+        return Ok(());
+    }
+    let looks_like_name = value
+        .chars()
+        .next()
+        .is_some_and(|c| c == '-' || c.is_ascii_digit() || c.is_ascii_uppercase())
+        || value.chars().any(|c| matches!(c, ' ' | '!' | '"' | '\''));
+    if looks_like_name {
+        Err(format!(
+            "The project property must be set to a valid project ID, not the project name [{value}]\n{SET_PROJECT_HELP}"
+        ))
+    } else {
+        Err(format!(
+            "The project property must be set to a valid project ID, [{value}] is not a valid project ID.\n{SET_PROJECT_HELP}"
+        ))
+    }
+}
+
 /// Match upstream `core/properties/validators.py:ProjectValidator` (`_VALID_PROJECT_REGEX`):
 /// `^(?:(?:[-a-z0-9]{1,63}\.)*(?:[a-z](?:[-a-z0-9]{0,61}[a-z0-9])?):)?(?:[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?)$`
 fn is_valid_project_id(s: &str) -> bool {
@@ -1705,11 +1765,15 @@ impl RuntimeContext {
 
     pub fn require_project(&self) -> Result<String> {
         match self.config.get_property("core", "project", &self.flags) {
-            Some(ref s) if s.trim().is_empty() => Err(GcloudError::CommandError {
-                command: self.command_dot_path.clone(),
-                message: "The project property is set to the empty string, which is invalid.\nTo set your project, run:\n\n  $ gcloud config set project PROJECT_ID\n\nor to unset it, run:\n\n  $ gcloud config unset project".into(),
-            }),
-            Some(s) => Ok(s),
+            Some(s) => {
+                if let Err(msg) = validate_project_id_message(&s) {
+                    return Err(GcloudError::CommandError {
+                        command: self.command_dot_path.clone(),
+                        message: msg,
+                    });
+                }
+                Ok(s)
+            }
             None => Err(GcloudError::CommandError {
                 command: self.command_dot_path.clone(),
                 message: "The required property [project] is not currently set.\nIt can be set on a per-command basis by re-running your command with the [--project] flag.\n\nYou may set it for your current workspace by running:\n\n  $ gcloud config set project VALUE\n\nor it can be set temporarily by the environment variable [CLOUDSDK_CORE_PROJECT]".into(),
@@ -2257,26 +2321,59 @@ fn is_valid_storage_grpc_endpoint_override(value: &str) -> bool {
 /// Supports optional leading `+`/`-`, ISO-8601 (`P[nY][nM][nW][nD][T[nH][nM][nS]]`),
 /// and shorthand (`10`, `30s`, `2m`, `1h30m`, `500ms`, `1d`, etc.).
 pub fn parse_duration_seconds(raw: &str, default_suffix: &str) -> std::result::Result<f64, String> {
-    let s = raw.trim();
-    if s.is_empty() {
+    if raw.is_empty() {
         return Err("Duration cannot be empty.".into());
     }
-    let (sign, body) = if let Some(rest) = s.strip_prefix('-') {
+    // Upstream `times.ParseDuration`: `int(string)` accepts surrounding whitespace for bare integers,
+    // whereas `iso_duration.Duration.Parse` rejects leading/trailing whitespace on non-integer strings.
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Duration cannot be empty.".into());
+    }
+    {
+        let (int_sign, int_digits) = if let Some(rest) = trimmed.strip_prefix('-') {
+            (-1.0f64, rest)
+        } else if let Some(rest) = trimmed.strip_prefix('+') {
+            (1.0f64, rest)
+        } else {
+            (1.0f64, trimmed)
+        };
+        if !int_digits.is_empty() && int_digits.chars().all(|c| c.is_ascii_digit()) {
+            let val: f64 = int_digits
+                .parse()
+                .map_err(|_| format!("Invalid duration [{raw}]."))?;
+            let scaled = scale_duration_unit(val, default_suffix)
+                .ok_or_else(|| format!("Invalid default suffix [{default_suffix}]."))?;
+            return Ok(int_sign * scaled);
+        }
+    }
+    if raw != trimmed {
+        return Err(format!("Invalid duration [{raw}]."));
+    }
+    let (sign, body) = if let Some(rest) = raw.strip_prefix('-') {
         (-1.0f64, rest)
-    } else if let Some(rest) = s.strip_prefix('+') {
+    } else if let Some(rest) = raw.strip_prefix('+') {
         (1.0f64, rest)
     } else {
-        (1.0f64, s)
+        (1.0f64, raw)
     };
     if body.is_empty() {
         return Err(format!("Invalid duration [{raw}]."));
     }
     let upper = body.to_ascii_uppercase();
-    if let Some(iso) = upper.strip_prefix('P') {
-        if iso.is_empty() || iso == "T" {
+    // Upstream `iso_duration.Duration.Parse` accepts `P...` and shorthand starting with `T...` (e.g. `T10S`).
+    let iso_entry: Option<(&str, bool)> = if let Some(iso) = upper.strip_prefix('P') {
+        Some((iso, false))
+    } else if let Some(iso) = upper.strip_prefix('T') {
+        Some((iso, true))
+    } else {
+        None
+    };
+    if let Some((iso, initial_t)) = iso_entry {
+        if iso.is_empty() || (!initial_t && iso == "T") {
             return Err(format!("Invalid ISO-8601 duration [{raw}]."));
         }
-        if iso == "0" {
+        if !initial_t && iso == "0" {
             return Ok(0.0);
         }
         let mut total_years = 0.0f64;
@@ -2286,16 +2383,17 @@ pub fn parse_duration_seconds(raw: &str, default_suffix: &str) -> std::result::R
         let mut total_minutes = 0.0f64;
         let mut total_seconds_part = 0.0f64;
         let mut any_calendar = false;
-        let mut in_time = false;
+        let mut t_separator = initial_t;
+        let mut t_implied = false;
         let mut chars = iso.chars().peekable();
         let mut any_unit = false;
         let mut saw_subsecond = false;
         while let Some(&c) = chars.peek() {
             if c == 'T' {
-                if in_time {
+                if t_separator {
                     return Err(format!("Invalid ISO-8601 duration [{raw}]."));
                 }
-                in_time = true;
+                t_separator = true;
                 chars.next();
                 continue;
             }
@@ -2349,9 +2447,9 @@ pub fn parse_duration_seconds(raw: &str, default_suffix: &str) -> std::result::R
                 .parse()
                 .map_err(|_| format!("Invalid number '{num_buf}' in duration [{raw}]."))?;
             // Match upstream `iso_duration.py:Duration.Parse` + `_Normalize`:
-            // accumulate components (`years`, `months`, `days`, `hours`, `minutes`, `seconds`),
-            // set `in_time = true` after `M` in date position (`P1M2M` -> 1 month + 2 minutes),
-            // allow `Y`/`W`/`D` regardless of `T`, and normalize calendar rounding verbatim.
+            // separate explicit `t_separator` from `t_implied` so `P1MT10S`, `P1Y2MT3H`, `P1HT30M`
+            // all succeed while still treating a second `M` without `T` (`P1M2M`) as minutes.
+            let in_time = t_separator || t_implied;
             let mut years = 0.0f64;
             let mut months = 0.0f64;
             let mut days = 0.0f64;
@@ -2367,7 +2465,7 @@ pub fn parse_duration_seconds(raw: &str, default_suffix: &str) -> std::result::R
                 (false, "M") => {
                     months += val;
                     calendar = true;
-                    in_time = true;
+                    t_implied = true;
                 }
                 (_, "W") => {
                     days += val * 7.0;
@@ -2378,28 +2476,28 @@ pub fn parse_duration_seconds(raw: &str, default_suffix: &str) -> std::result::R
                     calendar = true;
                 }
                 (_, "H") => {
-                    in_time = true;
+                    t_implied = true;
                     hours += val;
                 }
                 (true, "M") => {
                     minutes += val;
                 }
                 (_, "S") => {
-                    in_time = true;
+                    t_implied = true;
                     seconds += val;
                 }
                 (_, "MS") => {
-                    in_time = true;
+                    t_implied = true;
                     saw_subsecond = true;
                     seconds += val / 1_000.0;
                 }
                 (_, "US") => {
-                    in_time = true;
+                    t_implied = true;
                     saw_subsecond = true;
                     seconds += val / 1_000_000.0;
                 }
                 (_, "NS") => {
-                    in_time = true;
+                    t_implied = true;
                     saw_subsecond = true;
                     seconds += val / 1_000_000_000.0;
                 }
@@ -2429,16 +2527,6 @@ pub fn parse_duration_seconds(raw: &str, default_suffix: &str) -> std::result::R
                 total_seconds_part,
                 any_calendar,
             ));
-    }
-
-    // Bare integer -> use default_suffix (matches upstream `times.ParseDuration` `int(string)`)
-    if body.chars().all(|c| c.is_ascii_digit()) {
-        let val: f64 = body
-            .parse()
-            .map_err(|_| format!("Invalid duration [{raw}]."))?;
-        let scaled = scale_duration_unit(val, default_suffix)
-            .ok_or_else(|| format!("Invalid default suffix [{default_suffix}]."))?;
-        return Ok(sign * scaled);
     }
 
     // Shorthand like `2m`, `1h30m`, `500ms`, `1.5s`, `1,5s`, `1y` (no spaces between components;

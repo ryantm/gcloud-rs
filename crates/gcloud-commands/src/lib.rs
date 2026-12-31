@@ -646,8 +646,28 @@ fn api_list_paginated_inner(
     let mut page_token: Option<String> = None;
     let mut seen_tokens: std::collections::HashSet<String> = std::collections::HashSet::new();
 
+    let ps_override = (!ignore_limit && api_name != "cloudresourcemanager")
+        .then_some(ctx.flags.page_size)
+        .flatten()
+        .map(|n| n.to_string());
+    let ps_param_name = if matches!(api_name, "sqladmin" | "storage" | "compute" | "dns") {
+        "maxResults"
+    } else {
+        "pageSize"
+    };
+
     for _page in 0..MAX_LIST_PAGES {
         let mut q: Vec<(&str, &str)> = base_query.to_vec();
+        if let Some(ref ps) = ps_override {
+            if let Some(existing) = q
+                .iter_mut()
+                .find(|(k, _)| *k == "pageSize" || *k == "maxResults")
+            {
+                existing.1 = ps.as_str();
+            } else {
+                q.push((ps_param_name, ps.as_str()));
+            }
+        }
         if let Some(ref pt) = page_token {
             q.push((page_token_param, pt.as_str()));
         }
