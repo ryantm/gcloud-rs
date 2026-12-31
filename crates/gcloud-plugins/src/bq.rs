@@ -1315,6 +1315,9 @@ fn execute_bq(
                     if let Some(arr) = val.get("projects").and_then(|v| v.as_array()) {
                         items.extend(arr.iter().cloned());
                     }
+                    if max_results.is_none() {
+                        break;
+                    }
                     if let Some(mr) = max_results.and_then(|s| s.parse::<usize>().ok())
                         && items.len() >= mr
                     {
@@ -1420,6 +1423,9 @@ fn execute_bq(
                     if let Some(arr) = val.get("jobs").and_then(|v| v.as_array()) {
                         items.extend(arr.iter().cloned());
                     }
+                    if max_results.is_none() {
+                        break;
+                    }
                     if let Some(mr) = max_results.and_then(|s| s.parse::<usize>().ok())
                         && items.len() >= mr
                     {
@@ -1521,6 +1527,9 @@ fn execute_bq(
                     let val = resp.json()?;
                     if let Some(arr) = val.get(array_key).and_then(|v| v.as_array()) {
                         items.extend(arr.iter().cloned());
+                    }
+                    if max_results.is_none() {
+                        break;
                     }
                     if let Some(mr) = max_results.and_then(|s| s.parse::<usize>().ok())
                         && items.len() >= mr
@@ -1645,6 +1654,9 @@ fn execute_bq(
                     if let Some(arr) = val.get("datasets").and_then(|v| v.as_array()) {
                         items.extend(arr.iter().cloned());
                     }
+                    if max_results.is_none() {
+                        break;
+                    }
                     if let Some(mr) = max_results.and_then(|s| s.parse::<usize>().ok())
                         && items.len() >= mr
                     {
@@ -1722,7 +1734,7 @@ fn execute_bq(
                     message: "Must specify a dataset, table, or job to show.".into(),
                 }
             })?;
-            let default_proj = if target.contains(':') {
+            let default_proj = if target.rsplit_once(':').is_some_and(|(p, _)| !p.is_empty()) {
                 String::new()
             } else {
                 ctx.require_project()?
@@ -1931,7 +1943,7 @@ fn execute_bq(
             let require_partition_filter =
                 bq_bool_flag(args, &["--require_partition_filter"], &mk_value_flags)?
                     .unwrap_or(false);
-            let proj = if raw.contains(':') {
+            let proj = if raw.rsplit_once(':').is_some_and(|(p, _)| !p.is_empty()) {
                 String::new()
             } else {
                 ctx.require_project()?
@@ -2193,7 +2205,10 @@ fn execute_bq(
                     "Must specify a dataset or table to remove.".into(),
                 ));
             }
-            let proj = if pos.iter().all(|r| r.contains(':')) {
+            let proj = if pos
+                .iter()
+                .all(|r| r.rsplit_once(':').is_some_and(|(p, _)| !p.is_empty()))
+            {
                 String::new()
             } else {
                 ctx.require_project()?
@@ -2307,7 +2322,7 @@ fn execute_bq(
                     })?;
                     Some(parsed)
                 }
-                None => None,
+                None => Some(100),
             };
             let max_bytes_billed =
                 match bq_flag_val(args, &["--maximum_bytes_billed"], &query_value_flags) {
@@ -2443,31 +2458,47 @@ fn execute_bq(
             let mut val = resp.json()?;
             check_bq_job_errors(&val)?;
             if dry_run {
-                let is_json = ctx
+                let fmt_low = ctx
                     .flags
                     .format
                     .as_deref()
-                    .is_some_and(|f| {
-                        f.eq_ignore_ascii_case("json") || f.eq_ignore_ascii_case("prettyjson")
-                    });
-                if is_json {
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty());
+                if fmt_low.as_deref() == Some("json") {
+                    let sorted = gcloud_format::sort_json_keys(&val);
                     return Ok(format!(
                         "{}\n",
-                        serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".into())
+                        serde_json::to_string(&sorted).unwrap_or_else(|_| "{}".into())
                     ));
                 }
-                let bytes = val
-                    .pointer("/statistics/totalBytesProcessed")
+                if fmt_low.as_deref() == Some("prettyjson") {
+                    let sorted = gcloud_format::sort_json_keys(&val);
+                    return Ok(format!(
+                        "{}\n",
+                        serde_json::to_string_pretty(&sorted).unwrap_or_else(|_| "{}".into())
+                    ));
+                }
+                let bytes_opt = val
+                    .pointer("/statistics/query/totalBytesProcessed")
+                    .or_else(|| val.pointer("/statistics/totalBytesProcessed"))
                     .or_else(|| val.get("totalBytesProcessed"))
                     .and_then(|v| {
                         v.as_str()
                             .map(|s| s.to_string())
                             .or_else(|| v.as_i64().map(|n| n.to_string()))
-                    })
-                    .unwrap_or_else(|| "0".to_string());
-                return Ok(format!(
-                    "Query successfully validated. Assuming the tables are not modified, running this query will process {bytes} bytes of data.\n"
-                ));
+                    });
+                if fmt_low.as_deref() == Some("csv") {
+                    return Ok(match bytes_opt {
+                        Some(b) => format!("{b}\n"),
+                        None => String::new(),
+                    });
+                }
+                return Ok(match bytes_opt {
+                    Some(bytes) => format!(
+                        "Query successfully validated. Assuming the tables are not modified, running this query will process {bytes} bytes of data.\n"
+                    ),
+                    None => "Query successfully validated. Assuming the tables are not modified, running this query will process an unknown number of bytes of data.\n".to_string(),
+                });
             }
             let job_id = val
                 .pointer("/jobReference/jobId")
@@ -2546,6 +2577,10 @@ fn execute_bq(
                 }
                 let enc_jid = encode_bq_seg(jid, "bq.query", "JOB_ID")?;
                 let mut q = vec![("alt", "json"), ("pageToken", pt.as_str())];
+                let rem_str = max_rows.map(|mr| mr.saturating_sub(rows.len()).to_string());
+                if let Some(ref rem) = rem_str {
+                    q.push(("maxResults", rem.as_str()));
+                }
                 if let Some(ref loc) = job_loc {
                     q.push(("location", loc.as_str()));
                 }
@@ -2655,7 +2690,7 @@ fn execute_bq(
 }
 
 fn render_bq_pretty_table(col_names: &[String], col_types: &[String], rows: &[Value]) -> String {
-    if col_names.is_empty() {
+    if col_names.is_empty() || rows.is_empty() {
         return String::new();
     }
     let cell_str = |v: Option<&Value>| -> String {
@@ -2746,16 +2781,64 @@ fn render_bq_pretty_table(col_names: &[String], col_types: &[String], rows: &[Va
     out
 }
 
+fn decode_bq_cell(v: &Value, field_schema: Option<&Value>) -> Value {
+    if v.is_null() {
+        return Value::Null;
+    }
+    let mode = field_schema
+        .and_then(|fs| fs.get("mode"))
+        .and_then(|m| m.as_str())
+        .unwrap_or("");
+    let ftype = field_schema
+        .and_then(|fs| fs.get("type"))
+        .and_then(|t| t.as_str())
+        .unwrap_or("");
+    let sub_fields = field_schema
+        .and_then(|fs| fs.get("fields"))
+        .and_then(|f| f.as_array());
+
+    if mode.eq_ignore_ascii_case("REPEATED")
+        && let Some(arr) = v.as_array()
+    {
+        let mut elem_schema = field_schema.cloned().unwrap_or(Value::Null);
+        if let Some(obj) = elem_schema.as_object_mut() {
+            obj.insert("mode".into(), json!("NULLABLE"));
+        }
+        return Value::Array(
+            arr.iter()
+                .map(|elem| {
+                    let inner = elem.get("v").unwrap_or(elem);
+                    decode_bq_cell(inner, Some(&elem_schema))
+                })
+                .collect(),
+        );
+    }
+
+    if (ftype.eq_ignore_ascii_case("RECORD") || ftype.eq_ignore_ascii_case("STRUCT"))
+        && let Some(cells) = v.get("f").and_then(|f| f.as_array())
+    {
+        let mut obj = serde_json::Map::new();
+        for (idx, cell) in cells.iter().enumerate() {
+            let sf = sub_fields.and_then(|sfs| sfs.get(idx));
+            let key = sf
+                .and_then(|s| s.get("name"))
+                .and_then(|n| n.as_str())
+                .unwrap_or("col");
+            let cv = cell.get("v").unwrap_or(&Value::Null);
+            obj.insert(key.to_string(), decode_bq_cell(cv, sf));
+        }
+        return Value::Object(obj);
+    }
+
+    v.clone()
+}
+
 fn parse_bq_rows(val: &Value) -> Vec<Value> {
-    let fields: Vec<&str> = val
+    let field_schemas: Vec<&Value> = val
         .get("schema")
         .and_then(|s| s.get("fields"))
         .and_then(|f| f.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|c| c.get("name").and_then(|n| n.as_str()))
-                .collect()
-        })
+        .map(|arr| arr.iter().collect())
         .unwrap_or_default();
     let mut out = Vec::new();
     if let Some(rows) = val.get("rows").and_then(|r| r.as_array()) {
@@ -2763,11 +2846,13 @@ fn parse_bq_rows(val: &Value) -> Vec<Value> {
             if let Some(cells) = r.get("f").and_then(|f| f.as_array()) {
                 let mut obj = serde_json::Map::new();
                 for (idx, cell) in cells.iter().enumerate() {
-                    let key = fields.get(idx).copied().unwrap_or("col");
-                    obj.insert(
-                        key.to_string(),
-                        cell.get("v").cloned().unwrap_or(Value::Null),
-                    );
+                    let fs = field_schemas.get(idx).copied();
+                    let key = fs
+                        .and_then(|s| s.get("name"))
+                        .and_then(|n| n.as_str())
+                        .unwrap_or("col");
+                    let cv = cell.get("v").unwrap_or(&Value::Null);
+                    obj.insert(key.to_string(), decode_bq_cell(cv, fs));
                 }
                 out.push(Value::Object(obj));
             }

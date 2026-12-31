@@ -990,15 +990,39 @@ pub fn dispatch_scheduler(
     const SCHED_V1: &str = "https://cloudscheduler.googleapis.com/";
     match sub {
         ["jobs", "list"] => {
-            let loc = args
-                .flag("location")
-                .ok_or_else(|| GcloudError::CommandError {
-                    command: ctx.command_dot_path.clone(),
-                    message: "Please use the location flag to manually specify a location.".into(),
-                })?;
-            crate::validate_resource_id(loc, "location")?;
             let project = ctx.require_project()?;
             gcloud_http::validate_path_segment(&project, "project")?;
+            let loc = if let Some(l) = args.flag("location") {
+                crate::validate_resource_id(l, "location")?;
+                l.to_string()
+            } else {
+                let locs_resp = api_get(
+                    ctx,
+                    "cloudscheduler",
+                    SCHED_V1,
+                    &format!("v1/projects/{project}/locations"),
+                    &[("alt", "json"), ("pageSize", "100")],
+                )?;
+                let locs = locs_resp
+                    .get("locations")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                if locs.len() == 1
+                    && let Some(id) = locs[0]
+                        .get("locationId")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                {
+                    id.to_string()
+                } else {
+                    return Err(GcloudError::CommandError {
+                        command: ctx.command_dot_path.clone(),
+                        message: "Please use the location flag to manually specify a location."
+                            .into(),
+                    });
+                }
+            };
             let mut items = api_list_paginated(
                 ctx,
                 "cloudscheduler",
@@ -1020,9 +1044,9 @@ pub fn dispatch_scheduler(
                     let target_type = if item.get("httpTarget").is_some() {
                         "HTTP"
                     } else if item.get("pubsubTarget").is_some() {
-                        "PUBSUB"
+                        "Pub/Sub"
                     } else if item.get("appEngineHttpTarget").is_some() {
-                        "APP_ENGINE_HTTP"
+                        "App Engine"
                     } else {
                         ""
                     };

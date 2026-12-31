@@ -58,6 +58,9 @@ pub struct ApiSpec {
     pub collections: BTreeMap<String, CollectionSpec>,
     /// Map of `method_id` (e.g. "compute.instances.list") -> MethodSpec
     pub methods: BTreeMap<String, MethodSpec>,
+    /// Map of region name -> REP endpoint base URL parsed from `apis_map.py` tuple element 6.
+    #[serde(default)]
+    pub regional_endpoints: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -295,6 +298,22 @@ pub struct DeclarativeCommandSpec {
     /// True when a `SynthesizedPython` command's flags were backfilled from `STATIC_COMPLETION_CLI_TREE`.
     #[serde(default)]
     pub tree_flags_validated: bool,
+    /// Resolved `updateMask`/`fieldMask` path (either top-level query param like `updateMask`
+    /// or body-nested path like `patchServiceAccountRequest.updateMask`).
+    #[serde(default)]
+    pub update_mask_path: Option<String>,
+    /// `import.abort_if_equivalent` from declarative `IMPORT` YAML commands.
+    #[serde(default)]
+    pub import_abort_if_equivalent: bool,
+    /// `import.create_if_not_exists` from declarative `IMPORT` YAML commands.
+    #[serde(default)]
+    pub import_create_if_not_exists: bool,
+    /// `import.create_request.method` (default `create`) for `IMPORT` fallback.
+    #[serde(default)]
+    pub import_create_method: Option<String>,
+    /// `import.create_request.collection` for `IMPORT` fallback.
+    #[serde(default)]
+    pub import_create_collection: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -404,10 +423,20 @@ impl SdkRegistry {
     }
 
     pub fn find_api(&self, api_name: &str, version: Option<&str>) -> Option<&ApiSpec> {
-        let ver = version
-            .map(|v| v.to_string())
-            .or_else(|| self.default_api_versions.get(api_name).cloned())?;
-        self.apis.get(&format!("{api_name}/{ver}"))
+        let canonical = match api_name {
+            "sql" => "sqladmin",
+            "transfer" => "storagetransfer",
+            other => other,
+        };
+        let ver = version.map(|v| v.to_string()).or_else(|| {
+            self.default_api_versions
+                .get(canonical)
+                .or_else(|| self.default_api_versions.get(api_name))
+                .cloned()
+        })?;
+        self.apis
+            .get(&format!("{canonical}/{ver}"))
+            .or_else(|| self.apis.get(&format!("{api_name}/{ver}")))
     }
 
     pub fn find_command(&self, path: &str, track: ReleaseTrack) -> Option<&CommandEntry> {

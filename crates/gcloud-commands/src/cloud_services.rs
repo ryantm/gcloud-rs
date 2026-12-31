@@ -1121,25 +1121,40 @@ pub fn dispatch_secrets(
         }
         ["versions", "access"] => {
             let ver = req_pos(ctx, args, "VERSION")?;
+            let loc_flag = args.flag("location");
+            let mut regional_loc: Option<String> = loc_flag.map(|s| s.to_string());
             let path = if ver.starts_with("projects/") {
                 let parts: Vec<&str> = ver.split('/').collect();
-                if parts.len() != 6
-                    || parts[0] != "projects"
-                    || parts[2] != "secrets"
-                    || parts[4] != "versions"
+                if parts.len() == 6
+                    && parts[0] == "projects"
+                    && parts[2] == "secrets"
+                    && parts[4] == "versions"
                 {
+                    gcloud_http::validate_path_segment(parts[1], "project")?;
+                    crate::validate_resource_id(parts[3], "secret")?;
+                    crate::validate_resource_id(parts[5], "VERSION")?;
+                    format!("v1/{ver}:access")
+                } else if parts.len() == 8
+                    && parts[0] == "projects"
+                    && parts[2] == "locations"
+                    && parts[4] == "secrets"
+                    && parts[6] == "versions"
+                {
+                    gcloud_http::validate_path_segment(parts[1], "project")?;
+                    crate::validate_resource_id(parts[3], "location")?;
+                    crate::validate_resource_id(parts[5], "secret")?;
+                    crate::validate_resource_id(parts[7], "VERSION")?;
+                    regional_loc = Some(parts[3].to_string());
+                    format!("v1/{ver}:access")
+                } else {
                     return Err(GcloudError::InvalidArgument {
                         command: ctx.command_dot_path.clone(),
                         flag: "VERSION".into(),
                         message: format!(
-                            "Invalid secret version resource [{ver}]: expected projects/<project>/secrets/<secret>/versions/<version>."
+                            "Invalid secret version resource [{ver}]: expected projects/<project>/[locations/<loc>/]secrets/<secret>/versions/<version>."
                         ),
                     });
                 }
-                gcloud_http::validate_path_segment(parts[1], "project")?;
-                crate::validate_resource_id(parts[3], "secret")?;
-                crate::validate_resource_id(parts[5], "VERSION")?;
-                format!("v1/{ver}:access")
             } else {
                 crate::validate_resource_id(ver, "VERSION")?;
                 let secret = args
@@ -1151,27 +1166,54 @@ pub fn dispatch_secrets(
                     })?;
                 let secret_path = if secret.starts_with("projects/") {
                     let parts: Vec<&str> = secret.split('/').collect();
-                    if parts.len() != 4 || parts[0] != "projects" || parts[2] != "secrets" {
+                    if parts.len() == 4 && parts[0] == "projects" && parts[2] == "secrets" {
+                        gcloud_http::validate_path_segment(parts[1], "project")?;
+                        crate::validate_resource_id(parts[3], "--secret")?;
+                        secret.to_string()
+                    } else if parts.len() == 6
+                        && parts[0] == "projects"
+                        && parts[2] == "locations"
+                        && parts[4] == "secrets"
+                    {
+                        gcloud_http::validate_path_segment(parts[1], "project")?;
+                        crate::validate_resource_id(parts[3], "location")?;
+                        crate::validate_resource_id(parts[5], "--secret")?;
+                        regional_loc = Some(parts[3].to_string());
+                        secret.to_string()
+                    } else {
                         return Err(GcloudError::InvalidArgument {
                             command: ctx.command_dot_path.clone(),
                             flag: "--secret".into(),
                             message: format!(
-                                "Invalid secret resource [{secret}]: expected projects/<project>/secrets/<secret>."
+                                "Invalid secret resource [{secret}]: expected projects/<project>/[locations/<loc>/]secrets/<secret>."
                             ),
                         });
                     }
-                    gcloud_http::validate_path_segment(parts[1], "project")?;
-                    crate::validate_resource_id(parts[3], "--secret")?;
-                    secret.to_string()
                 } else {
                     let project = ctx.require_project()?;
                     gcloud_http::validate_path_segment(&project, "project")?;
                     crate::validate_resource_id(secret, "--secret")?;
-                    format!("projects/{project}/secrets/{secret}")
+                    if let Some(ref loc) = regional_loc {
+                        crate::validate_resource_id(loc, "--location")?;
+                        format!("projects/{project}/locations/{loc}/secrets/{secret}")
+                    } else {
+                        format!("projects/{project}/secrets/{secret}")
+                    }
                 };
                 format!("v1/{secret_path}/versions/{ver}:access")
             };
-            let val = api_get(ctx, "secretmanager", SECRETS_V1, &path, &[("alt", "json")])?;
+            let secrets_base = if let Some(ref loc) = regional_loc {
+                format!("https://secretmanager.{loc}.rep.googleapis.com/")
+            } else {
+                SECRETS_V1.to_string()
+            };
+            let val = api_get(
+                ctx,
+                "secretmanager",
+                &secrets_base,
+                &path,
+                &[("alt", "json")],
+            )?;
             let b64 = val
                 .get("payload")
                 .and_then(|p| p.get("data"))
@@ -1184,6 +1226,21 @@ pub fn dispatch_secrets(
                     command: ctx.command_dot_path.clone(),
                     message: format!("Failed to base64-decode secret payload: {e}"),
                 })?;
+            // Upstream `secrets versions access`: verify `payload.dataCrc32c` integrity checksum!
+            if let Some(expected_crc) = val.pointer("/payload/dataCrc32c").and_then(|v| {
+                v.as_i64()
+                    .or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok()))
+            }) {
+                let actual_crc = gcloud_plugins::crc32c::crc32c(&decoded) as i64;
+                if actual_crc != expected_crc {
+                    return Err(GcloudError::CommandError {
+                        command: ctx.command_dot_path.clone(),
+                        message: format!(
+                            "Data corruption detected: payload CRC32C [{actual_crc}] does not match expected [{expected_crc}]."
+                        ),
+                    });
+                }
+            }
             if let Some(out_file) = args.flag("out-file") {
                 if out_file == "-" {
                     return Ok(Some(CommandOutput::ok_bytes(decoded)));
@@ -2173,7 +2230,7 @@ pub fn dispatch_functions(
             }
             let opts = make_display_options(
                 ctx,
-                "table(name.basename():sort=1:label=NAME, state:label=STATE, __trigger:label=TRIGGER, name.segment(3):label=REGION, __env:label=ENVIRONMENT)",
+                "table(name.basename():sort=1:label=NAME, firstof(status, state):label=STATE, __trigger:label=TRIGGER, name.segment(3):label=REGION, __env:label=ENVIRONMENT)",
             );
             Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
@@ -2201,6 +2258,14 @@ pub fn dispatch_functions(
                 gcloud_http::validate_path_segment(&project, "project")?;
                 (project, loc, name_raw.to_string())
             };
+            let explicit_gen = args.has_flag("v2")
+                || args.has_flag("no-v2")
+                || args.has_flag("gen2")
+                || args.has_flag("no-gen2")
+                || ctx
+                    .config
+                    .get_property("functions", "gen2", &ctx.flags)
+                    .is_some();
             let use_v1 = if args.has_flag("v2") || args.has_flag("no-v2") {
                 !args.bool_flag("v2")
             } else if args.has_flag("gen2") || args.has_flag("no-gen2") {
@@ -2211,13 +2276,31 @@ pub fn dispatch_functions(
                 false
             };
             let api_ver = if use_v1 { "v1" } else { "v2" };
-            let val = api_get(
+            let mut val = api_get(
                 ctx,
                 "cloudfunctions",
                 FUNC_V2,
                 &format!("{api_ver}/projects/{project}/locations/{loc}/functions/{name}"),
                 &[("alt", "json")],
             )?;
+            // Upstream `functions describe`: when neither v1 nor v2 was explicitly forced,
+            // inspect v2 response's `environment` and re-fetch via v1 if it is a 1st-gen function.
+            if !use_v1
+                && !explicit_gen
+                && val
+                    .get("environment")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|env| env != "GEN_2")
+                && let Ok(v1_val) = api_get(
+                    ctx,
+                    "cloudfunctions",
+                    FUNC_V2,
+                    &format!("v1/projects/{project}/locations/{loc}/functions/{name}"),
+                    &[("alt", "json")],
+                )
+            {
+                val = v1_val;
+            }
             let opts = make_display_options(ctx, "yaml");
             Ok(Some(CommandOutput::ok(format_single(&val, &opts))))
         }

@@ -347,31 +347,85 @@ fn resolve_storage_base(ctx: &RuntimeContext) -> String {
     ctx.resolve_api_base_url("storage", STORAGE_BASE)
 }
 
+fn has_gs_glob_meta(s: &str) -> bool {
+    s.contains('*') || s.contains('?') || (s.contains('[') && s.contains(']'))
+}
+
 fn gs_glob_match(pat: &str, text: &str) -> bool {
-    let p: Vec<char> = pat.chars().collect();
-    let t: Vec<char> = text.chars().collect();
-    let (m, n) = (p.len(), t.len());
-    let mut dp = vec![vec![false; n + 1]; m + 1];
-    dp[0][0] = true;
-    for i in 1..=m {
-        if p[i - 1] == '*' {
-            dp[i][0] = dp[i - 1][0];
+    fn match_char_class(p: &[char], start: usize, ch: char) -> Option<(bool, usize)> {
+        let mut idx = start + 1;
+        if idx >= p.len() {
+            return None;
         }
-    }
-    for i in 1..=m {
-        let is_double_star =
-            p[i - 1] == '*' && ((i >= 2 && p[i - 2] == '*') || (i < m && p[i] == '*'));
-        for j in 1..=n {
-            if p[i - 1] == '*' {
-                dp[i][j] = dp[i - 1][j] || (dp[i][j - 1] && (is_double_star || t[j - 1] != '/'));
-            } else if p[i - 1] == '?' {
-                dp[i][j] = t[j - 1] != '/' && dp[i - 1][j - 1];
+        let negate = if p[idx] == '!' || p[idx] == '^' {
+            idx += 1;
+            true
+        } else {
+            false
+        };
+        let mut matched = false;
+        let first_idx = idx;
+        while idx < p.len() {
+            if p[idx] == ']' && idx > first_idx {
+                let final_match = if negate { !matched } else { matched };
+                return Some((final_match && ch != '/', idx + 1));
+            }
+            if idx + 2 < p.len() && p[idx + 1] == '-' && p[idx + 2] != ']' {
+                if ch >= p[idx] && ch <= p[idx + 2] {
+                    matched = true;
+                }
+                idx += 3;
             } else {
-                dp[i][j] = p[i - 1] == t[j - 1] && dp[i - 1][j - 1];
+                if ch == p[idx] {
+                    matched = true;
+                }
+                idx += 1;
             }
         }
+        None
     }
-    dp[m][n]
+    fn rec(
+        p: &[char],
+        t: &[char],
+        memo: &mut Vec<Vec<Option<bool>>>,
+        pi: usize,
+        ti: usize,
+    ) -> bool {
+        if let Some(cached) = memo[pi][ti] {
+            return cached;
+        }
+        let res = if pi == p.len() {
+            ti == t.len()
+        } else if p[pi] == '*' {
+            let is_double = pi + 1 < p.len() && p[pi + 1] == '*';
+            if is_double {
+                let mut next_pi = pi + 2;
+                while next_pi < p.len() && p[next_pi] == '*' {
+                    next_pi += 1;
+                }
+                rec(p, t, memo, next_pi, ti) || (ti < t.len() && rec(p, t, memo, pi, ti + 1))
+            } else {
+                rec(p, t, memo, pi + 1, ti)
+                    || (ti < t.len() && t[ti] != '/' && rec(p, t, memo, pi, ti + 1))
+            }
+        } else if p[pi] == '[' && ti < t.len() {
+            if let Some((ok, next_pi)) = match_char_class(p, pi, t[ti]) {
+                ok && rec(p, t, memo, next_pi, ti + 1)
+            } else {
+                t[ti] == '[' && rec(p, t, memo, pi + 1, ti + 1)
+            }
+        } else if ti < t.len() && ((p[pi] == '?' && t[ti] != '/') || p[pi] == t[ti]) {
+            rec(p, t, memo, pi + 1, ti + 1)
+        } else {
+            false
+        };
+        memo[pi][ti] = Some(res);
+        res
+    }
+    let p: Vec<char> = pat.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let mut memo = vec![vec![None; t.len() + 1]; p.len() + 1];
+    rec(&p, &t, &mut memo, 0, 0)
 }
 
 fn execute_gsutil(
@@ -424,7 +478,69 @@ fn execute_gsutil(
             let show_md5 = only_md5 || !only_crc;
             let fmt_label = if use_hex { "hex" } else { "base64" };
             let mut out = String::new();
+            let mut gcs_client: Option<(HttpClient, String, String)> = None;
             for path in targets {
+                if path.starts_with("gs://") {
+                    let (b, obj_opt) = parse_gs_url("hash", path)?;
+                    let o_raw = obj_opt.ok_or_else(|| {
+                        gcloud_core::GcloudError::Message(format!(
+                            "CommandException: hash command requires an object URL: {path}"
+                        ))
+                    })?;
+                    let (o, obj_gen) = split_obj_gen(o_raw);
+                    let enc_b = encode_gs_bucket(b)?;
+                    let enc_o = encode_gs_object(o)?;
+                    if gcs_client.is_none() {
+                        let http = HttpClient::from_context(ctx)?;
+                        let tok = AuthManager::get_access_token(ctx, &http)?;
+                        let base = resolve_storage_base(ctx);
+                        gcs_client = Some((http, tok, base));
+                    }
+                    let (http, tok, base) = gcs_client.as_ref().unwrap();
+                    let mut q = vec![("alt", "json"), ("projection", "noAcl")];
+                    if let Some(g) = obj_gen {
+                        q.push(("generation", g));
+                    }
+                    let qs = build_query_string(&q);
+                    let url = format!(
+                        "{}?{qs}",
+                        join_gcs_url(base, &format!("storage/v1/b/{enc_b}/o/{enc_o}"))
+                    );
+                    let resp = http.api_request(ctx, "GET", &url, Some(tok), None, None)?;
+                    if !resp.is_success() {
+                        return Err(format_api_error("gsutil.hash", &resp));
+                    }
+                    let val = resp.json()?;
+                    out.push_str(&format!("Hashes [{fmt_label}] for {path}:\n"));
+                    use base64::Engine;
+                    if show_crc
+                        && let Some(raw_crc) = val.get("crc32c").and_then(|v| v.as_str())
+                    {
+                        let c_str = if use_hex {
+                            base64::engine::general_purpose::STANDARD
+                                .decode(raw_crc)
+                                .map(|bs| bs.iter().map(|x| format!("{x:02X}")).collect::<String>())
+                                .unwrap_or_else(|_| raw_crc.to_string())
+                        } else {
+                            raw_crc.to_string()
+                        };
+                        out.push_str(&format!("\tHash (crc32c):\t\t{c_str}\n"));
+                    }
+                    if show_md5
+                        && let Some(raw_md5) = val.get("md5Hash").and_then(|v| v.as_str())
+                    {
+                        let m_str = if use_hex {
+                            base64::engine::general_purpose::STANDARD
+                                .decode(raw_md5)
+                                .map(|bs| bs.iter().map(|x| format!("{x:02x}")).collect::<String>())
+                                .unwrap_or_else(|_| raw_md5.to_string())
+                        } else {
+                            raw_md5.to_string()
+                        };
+                        out.push_str(&format!("\tHash (md5):\t\t{m_str}\n"));
+                    }
+                    continue;
+                }
                 let data = std::fs::read(path)?;
                 out.push_str(&format!("Hashes [{fmt_label}] for {path}:\n"));
                 if show_crc {
@@ -503,18 +619,23 @@ fn execute_gsutil(
             }
             let ls_proj = if ls_full { "full" } else { "noAcl" };
             let targets = collect_positionals_skipping_flags(args, &["-p"]);
-            let mut parsed_ls_targets = Vec::with_capacity(targets.len());
+            let mut raw_ls_targets: Vec<(&str, &str, Option<&str>, bool)> =
+                Vec::with_capacity(targets.len());
+            let mut any_bucket_wild = false;
             for t in &targets {
                 let (b, pref) = parse_gs_url("ls", t)?;
-                let enc_b = encode_gs_bucket(b)?;
+                let b_wild = has_gs_glob_meta(b);
+                if b_wild {
+                    any_bucket_wild = true;
+                }
                 if ls_buckets_only && pref.is_some() {
                     return Err(gcloud_core::GcloudError::Message(format!(
                         "CommandException: ls -b request includes non-bucket URL: {t}"
                     )));
                 }
-                parsed_ls_targets.push((*t, b, enc_b, pref));
+                raw_ls_targets.push((*t, b, pref, b_wild));
             }
-            let proj_for_empty = if targets.is_empty() {
+            let proj_for_empty = if targets.is_empty() || any_bucket_wild {
                 Some(match proj_override {
                     Some(p) => p.to_string(),
                     None => ctx.require_project()?,
@@ -525,6 +646,82 @@ fn execute_gsutil(
             let http = HttpClient::from_context(ctx)?;
             let tok = AuthManager::get_access_token(ctx, &http)?;
             let base = resolve_storage_base(ctx);
+            let mut parsed_ls_targets: Vec<(String, String, String, Option<String>)> = Vec::new();
+            let mut unmatched_bucket_wild = false;
+            if any_bucket_wild {
+                let proj = proj_for_empty.as_deref().unwrap();
+                let mut all_buckets: Vec<String> = Vec::new();
+                let mut pt: Option<String> = None;
+                let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+                for _page in 0..10_000usize {
+                    let mut q = vec![
+                        ("alt", "json"),
+                        ("project", proj),
+                        ("projection", ls_proj),
+                    ];
+                    if let Some(ref tok_p) = pt {
+                        q.push(("pageToken", tok_p.as_str()));
+                    }
+                    let qs = build_query_string(&q);
+                    let url = format!("{}?{qs}", join_gcs_url(&base, "storage/v1/b"));
+                    let resp = http.api_request(ctx, "GET", &url, Some(&tok), None, None)?;
+                    if !resp.is_success() {
+                        return Err(format_api_error("gsutil.ls", &resp));
+                    }
+                    let val = resp.json()?;
+                    if let Some(items) = val.get("items").and_then(|v| v.as_array()) {
+                        for b_item in items {
+                            if let Some(n) = b_item.get("name").and_then(|v| v.as_str()) {
+                                all_buckets.push(n.to_string());
+                            }
+                        }
+                    }
+                    match val.get("nextPageToken").and_then(|v| v.as_str()) {
+                        Some(npt) if !npt.is_empty() && seen.insert(npt.to_string()) => {
+                            pt = Some(npt.to_string());
+                        }
+                        _ => break,
+                    }
+                }
+                for (t, b_pat, pref, b_wild) in raw_ls_targets {
+                    if b_wild {
+                        let mut matched_b = 0usize;
+                        for bn in &all_buckets {
+                            if gs_glob_match(b_pat, bn) {
+                                matched_b += 1;
+                                let enc_b = encode_gs_bucket(bn)?;
+                                parsed_ls_targets.push((
+                                    t.to_string(),
+                                    bn.clone(),
+                                    enc_b,
+                                    pref.map(str::to_string),
+                                ));
+                            }
+                        }
+                        if matched_b == 0 {
+                            unmatched_bucket_wild = true;
+                        }
+                    } else {
+                        let enc_b = encode_gs_bucket(b_pat)?;
+                        parsed_ls_targets.push((
+                            t.to_string(),
+                            b_pat.to_string(),
+                            enc_b,
+                            pref.map(str::to_string),
+                        ));
+                    }
+                }
+            } else {
+                for (t, b, pref, _) in raw_ls_targets {
+                    let enc_b = encode_gs_bucket(b)?;
+                    parsed_ls_targets.push((
+                        t.to_string(),
+                        b.to_string(),
+                        enc_b,
+                        pref.map(str::to_string),
+                    ));
+                }
+            }
             let mut out = String::new();
             let fmt_ls_obj = |b: &str, o: &serde_json::Value, out: &mut String| -> (u64, u64) {
                 let n = o.get("name").and_then(|v| v.as_str()).unwrap_or("");
@@ -624,6 +821,11 @@ fn execute_gsutil(
                     }
                 }
             } else if ls_buckets_only {
+                if unmatched_bucket_wild && parsed_ls_targets.is_empty() {
+                    return Err(gcloud_core::GcloudError::Message(
+                        "CommandException: One or more URLs matched no objects.".into(),
+                    ));
+                }
                 for (_t, b, enc_b, _pref) in parsed_ls_targets {
                     let qs = build_query_string(&[("alt", "json"), ("projection", ls_proj)]);
                     let url = format!(
@@ -638,7 +840,7 @@ fn execute_gsutil(
                     let name = val
                         .get("name")
                         .and_then(|v| v.as_str())
-                        .unwrap_or(b);
+                        .unwrap_or(b.as_str());
                     if ls_full {
                         out.push_str(&format_gsutil_bucket_full(name, &val));
                     } else {
@@ -646,18 +848,21 @@ fn execute_gsutil(
                     }
                 }
             } else {
-                let mut unmatched_any = false;
+                let mut unmatched_any = unmatched_bucket_wild;
                 let mut total_objs: u64 = 0;
                 let mut total_bytes: u64 = 0;
-                for (_t, b, enc_b, pref) in parsed_ls_targets {
-                    let is_wild = pref.is_some_and(|p| p.contains('*') || p.contains('?'));
+                for (_t, b_owned, enc_b, pref_owned) in parsed_ls_targets {
+                    let b = b_owned.as_str();
+                    let pref = pref_owned.as_deref();
+                    let is_wild = pref.is_some_and(has_gs_glob_meta);
                     let has_multi_wild = pref.is_some_and(|p| {
                         p.contains("**")
-                            || p.find(['*', '?']).is_some_and(|pos| p[pos..].contains('/'))
+                            || p.find(['*', '?', '['])
+                                .is_some_and(|pos| p[pos..].contains('/'))
                     });
                     let api_prefix = pref.map(|p| {
-                        let b1 = p.split('*').next().unwrap_or(p);
-                        b1.split('?').next().unwrap_or(b1)
+                        let cut = p.find(['*', '?', '[']).unwrap_or(p.len());
+                        &p[..cut]
                     });
                     let mut matched_for_target = false;
                     let mut exact_dir_prefix: Option<String> = None;
@@ -1110,126 +1315,283 @@ fn execute_gsutil(
             let tok = AuthManager::get_access_token(ctx, &http)?;
             let base = resolve_storage_base(ctx);
             let mut stdout_bytes: Vec<u8> = Vec::new();
+            let list_gcs_src_objects = |enc_sb: &str,
+                                        sobj: Option<&str>,
+                                        recursive: bool|
+             -> gcloud_core::Result<Vec<(String, Option<String>, String)>> {
+                let is_wild = sobj.is_some_and(has_gs_glob_meta);
+                let is_dir = sobj.is_none() || sobj.is_some_and(|s| s.ends_with('/'));
+                if !is_wild && !recursive && !is_dir {
+                    let so_raw = sobj.unwrap();
+                    let (so, src_gen) = split_obj_gen(so_raw);
+                    let fname = so.rsplit('/').next().unwrap_or(so).to_string();
+                    return Ok(vec![(so.to_string(), src_gen.map(str::to_string), fname)]);
+                }
+                let (pat_no_gen, explicit_gen) = match sobj {
+                    Some(s) => {
+                        let (n, g) = split_obj_gen(s);
+                        (Some(n), g)
+                    }
+                    None => (None, None),
+                };
+                let api_prefix = pat_no_gen.map(|p| {
+                    let cut = p.find(['*', '?', '[']).unwrap_or(p.len());
+                    &p[..cut]
+                });
+                let base_dir = pat_no_gen
+                    .map(|p| {
+                        if is_wild {
+                            let cut = p.find(['*', '?', '[']).unwrap_or(p.len());
+                            p[..cut].rsplit_once('/').map(|(d, _)| format!("{d}/")).unwrap_or_default()
+                        } else if p.ends_with('/') {
+                            p.to_string()
+                        } else {
+                            format!("{p}/")
+                        }
+                    })
+                    .unwrap_or_default();
+                let mut matched = Vec::new();
+                let mut pt: Option<String> = None;
+                let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+                for _page in 0..10_000usize {
+                    let mut q = vec![("alt", "json"), ("projection", "noAcl")];
+                    if !recursive && is_wild && !pat_no_gen.is_some_and(|p| p.contains("**")) {
+                        q.push(("delimiter", "/"));
+                    }
+                    if let Some(p) = api_prefix.filter(|s| !s.is_empty()) {
+                        q.push(("prefix", p));
+                    }
+                    if let Some(ref tok_p) = pt {
+                        q.push(("pageToken", tok_p.as_str()));
+                    }
+                    let qs = build_query_string(&q);
+                    let url = format!(
+                        "{}?{qs}",
+                        join_gcs_url(&base, &format!("storage/v1/b/{enc_sb}/o"))
+                    );
+                    let resp = http.api_request(ctx, "GET", &url, Some(&tok), None, None)?;
+                    if !resp.is_success() {
+                        return Err(format_api_error("gsutil.cp", &resp));
+                    }
+                    let val = resp.json()?;
+                    if let Some(items) = val.get("items").and_then(|v| v.as_array()) {
+                        for it in items {
+                            let Some(name) = it.get("name").and_then(|v| v.as_str()) else {
+                                continue;
+                            };
+                            if let Some(pat) = pat_no_gen {
+                                if is_wild {
+                                    let rec_pat = format!("{}/**", pat.trim_end_matches('/'));
+                                    if !gs_glob_match(pat, name)
+                                        && !(recursive && gs_glob_match(&rec_pat, name))
+                                    {
+                                        continue;
+                                    }
+                                } else if !pat.ends_with('/') {
+                                    let dir_p = format!("{pat}/");
+                                    if name != pat && !name.starts_with(&dir_p) {
+                                        continue;
+                                    }
+                                }
+                            }
+                            let rel = if !base_dir.is_empty() && name.starts_with(&base_dir) {
+                                name[base_dir.len()..].to_string()
+                            } else if !recursive {
+                                name.rsplit('/').next().unwrap_or(name).to_string()
+                            } else {
+                                name.to_string()
+                            };
+                            matched.push((
+                                name.to_string(),
+                                explicit_gen.map(str::to_string),
+                                rel,
+                            ));
+                        }
+                    }
+                    match val.get("nextPageToken").and_then(|v| v.as_str()) {
+                        Some(npt) if !npt.is_empty() && seen.insert(npt.to_string()) => {
+                            pt = Some(npt.to_string());
+                        }
+                        _ => break,
+                    }
+                }
+                if matched.is_empty() {
+                    return Err(gcloud_core::GcloudError::Message(
+                        "CommandException: No URLs matched.".into(),
+                    ));
+                }
+                Ok(matched)
+            };
+            let build_rewrite_metadata_body = || -> Option<serde_json::Value> {
+                let mut body_obj = serde_json::Map::new();
+                if let Some(ref sc) = cp_storage_class {
+                    body_obj.insert("storageClass".into(), json!(sc));
+                }
+                let mut custom_meta = serde_json::Map::new();
+                for (hk, hv) in global_headers {
+                    let low = hk.to_ascii_lowercase();
+                    if let Some(mk) = low.strip_prefix("x-goog-meta-") {
+                        custom_meta.insert(mk.to_string(), json!(hv));
+                    } else {
+                        match low.as_str() {
+                            "content-type" => {
+                                body_obj.insert("contentType".into(), json!(hv));
+                            }
+                            "cache-control" => {
+                                body_obj.insert("cacheControl".into(), json!(hv));
+                            }
+                            "content-disposition" => {
+                                body_obj.insert("contentDisposition".into(), json!(hv));
+                            }
+                            "content-encoding" => {
+                                body_obj.insert("contentEncoding".into(), json!(hv));
+                            }
+                            "content-language" => {
+                                body_obj.insert("contentLanguage".into(), json!(hv));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if !custom_meta.is_empty() {
+                    body_obj.insert("metadata".into(), serde_json::Value::Object(custom_meta));
+                }
+                if body_obj.is_empty() {
+                    None
+                } else {
+                    Some(serde_json::Value::Object(body_obj))
+                }
+            };
             for &src in sources {
                 if src.starts_with("gs://") && dst.starts_with("gs://") {
                     let (sb, sobj) = strip_gs_preserve_slash(src);
                     let enc_sb = encode_gs_bucket(sb)?;
-                    let so_raw = sobj.ok_or_else(|| {
-                        gcloud_core::GcloudError::Message(
+                    if sobj.is_none() && !cp_recursive {
+                        return Err(gcloud_core::GcloudError::Message(
                             "Source URL must include object name".into(),
-                        )
-                    })?;
-                    let (so, src_gen) = split_obj_gen(so_raw);
-                    let enc_so = encode_gs_object(so)?;
+                        ));
+                    }
+                    let src_items = list_gcs_src_objects(&enc_sb, sobj, cp_recursive)?;
+                    let multi_items = src_items.len() > 1 || sources.len() > 1 || cp_recursive;
                     let (db, dobj_opt) = strip_gs_preserve_slash(dst);
                     let enc_db = encode_gs_bucket(db)?;
-                    let dst_obj_name = match dobj_opt {
-                        Some(o) if !o.ends_with('/') && sources.len() == 1 => o.to_string(),
-                        Some(o) => {
-                            let fname = so.rsplit('/').next().unwrap_or("object");
-                            if o.ends_with('/') {
-                                format!("{o}{fname}")
-                            } else {
-                                format!("{o}/{fname}")
+                    let req_json = build_rewrite_metadata_body();
+                    for (so, src_gen, rel_name) in src_items {
+                        let enc_so = encode_gs_object(&so)?;
+                        let dst_obj_name = match dobj_opt {
+                            Some(o) if !o.ends_with('/') && !multi_items => o.to_string(),
+                            Some(o) => {
+                                if o.ends_with('/') {
+                                    format!("{o}{rel_name}")
+                                } else {
+                                    format!("{o}/{rel_name}")
+                                }
                             }
-                        }
-                        None => so.rsplit('/').next().unwrap_or("object").to_string(),
-                    };
-                    let enc_do = encode_gs_object(&dst_obj_name)?;
-                    let mut rewrite_token: Option<String> = None;
-                    let mut body_obj = serde_json::Map::new();
-                    if let Some(ref sc) = cp_storage_class {
-                        body_obj.insert("storageClass".into(), json!(sc));
-                    }
-                    let req_json = if body_obj.is_empty() {
-                        None
-                    } else {
-                        Some(serde_json::Value::Object(body_obj))
-                    };
-                    for _step in 0..10_000usize {
-                        let mut q: Vec<(&str, &str)> = vec![("alt", "json")];
-                        if let Some(g) = src_gen {
-                            q.push(("sourceGeneration", g));
-                        }
-                        if cp_no_clobber {
-                            q.push(("ifGenerationMatch", "0"));
-                        }
-                        if let Some(ref acl) = cp_predefined_acl {
-                            q.push(("destinationPredefinedAcl", acl.as_str()));
-                        }
-                        if let Some(ref rt) = rewrite_token {
-                            q.push(("rewriteToken", rt.as_str()));
-                        }
-                        let qs = build_query_string(&q);
-                        let url = format!(
-                            "{}?{qs}",
-                            join_gcs_url(
-                                &base,
-                                &format!(
-                                    "storage/v1/b/{enc_sb}/o/{enc_so}/rewriteTo/b/{enc_db}/o/{enc_do}"
+                            None => rel_name,
+                        };
+                        let enc_do = encode_gs_object(&dst_obj_name)?;
+                        let mut rewrite_token: Option<String> = None;
+                        for _step in 0..10_000usize {
+                            let mut q: Vec<(&str, &str)> = vec![("alt", "json")];
+                            if let Some(ref g) = src_gen {
+                                q.push(("sourceGeneration", g.as_str()));
+                            }
+                            if cp_no_clobber {
+                                q.push(("ifGenerationMatch", "0"));
+                            }
+                            if let Some(ref acl) = cp_predefined_acl {
+                                q.push(("destinationPredefinedAcl", acl.as_str()));
+                            }
+                            if let Some(ref rt) = rewrite_token {
+                                q.push(("rewriteToken", rt.as_str()));
+                            }
+                            let qs = build_query_string(&q);
+                            let url = format!(
+                                "{}?{qs}",
+                                join_gcs_url(
+                                    &base,
+                                    &format!(
+                                        "storage/v1/b/{enc_sb}/o/{enc_so}/rewriteTo/b/{enc_db}/o/{enc_do}"
+                                    )
                                 )
-                            )
-                        );
-                        let resp = http.api_request(
-                            ctx,
-                            "POST",
-                            &url,
-                            Some(&tok),
-                            req_json.as_ref(),
-                            None,
-                        )?;
-                        if cp_no_clobber && resp.status == 412 {
-                            break;
-                        }
-                        if !resp.is_success() {
-                            return Err(format_api_error("gsutil.cp", &resp));
-                        }
-                        let val = resp.json()?;
-                        if val.get("done").and_then(|v| v.as_bool()).unwrap_or(true) {
-                            break;
-                        }
-                        match val.get("rewriteToken").and_then(|v| v.as_str()) {
-                            Some(rt) if !rt.is_empty() => rewrite_token = Some(rt.to_string()),
-                            _ => break,
+                            );
+                            let resp = http.api_request(
+                                ctx,
+                                "POST",
+                                &url,
+                                Some(&tok),
+                                req_json.as_ref(),
+                                None,
+                            )?;
+                            if cp_no_clobber && resp.status == 412 {
+                                break;
+                            }
+                            if !resp.is_success() {
+                                return Err(format_api_error("gsutil.cp", &resp));
+                            }
+                            let val = resp.json()?;
+                            if val.get("done").and_then(|v| v.as_bool()).unwrap_or(true) {
+                                break;
+                            }
+                            match val.get("rewriteToken").and_then(|v| v.as_str()) {
+                                Some(rt) if !rt.is_empty() => rewrite_token = Some(rt.to_string()),
+                                _ => break,
+                            }
                         }
                     }
                 } else if src.starts_with("gs://") && !dst.starts_with("gs://") {
                     let (b, obj) = strip_gs_preserve_slash(src);
                     let enc_b = encode_gs_bucket(b)?;
-                    let o_raw = obj.ok_or_else(|| {
-                        gcloud_core::GcloudError::Message("Source URL must include object name".into())
-                    })?;
-                    let (o, obj_gen) = split_obj_gen(o_raw);
-                    let enc = encode_gs_object(o)?;
-                    let mut q = vec![("alt", "media")];
-                    if let Some(g) = obj_gen {
-                        q.push(("generation", g));
+                    if obj.is_none() && !cp_recursive {
+                        return Err(gcloud_core::GcloudError::Message(
+                            "Source URL must include object name".into(),
+                        ));
                     }
-                    let qs = build_query_string(&q);
-                    let url = format!("{}?{qs}", join_gcs_url(&base, &format!("storage/v1/b/{enc_b}/o/{enc}")));
-                    let hdrs_opt = if global_headers.is_empty() {
-                        None
-                    } else {
-                        Some(global_headers)
-                    };
-                    let resp = http.api_request(ctx, "GET", &url, Some(&tok), None, hdrs_opt)?;
-                    if !resp.is_success() {
-                        return Err(format_api_error("gsutil.cp", &resp));
+                    let src_items = list_gcs_src_objects(&enc_b, obj, cp_recursive)?;
+                    let dst_path = std::path::Path::new(dst);
+                    if src_items.len() > 1 && dst != "-" && !dst_path.is_dir() && !dst.ends_with('/') {
+                        return Err(gcloud_core::GcloudError::Message(format!(
+                            "CommandException: Destination URL must name a directory when copying multiple sources ({dst})."
+                        )));
                     }
-                    if dst == "-" {
-                        stdout_bytes.extend_from_slice(&resp.body);
-                    } else {
-                        let dst_path = std::path::Path::new(dst);
-                        let target_path = if dst_path.is_dir() || dst.ends_with('/') {
-                            let fname = o.rsplit('/').next().unwrap_or("object");
-                            dst_path.join(fname)
-                        } else {
-                            dst_path.to_path_buf()
-                        };
-                        if cp_no_clobber && target_path.exists() {
-                            continue;
+                    for (o, obj_gen, rel_name) in src_items {
+                        let enc = encode_gs_object(&o)?;
+                        let mut q = vec![("alt", "media")];
+                        if let Some(ref g) = obj_gen {
+                            q.push(("generation", g.as_str()));
                         }
-                        std::fs::write(target_path, &resp.body)?;
+                        let qs = build_query_string(&q);
+                        let url = format!(
+                            "{}?{qs}",
+                            join_gcs_url(&base, &format!("storage/v1/b/{enc_b}/o/{enc}"))
+                        );
+                        let hdrs_opt = if global_headers.is_empty() {
+                            None
+                        } else {
+                            Some(global_headers)
+                        };
+                        let resp = http.api_request(ctx, "GET", &url, Some(&tok), None, hdrs_opt)?;
+                        if !resp.is_success() {
+                            return Err(format_api_error("gsutil.cp", &resp));
+                        }
+                        if dst == "-" {
+                            stdout_bytes.extend_from_slice(&resp.body);
+                        } else {
+                            let target_path = if dst_path.is_dir() || dst.ends_with('/') {
+                                dst_path.join(&rel_name)
+                            } else {
+                                dst_path.to_path_buf()
+                            };
+                            if cp_no_clobber && target_path.exists() {
+                                continue;
+                            }
+                            if let Some(parent) = target_path.parent()
+                                && !parent.as_os_str().is_empty()
+                            {
+                                std::fs::create_dir_all(parent)?;
+                            }
+                            std::fs::write(target_path, &resp.body)?;
+                        }
                     }
                 } else if !src.starts_with("gs://") && dst.starts_with("gs://") {
                     let (b, obj_opt) = strip_gs_preserve_slash(dst);
@@ -1582,28 +1944,43 @@ fn execute_gsutil(
             let mut parsed_du_targets: Vec<(String, String, Option<String>, String)> = Vec::new();
             if raw_targets.is_empty() || raw_targets == ["gs://"] {
                 let proj = ctx.require_project()?;
-                let qs = build_query_string(&[
-                    ("alt", "json"),
-                    ("project", proj.as_str()),
-                    ("projection", "noAcl"),
-                ]);
-                let url = format!("{}?{qs}", join_gcs_url(&base, "storage/v1/b"));
-                let resp = http.api_request(ctx, "GET", &url, Some(&tok), None, None)?;
-                if !resp.is_success() {
-                    return Err(format_api_error("gsutil.du", &resp));
-                }
-                let val = resp.json()?;
-                if let Some(items) = val.get("items").and_then(|v| v.as_array()) {
-                    for b in items {
-                        if let Some(bn) = b.get("name").and_then(|v| v.as_str()) {
-                            let enc_b = encode_gs_bucket(bn)?;
-                            parsed_du_targets.push((
-                                bn.to_string(),
-                                enc_b,
-                                None,
-                                format!("gs://{bn}"),
-                            ));
+                let mut b_pt: Option<String> = None;
+                let mut b_seen: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
+                for _page in 0..10_000usize {
+                    let mut bq = vec![
+                        ("alt", "json"),
+                        ("project", proj.as_str()),
+                        ("projection", "noAcl"),
+                    ];
+                    if let Some(ref tok_p) = b_pt {
+                        bq.push(("pageToken", tok_p.as_str()));
+                    }
+                    let qs = build_query_string(&bq);
+                    let url = format!("{}?{qs}", join_gcs_url(&base, "storage/v1/b"));
+                    let resp = http.api_request(ctx, "GET", &url, Some(&tok), None, None)?;
+                    if !resp.is_success() {
+                        return Err(format_api_error("gsutil.du", &resp));
+                    }
+                    let val = resp.json()?;
+                    if let Some(items) = val.get("items").and_then(|v| v.as_array()) {
+                        for b in items {
+                            if let Some(bn) = b.get("name").and_then(|v| v.as_str()) {
+                                let enc_b = encode_gs_bucket(bn)?;
+                                parsed_du_targets.push((
+                                    bn.to_string(),
+                                    enc_b,
+                                    None,
+                                    format!("gs://{bn}"),
+                                ));
+                            }
                         }
+                    }
+                    match val.get("nextPageToken").and_then(|v| v.as_str()) {
+                        Some(pt) if !pt.is_empty() && b_seen.insert(pt.to_string()) => {
+                            b_pt = Some(pt.to_string());
+                        }
+                        _ => break,
                     }
                 }
             } else {
@@ -1630,12 +2007,15 @@ fn execute_gsutil(
             let mut grand_total: u64 = 0;
             for (b, enc_b, pref_owned, raw_t) in parsed_du_targets {
                 let pref = pref_owned.as_deref();
-                let is_wild = pref.is_some_and(|p| p.contains('*') || p.contains('?'));
+                let is_wild = pref.is_some_and(has_gs_glob_meta);
                 let api_prefix = pref.map(|p| {
-                    let b1 = p.split('*').next().unwrap_or(p);
-                    b1.split('?').next().unwrap_or(b1)
+                    let cut = p.find(['*', '?', '[']).unwrap_or(p.len());
+                    &p[..cut]
                 });
                 let mut target_sum: u64 = 0;
+                let mut matched_any = false;
+                let mut subdir_totals: std::collections::BTreeMap<String, u64> =
+                    std::collections::BTreeMap::new();
                 let mut page_token: Option<String> = None;
                 let mut seen_tokens: std::collections::HashSet<String> =
                     std::collections::HashSet::new();
@@ -1698,11 +2078,29 @@ fn execute_gsutil(
                                 if exclude_res.iter().any(|re| re.is_match(&full_uri)) {
                                     continue;
                                 }
+                                matched_any = true;
                                 target_sum += sz_u64;
                                 grand_total += sz_u64;
                                 if !du_summary {
                                     let sz_s = fmt_sz(sz_u64);
                                     out.push_str(&format!("{sz_s:<11}  {full_uri}{term}"));
+                                    // Accumulate subdirectory subtotals matching upstream `gsutil du`
+                                    let base_pref = pref.unwrap_or("");
+                                    let rel = n.strip_prefix(base_pref).unwrap_or(n);
+                                    if let Some(slash_pos) = rel.find('/') {
+                                        let mut acc = base_pref.to_string();
+                                        let segs: Vec<&str> = rel.split('/').collect();
+                                        for seg in &segs[..segs.len() - 1] {
+                                            if !acc.is_empty() && !acc.ends_with('/') {
+                                                acc.push('/');
+                                            }
+                                            acc.push_str(seg);
+                                            acc.push('/');
+                                            *subdir_totals.entry(acc.clone()).or_insert(0) +=
+                                                sz_u64;
+                                        }
+                                        let _ = slash_pos;
+                                    }
                                 }
                             }
                         }
@@ -1714,6 +2112,11 @@ fn execute_gsutil(
                         _ => break,
                     }
                 }
+                if is_wild && !matched_any && exclude_res.is_empty() {
+                    return Err(gcloud_core::GcloudError::Message(
+                        "CommandException: One or more URLs matched no objects.".into(),
+                    ));
+                }
                 if du_summary {
                     let sz_s = fmt_sz(target_sum);
                     let display_t = if pref.is_none() {
@@ -1722,6 +2125,11 @@ fn execute_gsutil(
                         raw_t.as_str()
                     };
                     out.push_str(&format!("{sz_s:<11}  {display_t}{term}"));
+                } else {
+                    for (sub_dir, sub_sz) in subdir_totals {
+                        let sz_s = fmt_sz(sub_sz);
+                        out.push_str(&format!("{sz_s:<11}  gs://{b}/{sub_dir}{term}"));
+                    }
                 }
             }
             if du_grand_total {

@@ -141,8 +141,19 @@ fn compile_sdk(sdk_root: &Path) -> Result<SdkRegistry> {
     let apis_dir = sdk_root.join("lib/googlecloudsdk/generated_clients/apis");
     let mut msg_types: ApiMessageTypes = BTreeMap::new();
     if apis_dir.exists() {
-        parse_apis_map(&apis_dir.join("apis_map.py"), &mut reg.default_api_versions);
+        let mut api_regional_endpoints: BTreeMap<String, BTreeMap<String, String>> =
+            BTreeMap::new();
+        parse_apis_map(
+            &apis_dir.join("apis_map.py"),
+            &mut reg.default_api_versions,
+            &mut api_regional_endpoints,
+        );
         parse_all_apis(&apis_dir, &mut reg)?;
+        for (api_key, endpoints) in api_regional_endpoints {
+            if let Some(api_spec) = reg.apis.get_mut(&api_key) {
+                api_spec.regional_endpoints = endpoints;
+            }
+        }
         msg_types = parse_all_message_types(&apis_dir);
     }
 
@@ -456,15 +467,20 @@ fn extract_python_detailed_help(src: &str) -> (String, String, String) {
     (brief, desc, examples)
 }
 
-fn parse_apis_map(path: &Path, defaults: &mut BTreeMap<String, String>) {
+fn parse_apis_map(
+    path: &Path,
+    defaults: &mut BTreeMap<String, String>,
+    regional_endpoints: &mut BTreeMap<String, BTreeMap<String, String>>,
+) {
     let Ok(text) = fs::read_to_string(path) else {
         return;
     };
-    // Match both SDK 594.0.0 tuple-packed `_ApiDefMap({ 'api': { 'ver': (apitools, gapic, default_version, ...) } })`
+    // Match both SDK 594.0.0 tuple-packed `_ApiDefMap({ 'api': { 'ver': (apitools, gapic, default_version, enable_mtls, mtls_override, regional_endpoints) } })`
     // and legacy `'ver': APIDef(..., default_version=True, ...)`.
     let api_re = Regex::new(r"^\s{4}'([a-zA-Z0-9_]+)':\s*\{").unwrap();
     let ver_tuple_re = Regex::new(r"^\s{8}'([a-zA-Z0-9_]+)':\s*\($").unwrap();
     let ver_legacy_re = Regex::new(r"^\s*'([a-zA-Z0-9_]+)':\s*APIDef\(").unwrap();
+    let kv_re = Regex::new(r"'([^']+)':\s*'([^']+)'").unwrap();
 
     let mut current_api: Option<String> = None;
     let mut current_ver: Option<String> = None;
@@ -504,6 +520,19 @@ fn parse_apis_map(path: &Path, defaults: &mut BTreeMap<String, String>) {
                     && let (Some(api), Some(ver)) = (&current_api, &current_ver)
                 {
                     defaults.insert(api.clone(), ver.clone());
+                }
+                // Tuple element 6 is `regional_endpoints: dict[str, str] | None`
+                if tuple_field_idx == 6
+                    && trimmed.starts_with('{')
+                    && let (Some(api), Some(ver)) = (&current_api, &current_ver)
+                {
+                    let mut map = BTreeMap::new();
+                    for cap in kv_re.captures_iter(trimmed) {
+                        map.insert(cap[1].to_string(), cap[2].to_string());
+                    }
+                    if !map.is_empty() {
+                        regional_endpoints.insert(format!("{api}/{ver}"), map);
+                    }
                 }
             }
         } else if line.contains("default_version=True")
@@ -668,6 +697,7 @@ fn parse_all_apis(apis_dir: &Path, reg: &mut SdkRegistry) -> Result<()> {
                     version: ver_name,
                     base_url,
                     mtls_base_url,
+                    regional_endpoints: BTreeMap::new(),
                     collections,
                     methods,
                 },
@@ -2472,6 +2502,27 @@ fn extract_declarative(
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
 
+    let import_map = map.get("import").and_then(|v| v.as_mapping());
+    let import_abort_if_equivalent = import_map
+        .and_then(|m| m.get("abort_if_equivalent"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let import_create_if_not_exists = import_map
+        .and_then(|m| m.get("create_if_not_exists"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let import_create_req = import_map
+        .and_then(|m| m.get("create_request"))
+        .and_then(|v| v.as_mapping());
+    let import_create_method = import_create_req
+        .and_then(|m| m.get("method"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let import_create_collection = import_create_req
+        .and_then(|m| m.get("collection"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+
     let async_map = map.get("async").and_then(|v| v.as_mapping());
     let default_extract_result = !matches!(command_type.as_deref(), Some("DELETE" | "WAIT"));
     let async_extract_resource_result = async_map
@@ -2601,6 +2652,11 @@ fn extract_declarative(
         repeated_message_paths: Vec::new(),
         arg_dict_specs,
         tree_flags_validated: false,
+        update_mask_path: None,
+        import_abort_if_equivalent,
+        import_create_if_not_exists,
+        import_create_method,
+        import_create_collection,
     })
 }
 
@@ -2824,7 +2880,7 @@ fn collect_params(
                             required: false,
                             repeated: false,
                             append: false,
-                            param_type: "str".to_string(),
+                            param_type: "arg_object".to_string(),
                             default_value: None,
                             help_text: String::new(),
                             choices: BTreeMap::new(),
@@ -2839,6 +2895,7 @@ fn collect_params(
                 }
             }
             let mut required_when_active: Vec<String> = Vec::new();
+            let mut settable_child_flags: Vec<String> = Vec::new();
             if let Some(nested) = group.get("params").and_then(|v| v.as_sequence()) {
                 for child in nested {
                     let child_start = out.len();
@@ -2873,7 +2930,10 @@ fn collect_params(
                         } else {
                             let fname = p.arg_name.replace('_', "-");
                             if !branch_flags.contains(&fname) {
-                                branch_flags.push(fname);
+                                branch_flags.push(fname.clone());
+                            }
+                            if !settable_child_flags.contains(&fname) {
+                                settable_child_flags.push(fname);
                             }
                         }
                     }
@@ -2889,6 +2949,22 @@ fn collect_params(
                         }
                         branches.push(branch_flags);
                     }
+                }
+            }
+            if grp_settable
+                && !grp_mutex
+                && !settable_child_flags.is_empty()
+                && let Some(ref gname) = grp_arg_name
+            {
+                let settable_mutex = ArgumentGroupConstraint {
+                    required: false,
+                    mutex: true,
+                    branches: vec![vec![gname.clone()], settable_child_flags],
+                    release_tracks: grp_tracks.clone(),
+                    required_when_active: Vec::new(),
+                };
+                if !groups.contains(&settable_mutex) {
+                    groups.push(settable_mutex);
                 }
             }
             let effective_required = grp_required && !in_group && !has_unmapped_or_pos;
@@ -4157,6 +4233,7 @@ fn parse_static_completion_cli_tree(
         skip_root_tracks: bool,
         track: ReleaseTrack,
         out: &mut BTreeMap<(String, ReleaseTrack), Vec<(String, bool)>>,
+        uri_cmds: &mut BTreeSet<(String, ReleaseTrack)>,
     ) {
         let Some(cmds) = node.get("commands").and_then(|v| v.as_object()) else {
             return;
@@ -4179,8 +4256,11 @@ fn parse_static_completion_cli_tree(
                 .map(|m| !m.is_empty())
                 .unwrap_or(false);
             if has_children {
-                collect_tree_flags(&path, child, skip_root_tracks, track, out);
+                collect_tree_flags(&path, child, skip_root_tracks, track, out, uri_cmds);
             } else if let Some(flags) = child.get("flags").and_then(|v| v.as_object()) {
+                if flags.contains_key("--uri") {
+                    uri_cmds.insert((path.clone(), track));
+                }
                 let mut fvec = Vec::new();
                 for (fname, fval) in flags {
                     let Some(stripped) = fname.strip_prefix("--") else {
@@ -4223,13 +4303,21 @@ fn parse_static_completion_cli_tree(
     }
 
     let mut tree_flags: BTreeMap<(String, ReleaseTrack), Vec<(String, bool)>> = BTreeMap::new();
+    let mut uri_cmds: BTreeSet<(String, ReleaseTrack)> = BTreeSet::new();
     for &(track, root_key) in track_specs {
         let sub_node = match root_key {
             None => Some(&root_val),
             Some(k) => root_val.get("commands").and_then(|c| c.get(k)),
         };
         if let Some(node) = sub_node {
-            collect_tree_flags("", node, root_key.is_none(), track, &mut tree_flags);
+            collect_tree_flags(
+                "",
+                node,
+                root_key.is_none(),
+                track,
+                &mut tree_flags,
+                &mut uri_cmds,
+            );
         }
     }
     for (cmd_path, entry) in &mut reg.commands {
@@ -4254,6 +4342,14 @@ fn parse_static_completion_cli_tree(
                         }
                     }
                 }
+            }
+            if decl.response_id_field.is_none()
+                && entry
+                    .release_tracks
+                    .iter()
+                    .any(|t| uri_cmds.contains(&(cmd_path.clone(), *t)))
+            {
+                decl.response_id_field = Some("name".to_string());
             }
             if any_tree {
                 // Keep synthesized params only if they exist in the completion tree (or are positional),
@@ -4791,6 +4887,11 @@ fn synthesize_python_command(
             repeated_message_paths: Vec::new(),
             arg_dict_specs: BTreeMap::new(),
             tree_flags_validated: false,
+            update_mask_path: None,
+            import_abort_if_equivalent: false,
+            import_create_if_not_exists: false,
+            import_create_method: None,
+            import_create_collection: None,
         }
     });
 
@@ -5165,6 +5266,56 @@ fn infer_implicit_param_types(
                 .is_some_and(|m| m.contains_key("updateMask"))
             {
                 spec.set_iam_policy_has_update_mask = true;
+            }
+        }
+        // R20-S2-2: Detect exact `updateMask`/`fieldMask` path (top-level query/request field
+        // or body-nested `<request_field>.updateMask` / `<request_field>.fieldMask`).
+        if !spec.update_disable_auto_field_mask
+            && spec.update_mask_path.is_none()
+            && (spec.command_type.as_deref() == Some("UPDATE") || spec.method == "patch")
+            && let Some(ref ver) = default_ver
+            && let Some(api) = reg.apis.get(&format!("{resolved_api_name}/{ver}"))
+            && let Some(method) = api.methods.get(&method_id)
+        {
+            if method.query_params.iter().any(|q| q == "updateMask") {
+                spec.update_mask_path = Some("updateMask".to_string());
+            } else if method.query_params.iter().any(|q| q == "fieldMask") {
+                spec.update_mask_path = Some("fieldMask".to_string());
+            } else if let Some(req_type) = method.request_type_name.as_deref()
+                && let Some(api_msgs) = msg_types.get(&(resolved_api_name.to_string(), ver.clone()))
+            {
+                if api_msgs
+                    .get(req_type)
+                    .is_some_and(|m| m.contains_key("updateMask"))
+                {
+                    spec.update_mask_path = Some("updateMask".to_string());
+                } else if api_msgs
+                    .get(req_type)
+                    .is_some_and(|m| m.contains_key("fieldMask"))
+                {
+                    spec.update_mask_path = Some("fieldMask".to_string());
+                } else if let Some(rf) = method.request_field.as_deref()
+                    && let Some(rf_msg) =
+                        api_msgs
+                            .get(req_type)
+                            .and_then(|m| m.get(rf))
+                            .and_then(|fi| match &fi.kind {
+                                MsgFieldKind::Message(m) => Some(m.as_str()),
+                                _ => None,
+                            })
+                {
+                    if api_msgs
+                        .get(rf_msg)
+                        .is_some_and(|m| m.contains_key("updateMask"))
+                    {
+                        spec.update_mask_path = Some(format!("{rf}.updateMask"));
+                    } else if api_msgs
+                        .get(rf_msg)
+                        .is_some_and(|m| m.contains_key("fieldMask"))
+                    {
+                        spec.update_mask_path = Some(format!("{rf}.fieldMask"));
+                    }
+                }
             }
         }
         // R19-S2-6: Mark paginated `command_type: GENERIC` commands as `is_list = true`

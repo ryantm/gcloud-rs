@@ -1032,10 +1032,38 @@ fn eval_comparison(res: &Value, path: &str, op: &str, rhs: &str) -> bool {
         };
     }
 
+    let match_uri_basename = matches!(path, "zone" | "region");
+    let matches_eq_with_scope = |v: &Value| -> bool {
+        if value_matches_eq(v, rhs) {
+            return true;
+        }
+        if match_uri_basename
+            && let Value::String(s) = v
+            && s.contains('/')
+            && let Some(base) = s.rsplit('/').next()
+        {
+            return value_matches_eq(&Value::String(base.to_string()), rhs);
+        }
+        false
+    };
+    let matches_has_with_scope = |v: &Value| -> bool {
+        if value_matches_has(v, rhs) {
+            return true;
+        }
+        if match_uri_basename
+            && let Value::String(s) = v
+            && s.contains('/')
+            && let Some(base) = s.rsplit('/').next()
+        {
+            return value_matches_has(&Value::String(base.to_string()), rhs);
+        }
+        false
+    };
+
     match op {
-        "=" => values.iter().any(|v| value_matches_eq(v, rhs)),
-        "!=" => values.iter().any(|v| !value_matches_eq(v, rhs)),
-        ":" => values.iter().any(|v| value_matches_has(v, rhs)),
+        "=" => values.iter().any(matches_eq_with_scope),
+        "!=" => values.iter().any(|v| !matches_eq_with_scope(v)),
+        ":" => values.iter().any(matches_has_with_scope),
         "~" => Regex::new(rhs)
             .map(|re| {
                 values.iter().any(|v| match v {
@@ -1244,15 +1272,130 @@ fn value_matches_eq(val: &Value, rhs: &str) -> bool {
             if numeric_operand_matches(val, rhs) {
                 return true;
             }
-            if let (Ok(dt_a), Ok(dt_b)) = (
-                chrono::DateTime::parse_from_rfc3339(s),
-                chrono::DateTime::parse_from_rfc3339(rhs),
-            ) {
+            if let (Some(dt_a), Some(dt_b)) = (parse_filter_datetime(s), parse_filter_datetime(rhs))
+            {
                 return dt_a == dt_b;
             }
             false
         }
     }
+}
+
+/// Parse an absolute or relative (`-P1D`, `+P1H`, `YYYY-MM-DD`, RFC3339, space-separated)
+/// datetime expression matching upstream `times.ParseDateTime` for `--filter` comparisons.
+fn parse_filter_datetime(raw: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    use chrono::TimeZone;
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
+        return Some(dt.with_timezone(&chrono::Utc));
+    }
+    // Relative ISO-8601 duration (`-P1D`, `+P2H`, `-PT30M`, `P1W`)
+    let (dur_sign, dur_rest) = if let Some(r) = s.strip_prefix('-') {
+        (-1.0f64, r)
+    } else if let Some(r) = s.strip_prefix('+') {
+        (1.0f64, r)
+    } else {
+        (1.0f64, s)
+    };
+    if let Some(after_p) = dur_rest
+        .strip_prefix('P')
+        .or_else(|| dur_rest.strip_prefix('p'))
+        && !after_p.is_empty()
+    {
+        let up = after_p.to_ascii_uppercase();
+        let mut rem = up.as_str();
+        let mut in_time = false;
+        let mut secs = 0.0f64;
+        let mut saw = false;
+        let mut valid = true;
+        while !rem.is_empty() {
+            if !in_time && let Some(at) = rem.strip_prefix('T') {
+                in_time = true;
+                rem = at;
+                continue;
+            }
+            let num_end = rem
+                .find(|c: char| !c.is_ascii_digit() && c != '.')
+                .unwrap_or(rem.len());
+            if num_end == 0 || num_end == rem.len() {
+                valid = false;
+                break;
+            }
+            let Ok(num) = rem[..num_end].parse::<f64>() else {
+                valid = false;
+                break;
+            };
+            rem = &rem[num_end..];
+            let Some(ch) = rem.chars().next() else {
+                valid = false;
+                break;
+            };
+            let mult = match ch {
+                'Y' => 365.2422 * 86_400.0,
+                'W' => 7.0 * 86_400.0,
+                'D' => 86_400.0,
+                'H' => {
+                    in_time = true;
+                    3600.0
+                }
+                'M' if in_time => 60.0,
+                'M' => 30.43685 * 86_400.0,
+                'S' => {
+                    in_time = true;
+                    1.0
+                }
+                _ => {
+                    valid = false;
+                    break;
+                }
+            };
+            secs += num * mult;
+            rem = &rem[1..];
+            saw = true;
+        }
+        if valid && saw && secs.is_finite() {
+            let ms = (dur_sign * secs * 1000.0).round() as i64;
+            return Some(chrono::Utc::now() + chrono::Duration::milliseconds(ms));
+        }
+    }
+    // Space-separated or naive datetimes / date-only `YYYY-MM-DD`
+    if s.len() >= 10 && s.as_bytes()[4] == b'-' && s.as_bytes()[7] == b'-' {
+        if let Ok(dt) = chrono::DateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f%#z")
+            .or_else(|_| chrono::DateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%#z"))
+            .or_else(|_| chrono::DateTime::parse_from_str(s, "%Y-%m-%d %H:%M%#z"))
+        {
+            return Some(dt.with_timezone(&chrono::Utc));
+        }
+        for fmt in [
+            "%Y-%m-%dT%H:%M:%S%.f",
+            "%Y-%m-%d %H:%M:%S%.f",
+            "%Y-%m-%dT%H:%M:%S",
+            "%Y-%m-%d %H:%M:%S",
+            "%Y-%m-%dT%H:%M",
+            "%Y-%m-%d %H:%M",
+        ] {
+            if let Ok(ndt) = chrono::NaiveDateTime::parse_from_str(s, fmt) {
+                return chrono::Local
+                    .from_local_datetime(&ndt)
+                    .earliest()
+                    .map(|l| l.with_timezone(&chrono::Utc))
+                    .or_else(|| Some(ndt.and_utc()));
+            }
+        }
+        if let Ok(nd) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d")
+            && let Some(ndt) = nd.and_hms_opt(0, 0, 0)
+        {
+            return chrono::Local
+                .from_local_datetime(&ndt)
+                .earliest()
+                .map(|l| l.with_timezone(&chrono::Utc))
+                .or_else(|| Some(ndt.and_utc()));
+        }
+    }
+    None
 }
 
 fn compare_ord(val: &Value, rhs: &str, op: &str) -> bool {
@@ -1307,10 +1450,9 @@ fn compare_ord(val: &Value, rhs: &str, op: &str) -> bool {
                     Some(o) => o,
                     None => return false,
                 }
-            } else if let (Ok(dt_a), Ok(dt_b)) = (
-                chrono::DateTime::parse_from_rfc3339(&s),
-                chrono::DateTime::parse_from_rfc3339(rhs),
-            ) {
+            } else if let (Some(dt_a), Some(dt_b)) =
+                (parse_filter_datetime(&s), parse_filter_datetime(rhs))
+            {
                 dt_a.cmp(&dt_b)
             } else {
                 s.as_str().cmp(rhs)

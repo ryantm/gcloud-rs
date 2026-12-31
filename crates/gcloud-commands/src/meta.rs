@@ -342,6 +342,102 @@ pub fn cmd_info(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
             .take(5)
             .map(|p| scrub_str(&p.display().to_string()))
             .collect();
+        let locale_pair: Vec<serde_json::Value> = {
+            let raw_loc = std::env::var("LC_ALL")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .or_else(|| std::env::var("LANG").ok().filter(|s| !s.is_empty()))
+                .unwrap_or_else(|| "en_US.UTF-8".to_string());
+            if let Some((lang, enc)) = raw_loc.split_once('.') {
+                let enc_clean = enc.split('@').next().unwrap_or(enc);
+                vec![json!(lang), json!(enc_clean)]
+            } else if raw_loc == "C" || raw_loc == "POSIX" {
+                vec![serde_json::Value::Null, json!("UTF-8")]
+            } else {
+                vec![json!(raw_loc), json!("UTF-8")]
+            }
+        };
+        let path_list: Vec<String> = std::env::var("PATH")
+            .unwrap_or_default()
+            .split(':')
+            .filter(|s| !s.is_empty())
+            .map(&scrub_str)
+            .collect();
+        let python_path_list: Vec<String> = {
+            let mut pp: Vec<String> = Vec::new();
+            if let Some(ref root) = sdk_root {
+                pp.push(scrub_str(
+                    &root.join("lib/third_party").display().to_string(),
+                ));
+                pp.push(scrub_str(&root.join("lib").display().to_string()));
+            }
+            if let Ok(env_pp) = std::env::var("PYTHONPATH") {
+                for entry in env_pp.split(':').filter(|s| !s.is_empty()) {
+                    let s = scrub_str(entry);
+                    if !pp.contains(&s) {
+                        pp.push(s);
+                    }
+                }
+            }
+            pp
+        };
+        let env_proxy_val: serde_json::Value = {
+            let pick_env = |lo: &str, hi: &str| -> Option<String> {
+                match std::env::var(lo) {
+                    Ok(v) => Some(v),
+                    Err(_) => std::env::var(hi).ok(),
+                }
+            };
+            let raw_proxy = pick_env("https_proxy", "HTTPS_PROXY")
+                .or_else(|| pick_env("http_proxy", "HTTP_PROXY"))
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            if let Some(raw_p) = raw_proxy {
+                let (scheme, rest) = match raw_p.split_once("://") {
+                    Some((sc, r)) => (sc.to_ascii_lowercase(), r),
+                    None => ("http".to_string(), raw_p.as_str()),
+                };
+                let authority = rest.split('/').next().unwrap_or(rest);
+                let (creds, hostport) = match authority.rsplit_once('@') {
+                    Some((c, hp)) => (Some(c), hp),
+                    None => (None, authority),
+                };
+                let (username, password) = match creds {
+                    Some(c) => match c.split_once(':') {
+                        Some((u, p)) => (json!(u), json!(p)),
+                        None => (json!(c), serde_json::Value::Null),
+                    },
+                    None => (serde_json::Value::Null, serde_json::Value::Null),
+                };
+                let (addr, port) = if hostport.starts_with('[') {
+                    if let Some(end) = hostport.find(']') {
+                        let a = &hostport[1..end];
+                        let p = hostport[end + 1..]
+                            .strip_prefix(':')
+                            .and_then(|ps| ps.parse::<u16>().ok());
+                        (a.to_string(), p)
+                    } else {
+                        (hostport.to_string(), None)
+                    }
+                } else if let Some((a, ps)) = hostport.rsplit_once(':') {
+                    (a.to_string(), ps.parse::<u16>().ok())
+                } else {
+                    (hostport.to_string(), None)
+                };
+                let mut m = serde_json::Map::new();
+                m.insert("address".into(), json!(addr));
+                m.insert("password".into(), password);
+                m.insert(
+                    "port".into(),
+                    port.map(|p| json!(p)).unwrap_or(serde_json::Value::Null),
+                );
+                m.insert("type".into(), json!(scheme));
+                m.insert("username".into(), username);
+                serde_json::Value::Object(m)
+            } else {
+                json!({})
+            }
+        };
         let val = json!({
             "basic": {
                 "architecture": {
@@ -350,7 +446,7 @@ pub fn cmd_info(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
                     "name": std::env::consts::ARCH,
                 },
                 "default_ca_certs_file": sdk_root.as_ref().map(|p| scrub_str(&p.join("lib/third_party/certifi/cacert.pem").display().to_string())),
-                "locale": std::env::var("LANG").unwrap_or_else(|_| "en_US.UTF-8".to_string()),
+                "locale": locale_pair,
                 "operating_system": {
                     "clean_version": os_ver_short,
                     "file_name": os_file_name,
@@ -376,7 +472,7 @@ pub fn cmd_info(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
                 "properties": json_props,
                 "universe_domain": universe_domain,
             },
-            "env_proxy": {},
+            "env_proxy": env_proxy_val,
             "installation": {
                 "additional_repos": [],
                 "components": comps,
@@ -384,8 +480,8 @@ pub fn cmd_info(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
                 "kubectl": serde_json::Value::Null,
                 "on_path": true,
                 "other_tool_paths": [],
-                "path": scrub_str(&std::env::var("PATH").unwrap_or_default()),
-                "python_path": "",
+                "path": path_list,
+                "python_path": python_path_list,
                 "release_channel": "rapid",
                 "repo_url": "https://dl.google.com/dl/cloudsdk/channels/rapid/components-2.json",
                 "sdk_root": scrub_opt(sdk_root_str.as_deref()),

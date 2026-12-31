@@ -1,0 +1,80 @@
+suite = "round20_adversarial_parity"
+
+[[cases]]
+name = "r20_format_snake_to_camel_lookup"
+args = ["projects", "list", "--format=value(project_id,lifecycle_state)"]
+use_token_file = true
+
+[[cases]]
+name = "r20_format_string_indexing"
+args = ["config", "configurations", "list", "--format=value(name[0],name[-1])"]
+
+[[cases]]
+name = "r20_format_empty_labels_table"
+args = ["config", "configurations", "list", "--format=table(name:label='')"]
+
+[[cases]]
+name = "r20_format_empty_labels_table_box"
+args = ["config", "configurations", "list", "--format=table[box](name:label='')"]
+
+[[cases]]
+name = "r20_format_empty_labels_csv"
+args = ["config", "configurations", "list", "--format=csv(name:label='')"]
+
+[[cases]]
+name = "r20_format_no_optional_no_wrap_attrs"
+args = ["config", "configurations", "list", "--format=table(name:no-optional:no-wrap)"]
+
+[[cases]]
+name = "r20_format_sub_escaped_backref"
+args = ["config", "configurations", "list", "--format=value(name.sub('([a-z]{3})([a-z]+)', '\\\\2_\\\\1'))"]
+
+[[cases]]
+name = "r20_format_yesno_escaped_quotes"
+args = ["config", "configurations", "list", "--format=value(is_active.yesno(yes='it\"s', no='n\\\\a'))"]
+
+[[cases]]
+name = "r20_format_float_on_bool_and_split_non_string"
+args = ["config", "configurations", "list", "--format=value(is_active.float(),is_active.split(),is_active.regex('T'))"]
+
+[[cases]]
+name = "r20_format_object_top_level_unquoted_string"
+args = ["config", "configurations", "list", "--format=value(name)"]
+
+[[cases]]
+name = "r20_format_sort_on_dict"
+args = ["config", "configurations", "list", "--format=json(properties.sort())"]
+
+[[cases]]
+name = "r20_filter_date_only_comparison"
+args = ["projects", "list", "--filter=createTime>2020-01-01", "--format=value(projectId)"]
+use_token_file = true
+
+[[cases]]
+name = "r20_filter_relative_duration_comparison"
+args = ["projects", "list", "--filter=createTime<+P1000D", "--format=value(projectId)"]
+use_token_file = true
+
+[[cases]]
+name = "r20_auth_list_alias_preserves_transform_and_label"
+args = ["auth", "list", "--format=table(ACTIVE, ACCOUNT)"]
+
+[[cases]]
+name = "r20_auth_list_json_omits_default_universe"
+args = ["auth", "list", "--format=json"]
+
+[[cases]]
+name = "r20_compute_instances_list_regexp"
+args = ["compute", "instances", "list", "--regexp=^vm-.*$"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "r20_orgs_list_sort_by_id"
+args = ["organizations", "list"]
+use_token_file = true
+
+[[cases]]
+name = "r20_inframanager_no_underscore_env_ignored"
+args = ["config", "list", "--format=json"]
+extra_env = { CLOUDSDK_INFRAMANAGER_LOCATION = "us-central1" }

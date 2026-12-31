@@ -81,9 +81,21 @@ pub struct HttpClient {
 
 impl HttpClient {
     pub fn from_context(ctx: &RuntimeContext) -> Result<Self> {
-        // Fail closed on invalid core/universe_domain before any HTTP client can be constructed
-        // (protects both api_request() and direct execute() callers like gsutil/bq/cbt).
+        // Fail closed on invalid core/universe_domain and metrics/request_attribution before any
+        // HTTP client can be constructed (protects api_request() and direct execute() callers).
         ctx.validated_universe_domain()?;
+        if let Some(raw_ra) = ctx
+            .config
+            .get_property("metrics", "request_attribution", &ctx.flags)
+            && !raw_ra.is_empty()
+        {
+            ctx.config.validate_property_value(
+                "metrics",
+                "request_attribution",
+                &raw_ra,
+                &ctx.command_dot_path,
+            )?;
+        }
         let custom_ca = ctx
             .config
             .get_property("core", "custom_ca_certs_file", &ctx.flags);
@@ -119,7 +131,7 @@ impl HttpClient {
                 if parsed == 0 {
                     300.0
                 } else {
-                    (parsed as f64).clamp(1.0, 3600.0)
+                    (parsed as f64).clamp(1.0, 86_400.0 * 365.0)
                 }
             }
             _ => 300.0,
@@ -138,6 +150,17 @@ impl HttpClient {
     pub fn set_token_refresher(&self, refresher: TokenRefresher) {
         if let Ok(mut guard) = self.token_refresher.lock() {
             *guard = Some(refresher);
+        }
+    }
+
+    pub fn swap_token_refresher(
+        &self,
+        refresher: Option<TokenRefresher>,
+    ) -> Option<TokenRefresher> {
+        if let Ok(mut guard) = self.token_refresher.lock() {
+            std::mem::replace(&mut *guard, refresher)
+        } else {
+            None
         }
     }
 
@@ -579,16 +602,18 @@ impl HttpClient {
         let mut quota_fallback = false;
         if enable_resource_quota && has_auth_token && !creds_disabled {
             // L1-L3 explicit user/flag/env setting overrides L4 command-group fallback / L5 default.
-            let explicit_qp = ctx
-                .config
-                .get_explicit_property("billing", "quota_project", &ctx.flags)
-                .filter(|s| !s.is_empty());
+            // Upstream `creds.py:1677-1688` + `requests.py:147`: explicit empty string `""`
+            // (e.g. `CLOUDSDK_BILLING_QUOTA_PROJECT=""`) disables quota project header without
+            // falling back to `CURRENT_PROJECT`.
+            let explicit_qp =
+                ctx.config
+                    .get_explicit_property("billing", "quota_project", &ctx.flags);
             let effective_qp = explicit_qp
                 .unwrap_or_else(|| resolve_command_quota_policy(&ctx.command_dot_path).to_string());
             // Upstream `creds.py:1678-1688` matches sentinel values case-sensitively so a real
             // lowercase project ID like `--billing-project=legacy` is sent verbatim.
             match effective_qp.as_str() {
-                "LEGACY" => {
+                "LEGACY" | "" => {
                     headers.retain(|k, _| !k.eq_ignore_ascii_case("x-goog-user-project"));
                 }
                 "CURRENT_PROJECT" => {
@@ -1855,76 +1880,83 @@ fn resolve_gcloud_proxy_config(ctx: &RuntimeContext) -> Result<Option<ProxyConfi
 }
 
 fn resolve_env_proxy_for_scheme(is_https: bool) -> Result<Option<ProxyConfig>> {
-    let env_vars: &[&str] = if is_https {
-        &["https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"]
+    // Match Python `urllib.request.getproxies_environment()`: within each tier (scheme-specific,
+    // then `all_proxy`), if the lowercase env var is present it exclusively overrides the
+    // uppercase var (so `https_proxy=""` explicitly clears `HTTPS_PROXY`).
+    let tiers: &[(&str, &str)] = if is_https {
+        &[("https_proxy", "HTTPS_PROXY"), ("all_proxy", "ALL_PROXY")]
     } else {
-        &["http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"]
+        &[("http_proxy", "HTTP_PROXY"), ("all_proxy", "ALL_PROXY")]
     };
-    for env_var in env_vars {
-        if let Ok(raw) = std::env::var(env_var) {
-            let val = raw.trim();
-            if val.is_empty() {
-                continue;
-            }
-            let normalized = if val.contains("://") {
-                val.to_string()
-            } else {
-                format!("http://{val}")
-            };
-            let u = Url::parse(&normalized).map_err(|e| {
-                GcloudError::Message(format!("Invalid proxy URL in {env_var}: {e}"))
-            })?;
-            let scheme = u.scheme().to_ascii_lowercase();
-            if !matches!(
-                scheme.as_str(),
-                "http" | "socks4" | "socks4a" | "socks5" | "socks5h"
-            ) {
-                return Err(GcloudError::Message(format!(
-                    "Unsupported proxy scheme '{scheme}' in {env_var}: refusing to downgrade proxy connection to plaintext HTTP"
-                )));
-            }
-            let h = u.host_str().ok_or_else(|| {
-                GcloudError::Message(format!("Proxy URL in {env_var} is missing host"))
-            })?;
-            let p = u
-                .port_or_known_default()
-                .or_else(|| {
-                    matches!(scheme.as_str(), "socks4" | "socks4a" | "socks5" | "socks5h")
-                        .then_some(1080)
-                })
-                .filter(|&p| p >= 1)
-                .ok_or_else(|| {
-                    GcloudError::Message(format!(
-                        "Proxy URL in {env_var} has missing or invalid port"
-                    ))
-                })?;
-            let clean_h = h
-                .strip_prefix('[')
-                .and_then(|s| s.strip_suffix(']'))
-                .unwrap_or(h);
-            let rdns = matches!(scheme.as_str(), "socks4a" | "socks5h");
-            return Ok(Some(ProxyConfig {
-                scheme,
-                host: clean_h.to_string(),
-                port: p,
-                username: if u.username().is_empty() {
-                    None
-                } else {
-                    Some(
-                        percent_encoding::percent_decode_str(u.username())
-                            .decode_utf8_lossy()
-                            .into_owned(),
-                    )
-                },
-                password: u.password().map(|s| {
-                    percent_encoding::percent_decode_str(s)
-                        .decode_utf8_lossy()
-                        .into_owned()
-                }),
-                from_gcloud_config: false,
-                rdns,
-            }));
+    for &(lower_var, upper_var) in tiers {
+        let (env_var, raw) = if let Ok(v) = std::env::var(lower_var) {
+            (lower_var, v)
+        } else if let Ok(v) = std::env::var(upper_var) {
+            (upper_var, v)
+        } else {
+            continue;
+        };
+        let val = raw.trim();
+        if val.is_empty() {
+            continue;
         }
+        let normalized = if val.contains("://") {
+            val.to_string()
+        } else {
+            format!("http://{val}")
+        };
+        let u = Url::parse(&normalized)
+            .map_err(|e| GcloudError::Message(format!("Invalid proxy URL in {env_var}: {e}")))?;
+        let scheme = u.scheme().to_ascii_lowercase();
+        if !matches!(
+            scheme.as_str(),
+            "http" | "socks4" | "socks4a" | "socks5" | "socks5h"
+        ) {
+            return Err(GcloudError::Message(format!(
+                "Unsupported proxy scheme '{scheme}' in {env_var}: refusing to downgrade proxy connection to plaintext HTTP"
+            )));
+        }
+        let h = u.host_str().ok_or_else(|| {
+            GcloudError::Message(format!("Proxy URL in {env_var} is missing host"))
+        })?;
+        let p = u
+            .port_or_known_default()
+            .or_else(|| {
+                matches!(scheme.as_str(), "socks4" | "socks4a" | "socks5" | "socks5h")
+                    .then_some(1080)
+            })
+            .filter(|&p| p >= 1)
+            .ok_or_else(|| {
+                GcloudError::Message(format!(
+                    "Proxy URL in {env_var} has missing or invalid port"
+                ))
+            })?;
+        let clean_h = h
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(h);
+        let rdns = matches!(scheme.as_str(), "socks4a" | "socks5h");
+        return Ok(Some(ProxyConfig {
+            scheme,
+            host: clean_h.to_string(),
+            port: p,
+            username: if u.username().is_empty() {
+                None
+            } else {
+                Some(
+                    percent_encoding::percent_decode_str(u.username())
+                        .decode_utf8_lossy()
+                        .into_owned(),
+                )
+            },
+            password: u.password().map(|s| {
+                percent_encoding::percent_decode_str(s)
+                    .decode_utf8_lossy()
+                    .into_owned()
+            }),
+            from_gcloud_config: false,
+            rdns,
+        }));
     }
     Ok(None)
 }

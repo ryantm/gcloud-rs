@@ -244,17 +244,21 @@ pub fn execute_declarative(
         path_vars.insert("namespacesId".into(), proj);
     }
     if let Some(zone) = args.flag("zone").map(|s| s.to_string()).or_else(|| {
-        if api_name == "compute" && !res_has_loc_or_region {
+        if matches!(api_name, "compute" | "container") && !res_has_loc_or_region {
             ctx.config.get_property("compute", "zone", &ctx.flags)
         } else {
             None
         }
     }) {
         path_vars.insert("zone".into(), zone.clone());
-        path_vars.insert("zonesId".into(), zone);
+        path_vars.insert("zonesId".into(), zone.clone());
+        path_vars
+            .entry("location".into())
+            .or_insert_with(|| zone.clone());
+        path_vars.entry("locationsId".into()).or_insert(zone);
     }
     if let Some(region) = args.flag("region").map(|s| s.to_string()).or_else(|| {
-        if api_name == "compute" && !res_has_loc_or_region {
+        if matches!(api_name, "compute" | "container") && !res_has_loc_or_region {
             ctx.config.get_property("compute", "region", &ctx.flags)
         } else {
             None
@@ -663,6 +667,69 @@ pub fn execute_declarative(
                 }
             }
         }
+        // Validate structured `arg_dict.spec` keys, required keys, and field types BEFORE auth
+        if let Some(spec_fields) = spec.arg_dict_specs.get(&param.arg_name)
+            && !pos_vals.is_empty()
+        {
+            let valid_keys: Vec<&str> = spec_fields.iter().map(|f| f.arg_name.as_str()).collect();
+            for raw in &pos_vals {
+                validate_dict_arg_value(&ctx.command_dot_path, &param.arg_name, raw)?;
+                let mut seen_keys: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
+                for entry in split_gcloud_list_value(raw) {
+                    if let Some((k, v)) = entry.split_once('=') {
+                        let key_t = k.trim();
+                        let val_t = v.trim();
+                        let Some(sf) = spec_fields
+                            .iter()
+                            .find(|f| f.arg_name == key_t || f.api_field == key_t)
+                        else {
+                            return Err(GcloudError::InvalidArgument {
+                                command: ctx.command_dot_path.clone(),
+                                flag: format!("--{}", param.arg_name),
+                                message: format!(
+                                    "valid keys are [{}]; received: {key_t}",
+                                    valid_keys.join(", ")
+                                ),
+                            });
+                        };
+                        seen_keys.insert(sf.arg_name.clone());
+                        let type_ok = match sf.param_type.as_str() {
+                            "int" | "long" | "int32" | "int64" => val_t.parse::<i64>().is_ok(),
+                            "uint32" | "uint64" => val_t.parse::<u64>().is_ok(),
+                            "float" | "double" => val_t.parse::<f64>().is_ok_and(|f| f.is_finite()),
+                            "bool" => matches!(
+                                val_t.to_ascii_lowercase().as_str(),
+                                "true" | "false" | "1" | "0" | "yes" | "no" | "on" | "off"
+                            ),
+                            _ => true,
+                        };
+                        if !type_ok {
+                            return Err(GcloudError::InvalidArgument {
+                                command: ctx.command_dot_path.clone(),
+                                flag: format!("--{}", param.arg_name),
+                                message: format!(
+                                    "Invalid value for key [{}]: invalid {} value: '{val_t}'",
+                                    sf.arg_name, sf.param_type
+                                ),
+                            });
+                        }
+                    }
+                }
+                for sf in spec_fields {
+                    if sf.required && !seen_keys.contains(&sf.arg_name) {
+                        return Err(GcloudError::InvalidArgument {
+                            command: ctx.command_dot_path.clone(),
+                            flag: format!("--{}", param.arg_name),
+                            message: format!(
+                                "Key [{}] required in dict arg but not provided",
+                                sf.arg_name
+                            ),
+                        });
+                    }
+                }
+            }
+        }
         // Validate dict / `__update_map__` `KEY=VALUE` syntax BEFORE auth / network I/O
         if (param.param_type == "dict"
             || param.api_field.starts_with("__update_map__")
@@ -1046,13 +1113,18 @@ pub fn execute_declarative(
             .or_else(|| path_vars.get("regionsId"))
             .or_else(|| path_vars.get("region"))
             .filter(|l| !l.is_empty() && *l != "global" && *l != "-")
-        && let Some(rest) = default_base.strip_prefix("https://")
-        && let Some((host, tail)) = rest.split_once('/')
-        && let Some(svc) = host.strip_suffix(".googleapis.com")
-        && !svc.contains('.')
     {
         validate_region_label(&ctx.command_dot_path, "--location", loc)?;
-        default_base = format!("https://{svc}.{loc}.rep.googleapis.com/{tail}");
+        if let Some(mapped_rep) = api.regional_endpoints.get(loc) {
+            default_base = mapped_rep.clone();
+        } else if (eff_ep_mode == Some("regional") || rep_compat == Some("REQUIRED"))
+            && let Some(rest) = default_base.strip_prefix("https://")
+            && let Some((host, tail)) = rest.split_once('/')
+            && let Some(svc) = host.strip_suffix(".googleapis.com")
+            && !svc.contains('.')
+        {
+            default_base = format!("https://{svc}.{loc}.rep.googleapis.com/{tail}");
+        }
     }
 
     let resolve_path = |pvars: &BTreeMap<String, String>| -> Result<String> {
@@ -1202,10 +1274,138 @@ pub fn execute_declarative(
                 });
             }
         }
+        if let Some(path) = cond_file {
+            let txt = std::fs::read_to_string(path).map_err(|e| GcloudError::InvalidArgument {
+                command: ctx.command_dot_path.clone(),
+                flag: "--condition-from-file".into(),
+                message: format!("Unable to read file [{path}]: {e}"),
+            })?;
+            let val: Value = serde_json::from_str(&txt)
+                .or_else(|_| serde_yaml_ng::from_str(&txt))
+                .map_err(|e| GcloudError::InvalidArgument {
+                    command: ctx.command_dot_path.clone(),
+                    flag: "--condition-from-file".into(),
+                    message: format!("Failed to parse condition file [{path}]: {e}"),
+                })?;
+            let Some(obj) = val.as_object() else {
+                return Err(GcloudError::InvalidArgument {
+                    command: ctx.command_dot_path.clone(),
+                    flag: "--condition-from-file".into(),
+                    message: "Condition file must contain a JSON/YAML object.".into(),
+                });
+            };
+            if !obj.contains_key("expression") || !obj.contains_key("title") {
+                return Err(GcloudError::InvalidArgument {
+                    command: ctx.command_dot_path.clone(),
+                    flag: "--condition-from-file".into(),
+                    message: "Must specify both 'expression' and 'title'.".into(),
+                });
+            }
+        }
     }
 
     // Validate path resolution BEFORE acquiring auth tokens so missing required flags exit 2 cleanly
     let mut resolved_path = resolve_path(&path_vars)?;
+
+    // R20-S2-4: Read & parse declarative `IMPORT` `--source` BEFORE auth/network I/O so missing
+    // or malformed source files fail closed locally before contacting auth/APIs.
+    let preloaded_import_obj: Option<Map<String, Value>> =
+        if spec.command_type.as_deref() == Some("IMPORT") {
+            let raw_import = if let Some(src_path) = args.flag("source").filter(|s| *s != "-") {
+                std::fs::read_to_string(src_path).map_err(|e| GcloudError::CommandError {
+                    command: ctx.command_dot_path.clone(),
+                    message: format!("Unable to read file [{src_path}]: {e}"),
+                })?
+            } else {
+                use std::io::Read;
+                let mut buf = String::new();
+                std::io::stdin().read_to_string(&mut buf).map_err(|e| {
+                    GcloudError::CommandError {
+                        command: ctx.command_dot_path.clone(),
+                        message: format!("Unable to read source from stdin: {e}"),
+                    }
+                })?;
+                buf
+            };
+            let parsed_import: Value = serde_json::from_str(&raw_import)
+                .or_else(|_| serde_yaml_ng::from_str(&raw_import))
+                .map_err(|e| GcloudError::CommandError {
+                    command: ctx.command_dot_path.clone(),
+                    message: format!("Failed to parse import source: {e}"),
+                })?;
+            match parsed_import {
+                Value::Object(map) => Some(map),
+                _ => {
+                    return Err(GcloudError::CommandError {
+                        command: ctx.command_dot_path.clone(),
+                        message: "Import source must be a YAML or JSON object.".into(),
+                    });
+                }
+            }
+        } else {
+            None
+        };
+
+    // R20-S2-1: Interactive confirmation prompt (`input.confirmation_prompt` & `DELETE` default)
+    // MUST run BEFORE auth/network I/O, reject unattended non-TTY stdin (`UnattendedPromptError`),
+    // require explicit `y|yes` (or empty on TTY when `default_continue`), and use `res_spec.name`.
+    if let Some(ref prompt_tpl) = spec.confirmation_prompt
+        && !ctx.flags.quiet
+        && !ctx.config.get_bool("core", "disable_prompts", &ctx.flags)
+    {
+        use std::io::{IsTerminal, Write};
+        let mut rendered = prompt_tpl.clone();
+        let res_name = args
+            .positionals
+            .first()
+            .cloned()
+            .or_else(|| path_vars.values().last().cloned())
+            .unwrap_or_default();
+        let res_type = res_spec
+            .as_ref()
+            .map(|r| r.name.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("resource");
+        rendered = rendered.replace("{__name__}", &res_name);
+        rendered = rendered.replace("{resource}", res_type);
+        for (k, v) in &path_vars {
+            rendered = rendered.replace(&format!("{{{k}}}"), v);
+        }
+        let _ = writeln!(std::io::stderr(), "{rendered}");
+        if !std::io::stdin().is_terminal() {
+            return Err(GcloudError::CommandError {
+                command: ctx.command_dot_path.clone(),
+                message: "This prompt could not be answered because you are not in an interactive session. You can re-run the command with the --quiet flag to accept default answers for all prompts.".into(),
+            });
+        }
+        let suffix = if spec.default_continue {
+            "(Y/n)"
+        } else {
+            "(y/N)"
+        };
+        let _ = write!(std::io::stderr(), "\nDo you want to continue {suffix}?  ");
+        let _ = std::io::stderr().flush();
+        let mut answer = String::new();
+        let n = std::io::stdin().read_line(&mut answer).unwrap_or(0);
+        if n == 0 {
+            return Err(GcloudError::CommandError {
+                command: ctx.command_dot_path.clone(),
+                message: "Aborted by user.".into(),
+            });
+        }
+        let low = answer.trim().to_ascii_lowercase();
+        let confirmed = if low.is_empty() {
+            spec.default_continue
+        } else {
+            matches!(low.as_str(), "y" | "yes")
+        };
+        if !confirmed {
+            return Err(GcloudError::CommandError {
+                command: ctx.command_dot_path.clone(),
+                message: "Aborted by user.".into(),
+            });
+        }
+    }
 
     let http = HttpClient::from_context(ctx)?;
     let token = AuthManager::get_access_token(ctx, &http)?;
@@ -1444,9 +1644,8 @@ pub fn execute_declarative(
                     format!("{req_prefix}.policy")
                 };
                 insert_dotted_json(&mut body_root, &policy_path_str, parsed);
-                if (spec.set_iam_policy_has_update_mask || spec.iam_policy_version.is_some())
-                    && !mask_fields.is_empty()
-                {
+                // R20-S2-3: Emit `updateMask` strictly when `SetIamPolicyRequest` declares `updateMask`
+                if spec.set_iam_policy_has_update_mask && !mask_fields.is_empty() {
                     let mask_path_str = if req_prefix.is_empty() {
                         "updateMask".to_string()
                     } else {
@@ -1976,49 +2175,88 @@ pub fn execute_declarative(
         insert_dotted_json(&mut body_root, field, Value::Null);
     }
 
-    // Auto-compute `updateMask` query parameter on PATCH mutations if supported by the API method
+    // R20-S2-2: Auto-compute `updateMask` / `fieldMask` (both top-level query param AND
+    // body-nested `<request_field>.updateMask` / `<request_field>.fieldMask`) on PATCH mutations.
+    let resolved_mask_path: Option<String> = spec.update_mask_path.clone().or_else(|| {
+        if method.query_params.iter().any(|q| q == "updateMask") {
+            Some("updateMask".to_string())
+        } else if method.query_params.iter().any(|q| q == "fieldMask") {
+            Some("fieldMask".to_string())
+        } else {
+            None
+        }
+    });
     if method.http_method == "PATCH"
         && !spec.update_disable_auto_field_mask
-        && method.query_params.iter().any(|q| q == "updateMask")
-        && !query_pairs.iter().any(|(k, _)| k == "updateMask")
+        && let Some(ref mask_path) = resolved_mask_path
     {
-        let mut mask_fields: Vec<String> = Vec::new();
-        let mut push_mask = |raw_field: &str| {
-            let cleaned = raw_field
-                .strip_suffix(".additionalProperties")
-                .unwrap_or(raw_field);
-            let field = if let Some(rf) = &method.request_field {
-                cleaned.strip_prefix(&format!("{rf}.")).unwrap_or(cleaned)
-            } else {
-                cleaned
-            };
-            if !field.is_empty() && !mask_fields.contains(&field.to_string()) {
-                mask_fields.push(field.to_string());
-            }
+        let is_query_mask =
+            !mask_path.contains('.') && method.query_params.iter().any(|q| q == mask_path);
+        let already_set = if is_query_mask {
+            query_pairs.iter().any(|(k, _)| k == mask_path)
+        } else {
+            lookup_dotted_json(&body_root, mask_path).is_some()
         };
-        for field in map_patches.keys() {
-            push_mask(field);
-        }
-        for field in list_patches.keys() {
-            push_mask(field);
-        }
-        for field in &scalar_clears {
-            push_mask(field);
-        }
-        for param in &active_params {
-            let neg_arg = format!("no-{}", param.arg_name);
-            let provided = !args.flag_values(&param.arg_name).is_empty() || args.has_flag(&neg_arg);
-            if provided
-                && !param.api_field.is_empty()
-                && !param.api_field.starts_with("__")
-                && !method.query_params.iter().any(|q| q == &param.api_field)
-                && !method.path_params.iter().any(|p| p == &param.api_field)
-            {
-                push_mask(&param.api_field);
+        if !already_set {
+            let strip_depth = if is_query_mask {
+                if method.request_field.is_some() { 1 } else { 0 }
+            } else {
+                mask_path.split('.').count()
+            };
+            let mut mask_fields: Vec<String> = Vec::new();
+            let mut push_mask = |raw_field: &str| {
+                let cleaned = raw_field
+                    .strip_suffix(".additionalProperties")
+                    .unwrap_or(raw_field);
+                let field = if strip_depth > 0 {
+                    let segs: Vec<&str> = cleaned.split('.').collect();
+                    if segs.len() > strip_depth {
+                        segs[strip_depth..].join(".")
+                    } else if let Some(rf) = &method.request_field {
+                        cleaned
+                            .strip_prefix(&format!("{rf}."))
+                            .unwrap_or(cleaned)
+                            .to_string()
+                    } else {
+                        cleaned.to_string()
+                    }
+                } else {
+                    cleaned.to_string()
+                };
+                if !field.is_empty() && !mask_fields.contains(&field) {
+                    mask_fields.push(field);
+                }
+            };
+            for field in map_patches.keys() {
+                push_mask(field);
             }
-        }
-        if !mask_fields.is_empty() {
-            query_pairs.push(("updateMask".into(), mask_fields.join(",")));
+            for field in list_patches.keys() {
+                push_mask(field);
+            }
+            for field in &scalar_clears {
+                push_mask(field);
+            }
+            for param in &active_params {
+                let neg_arg = format!("no-{}", param.arg_name);
+                let provided = !resolve_param_vals(param).is_empty() || args.has_flag(&neg_arg);
+                if provided
+                    && !param.api_field.is_empty()
+                    && !param.api_field.starts_with("__")
+                    && !method.query_params.iter().any(|q| q == &param.api_field)
+                    && !method.path_params.iter().any(|p| p == &param.api_field)
+                {
+                    push_mask(&param.api_field);
+                }
+            }
+            mask_fields.sort();
+            if !mask_fields.is_empty() {
+                let mask_str = mask_fields.join(",");
+                if is_query_mask {
+                    query_pairs.push((mask_path.clone(), mask_str));
+                } else {
+                    insert_dotted_json(&mut body_root, mask_path, Value::String(mask_str));
+                }
+            }
         }
     }
 
@@ -2099,37 +2337,100 @@ pub fn execute_declarative(
         }
     }
 
-    // R19-S2-9: Declarative `IMPORT` reads YAML/JSON from `--source` (or stdin) into `body_root`.
-    if spec.command_type.as_deref() == Some("IMPORT") {
-        let raw_import = if let Some(src_path) = args.flag("source").filter(|s| *s != "-") {
-            std::fs::read_to_string(src_path).map_err(|e| GcloudError::CommandError {
-                command: ctx.command_dot_path.clone(),
-                message: format!("Unable to read source file [{src_path}]: {e}"),
-            })?
-        } else {
-            use std::io::Read;
-            let mut buf = String::new();
-            std::io::stdin()
-                .read_to_string(&mut buf)
-                .map_err(|e| GcloudError::CommandError {
+    // R20-S2-4: Declarative `IMPORT` uses preloaded `--source`, honors `abort_if_equivalent`
+    // and `create_if_not_exists` (GET first -> 404 fallback to create_request, or abort if equal).
+    if let Some(import_map) = preloaded_import_obj {
+        let import_val = Value::Object(import_map.clone());
+        if spec.import_create_if_not_exists || spec.import_abort_if_equivalent {
+            let get_url = format!("{}?alt=json", join_declarative_url(&base, &resolved_path));
+            let get_resp = http.api_request(ctx, "GET", &get_url, Some(&token), None, None)?;
+            if get_resp.status == 404 && spec.import_create_if_not_exists {
+                let create_coll = spec
+                    .import_create_collection
+                    .as_deref()
+                    .unwrap_or(effective_collection);
+                let create_coll_rest = create_coll
+                    .split_once('.')
+                    .map(|(_, r)| r)
+                    .unwrap_or(create_coll);
+                let create_m_name = spec.import_create_method.as_deref().unwrap_or("create");
+                if let Some(cm) = find_method(&api, create_coll, create_coll_rest, create_m_name) {
+                    let c_tpl = cm.flat_path.as_deref().unwrap_or(&cm.relative_path);
+                    let c_rel =
+                        substitute_path_template(ctx, c_tpl, &path_vars, args, res_spec.as_ref())?;
+                    let mut c_q: Vec<(String, String)> = vec![("alt".into(), "json".into())];
+                    if let Some(id_f) = spec.request_id_field.as_deref().or_else(|| {
+                        res_spec
+                            .as_ref()
+                            .and_then(|r| r.request_id_field.as_deref())
+                    }) && let Some(leaf_id) = res_spec
+                        .as_ref()
+                        .and_then(|r| r.attributes.last())
+                        .and_then(|a| {
+                            lookup_path_var(&path_vars, &a.parameter_name)
+                                .or_else(|| lookup_path_var(&path_vars, &a.attribute_name))
+                        })
+                        .or_else(|| args.positionals.first().map(|s| s.as_str()))
+                    {
+                        c_q.push((
+                            id_f.to_string(),
+                            leaf_id.rsplit('/').next().unwrap_or(leaf_id).to_string(),
+                        ));
+                    }
+                    let c_qrefs: Vec<(&str, &str)> =
+                        c_q.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+                    let c_url = format!(
+                        "{}?{}",
+                        join_declarative_url(&base, &c_rel),
+                        build_query_string(&c_qrefs)
+                    );
+                    let c_resp = http.api_request(
+                        ctx,
+                        &cm.http_method,
+                        &c_url,
+                        Some(&token),
+                        Some(&import_val),
+                        None,
+                    )?;
+                    if !c_resp.is_success() {
+                        return Err(format_api_error(&ctx.command_dot_path, &c_resp));
+                    }
+                    let c_json = c_resp.json().unwrap_or(Value::Object(Map::new()));
+                    let disp = DisplayOptions {
+                        format: ctx.flags.format.clone(),
+                        default_format: spec
+                            .output_format
+                            .clone()
+                            .unwrap_or_else(|| "yaml".to_string()),
+                        filter: ctx.flags.filter.clone(),
+                        flatten: ctx.flags.flatten.clone(),
+                        sort_by: ctx.flags.sort_by.clone(),
+                        limit: ctx.flags.limit,
+                        page_size: ctx.flags.page_size,
+                        uri: ctx.flags.uri,
+                    };
+                    return Ok(format_single(&c_json, &disp));
+                }
+            } else if get_resp.is_success()
+                && spec.import_abort_if_equivalent
+                && let Ok(existing) = get_resp.json()
+                && existing.as_object().is_some_and(|ex_map| {
+                    import_map
+                        .iter()
+                        .all(|(k, v)| ex_map.get(k).is_some_and(|ev| ev == v))
+                })
+            {
+                return Err(GcloudError::CommandError {
                     command: ctx.command_dot_path.clone(),
-                    message: format!("Unable to read source from stdin: {e}"),
-                })?;
-            buf
-        };
-        let parsed_import: Value = serde_json::from_str(&raw_import)
-            .or_else(|_| serde_yaml_ng::from_str(&raw_import))
-            .map_err(|e| GcloudError::CommandError {
-                command: ctx.command_dot_path.clone(),
-                message: format!("Failed to parse import source: {e}"),
-            })?;
-        if let Value::Object(map) = parsed_import {
-            if let Some(rf) = method.request_field.as_deref().filter(|f| !f.is_empty()) {
-                body_root = Value::Object(Map::new());
-                insert_dotted_json(&mut body_root, rf, Value::Object(map));
-            } else {
-                body_root = Value::Object(map);
+                    message: "Request not sent for resource: No changes detected.".into(),
+                });
             }
+        }
+        if let Some(rf) = method.request_field.as_deref().filter(|f| !f.is_empty()) {
+            body_root = Value::Object(Map::new());
+            insert_dotted_json(&mut body_root, rf, import_val);
+        } else {
+            body_root = import_val;
         }
     }
 
@@ -2165,50 +2466,6 @@ pub fn execute_declarative(
     } else {
         None
     };
-
-    // R19-S2-8: Interactive confirmation prompt (`input.confirmation_prompt` & `DELETE` default)
-    // checked BEFORE auth/network when `!ctx.flags.quiet && !disable_prompts`.
-    if let Some(ref prompt_tpl) = spec.confirmation_prompt
-        && !ctx.flags.quiet
-        && !ctx.config.get_bool("core", "disable_prompts", &ctx.flags)
-    {
-        let mut rendered = prompt_tpl.clone();
-        let res_name = args
-            .positionals
-            .first()
-            .cloned()
-            .or_else(|| path_vars.values().last().cloned())
-            .unwrap_or_default();
-        rendered = rendered.replace("{__name__}", &res_name);
-        rendered = rendered.replace("{resource}", "resource");
-        for (k, v) in &path_vars {
-            rendered = rendered.replace(&format!("{{{k}}}"), v);
-        }
-        use std::io::Write;
-        let _ = writeln!(std::io::stderr(), "{rendered}");
-        let suffix = if spec.default_continue {
-            "(Y/n)"
-        } else {
-            "(y/N)"
-        };
-        let _ = write!(std::io::stderr(), "\nDo you want to continue {suffix}?  ");
-        let _ = std::io::stderr().flush();
-        let mut answer = String::new();
-        if std::io::stdin().read_line(&mut answer).is_ok() {
-            let low = answer.trim().to_ascii_lowercase();
-            let aborted = if low.is_empty() {
-                !spec.default_continue
-            } else {
-                matches!(low.as_str(), "n" | "no")
-            };
-            if aborted {
-                return Err(GcloudError::CommandError {
-                    command: ctx.command_dot_path.clone(),
-                    message: "Aborted by user.".into(),
-                });
-            }
-        }
-    }
 
     let has_server_filter_param = active_params.iter().any(|p| p.arg_name == "filter");
     let default_fmt = spec.output_format.clone().unwrap_or_else(|| {
@@ -2302,14 +2559,16 @@ pub fn execute_declarative(
             }
             Some(Value::Object(cmap))
         } else if let Some(path) = cond_file {
-            let txt = std::fs::read_to_string(path).map_err(|e| GcloudError::CommandError {
+            let txt = std::fs::read_to_string(path).map_err(|e| GcloudError::InvalidArgument {
                 command: ctx.command_dot_path.clone(),
-                message: format!("Unable to read condition file [{path}]: {e}"),
+                flag: "--condition-from-file".into(),
+                message: format!("Unable to read file [{path}]: {e}"),
             })?;
             let val: Value = serde_json::from_str(&txt)
                 .or_else(|_| serde_yaml_ng::from_str(&txt))
-                .map_err(|e| GcloudError::CommandError {
+                .map_err(|e| GcloudError::InvalidArgument {
                     command: ctx.command_dot_path.clone(),
+                    flag: "--condition-from-file".into(),
                     message: format!("Failed to parse condition file [{path}]: {e}"),
                 })?;
             Some(val)

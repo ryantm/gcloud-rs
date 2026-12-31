@@ -269,12 +269,16 @@ fn round18_docker_credential_help_and_no_account_stdout() {
 #[test]
 fn round18_scheduler_jobs_list_requires_location() {
     let cfg = temp_dir("sched_loc");
+    let (base, _cap, handle) =
+        spawn_capture_server(vec![(200, vec![], r#"{"locations":[]}"#.to_string())]);
     let out = Command::new(gcloud_bin())
         .args(["scheduler", "jobs", "list", "--project=test-proj"])
         .env("CLOUDSDK_CONFIG", &cfg)
         .env("CLOUDSDK_AUTH_ACCESS_TOKEN", "tok")
+        .env("CLOUDSDK_API_ENDPOINT_OVERRIDES_CLOUDSCHEDULER", &base)
         .output()
         .unwrap();
+    let _ = handle.join();
     assert_eq!(out.status.code(), Some(1));
     assert!(
         String::from_utf8_lossy(&out.stderr)

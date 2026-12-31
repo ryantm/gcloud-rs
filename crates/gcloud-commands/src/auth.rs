@@ -45,7 +45,7 @@ fn cmd_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput>
             let mut m = serde_json::Map::new();
             m.insert("account".into(), json!(a.account));
             m.insert("status".into(), json!(a.status));
-            if let Some(u) = a.universe_domain {
+            if has_universe && let Some(u) = a.universe_domain {
                 m.insert("universe_domain".into(), json!(u));
             }
             serde_json::Value::Object(m)
@@ -158,8 +158,8 @@ fn cmd_print_access_token(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<
         .map(|s| s.trim())
         .is_some_and(|s| !s.is_empty())
     {
-        let val = json!({ "token": tok });
-        let opts = make_display_options(ctx, "value(token)");
+        let val = json!({ "id_token": tok });
+        let opts = make_display_options(ctx, "value(id_token)");
         return Ok(CommandOutput::ok(gcloud_format::format_single(&val, &opts)));
     }
     Ok(CommandOutput::ok(format!("{tok}\n")))
@@ -183,8 +183,8 @@ fn cmd_adc_print_token(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Com
         .map(|s| s.trim())
         .is_some_and(|s| !s.is_empty())
     {
-        let val = json!({ "token": tok });
-        let opts = make_display_options(ctx, "value(token)");
+        let val = json!({ "id_token": tok });
+        let opts = make_display_options(ctx, "value(id_token)");
         return Ok(CommandOutput::ok(gcloud_format::format_single(&val, &opts)));
     }
     Ok(CommandOutput::ok(format!("{tok}\n")))
@@ -198,6 +198,37 @@ fn cmd_activate_sa(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Command
             arg: "--key-file".into(),
             usage: "Usage: gcloud auth activate-service-account [ACCOUNT_NAME] --key-file=KEY_FILE [optional flags]\n  optional flags may be  --help | --password-file | --prompt-for-password\n\nFor detailed information on this command and its flags, run:\n  gcloud auth activate-service-account --help".into(),
         })?;
+    let has_pw_file = args.flag("password-file").is_some();
+    let has_prompt_pw = args.bool_flag("prompt-for-password");
+    if has_pw_file && has_prompt_pw {
+        return Err(GcloudError::InvalidArgument {
+            command: ctx.command_dot_path.clone(),
+            flag: "--password-file".into(),
+            message: "At most one of --password-file | --prompt-for-password can be specified."
+                .into(),
+        });
+    }
+    if has_pw_file || has_prompt_pw {
+        let is_json = Path::new(key_file)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+            || std::fs::read_to_string(key_file)
+                .ok()
+                .is_some_and(|s| s.trim_start().starts_with('{'));
+        if is_json {
+            let flag = if has_pw_file {
+                "--password-file"
+            } else {
+                "--prompt-for-password"
+            };
+            return Err(GcloudError::InvalidArgument {
+                command: ctx.command_dot_path.clone(),
+                flag: flag.into(),
+                message: "Cannot specify a password with a .json key file.".into(),
+            });
+        }
+    }
     let account_override = args
         .positionals
         .first()
@@ -253,7 +284,7 @@ fn cmd_revoke(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
         removed.into_iter().map(serde_json::Value::String).collect();
     let opts = make_display_options(ctx, "list[title='Revoked credentials:']");
     let stdout = format_list(items, &opts);
-    if ctx.user_output_enabled() {
+    if ctx.user_output_enabled() && ctx.flags.format.is_none() {
         let remaining = AuthManager::list_accounts(ctx).unwrap_or_default();
         if !remaining.is_empty() {
             let has_universe = remaining.iter().any(|a| {
@@ -267,7 +298,7 @@ fn cmd_revoke(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
                     let mut m = serde_json::Map::new();
                     m.insert("account".into(), json!(a.account));
                     m.insert("status".into(), json!(a.status));
-                    if let Some(u) = a.universe_domain {
+                    if has_universe && let Some(u) = a.universe_domain {
                         m.insert("universe_domain".into(), json!(u));
                     }
                     serde_json::Value::Object(m)
@@ -330,8 +361,8 @@ fn cmd_print_identity_token(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Resul
         .map(|s| s.trim())
         .is_some_and(|s| !s.is_empty())
     {
-        let val = json!({ "token": tok });
-        let opts = make_display_options(ctx, "value(token)");
+        let val = json!({ "id_token": tok });
+        let opts = make_display_options(ctx, "value(id_token)");
         return Ok(CommandOutput::ok(gcloud_format::format_single(&val, &opts)));
     }
     Ok(CommandOutput::ok(format!("{tok}\n")))

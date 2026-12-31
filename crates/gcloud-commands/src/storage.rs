@@ -486,19 +486,24 @@ fn storage_ls(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
     let mut total_objects: u64 = 0;
     let mut total_bytes: u64 = 0;
     let mut unmatched = unmatched_bucket_wildcard;
+    let has_glob_meta =
+        |p: &str| p.contains('*') || p.contains('?') || (p.contains('[') && p.contains(']'));
     for (bucket, enc_bucket, prefix_opt_owned) in expanded_targets {
         let bucket = bucket.as_str();
         let prefix_opt = prefix_opt_owned.as_deref();
-        let is_wildcard = prefix_opt.is_some_and(|p| p.contains('*') || p.contains('?'));
+        let is_wildcard = prefix_opt.is_some_and(has_glob_meta);
         let has_multi_seg_wild = prefix_opt.is_some_and(|p| {
-            p.contains("**") || p.find(['*', '?']).is_some_and(|pos| p[pos..].contains('/'))
+            p.contains("**")
+                || p.find(['*', '?', '['])
+                    .is_some_and(|pos| p[pos..].contains('/'))
         });
         let api_prefix = prefix_opt.map(|p| {
-            let before_star = p.split('*').next().unwrap_or(p);
-            before_star.split('?').next().unwrap_or(before_star)
+            let cut = p.find(['*', '?', '[']).unwrap_or(p.len());
+            &p[..cut]
         });
         let list_prefix = |eff_prefix: Option<&str>,
-                           filter_pat: Option<&str>|
+                           filter_pat: Option<&str>,
+                           pat_is_wildcard: bool|
          -> Result<(Vec<serde_json::Value>, Vec<String>)> {
             const MAX_LIST_PAGES: usize = 10_000;
             let mut page_token: Option<String> = None;
@@ -547,7 +552,7 @@ fn storage_ls(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
                     for obj in items {
                         if let Some(name) = obj.get("name").and_then(|v| v.as_str()) {
                             if let Some(pat) = filter_pat {
-                                if is_wildcard {
+                                if pat_is_wildcard {
                                     let matched = gcs_glob_match(pat, name)
                                         || (recursive
                                             && gcs_glob_match(
@@ -572,7 +577,7 @@ fn storage_ls(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
                     for p in prefixes {
                         if let Some(ps) = p.as_str() {
                             if let Some(pat) = filter_pat {
-                                if is_wildcard {
+                                if pat_is_wildcard {
                                     let trimmed_p = ps.trim_end_matches('/');
                                     if !gcs_glob_match(pat, ps) && !gcs_glob_match(pat, trimmed_p) {
                                         continue;
@@ -601,8 +606,17 @@ fn storage_ls(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
             }
             Ok((out_items, out_prefixes))
         };
-        let (mut items_out, mut prefixes_out) = list_prefix(api_prefix, prefix_opt)?;
+        let (mut items_out, mut prefixes_out) = list_prefix(api_prefix, prefix_opt, is_wildcard)?;
+        let mut recursive_sections: Vec<(String, Vec<serde_json::Value>)> = Vec::new();
         if recursive {
+            let root_hdr = match prefix_opt {
+                None => format!("gs://{bucket}/:"),
+                Some(p) if !is_wildcard && p.ends_with('/') => format!("gs://{bucket}/{p}:"),
+                Some(_) => String::new(),
+            };
+            if !root_hdr.is_empty() || !items_out.is_empty() {
+                recursive_sections.push((root_hdr, std::mem::take(&mut items_out)));
+            }
             let mut pending: std::collections::VecDeque<String> = prefixes_out
                 .drain(..)
                 .filter_map(|p| {
@@ -615,12 +629,18 @@ fn storage_ls(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
                 if !visited.insert(sub_pref.clone()) {
                     continue;
                 }
-                let (sub_items, sub_prefixes) = list_prefix(Some(&sub_pref), Some(&sub_pref))?;
-                items_out.extend(sub_items);
+                let (sub_items, sub_prefixes) =
+                    list_prefix(Some(&sub_pref), Some(&sub_pref), false)?;
+                recursive_sections.push((format!("gs://{bucket}/{sub_pref}:"), sub_items));
                 for sp in sub_prefixes {
                     if let Some(rel) = sp.strip_prefix(&format!("gs://{bucket}/")) {
                         pending.push_back(rel.to_string());
                     }
+                }
+            }
+            if want_json {
+                for (_, sec_items) in recursive_sections.drain(..) {
+                    items_out.extend(sec_items);
                 }
             }
         } else if !is_wildcard
@@ -630,114 +650,133 @@ fn storage_ls(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
             && prefixes_out[0] == format!("gs://{bucket}/{pat}/")
         {
             let dir_pref = format!("{pat}/");
-            let (sub_items, sub_prefixes) = list_prefix(Some(&dir_pref), Some(&dir_pref))?;
+            let (sub_items, sub_prefixes) = list_prefix(Some(&dir_pref), Some(&dir_pref), false)?;
             items_out = sub_items;
             prefixes_out = sub_prefixes;
         }
-        if items_out.is_empty() && prefixes_out.is_empty() && prefix_opt.is_some() {
+        let rec_has_any = recursive_sections.iter().any(|(_, v)| !v.is_empty());
+        if items_out.is_empty() && prefixes_out.is_empty() && !rec_has_any && prefix_opt.is_some() {
             unmatched = true;
         }
-        if recursive && !want_json && prefix_opt.is_none() && items_out.is_empty() {
-            stdout.push_str(&format!("gs://{bucket}/:\n"));
-        }
-        for obj in items_out {
-            let name = obj.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            let gen_s = obj.get("generation").and_then(|v| {
-                v.as_str()
-                    .map(|s| s.to_string())
-                    .or_else(|| v.as_i64().map(|n| n.to_string()))
-            });
-            let url = if all_versions && let Some(ref g) = gen_s {
-                format!("gs://{bucket}/{name}#{g}")
+        let sections_to_render: Vec<(Option<String>, Vec<serde_json::Value>)> =
+            if recursive && !want_json {
+                recursive_sections
+                    .into_iter()
+                    .map(|(h, v)| {
+                        let opt_h = if h.is_empty() { None } else { Some(h) };
+                        (opt_h, v)
+                    })
+                    .collect()
             } else {
-                format!("gs://{bucket}/{name}")
+                vec![(None, items_out)]
             };
-            let size = obj
-                .get("size")
-                .and_then(parse_i64_field)
-                .unwrap_or(0)
-                .max(0) as u64;
-            total_objects += 1;
-            total_bytes += size;
-            if want_json {
-                json_entries.push(json!({
-                    "type": "cloud_object",
-                    "url": url,
-                    "metadata": obj,
-                }));
-            } else if want_full {
-                stdout.push_str(&format!("{url}:\n"));
-                if let Some(t) = obj.get("timeCreated").and_then(|v| v.as_str()) {
-                    let ts = format_storage_ls_utc(t);
-                    stdout.push_str(&format!("  {:<29}{ts}\n", "Creation Time:"));
+        for (sec_idx, (sec_hdr, sec_items)) in sections_to_render.into_iter().enumerate() {
+            if let Some(hdr) = sec_hdr {
+                if sec_idx > 0 || !stdout.is_empty() {
+                    stdout.push('\n');
                 }
-                if let Some(t) = obj.get("updated").and_then(|v| v.as_str()) {
-                    let ts = format_storage_ls_utc(t);
-                    stdout.push_str(&format!("  {:<29}{ts}\n", "Update Time:"));
-                }
-                if let Some(sc) = obj.get("storageClass").and_then(|v| v.as_str()) {
-                    stdout.push_str(&format!("  {:<29}{sc}\n", "Storage Class:"));
-                }
-                stdout.push_str(&format!("  {:<29}{size}\n", "Content-Length:"));
-                if let Some(ct) = obj.get("contentType").and_then(|v| v.as_str()) {
-                    stdout.push_str(&format!("  {:<29}{ct}\n", "Content-Type:"));
-                }
-                if let Some(c) = obj.get("crc32c").and_then(|v| v.as_str()) {
-                    stdout.push_str(&format!("  {:<29}{c}\n", "Hash (CRC32C):"));
-                }
-                if let Some(m) = obj.get("md5Hash").and_then(|v| v.as_str()) {
-                    stdout.push_str(&format!("  {:<29}{m}\n", "Hash (MD5):"));
-                }
-                if let Some(e) = obj.get("etag").and_then(|v| v.as_str()) {
-                    stdout.push_str(&format!("  {:<29}{e}\n", "ETag:"));
-                }
-                if let Some(ref g) = gen_s {
-                    stdout.push_str(&format!("  {:<29}{g}\n", "Generation:"));
-                }
-                if let Some(mg) = obj.get("metageneration") {
-                    let ms = mg
-                        .as_str()
-                        .map(str::to_string)
-                        .unwrap_or_else(|| mg.to_string());
-                    stdout.push_str(&format!("  {:<29}{ms}\n", "Metageneration:"));
-                }
-                let acl_s = obj
-                    .get("acl")
-                    .filter(|v| !v.is_null())
-                    .map(|acl| serde_json::to_string(acl).unwrap_or_else(|_| "[]".into()))
-                    .unwrap_or_else(|| "[]".to_string());
-                stdout.push_str(&format!("  {:<29}{acl_s}\n", "ACL:"));
-            } else if want_long {
-                let ts = obj
-                    .get("timeCreated")
-                    .or_else(|| obj.get("updated"))
-                    .and_then(|v| v.as_str())
-                    .map(format_storage_ls_utc)
-                    .unwrap_or_default();
-                let size_str = if readable_sizes {
-                    format_readable_size(size)
+                stdout.push_str(&hdr);
+                stdout.push('\n');
+            }
+            for obj in sec_items {
+                let name = obj.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let gen_s = obj.get("generation").and_then(|v| {
+                    v.as_str()
+                        .map(|s| s.to_string())
+                        .or_else(|| v.as_i64().map(|n| n.to_string()))
+                });
+                let url = if all_versions && let Some(ref g) = gen_s {
+                    format!("gs://{bucket}/{name}#{g}")
                 } else {
-                    size.to_string()
+                    format!("gs://{bucket}/{name}")
                 };
-                let mut line = format!("{size_str:>10}  {ts}  {url}");
-                if all_versions && let Some(mg) = obj.get("metageneration") {
-                    let ms = mg
-                        .as_str()
-                        .map(str::to_string)
-                        .unwrap_or_else(|| mg.to_string());
-                    line.push_str(&format!("  metageneration={ms}"));
-                }
-                if want_etag {
+                let size = obj
+                    .get("size")
+                    .and_then(parse_i64_field)
+                    .unwrap_or(0)
+                    .max(0) as u64;
+                total_objects += 1;
+                total_bytes += size;
+                if want_json {
+                    json_entries.push(json!({
+                        "type": "cloud_object",
+                        "url": url,
+                        "metadata": obj,
+                    }));
+                } else if want_full {
+                    stdout.push_str(&format!("{url}:\n"));
+                    if let Some(t) = obj.get("timeCreated").and_then(|v| v.as_str()) {
+                        let ts = format_storage_ls_utc(t);
+                        stdout.push_str(&format!("  {:<29}{ts}\n", "Creation Time:"));
+                    }
+                    if let Some(t) = obj.get("updated").and_then(|v| v.as_str()) {
+                        let ts = format_storage_ls_utc(t);
+                        stdout.push_str(&format!("  {:<29}{ts}\n", "Update Time:"));
+                    }
+                    if let Some(sc) = obj.get("storageClass").and_then(|v| v.as_str()) {
+                        stdout.push_str(&format!("  {:<29}{sc}\n", "Storage Class:"));
+                    }
+                    stdout.push_str(&format!("  {:<29}{size}\n", "Content-Length:"));
+                    if let Some(ct) = obj.get("contentType").and_then(|v| v.as_str()) {
+                        stdout.push_str(&format!("  {:<29}{ct}\n", "Content-Type:"));
+                    }
+                    if let Some(c) = obj.get("crc32c").and_then(|v| v.as_str()) {
+                        stdout.push_str(&format!("  {:<29}{c}\n", "Hash (CRC32C):"));
+                    }
+                    if let Some(m) = obj.get("md5Hash").and_then(|v| v.as_str()) {
+                        stdout.push_str(&format!("  {:<29}{m}\n", "Hash (MD5):"));
+                    }
+                    if let Some(e) = obj.get("etag").and_then(|v| v.as_str()) {
+                        stdout.push_str(&format!("  {:<29}{e}\n", "ETag:"));
+                    }
+                    if let Some(ref g) = gen_s {
+                        stdout.push_str(&format!("  {:<29}{g}\n", "Generation:"));
+                    }
+                    if let Some(mg) = obj.get("metageneration") {
+                        let ms = mg
+                            .as_str()
+                            .map(str::to_string)
+                            .unwrap_or_else(|| mg.to_string());
+                        stdout.push_str(&format!("  {:<29}{ms}\n", "Metageneration:"));
+                    }
+                    let acl_s = obj
+                        .get("acl")
+                        .filter(|v| !v.is_null())
+                        .map(|acl| serde_json::to_string(acl).unwrap_or_else(|_| "[]".into()))
+                        .unwrap_or_else(|| "[]".to_string());
+                    stdout.push_str(&format!("  {:<29}{acl_s}\n", "ACL:"));
+                } else if want_long {
+                    let ts = obj
+                        .get("timeCreated")
+                        .or_else(|| obj.get("updated"))
+                        .and_then(|v| v.as_str())
+                        .map(format_storage_ls_utc)
+                        .unwrap_or_default();
+                    let size_str = if readable_sizes {
+                        format_readable_size(size)
+                    } else {
+                        size.to_string()
+                    };
+                    let mut line = format!("{size_str:>10}  {ts}  {url}");
+                    if all_versions && let Some(mg) = obj.get("metageneration") {
+                        let ms = mg
+                            .as_str()
+                            .map(str::to_string)
+                            .unwrap_or_else(|| mg.to_string());
+                        line.push_str(&format!("  metageneration={ms}"));
+                    }
+                    if want_etag {
+                        let etag = obj.get("etag").and_then(|v| v.as_str()).unwrap_or("");
+                        line.push_str(&format!("  etag={etag}"));
+                    }
+                    line.push('\n');
+                    stdout.push_str(&line);
+                } else if want_etag {
                     let etag = obj.get("etag").and_then(|v| v.as_str()).unwrap_or("");
-                    line.push_str(&format!("  etag={etag}"));
+                    stdout.push_str(&format!("{url}  etag={etag}\n"));
+                } else {
+                    stdout.push_str(&format!("{url}\n"));
                 }
-                line.push('\n');
-                stdout.push_str(&line);
-            } else if want_etag {
-                let etag = obj.get("etag").and_then(|v| v.as_str()).unwrap_or("");
-                stdout.push_str(&format!("{url}  etag={etag}\n"));
-            } else {
-                stdout.push_str(&format!("{url}\n"));
             }
         }
         for pref_url in prefixes_out {
@@ -1566,6 +1605,39 @@ fn storage_cat(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutp
 }
 
 fn gcs_glob_match(pat: &str, text: &str) -> bool {
+    fn match_char_class(p: &[char], start: usize, ch: char) -> Option<(bool, usize)> {
+        // `p[start]` is '['; find closing ']' (a leading ']' or '[!]' is literal).
+        let mut idx = start + 1;
+        if idx >= p.len() {
+            return None;
+        }
+        let negate = if p[idx] == '!' || p[idx] == '^' {
+            idx += 1;
+            true
+        } else {
+            false
+        };
+        let mut matched = false;
+        let first_idx = idx;
+        while idx < p.len() {
+            if p[idx] == ']' && idx > first_idx {
+                let final_match = if negate { !matched } else { matched };
+                return Some((final_match && ch != '/', idx + 1));
+            }
+            if idx + 2 < p.len() && p[idx + 1] == '-' && p[idx + 2] != ']' {
+                if ch >= p[idx] && ch <= p[idx + 2] {
+                    matched = true;
+                }
+                idx += 3;
+            } else {
+                if ch == p[idx] {
+                    matched = true;
+                }
+                idx += 1;
+            }
+        }
+        None
+    }
     fn rec(
         p: &[char],
         t: &[char],
@@ -1590,6 +1662,12 @@ fn gcs_glob_match(pat: &str, text: &str) -> bool {
             } else {
                 rec(p, t, memo, pi + 1, ti)
                     || (ti < t.len() && t[ti] != '/' && rec(p, t, memo, pi, ti + 1))
+            }
+        } else if p[pi] == '[' && ti < t.len() {
+            if let Some((ok, next_pi)) = match_char_class(p, pi, t[ti]) {
+                ok && rec(p, t, memo, next_pi, ti + 1)
+            } else {
+                t[ti] == '[' && rec(p, t, memo, pi + 1, ti + 1)
             }
         } else if ti < t.len() && ((p[pi] == '?' && t[ti] != '/') || p[pi] == t[ti]) {
             rec(p, t, memo, pi + 1, ti + 1)
@@ -1642,10 +1720,14 @@ fn storage_rm(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
                 ),
             });
         }
-        let is_wildcard = obj.is_some_and(|o| o.contains('*') || o.contains('?'));
+        let is_wildcard = obj.is_some_and(|o| {
+            o.contains('*') || o.contains('?') || (o.contains('[') && o.contains(']'))
+        });
         let has_double_star = obj.is_some_and(|o| o.contains("**"));
-        let has_multi_seg_wild =
-            obj.is_some_and(|o| o.find(['*', '?']).is_some_and(|pos| o[pos..].contains('/')));
+        let has_multi_seg_wild = obj.is_some_and(|o| {
+            o.find(['*', '?', '['])
+                .is_some_and(|pos| o[pos..].contains('/'))
+        });
         if recursive || all_versions || is_wildcard {
             let (obj_no_gen, explicit_gen) = match obj {
                 Some(o) => {
@@ -1655,8 +1737,8 @@ fn storage_rm(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
                 None => (None, None),
             };
             let prefix_clean = obj_no_gen.map(|o| {
-                let before_star = o.split('*').next().unwrap_or(o);
-                before_star.split('?').next().unwrap_or(before_star)
+                let cut = o.find(['*', '?', '[']).unwrap_or(o.len());
+                &o[..cut]
             });
             let mut q = vec![("alt", "json"), ("projection", "noAcl")];
             if all_versions || explicit_gen.is_some() {

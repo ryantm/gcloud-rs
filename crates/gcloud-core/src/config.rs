@@ -230,6 +230,7 @@ impl ConfigStore {
         let mut current_section: Option<String> = None;
         let mut seen_sections: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut last_key: Option<(bool, String)> = None;
+        let mut cur_indent_level: usize = 0;
         for (idx, raw_line) in content.lines().enumerate() {
             let line_no = idx + 1;
             let trimmed = raw_line.trim();
@@ -251,27 +252,26 @@ impl ConfigStore {
             if trimmed.starts_with('#') || trimmed.starts_with(';') {
                 continue;
             }
-            // Indented continuation line (Python `configparser.ConfigParser` multiline values)
-            if raw_line.starts_with(' ') || raw_line.starts_with('\t') {
-                if let Some((is_default, ref lk)) = last_key {
-                    let target_map = if is_default {
-                        Some(&mut defaults)
-                    } else {
-                        current_section
-                            .as_deref()
-                            .and_then(|s| raw_sections.get_mut(s))
-                    };
-                    if let Some(val) = target_map.and_then(|m| m.get_mut(lk)) {
-                        val.push('\n');
-                        val.push_str(trimmed);
-                    }
-                    continue;
+            // Match Python `configparser.ConfigParser._read`: compute leading whitespace width
+            // (`indent_level = len(line) - len(line.lstrip())`). Only treat as a multiline
+            // continuation when `last_key.is_some() && indent_level > cur_indent_level`;
+            // otherwise fall through to parse indented `[section]` headers or options.
+            let indent_level = raw_line.len() - raw_line.trim_start().len();
+            if let Some((is_default, ref lk)) = last_key
+                && indent_level > cur_indent_level
+            {
+                let target_map = if is_default {
+                    Some(&mut defaults)
+                } else {
+                    current_section
+                        .as_deref()
+                        .and_then(|s| raw_sections.get_mut(s))
+                };
+                if let Some(val) = target_map.and_then(|m| m.get_mut(lk)) {
+                    val.push('\n');
+                    val.push_str(trimmed);
                 }
-                return Err(GcloudError::Message(format!(
-                    "PropertiesParseError: Source contains parsing errors: '{}' [line {line_no}]: {:?}",
-                    path.display(),
-                    raw_line
-                )));
+                continue;
             }
             if let Some(after_open) = trimmed.strip_prefix('[')
                 && let Some(close_idx) = after_open.find(']')
@@ -301,6 +301,7 @@ impl ConfigStore {
                     current_section = Some(sec_owned);
                 }
                 last_key = None;
+                cur_indent_level = 0;
                 continue;
             }
             let Some(ref cur_sec) = current_section else {
@@ -332,6 +333,7 @@ impl ConfigStore {
                     raw_line
                 )));
             }
+            cur_indent_level = indent_level;
             if cur_sec == "DEFAULT" {
                 if defaults.contains_key(&k) {
                     return Err(GcloudError::Message(format!(
@@ -839,7 +841,7 @@ impl ConfigStore {
 
     /// Upstream `_Property.GetBool(validate=True)` — validates boolean values without trimming
     /// whitespace and fails closed on invalid strings (e.g. `bogus`), returning `default_val`
-    /// when unset, empty, or `none`.
+    /// only when unset (`None`), and `false` for explicit `""` or `"none"`.
     pub fn get_validated_bool(
         &self,
         section: &str,
@@ -852,8 +854,7 @@ impl ConfigStore {
         };
         match raw.to_ascii_lowercase().as_str() {
             "true" | "1" | "on" | "yes" | "y" => Ok(true),
-            "false" | "0" | "off" | "no" | "n" => Ok(false),
-            "" | "none" => Ok(default_val),
+            "false" | "0" | "off" | "no" | "n" | "" | "none" => Ok(false),
             _ => Err(GcloudError::Message(format!(
                 "The [{section}/{name}] value [{raw}] is not valid. Possible values: [true, 1, on, yes, y, false, 0, off, no, n, '', none]."
             ))),
@@ -1277,6 +1278,7 @@ impl ConfigStore {
                 }
                 if let Some((sec, name)) = split_env_property(rest) {
                     if let Some(def) = self.registry.get(&sec, &name)
+                        && def.section == sec
                         && !def.is_internal
                     {
                         props.entry(sec).or_default().insert(name, Some(v));
@@ -1751,6 +1753,22 @@ impl RuntimeContext {
     }
 
     pub fn api_endpoint_override(&self, api_name: &str) -> Option<String> {
+        // Match upstream `apis_util.py:_API_NAME_ALIASES` (`sql` <-> `sqladmin`,
+        // `transfer` <-> `storagetransfer`): property overrides use the alias name.
+        let alias = match api_name {
+            "sqladmin" => Some("sql"),
+            "storagetransfer" => Some("transfer"),
+            _ => None,
+        };
+        if let Some(a) = alias
+            && let Some(ov) = self
+                .config
+                .get_property("api_endpoint_overrides", a, &self.flags)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        {
+            return Some(ov);
+        }
         self.config
             .get_property("api_endpoint_overrides", api_name, &self.flags)
             .map(|s| s.trim().to_string())
@@ -1810,7 +1828,8 @@ impl RuntimeContext {
         };
         let arch = match std::env::consts::ARCH {
             "x86_64" => "x86_64",
-            "aarch64" => "arm64",
+            "aarch64" | "arm" => "arm",
+            "powerpc" | "powerpc64" => "PPC",
             other => other,
         };
         // Upstream `console_io.IsInteractive(error=True, heuristic=True)`: checks stdin & stderr TTY
@@ -2260,7 +2279,13 @@ pub fn parse_duration_seconds(raw: &str, default_suffix: &str) -> std::result::R
         if iso == "0" {
             return Ok(0.0);
         }
-        let mut total = 0.0f64;
+        let mut total_years = 0.0f64;
+        let mut total_months = 0.0f64;
+        let mut total_days = 0.0f64;
+        let mut total_hours = 0.0f64;
+        let mut total_minutes = 0.0f64;
+        let mut total_seconds_part = 0.0f64;
+        let mut any_calendar = false;
         let mut in_time = false;
         let mut chars = iso.chars().peekable();
         let mut any_unit = false;
@@ -2323,51 +2348,87 @@ pub fn parse_duration_seconds(raw: &str, default_suffix: &str) -> std::result::R
             let val: f64 = num_buf
                 .parse()
                 .map_err(|_| format!("Invalid number '{num_buf}' in duration [{raw}]."))?;
-            const DAYS_PER_YEAR: f64 = 365.2422;
-            const DAYS_PER_MONTH: f64 = DAYS_PER_YEAR / 12.0;
-            // Match upstream `iso_duration.py:308`: seeing H/M/S sets `t_implied = True`
-            // so `P1H30M` treats `30M` as 30 minutes rather than 30 months.
-            let delta = match (in_time, unit_buf.as_str()) {
-                (false, "Y") => val * DAYS_PER_YEAR * 86400.0,
-                (false, "M") => val * DAYS_PER_MONTH * 86400.0,
-                (false, "W") => val * 7.0 * 86400.0,
-                (false, "D") => val * 86400.0,
+            // Match upstream `iso_duration.py:Duration.Parse` + `_Normalize`:
+            // accumulate components (`years`, `months`, `days`, `hours`, `minutes`, `seconds`),
+            // set `in_time = true` after `M` in date position (`P1M2M` -> 1 month + 2 minutes),
+            // allow `Y`/`W`/`D` regardless of `T`, and normalize calendar rounding verbatim.
+            let mut years = 0.0f64;
+            let mut months = 0.0f64;
+            let mut days = 0.0f64;
+            let mut hours = 0.0f64;
+            let mut minutes = 0.0f64;
+            let mut seconds = 0.0f64;
+            let mut calendar = false;
+            match (in_time, unit_buf.as_str()) {
+                (_, "Y") => {
+                    years += val;
+                    calendar = true;
+                }
+                (false, "M") => {
+                    months += val;
+                    calendar = true;
+                    in_time = true;
+                }
+                (_, "W") => {
+                    days += val * 7.0;
+                    calendar = true;
+                }
+                (_, "D") => {
+                    days += val;
+                    calendar = true;
+                }
                 (_, "H") => {
                     in_time = true;
-                    val * 3600.0
+                    hours += val;
                 }
-                (true, "M") => val * 60.0,
+                (true, "M") => {
+                    minutes += val;
+                }
                 (_, "S") => {
                     in_time = true;
-                    val
+                    seconds += val;
                 }
                 (_, "MS") => {
                     in_time = true;
                     saw_subsecond = true;
-                    val / 1_000.0
+                    seconds += val / 1_000.0;
                 }
                 (_, "US") => {
                     in_time = true;
                     saw_subsecond = true;
-                    val / 1_000_000.0
+                    seconds += val / 1_000_000.0;
                 }
                 (_, "NS") => {
                     in_time = true;
                     saw_subsecond = true;
-                    val / 1_000_000_000.0
+                    seconds += val / 1_000_000_000.0;
                 }
                 _ => {
                     return Err(format!("Unknown duration unit '{unit_buf}' in [{raw}]."));
                 }
-            };
-            total += delta;
+            }
+            total_years += years;
+            total_months += months;
+            total_days += days;
+            total_hours += hours;
+            total_minutes += minutes;
+            total_seconds_part += seconds;
+            any_calendar |= calendar;
             any_unit = true;
         }
         if !any_unit {
             return Err(format!("Invalid ISO-8601 duration [{raw}]."));
         }
-        let rounded = (total * 10_000.0).round() / 10_000.0;
-        return Ok(sign * rounded);
+        return Ok(sign
+            * normalize_iso_duration_seconds(
+                total_years,
+                total_months,
+                total_days,
+                total_hours,
+                total_minutes,
+                total_seconds_part,
+                any_calendar,
+            ));
     }
 
     // Bare integer -> use default_suffix (matches upstream `times.ParseDuration` `int(string)`)
@@ -2380,9 +2441,14 @@ pub fn parse_duration_seconds(raw: &str, default_suffix: &str) -> std::result::R
         return Ok(sign * scaled);
     }
 
-    // Shorthand like `2m`, `1h30m`, `500ms`, `1.5s`, `1,5s` (no spaces between components;
+    // Shorthand like `2m`, `1h30m`, `500ms`, `1.5s`, `1,5s`, `1y` (no spaces between components;
     // sub-second units `ms`/`us`/`ns` only valid as final component).
-    let mut total = 0.0f64;
+    let mut sh_years = 0.0f64;
+    let mut sh_days = 0.0f64;
+    let mut sh_hours = 0.0f64;
+    let mut sh_minutes = 0.0f64;
+    let mut sh_seconds = 0.0f64;
+    let mut sh_calendar = false;
     let mut chars = body.chars().peekable();
     let mut any = false;
     let mut saw_subsecond = false;
@@ -2431,20 +2497,177 @@ pub fn parse_duration_seconds(raw: &str, default_suffix: &str) -> std::result::R
             return Err("Duration must end with time part character.".into());
         }
         let unit_low = unit_buf.to_ascii_lowercase();
-        if matches!(unit_low.as_str(), "ms" | "us" | "ns") {
-            saw_subsecond = true;
+        match unit_low.as_str() {
+            "ns" => {
+                saw_subsecond = true;
+                sh_seconds += val / 1_000_000_000.0;
+            }
+            "us" => {
+                saw_subsecond = true;
+                sh_seconds += val / 1_000_000.0;
+            }
+            "ms" => {
+                saw_subsecond = true;
+                sh_seconds += val / 1_000.0;
+            }
+            "s" => sh_seconds += val,
+            "m" => sh_minutes += val,
+            "h" => sh_hours += val,
+            "d" => {
+                sh_days += val;
+                sh_calendar = true;
+            }
+            "w" => {
+                sh_days += val * 7.0;
+                sh_calendar = true;
+            }
+            "y" => {
+                sh_years += val;
+                sh_calendar = true;
+            }
+            _ => {
+                return Err(format!("Unknown duration unit '{unit_buf}' in [{raw}]."));
+            }
         }
-        let delta = scale_duration_unit(val, &unit_low)
-            .ok_or_else(|| format!("Unknown duration unit '{unit_buf}' in [{raw}]."))?;
-        total += delta;
         any = true;
     }
     if !any {
         return Err(format!("Invalid duration [{raw}]."));
     }
-    // Upstream `iso_duration.py:_Percolate` rounds fractional seconds via `round(f, 4)` (0.1ms).
-    let rounded = (total * 10_000.0).round() / 10_000.0;
-    Ok(sign * rounded)
+    Ok(sign
+        * normalize_iso_duration_seconds(
+            sh_years,
+            0.0,
+            sh_days,
+            sh_hours,
+            sh_minutes,
+            sh_seconds,
+            sh_calendar,
+        ))
+}
+
+/// Exact port of upstream `googlecloudsdk/core/util/iso_duration.py:Duration._Normalize`.
+fn normalize_iso_duration_seconds(
+    mut years: f64,
+    mut months: f64,
+    mut days: f64,
+    mut hours: f64,
+    mut minutes: f64,
+    mut seconds: f64,
+    mut calendar: bool,
+) -> f64 {
+    const DAYS_PER_YEAR: f64 = 365.2422;
+    const MONTHS_PER_YEAR: f64 = 12.0;
+    const HOURS_PER_DAY: f64 = 24.0;
+    const MINUTES_PER_HOUR: f64 = 60.0;
+    const SECONDS_PER_MINUTE: f64 = 60.0;
+    const SECONDS_PER_HOUR: f64 = 3600.0;
+    const SECONDS_PER_DAY: f64 = 86400.0;
+    const SECONDS_PER_YEAR: f64 = DAYS_PER_YEAR * SECONDS_PER_DAY;
+    const SECONDS_PER_MONTH: f64 = SECONDS_PER_YEAR / MONTHS_PER_YEAR;
+    const MICROSECONDS_PER_SECOND: f64 = 1_000_000.0;
+
+    fn percolate(f: f64) -> (i64, f64) {
+        let int_value = f.trunc() as i64;
+        let r4 = (f * 10_000.0).round() / 10_000.0;
+        let frac = ((r4 - int_value as f64) * 10_000.0).round() / 10_000.0;
+        (int_value, frac)
+    }
+
+    let (y_i, frac) = percolate(years);
+    years = y_i as f64;
+    if frac != 0.0 {
+        days += DAYS_PER_YEAR * frac;
+    }
+
+    let (mo_i, frac) = percolate(months);
+    months = mo_i as f64;
+    if frac != 0.0 {
+        days += ((DAYS_PER_YEAR * frac / MONTHS_PER_YEAR).trunc()) as i64 as f64;
+    }
+
+    let (d_i, frac) = percolate(days);
+    days = d_i as f64;
+    if frac != 0.0 {
+        hours += HOURS_PER_DAY * frac;
+    }
+
+    let (h_i, frac) = percolate(hours);
+    hours = h_i as f64;
+    if frac != 0.0 {
+        minutes += MINUTES_PER_HOUR * frac;
+    }
+
+    let (m_i, frac) = percolate(minutes);
+    minutes = m_i as f64;
+    if frac != 0.0 {
+        seconds += SECONDS_PER_MINUTE * frac;
+    }
+
+    let (s_i, frac) = percolate(seconds);
+    let mut s_int = s_i;
+    let mut us_int = if frac != 0.0 {
+        (MICROSECONDS_PER_SECOND * frac).trunc() as i64
+    } else {
+        0
+    };
+
+    let mut total_seconds = 0.0f64;
+
+    let carry = us_int / 1_000_000;
+    us_int -= carry * 1_000_000;
+    total_seconds += us_int as f64 / MICROSECONDS_PER_SECOND;
+    s_int += carry;
+
+    let carry = s_int / 60;
+    s_int -= carry * 60;
+    total_seconds += s_int as f64;
+    let mut m_int = m_i + carry;
+
+    let carry = m_int / 60;
+    m_int -= carry * 60;
+    total_seconds += m_int as f64 * SECONDS_PER_MINUTE;
+    let mut h_int = h_i + carry;
+
+    let mut d_int = d_i;
+    let mut mo_int = mo_i;
+    let mut y_int = y_i;
+
+    if !calendar {
+        if d_int != 0 || mo_int != 0 || y_int != 0 {
+            calendar = true;
+        } else {
+            total_seconds += h_int as f64 * SECONDS_PER_HOUR;
+            return total_seconds;
+        }
+    }
+    let _ = (years, months, days, hours, minutes, seconds, calendar);
+
+    let carry = h_int / 24;
+    h_int -= carry * 24;
+    total_seconds += h_int as f64 * SECONDS_PER_HOUR;
+    d_int += carry;
+
+    let leap_days = (DAYS_PER_YEAR + 1.0).trunc() as i64;
+    if d_int >= leap_days {
+        d_int -= leap_days;
+        y_int += 1;
+    } else if d_int <= -leap_days {
+        d_int += leap_days;
+        y_int -= 1;
+    }
+    let carry = (d_int as f64 / DAYS_PER_YEAR).trunc() as i64;
+    d_int -= (carry as f64 * DAYS_PER_YEAR).trunc() as i64;
+    total_seconds += d_int as f64 * SECONDS_PER_DAY;
+    y_int += carry;
+
+    let carry = mo_int / 12;
+    mo_int -= carry * 12;
+    total_seconds += mo_int as f64 * SECONDS_PER_MONTH;
+    y_int += carry;
+    total_seconds += y_int as f64 * SECONDS_PER_YEAR;
+
+    total_seconds.round() + us_int as f64 / MICROSECONDS_PER_SECOND
 }
 
 fn scale_duration_unit(val: f64, unit: &str) -> Option<f64> {

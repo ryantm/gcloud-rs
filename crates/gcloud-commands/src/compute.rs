@@ -129,6 +129,7 @@ fn flatten_aggregated_items(resp: Value, field: &str) -> Vec<Value> {
 
 fn api_list_aggregated_with_headers(
     ctx: &RuntimeContext,
+    args: &ParsedCmdArgs,
     path: &str,
     field: &str,
     include_all_scopes: bool,
@@ -136,12 +137,21 @@ fn api_list_aggregated_with_headers(
 ) -> Result<Vec<Value>> {
     const MAX_LIST_PAGES: usize = 10_000;
     let max_results = ctx.flags.page_size.unwrap_or(500).min(500).to_string();
+    let allow_partial_error = ctx
+        .config
+        .get_validated_bool("compute", "allow_partial_error", &ctx.flags, true)
+        .unwrap_or(true);
+    let can_stop_early = ctx.flags.filter.is_none()
+        && ctx.flags.sort_by.is_empty()
+        && ctx.flags.flatten.is_empty()
+        && args.positionals.is_empty()
+        && args.flag("regexp").is_none();
     let mut all = Vec::new();
     let mut page_token: Option<String> = None;
     let mut seen_tokens: std::collections::HashSet<String> = std::collections::HashSet::new();
     for _page in 0..MAX_LIST_PAGES {
         let mut q = vec![("alt", "json")];
-        if include_all_scopes {
+        if include_all_scopes && allow_partial_error {
             q.push(("includeAllScopes", "True"));
         }
         q.push(("maxResults", max_results.as_str()));
@@ -168,6 +178,12 @@ fn api_list_aggregated_with_headers(
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string());
         all.extend(flatten_aggregated_items(val, field));
+        if can_stop_early
+            && let Some(lim) = ctx.flags.limit
+            && all.len() >= lim
+        {
+            break;
+        }
         match next {
             Some(tok) if seen_tokens.insert(tok.clone()) => page_token = Some(tok),
             _ => break,
@@ -337,6 +353,7 @@ fn instances_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandO
     } else {
         api_list_aggregated_with_headers(
             ctx,
+            args,
             &format!("compute/{ver}/projects/{project}/aggregated/instances"),
             "instances",
             true,
@@ -778,6 +795,7 @@ fn routers_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
     } else {
         api_list_aggregated_with_headers(
             ctx,
+            args,
             &format!("compute/{ver}/projects/{project}/aggregated/routers"),
             "routers",
             true,
@@ -906,6 +924,7 @@ fn disks_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
     } else {
         api_list_aggregated_with_headers(
             ctx,
+            args,
             &format!("compute/{ver}/projects/{project}/aggregated/disks"),
             "disks",
             true,
@@ -1047,6 +1066,7 @@ fn subnets_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
     } else {
         api_list_aggregated_with_headers(
             ctx,
+            args,
             &format!("compute/{ver}/projects/{project}/aggregated/subnetworks"),
             "subnetworks",
             true,
@@ -1178,6 +1198,7 @@ fn addresses_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandO
     } else {
         api_list_aggregated_with_headers(
             ctx,
+            args,
             &format!("compute/{ver}/projects/{project}/aggregated/addresses"),
             "addresses",
             true,
@@ -1227,6 +1248,7 @@ fn machine_types_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comm
     } else {
         api_list_aggregated_with_headers(
             ctx,
+            args,
             &format!("compute/{ver}/projects/{project}/aggregated/machineTypes"),
             "machineTypes",
             true,
@@ -1310,6 +1332,7 @@ fn operations_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Command
     } else {
         api_list_aggregated_with_headers(
             ctx,
+            args,
             &format!("compute/{ver}/projects/{project}/aggregated/operations"),
             "operations",
             false,

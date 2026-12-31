@@ -371,7 +371,7 @@ fn projects_create(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Command
         .to_string();
     let crm_base = ctx.resolve_api_base_url("cloudresourcemanager", CRM_V1);
     let op_uri = format!(
-        "{}v1/{}",
+        "{}/v1/{}",
         crm_base.trim_end_matches('/'),
         op_name.trim_start_matches('/')
     );
@@ -382,12 +382,13 @@ fn projects_create(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Command
         ));
     }
     if !args.bool_flag("async") {
-        val = crate::poll_lro(ctx, "cloudresourcemanager", CRM_V1, val, |op| {
+        let done_op = crate::poll_lro(ctx, "cloudresourcemanager", CRM_V1, val, |op| {
             op.get("name")
                 .and_then(|n| n.as_str())
                 .filter(|s| !s.is_empty())
                 .map(|n| format!("v1/{}", n.trim_start_matches('/')))
         })?;
+        val = done_op.get("response").cloned().unwrap_or(done_op);
         if ctx.user_output_enabled() {
             stderr.push_str(&format!("Waiting for [{op_uri}] to finish...\n.done.\n"));
         }
@@ -398,7 +399,7 @@ fn projects_create(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Command
             let su_base = "https://serviceusage.googleapis.com/";
             let enable_path =
                 format!("v1/projects/{project_id}/services/cloudapis.googleapis.com:enable");
-            if let Ok(en_op) = api_mutate(
+            let en_op = api_mutate(
                 ctx,
                 "POST",
                 "serviceusage",
@@ -406,14 +407,13 @@ fn projects_create(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Command
                 &enable_path,
                 &[("alt", "json")],
                 Some(&json!({})),
-            ) {
-                let _ = crate::poll_lro(ctx, "serviceusage", su_base, en_op, |op| {
-                    op.get("name")
-                        .and_then(|n| n.as_str())
-                        .filter(|s| !s.is_empty())
-                        .map(|n| format!("v1/{}", n.trim_start_matches('/')))
-                });
-            }
+            )?;
+            let _ = crate::poll_lro(ctx, "serviceusage", su_base, en_op, |op| {
+                op.get("name")
+                    .and_then(|n| n.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(|n| format!("v1/{}", n.trim_start_matches('/')))
+            })?;
         }
     }
     if args.bool_flag("set-as-default") {
@@ -1129,11 +1129,16 @@ fn projects_remove_iam_policy_binding(
 
 fn orgs_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
     const MAX_LIST_PAGES: usize = 10_000;
+    let can_stop_early =
+        ctx.flags.filter.is_none() && ctx.flags.sort_by.is_empty() && ctx.flags.flatten.is_empty();
     let mut items = Vec::new();
     let mut page_token: Option<String> = None;
     let mut seen_tokens: std::collections::HashSet<String> = std::collections::HashSet::new();
     for _page in 0..MAX_LIST_PAGES {
         let mut body = serde_json::Map::new();
+        if let Some(ps) = ctx.flags.page_size {
+            body.insert("pageSize".into(), json!(ps));
+        }
         if let Some(ref pt) = page_token {
             body.insert("pageToken".into(), json!(pt));
         }
@@ -1149,6 +1154,12 @@ fn orgs_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
         if let Some(arr) = val.get("organizations").and_then(|v| v.as_array()) {
             items.extend(arr.iter().cloned());
         }
+        if can_stop_early
+            && let Some(lim) = ctx.flags.limit
+            && items.len() >= lim
+        {
+            break;
+        }
         if let Some(next) = val
             .get("nextPageToken")
             .and_then(|v| v.as_str())
@@ -1160,9 +1171,26 @@ fn orgs_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
             break;
         }
     }
+    if ctx.flags.uri {
+        let base = ctx.resolve_api_base_url("cloudresourcemanager", CRM_V1);
+        let base_trim = base.trim_end_matches('/');
+        for item in &mut items {
+            if let Some(name) = item
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                && let Some(obj) = item.as_object_mut()
+            {
+                obj.insert(
+                    "uri".into(),
+                    json!(format!("{base_trim}/v1/{}", name.trim_start_matches('/'))),
+                );
+            }
+        }
+    }
     let opts = make_display_options(
         ctx,
-        "table(displayName:sort=1, name.segment():label=ID:align=right, owner.directoryCustomerId:label=DIRECTORY_CUSTOMER_ID:align=right)",
+        "table(displayName, name.segment():label=ID:align=right:sort=1, owner.directoryCustomerId:label=DIRECTORY_CUSTOMER_ID:align=right)",
     );
     Ok(format_list_with_opts(ctx, items, &opts))
 }
@@ -1177,15 +1205,48 @@ fn orgs_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOu
             message: "Must be specified.".into(),
         })?;
     let raw_id = org_id.strip_prefix("organizations/").unwrap_or(org_id);
-    crate::validate_resource_id(raw_id, "ORGANIZATION_ID")?;
-    let path = format!("v1/organizations/{raw_id}");
-    let val = api_get(
-        ctx,
-        "cloudresourcemanager",
-        CRM_V1,
-        &path,
-        &[("alt", "json")],
-    )?;
+    let val = if !raw_id.is_empty() && raw_id.chars().all(|c| c.is_ascii_digit()) {
+        crate::validate_resource_id(raw_id, "ORGANIZATION_ID")?;
+        let path = format!("v1/organizations/{raw_id}");
+        api_get(
+            ctx,
+            "cloudresourcemanager",
+            CRM_V1,
+            &path,
+            &[("alt", "json")],
+        )?
+    } else {
+        // Upstream `organizations describe` accepts a domain name (e.g. `example.com`)
+        // and resolves it via `POST v1/organizations:search` with `filter: "domain:<domain>"`.
+        let search_body = json!({ "filter": format!("domain:{raw_id}") });
+        let resp = api_mutate(
+            ctx,
+            "POST",
+            "cloudresourcemanager",
+            CRM_V1,
+            "v1/organizations:search",
+            &[("alt", "json")],
+            Some(&search_body),
+        )?;
+        let orgs = resp
+            .get("organizations")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        if orgs.len() == 1 {
+            orgs.into_iter().next().unwrap()
+        } else if orgs.is_empty() {
+            return Err(GcloudError::CommandError {
+                command: ctx.command_dot_path.clone(),
+                message: format!("Organization [{raw_id}] not found."),
+            });
+        } else {
+            return Err(GcloudError::CommandError {
+                command: ctx.command_dot_path.clone(),
+                message: format!("Multiple organizations found for [{raw_id}]."),
+            });
+        }
+    };
     let opts = make_display_options(ctx, "yaml");
     Ok(CommandOutput::ok(format_single(&val, &opts)))
 }
@@ -1211,19 +1272,47 @@ fn folders_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
             message: "Exactly one of (--folder | --organization) must be specified.".into(),
         });
     };
-    let items = api_list_paginated(
+    let show_deleted = args.bool_flag("show-deleted");
+    let ps_str = ctx.flags.page_size.map(|n| n.to_string());
+    let mut q = vec![("alt", "json"), ("parent", parent.as_str())];
+    if let Some(ref ps) = ps_str {
+        q.push(("pageSize", ps.as_str()));
+    }
+    if show_deleted {
+        q.push(("showDeleted", "True"));
+    }
+    let mut items = api_list_paginated(
         ctx,
         "cloudresourcemanager",
         CRM_V1,
         "v2/folders",
-        &[("alt", "json"), ("parent", parent.as_str())],
+        &q,
         "folders",
         "pageToken",
     )?;
-    let opts = make_display_options(
-        ctx,
-        "table(displayName:sort=1, parent:label=PARENT_NAME, name.segment():label=ID:align=right)",
-    );
+    if ctx.flags.uri {
+        let base = ctx.resolve_api_base_url("cloudresourcemanager", CRM_V1);
+        let base_trim = base.trim_end_matches('/');
+        for item in &mut items {
+            if let Some(name) = item
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                && let Some(obj) = item.as_object_mut()
+            {
+                obj.insert(
+                    "uri".into(),
+                    json!(format!("{base_trim}/v2/{}", name.trim_start_matches('/'))),
+                );
+            }
+        }
+    }
+    let default_fmt = if show_deleted {
+        "table(displayName, parent:label=PARENT_NAME, name.segment():label=ID:align=right:sort=1, lifecycleState:label=LIFECYCLE_STATE)"
+    } else {
+        "table(displayName, parent:label=PARENT_NAME, name.segment():label=ID:align=right:sort=1)"
+    };
+    let opts = make_display_options(ctx, default_fmt);
     Ok(format_list_with_opts(ctx, items, &opts))
 }
 

@@ -128,18 +128,13 @@ pub fn dispatch_emulators(
                     detail: String::new(),
                 });
             }
-            let env_yaml_keys: Option<Vec<String>> = args
+            let env_yaml_map: Option<serde_json::Map<String, Value>> = args
                 .flag("data-dir")
                 .map(|d| PathBuf::from(d).join("env.yaml"))
                 .filter(|p| p.is_file())
                 .and_then(|p| fs::read_to_string(p).ok())
                 .and_then(|raw| serde_yaml_ng::from_str::<Value>(&raw).ok())
-                .and_then(|v| v.as_object().cloned())
-                .map(|m| {
-                    let mut ks: Vec<String> = m.keys().cloned().collect();
-                    ks.sort();
-                    ks
-                });
+                .and_then(|v| v.as_object().cloned());
             let default_vars: &[&str] = match *svc {
                 "pubsub" => &["PUBSUB_EMULATOR_HOST"],
                 "firestore" => &["FIRESTORE_EMULATOR_HOST"],
@@ -154,30 +149,20 @@ pub fn dispatch_emulators(
                 "spanner" => &["SPANNER_EMULATOR_HOST"],
                 _ => &[],
             };
-            let vars: Vec<String> = env_yaml_keys
-                .unwrap_or_else(|| default_vars.iter().map(|s| (*s).to_string()).collect());
-            if ctx
-                .flags
-                .format
-                .as_deref()
-                .map(|s| s.trim())
-                .is_some_and(|s| !s.is_empty())
-            {
-                let mut map = serde_json::Map::new();
-                for v in &vars {
-                    map.insert(v.clone(), serde_json::Value::Null);
+            let map: serde_json::Map<String, Value> = if let Some(m) = env_yaml_map {
+                m
+            } else {
+                let mut m = serde_json::Map::new();
+                for v in default_vars {
+                    m.insert((*v).to_string(), Value::Null);
                 }
-                let val = serde_json::Value::Object(map);
-                let opts = make_display_options(ctx, "config[unset]");
-                return Ok(Some(CommandOutput::ok(gcloud_format::format_single(
-                    &val, &opts,
-                ))));
-            }
-            let out = vars
-                .iter()
-                .map(|v| format!("unset {v}\n"))
-                .collect::<String>();
-            Ok(Some(CommandOutput::ok(out)))
+                m
+            };
+            let val = Value::Object(map);
+            let opts = make_display_options(ctx, "config[unset]");
+            Ok(Some(CommandOutput::ok(gcloud_format::format_single(
+                &val, &opts,
+            ))))
         }
         [svc, "start"] => {
             if !matches!(
@@ -248,6 +233,47 @@ fn components_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Command
         other => other,
     };
 
+    let os_ver_full = std::fs::read_to_string("/proc/sys/kernel/osrelease")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown".to_string());
+    let os_ver_short = os_ver_full
+        .split('-')
+        .next()
+        .unwrap_or(&os_ver_full)
+        .to_string();
+
+    // Load real per-component versions from `<sdk_root>/.install/*.snapshot.json` when present
+    let mut snapshot_versions: std::collections::BTreeMap<String, String> =
+        std::collections::BTreeMap::new();
+    if let Some(sdk_root) = gcloud_core::ConfigStore::find_sdk_root() {
+        let install_dir = sdk_root.join(".install");
+        if let Ok(entries) = fs::read_dir(&install_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.ends_with(".snapshot.json"))
+                    && let Ok(raw) = fs::read_to_string(&p)
+                    && let Ok(v) = serde_json::from_str::<Value>(&raw)
+                    && let Some(arr) = v.get("components").and_then(|c| c.as_array())
+                {
+                    for item in arr {
+                        if let Some(id) = item.get("id").and_then(|x| x.as_str())
+                            && let Some(ver) = item
+                                .get("version")
+                                .and_then(|vo| vo.get("version_string"))
+                                .and_then(|x| x.as_str())
+                        {
+                            snapshot_versions.insert(id.to_string(), ver.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let mut sorted_comps: Vec<_> = OFFICIAL_COMPONENTS
         .iter()
         .filter(|c| !only_local || is_native_builtin(c.id) || extras.contains(c.id))
@@ -262,40 +288,48 @@ fn components_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Command
             } else {
                 "Not Installed"
             };
+            let resolved_ver = snapshot_versions
+                .get(c.id)
+                .map(|s| s.as_str())
+                .unwrap_or(ctx.sdk_version.as_str());
             let current_ver: Value = if installed {
-                json!(ctx.sdk_version)
+                json!(resolved_ver)
             } else {
                 Value::Null
             };
-            let latest_ver: Value = if only_local {
-                Value::Null
-            } else {
-                json!(ctx.sdk_version)
-            };
-            json!({
-                "current_version_string": current_ver,
-                "gdu_only": false,
-                "id": c.id,
-                "is_configuration": false,
-                "is_hidden": false,
-                "latest_version_string": latest_ver,
-                "name": c.display_name,
-                "platform": {
+            let mut obj = serde_json::Map::new();
+            obj.insert("current_version_string".into(), current_ver);
+            obj.insert("gdu_only".into(), json!(false));
+            obj.insert("id".into(), json!(c.id));
+            obj.insert("is_configuration".into(), json!(false));
+            obj.insert("is_hidden".into(), json!(false));
+            if !only_local {
+                obj.insert("latest_version_string".into(), json!(resolved_ver));
+            }
+            obj.insert("name".into(), json!(c.display_name));
+            obj.insert(
+                "platform".into(),
+                json!({
                     "architecture": {
                         "file_name": std::env::consts::ARCH,
                         "id": std::env::consts::ARCH,
                         "name": std::env::consts::ARCH,
                     },
                     "operating_system": {
+                        "clean_version": os_ver_short,
                         "file_name": os_file_name,
                         "id": os_id,
                         "name": os_name,
+                        "version": os_ver_full,
                     }
-                },
-                "platform_required": false,
-                "size": Value::Null,
-                "state": { "name": status }
-            })
+                }),
+            );
+            obj.insert("platform_required".into(), json!(false));
+            obj.insert("size".into(), Value::Null);
+            if !only_local {
+                obj.insert("state".into(), json!({ "name": status }));
+            }
+            Value::Object(obj)
         })
         .collect();
 

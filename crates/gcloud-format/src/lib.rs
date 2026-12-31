@@ -72,7 +72,7 @@ fn validate_key_attributes(raw_col: &str, trimmed_fmt: &str) -> Result<(), Strin
             }
         } else {
             match attr {
-                "optional" | "reverse" | "no-reverse" | "wrap" => {}
+                "optional" | "no-optional" | "reverse" | "no-reverse" | "wrap" | "no-wrap" => {}
                 _ => {
                     return Err(format!(
                         "Unknown key attribute [{attr}] in format [{trimmed_fmt}]."
@@ -453,81 +453,153 @@ fn resolve_effective_format(fmt: &str, default_format: &str) -> String {
     f.to_string()
 }
 
-/// Extract label/alias -> real key mappings from a default format specification
-/// (e.g. `properties.compute.zone:label=COMPUTE_DEFAULT_ZONE` -> `COMPUTE_DEFAULT_ZONE => properties.compute.zone`).
-fn extract_default_aliases(default_format: &str) -> std::collections::HashMap<String, String> {
+#[derive(Debug, Clone)]
+struct DefaultAlias {
+    /// Raw expression before `:` attributes (may include transforms like `status.yesno(yes='*', no='')`).
+    expr: String,
+    /// Bare key path (for `--sort-by` and `--filter` without transforms).
+    key: String,
+    /// Display label to inherit when the alias is referenced without an explicit `:label=`.
+    label: Option<String>,
+}
+
+/// Extract label/alias -> full column spec mappings from a default format specification
+/// (e.g. `status.yesno(yes='*', no=''):label=ACTIVE` -> `ACTIVE => (expr, key, label)`).
+fn extract_default_aliases(
+    default_format: &str,
+) -> std::collections::HashMap<String, DefaultAlias> {
     let mut map = std::collections::HashMap::new();
     let (_, _, def_inner) = parse_format_expr(default_format.trim());
     if def_inner.is_empty() {
         return map;
     }
-    for col in projection::parse_columns(&def_inner) {
-        if !col.key.is_empty() {
-            if col.explicit_label && !col.label.is_empty() {
-                map.insert(col.label.clone(), col.key.clone());
-            }
-            if let Some(a) = col.alias {
-                map.insert(a, col.key.clone());
-            }
+    for raw in projection::split_top_level(&def_inner, ',') {
+        let raw_t = raw.trim();
+        if raw_t.is_empty() {
+            continue;
+        }
+        let expr_part = projection::split_top_level(raw_t, ':')
+            .into_iter()
+            .next()
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        if expr_part.is_empty() {
+            continue;
+        }
+        let parsed = projection::parse_columns(raw_t);
+        let Some(col) = parsed.first() else {
+            continue;
+        };
+        let base_key = if col.key.is_empty() {
+            expr_part.clone()
+        } else {
+            col.key.clone()
+        };
+        let entry = DefaultAlias {
+            expr: expr_part,
+            key: base_key,
+            label: if col.explicit_label {
+                Some(col.label.clone())
+            } else {
+                None
+            },
+        };
+        if col.explicit_label && !col.label.is_empty() {
+            map.insert(col.label.clone(), entry.clone());
+        }
+        if let Some(ref a) = col.alias {
+            map.insert(a.clone(), entry);
         }
     }
     map
 }
 
-fn expand_aliases_in_key(key: &str, aliases: &std::collections::HashMap<String, String>) -> String {
+fn expand_aliases_in_key(
+    key: &str,
+    aliases: &std::collections::HashMap<String, DefaultAlias>,
+) -> String {
     if aliases.is_empty() {
         return key.to_string();
     }
     if let Some(mapped) = aliases.get(key) {
-        return mapped.clone();
+        return mapped.key.clone();
     }
     if let Some((head, tail)) = key.split_once('.')
         && let Some(mapped) = aliases.get(head)
     {
-        return format!("{mapped}.{tail}");
+        return format!("{}.{tail}", mapped.key);
     }
     key.to_string()
 }
 
 fn expand_aliases_in_filter(
     expr: &str,
-    aliases: &std::collections::HashMap<String, String>,
+    aliases: &std::collections::HashMap<String, DefaultAlias>,
 ) -> String {
     if aliases.is_empty() {
         return expr.to_string();
     }
     let mut out = expr.to_string();
-    for (alias, real_key) in aliases {
-        // Replace bare alias identifiers followed by a filter operator or dot
-        for op in ["=", "!=", ":", "~", "!~", "<", "<=", ">", ">=", "."] {
-            let needle = format!("{alias}{op}");
-            if out.contains(&needle) {
-                // Only replace at token boundary
-                let mut rebuilt = String::with_capacity(out.len());
-                let mut rest = out.as_str();
-                while let Some(pos) = rest.find(&needle) {
-                    let boundary_ok =
-                        pos == 0 || matches!(rest.as_bytes()[pos - 1], b' ' | b'\t' | b'(' | b'-');
-                    if boundary_ok {
-                        rebuilt.push_str(&rest[..pos]);
-                        rebuilt.push_str(real_key);
-                        rebuilt.push_str(op);
-                    } else {
-                        rebuilt.push_str(&rest[..pos + needle.len()]);
-                    }
-                    rest = &rest[pos + needle.len()..];
+    for (alias, entry) in aliases {
+        let real_expr = &entry.expr;
+        // Replace bare alias identifiers followed by optional whitespace + filter operator, or `.`
+        let mut rebuilt = String::with_capacity(out.len());
+        let bytes = out.as_bytes();
+        let abytes = alias.as_bytes();
+        let mut i = 0usize;
+        let mut in_quote: Option<u8> = None;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if let Some(q) = in_quote {
+                rebuilt.push(b as char);
+                if b == b'\\' && i + 1 < bytes.len() {
+                    i += 1;
+                    rebuilt.push(bytes[i] as char);
+                } else if b == q {
+                    in_quote = None;
                 }
-                rebuilt.push_str(rest);
-                out = rebuilt;
+                i += 1;
+                continue;
             }
+            if b == b'"' || b == b'\'' {
+                in_quote = Some(b);
+                rebuilt.push(b as char);
+                i += 1;
+                continue;
+            }
+            let boundary_ok = i == 0 || matches!(bytes[i - 1], b' ' | b'\t' | b'(' | b'-');
+            if boundary_ok && out[i..].starts_with(alias.as_str()) {
+                let after = i + abytes.len();
+                let rest = &out[after..];
+                let rest_trimmed = rest.trim_start_matches([' ', '\t']);
+                let is_op_follow = rest.starts_with('.')
+                    || rest_trimmed.starts_with("!=")
+                    || rest_trimmed.starts_with("!~")
+                    || rest_trimmed.starts_with("<=")
+                    || rest_trimmed.starts_with(">=")
+                    || rest_trimmed.starts_with('=')
+                    || rest_trimmed.starts_with(':')
+                    || rest_trimmed.starts_with('~')
+                    || rest_trimmed.starts_with('<')
+                    || rest_trimmed.starts_with('>');
+                if is_op_follow {
+                    rebuilt.push_str(real_expr);
+                    i = after;
+                    continue;
+                }
+            }
+            let ch = out[i..].chars().next().unwrap();
+            rebuilt.push(ch);
+            i += ch.len_utf8();
         }
+        out = rebuilt;
     }
     out
 }
 
 fn expand_aliases_in_format(
     fmt: &str,
-    aliases: &std::collections::HashMap<String, String>,
+    aliases: &std::collections::HashMap<String, DefaultAlias>,
 ) -> String {
     if aliases.is_empty() {
         return fmt.to_string();
@@ -545,20 +617,33 @@ fn expand_aliases_in_format(
                     return raw;
                 };
                 let trimmed_first = first.trim();
-                let expanded = if let Some(mapped) = aliases.get(trimmed_first) {
-                    mapped.clone()
+                let has_explicit_label =
+                    segs.iter().skip(1).any(|s| s.trim().starts_with("label="));
+                let (expanded, inherited_label) = if let Some(mapped) = aliases.get(trimmed_first) {
+                    (mapped.expr.clone(), mapped.label.clone())
                 } else if let Some((head, tail)) = trimmed_first.split_once('.')
                     && let Some(mapped) = aliases.get(head)
                 {
-                    format!("{mapped}.{tail}")
+                    (format!("{}.{tail}", mapped.expr), None)
                 } else {
                     return raw;
                 };
-                if segs.len() == 1 {
+                let mut rebuilt = if segs.len() == 1 {
                     expanded
                 } else {
                     format!("{expanded}:{}", segs[1..].join(":"))
+                };
+                if !has_explicit_label
+                    && let Some(lbl) = inherited_label
+                    && !lbl.is_empty()
+                {
+                    if lbl.contains([' ', ',', ':', ')', '(', '\'', '"']) {
+                        rebuilt.push_str(&format!(":label='{}'", lbl.replace('\'', "\\'")));
+                    } else {
+                        rebuilt.push_str(&format!(":label={lbl}"));
+                    }
                 }
+                rebuilt
             })
             .collect::<Vec<_>>()
             .join(",")
@@ -1004,7 +1089,7 @@ fn render_items_depth(
     // key-only modifiers from earlier expressions and merge them onto the final format!
     let composed = split_composed_formats(fmt.trim());
     if composed.len() > 1 {
-        let mut alias_map: std::collections::HashMap<String, String> =
+        let mut alias_map: std::collections::HashMap<String, DefaultAlias> =
             std::collections::HashMap::new();
         let mut extra_sort: Vec<String> = sort_by.to_vec();
         let mut cur_items: Vec<Value> = items.to_vec();
@@ -1024,20 +1109,47 @@ fn render_items_depth(
             }
             for col_str in [&seg_inner, &seg_ko] {
                 if !col_str.is_empty() {
-                    for col in projection::parse_columns(col_str) {
-                        if let Some(a) = col.alias
-                            && !col.key.is_empty()
-                        {
-                            alias_map.insert(a, col.key.clone());
+                    for raw_col in projection::split_top_level(col_str, ',') {
+                        let raw_t = raw_col.trim();
+                        if raw_t.is_empty() {
+                            continue;
                         }
-                        if col.sort_order.is_some() && !col.key.is_empty() {
-                            let sk = if col.reverse {
-                                format!("~{}", col.key)
+                        let expr_part = projection::split_top_level(raw_t, ':')
+                            .into_iter()
+                            .next()
+                            .map(|s| s.trim().to_string())
+                            .unwrap_or_default();
+                        for col in projection::parse_columns(raw_t) {
+                            let base_key = if col.key.is_empty() {
+                                expr_part.clone()
                             } else {
                                 col.key.clone()
                             };
-                            if !extra_sort.contains(&sk) {
-                                extra_sort.push(sk);
+                            if let Some(a) = col.alias
+                                && !expr_part.is_empty()
+                            {
+                                alias_map.insert(
+                                    a,
+                                    DefaultAlias {
+                                        expr: expr_part.clone(),
+                                        key: base_key.clone(),
+                                        label: if col.explicit_label {
+                                            Some(col.label.clone())
+                                        } else {
+                                            None
+                                        },
+                                    },
+                                );
+                            }
+                            if col.sort_order.is_some() && !col.key.is_empty() {
+                                let sk = if col.reverse {
+                                    format!("~{}", col.key)
+                                } else {
+                                    col.key.clone()
+                                };
+                                if !extra_sort.contains(&sk) {
+                                    extra_sort.push(sk);
+                                }
                             }
                         }
                     }
@@ -1642,39 +1754,56 @@ fn render_config(items: &[Value], attrs: &[String]) -> String {
     }
 }
 
-fn render_python_object(items: &[Value], attrs: &[String], is_list: bool) -> String {
-    fn repr_val(v: &Value) -> String {
-        match v {
-            Value::Null => "None".to_string(),
-            Value::Bool(b) => if *b { "True" } else { "False" }.to_string(),
-            Value::Number(n) => n.to_string(),
-            Value::String(s) => {
-                let escaped = s
-                    .replace('\\', "\\\\")
-                    .replace('\'', "\\'")
-                    .replace('\n', "\\n")
-                    .replace('\r', "\\r")
-                    .replace('\t', "\\t");
-                format!("'{escaped}'")
-            }
-            Value::Array(arr) => {
-                let parts: Vec<String> = arr.iter().map(repr_val).collect();
-                format!("[{}]", parts.join(", "))
-            }
-            Value::Object(map) => {
-                let mut keys: Vec<&String> = map.keys().collect();
-                keys.sort();
-                let parts: Vec<String> = keys
-                    .into_iter()
-                    .map(|k| {
-                        let ks = repr_val(&Value::String(k.clone()));
-                        format!("{ks}: {}", repr_val(&map[k]))
-                    })
-                    .collect();
-                format!("{{{}}}", parts.join(", "))
-            }
+fn py_repr_value(v: &Value) -> String {
+    match v {
+        Value::Null => "None".to_string(),
+        Value::Bool(b) => if *b { "True" } else { "False" }.to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => {
+            let escaped = s
+                .replace('\\', "\\\\")
+                .replace('\'', "\\'")
+                .replace('\n', "\\n")
+                .replace('\r', "\\r")
+                .replace('\t', "\\t");
+            format!("'{escaped}'")
+        }
+        Value::Array(arr) => {
+            let parts: Vec<String> = arr.iter().map(py_repr_value).collect();
+            format!("[{}]", parts.join(", "))
+        }
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let parts: Vec<String> = keys
+                .into_iter()
+                .map(|k| {
+                    let ks = py_repr_value(&Value::String(k.clone()));
+                    format!("{ks}: {}", py_repr_value(&map[k]))
+                })
+                .collect();
+            format!("{{{}}}", parts.join(", "))
         }
     }
+}
+
+fn py_cell_repr(v: &Value) -> String {
+    match v {
+        Value::Null => String::new(),
+        Value::Bool(b) => if *b { "True" } else { "False" }.to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => s.clone(),
+        Value::Array(_) | Value::Object(_) => py_repr_value(v),
+    }
+}
+
+fn render_python_object(items: &[Value], attrs: &[String], is_list: bool) -> String {
+    let format_top = |v: &Value| -> String {
+        match v {
+            Value::String(s) => s.clone(),
+            other => py_repr_value(other),
+        }
+    };
     let sep = extract_attr_value(attrs, "separator");
     let term = extract_attr_value(attrs, "terminator");
     if is_list {
@@ -1688,7 +1817,7 @@ fn render_python_object(items: &[Value], attrs: &[String], is_list: bool) -> Str
                     out.push('\n');
                 }
             }
-            out.push_str(&repr_val(item));
+            out.push_str(&format_top(item));
             if let Some(ref t) = term {
                 out.push_str(t);
                 if !t.ends_with('\n') {
@@ -1698,7 +1827,7 @@ fn render_python_object(items: &[Value], attrs: &[String], is_list: bool) -> Str
         }
         out
     } else if let Some(first) = items.first() {
-        let mut out = repr_val(first);
+        let mut out = format_top(first);
         if let Some(ref t) = term {
             out.push_str(t);
             if !t.ends_with('\n') {
@@ -2541,7 +2670,10 @@ fn render_table(
         rows.push((
             idx,
             cols.iter()
-                .map(|c| projection::eval_column(item, c))
+                .map(|c| {
+                    let v = projection::eval_column_value(item, c);
+                    py_cell_repr(&v)
+                })
                 .collect(),
         ));
     }
@@ -2562,6 +2694,8 @@ fn render_table(
     if cols.is_empty() && subformat_cols.is_empty() {
         return String::new();
     }
+    // Upstream `table_printer.py`: suppress heading row/divider when all column labels are empty.
+    let no_heading = no_heading || cols.iter().all(|c| c.label.is_empty());
 
     // Upstream `calliope/display.py` + `TablePrinter.Finish()`: `--sort-by` takes highest
     // precedence, and column `:sort=N:reverse` acts as secondary tie-breaker!
@@ -3179,6 +3313,7 @@ fn render_csv(items: &[Value], attrs: &[String], inner: &str) -> String {
         .find_map(|a| a.strip_prefix("delimiter="))
         .map(unescape_format_attr)
         .unwrap_or_else(|| ";".to_string());
+    let no_heading = no_heading || cols.iter().all(|c| c.label.is_empty());
     let mut out = String::new();
     if !no_heading {
         let hdr: Vec<String> = cols
@@ -3331,7 +3466,7 @@ fn render_bullet_list(items: &[Value], attrs: &[String], inner: &str) -> String 
                     if v.is_null() {
                         None
                     } else {
-                        Some(projection::scalar_to_string(&v))
+                        Some(py_list_val_repr(&v))
                     }
                 })
                 .collect();
@@ -3714,7 +3849,12 @@ fn set_nested(target: &mut Value, path: &str, new_val: Value) {
             None => (raw_part.as_str(), ""),
         };
         if !key.is_empty() {
-            if let Some(next) = cur.get_mut(key) {
+            let matched = cur
+                .as_object()
+                .and_then(|m| projection::get_matching_key(m, key).map(|s| s.to_string()));
+            if let Some(mk) = matched
+                && let Some(next) = cur.get_mut(&mk)
+            {
                 cur = next;
             } else {
                 return;
@@ -3732,7 +3872,12 @@ fn set_nested(target: &mut Value, path: &str, new_val: Value) {
                 }
             } else {
                 let k = unquote_bracket(&idx_str);
-                if let Some(next) = cur.get_mut(k.as_str()) {
+                let matched = cur
+                    .as_object()
+                    .and_then(|m| projection::get_matching_key(m, &k).map(|s| s.to_string()));
+                if let Some(mk) = matched
+                    && let Some(next) = cur.get_mut(&mk)
+                {
                     cur = next;
                 } else {
                     return;
@@ -3751,12 +3896,20 @@ fn set_nested(target: &mut Value, path: &str, new_val: Value) {
     }
     if ops.is_empty() {
         if let Value::Object(map) = cur {
-            map.insert(last_key.to_string(), new_val);
+            let target_key = projection::get_matching_key(map, last_key)
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| last_key.to_string());
+            map.insert(target_key, new_val);
         }
         return;
     }
     if !last_key.is_empty() {
-        if let Some(next) = cur.get_mut(last_key) {
+        let matched = cur
+            .as_object()
+            .and_then(|m| projection::get_matching_key(m, last_key).map(|s| s.to_string()));
+        if let Some(mk) = matched
+            && let Some(next) = cur.get_mut(&mk)
+        {
             cur = next;
         } else {
             return;

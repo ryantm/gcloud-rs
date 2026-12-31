@@ -579,7 +579,7 @@ pub fn dispatch_app(
             )?;
             for svc in &mut services {
                 if let Some(sid) = svc.get("id").and_then(|v| v.as_str()).map(str::to_string) {
-                    let vers = api_list_paginated(
+                    let vers = crate::api_list_paginated_all(
                         ctx,
                         "appengine",
                         APPENGINE_V1,
@@ -616,7 +616,7 @@ pub fn dispatch_app(
                     .unwrap_or_else(|_| serde_json::json!({"id": svc}));
                     vec![(svc.to_string(), s_obj)]
                 } else {
-                    let svcs = api_list_paginated(
+                    let svcs = crate::api_list_paginated_all(
                         ctx,
                         "appengine",
                         APPENGINE_V1,
@@ -909,15 +909,28 @@ For detailed information on this command and its flags, run:
             } else {
                 unreachable!()
             };
-            let raw_items = api_list_paginated(
-                ctx,
-                "orgpolicy",
-                ORGPOLICY_V2,
-                &format!("v2/{parent}/policies"),
-                &[("alt", "json")],
-                "policies",
-                "pageToken",
-            )?;
+            let show_unset = args.bool_flag("show-unset");
+            let raw_items = if show_unset {
+                crate::api_list_paginated_all(
+                    ctx,
+                    "orgpolicy",
+                    ORGPOLICY_V2,
+                    &format!("v2/{parent}/policies"),
+                    &[("alt", "json")],
+                    "policies",
+                    "pageToken",
+                )?
+            } else {
+                api_list_paginated(
+                    ctx,
+                    "orgpolicy",
+                    ORGPOLICY_V2,
+                    &format!("v2/{parent}/policies"),
+                    &[("alt", "json")],
+                    "policies",
+                    "pageToken",
+                )?
+            };
             let mut items: Vec<serde_json::Value> = raw_items
                 .into_iter()
                 .map(|p| {
@@ -973,13 +986,13 @@ For detailed information on this command and its flags, run:
                     serde_json::Value::Object(obj)
                 })
                 .collect();
-            if args.bool_flag("show-unset") {
+            if show_unset {
                 let existing: std::collections::HashSet<String> = items
                     .iter()
                     .filter_map(|it| it.get("constraint").and_then(|v| v.as_str()))
                     .map(str::to_string)
                     .collect();
-                let constraints = api_list_paginated(
+                let constraints = crate::api_list_paginated_all(
                     ctx,
                     "orgpolicy",
                     ORGPOLICY_V2,

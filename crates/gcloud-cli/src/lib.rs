@@ -1612,7 +1612,11 @@ fn expand_flags_files_depth(raw: &[String], depth: usize) -> gcloud_core::Result
                     serde_yaml_ng::Value::Tagged(t) => yaml_to_json_value(&t.value),
                 }
             }
-            fn push_yaml_kv(out: &mut Vec<String>, ks: &str, v: &serde_yaml_ng::Value) {
+            fn push_yaml_kv(
+                out: &mut Vec<String>,
+                ks: &str,
+                v: &serde_yaml_ng::Value,
+            ) -> gcloud_core::Result<()> {
                 if v.is_null() || v.is_bool() {
                     // Upstream `calliope/cli.py:130-139` injects `arg` verbatim for both YAML null
                     // and YAML bool values (negation is written `--no-flag:` in flags-file).
@@ -1628,11 +1632,16 @@ fn expand_flags_files_depth(raw: &[String], depth: usize) -> gcloud_core::Result
                 } else if let Some(seq) = v.as_sequence() {
                     if ks == "--flags-file" {
                         for item in seq {
-                            if let Some(s) = item.as_str() {
-                                out.push(format!("--flags-file={s}"));
-                            }
+                            let Some(s) = item.as_str() else {
+                                return Err(GcloudError::InvalidArgument {
+                                    command: "gcloud".into(),
+                                    flag: ks.to_string(),
+                                    message: "Invalid non-string path in --flags-file list.".into(),
+                                });
+                            };
+                            out.push(format!("--flags-file={s}"));
                         }
-                        return;
+                        return Ok(());
                     }
                     if seq
                         .iter()
@@ -1641,15 +1650,42 @@ fn expand_flags_files_depth(raw: &[String], depth: usize) -> gcloud_core::Result
                         let json_str = serde_json::to_string(&yaml_to_json_value(v))
                             .unwrap_or_else(|_| "[]".to_string());
                         out.push(format!("{ks}={json_str}"));
-                        return;
+                        return Ok(());
                     }
-                    let joined: Vec<String> = seq.iter().filter_map(format_yaml_scalar).collect();
+                    let mut joined = Vec::with_capacity(seq.len());
+                    for item in seq {
+                        if item.is_null() {
+                            return Err(GcloudError::InvalidArgument {
+                                command: "gcloud".into(),
+                                flag: ks.to_string(),
+                                message: "Invalid null value in --flags-file list.".into(),
+                            });
+                        }
+                        let Some(s) = format_yaml_scalar(item) else {
+                            return Err(GcloudError::InvalidArgument {
+                                command: "gcloud".into(),
+                                flag: ks.to_string(),
+                                message: "Invalid item in --flags-file list.".into(),
+                            });
+                        };
+                        joined.push(s);
+                    }
                     if joined.is_empty() {
                         out.push(format!("{ks}="));
                     } else {
                         out.push(format!("{ks}={}", join_with_safe_delim(&joined)));
                     }
                 } else if let Some(nested) = v.as_mapping() {
+                    for (nk, _) in nested {
+                        if nk.as_str().is_none() {
+                            return Err(GcloudError::InvalidArgument {
+                                command: "gcloud".into(),
+                                flag: ks.to_string(),
+                                message: "Invalid non-string key in --flags-file dictionary."
+                                    .into(),
+                            });
+                        }
+                    }
                     if nested
                         .iter()
                         .any(|(_, nv)| nv.is_mapping() || nv.is_sequence())
@@ -1657,36 +1693,60 @@ fn expand_flags_files_depth(raw: &[String], depth: usize) -> gcloud_core::Result
                         let json_str = serde_json::to_string(&yaml_to_json_value(v))
                             .unwrap_or_else(|_| "{}".to_string());
                         out.push(format!("{ks}={json_str}"));
-                        return;
+                        return Ok(());
                     }
-                    let pairs: Vec<String> = nested
-                        .iter()
-                        .filter_map(|(nk, nv)| {
-                            let nks = nk.as_str()?;
-                            let nvs = format_yaml_scalar(nv)?;
-                            Some(format!("{nks}={nvs}"))
-                        })
-                        .collect();
+                    let mut pairs = Vec::with_capacity(nested.len());
+                    for (nk, nv) in nested {
+                        let nks = nk.as_str().unwrap();
+                        if nv.is_null() {
+                            return Err(GcloudError::InvalidArgument {
+                                command: "gcloud".into(),
+                                flag: ks.to_string(),
+                                message: format!(
+                                    "Invalid null value for key [{nks}] in --flags-file."
+                                ),
+                            });
+                        }
+                        let Some(nvs) = format_yaml_scalar(nv) else {
+                            return Err(GcloudError::InvalidArgument {
+                                command: "gcloud".into(),
+                                flag: ks.to_string(),
+                                message: format!("Invalid value for key [{nks}] in --flags-file."),
+                            });
+                        };
+                        pairs.push(format!("{nks}={nvs}"));
+                    }
                     if pairs.is_empty() {
                         out.push(format!("{ks}="));
                     } else {
                         out.push(format!("{ks}={}", join_with_safe_delim(&pairs)));
                     }
                 }
+                Ok(())
             }
             if let Some(map) = doc.as_mapping() {
                 for (k, v) in map {
-                    if let Some(ks) = k.as_str() {
-                        push_yaml_kv(&mut out, ks, v);
-                    }
+                    let Some(ks) = k.as_str() else {
+                        return Err(GcloudError::InvalidArgument {
+                            command: "gcloud".into(),
+                            flag: "--flags-file".into(),
+                            message: "Invalid non-string flag name in --flags-file.".into(),
+                        });
+                    };
+                    push_yaml_kv(&mut out, ks, v)?;
                 }
             } else if let Some(seq) = doc.as_sequence() {
                 for entry in seq {
                     if let Some(map) = entry.as_mapping() {
                         for (k, v) in map {
-                            if let Some(ks) = k.as_str() {
-                                push_yaml_kv(&mut out, ks, v);
-                            }
+                            let Some(ks) = k.as_str() else {
+                                return Err(GcloudError::InvalidArgument {
+                                    command: "gcloud".into(),
+                                    flag: "--flags-file".into(),
+                                    message: "Invalid non-string flag name in --flags-file.".into(),
+                                });
+                            };
+                            push_yaml_kv(&mut out, ks, v)?;
                         }
                     } else {
                         return Err(GcloudError::CommandError {
@@ -1819,7 +1879,32 @@ fn prescan_cmd_tokens(args: &[String]) -> Vec<String> {
                     || (matches!(tok.as_str(), "-s" | "-a" | "-z" | "-j" | "-L")
                         && out.len() >= 2
                         && out[0] == "storage"
-                        && matches!(out[1].as_str(), "cp" | "mv")));
+                        && matches!(out[1].as_str(), "cp" | "mv"))
+                    || (tok == "-u"
+                        && out.len() >= 3
+                        && out[0] == "storage"
+                        && out[1] == "hmac"
+                        && out[2] == "list")
+                    || (tok == "-e"
+                        && out.len() >= 3
+                        && out[0] == "storage"
+                        && out[1] == "hmac"
+                        && out[2] == "update")
+                    || (matches!(tok.as_str(), "-d" | "-m" | "-p" | "-r")
+                        && out.len() >= 2
+                        && out[0] == "storage"
+                        && out[1] == "sign-url")
+                    || (matches!(tok.as_str(), "-m" | "-e" | "-p" | "-f" | "-t")
+                        && out.len() >= 4
+                        && out[0] == "storage"
+                        && out[1] == "buckets"
+                        && out[2] == "notifications"
+                        && out[3] == "create")
+                    || (tok == "-e"
+                        && out.len() >= 3
+                        && out[0] == "storage"
+                        && matches!(out[1].as_str(), "buckets" | "objects" | "managed-folders")
+                        && out[2] == "set-iam-policy"));
             if takes_short_val {
                 i += 2;
                 continue;
@@ -2269,6 +2354,34 @@ fn parse_argv(
                 && effective_tokens[0] == "storage"
                 && effective_tokens[1] == "mv";
             let is_storage_cp_mv = is_storage_cp || is_storage_mv;
+            let is_storage_hmac_list = effective_tokens.len() >= 3
+                && effective_tokens[0] == "storage"
+                && effective_tokens[1] == "hmac"
+                && effective_tokens[2] == "list";
+            let is_storage_hmac_update = effective_tokens.len() >= 3
+                && effective_tokens[0] == "storage"
+                && effective_tokens[1] == "hmac"
+                && effective_tokens[2] == "update";
+            let is_storage_sign_url = effective_tokens.len() >= 2
+                && effective_tokens[0] == "storage"
+                && effective_tokens[1] == "sign-url";
+            let is_storage_restore = effective_tokens.len() >= 2
+                && effective_tokens[0] == "storage"
+                && effective_tokens[1] == "restore";
+            let is_storage_notif_create = effective_tokens.len() >= 4
+                && effective_tokens[0] == "storage"
+                && effective_tokens[1] == "buckets"
+                && effective_tokens[2] == "notifications"
+                && effective_tokens[3] == "create";
+            let is_storage_set_iam_policy = effective_tokens.len() >= 3
+                && effective_tokens[0] == "storage"
+                && matches!(
+                    effective_tokens[1].as_str(),
+                    "buckets" | "objects" | "managed-folders"
+                )
+                && effective_tokens[2] == "set-iam-policy";
+            let is_storage_objects_set_iam_policy =
+                is_storage_set_iam_policy && effective_tokens[1] == "objects";
             let is_app_versions_list = effective_tokens.len() >= 3
                 && effective_tokens[0] == "app"
                 && effective_tokens[1] == "versions"
@@ -2350,6 +2463,49 @@ fn parse_argv(
                         "-j" => Some(("gzip-in-flight", eq_val)),
                         "-z" => Some(("gzip-local", eq_val)),
                         "-L" => Some(("manifest-path", eq_val)),
+                        _ => None,
+                    }
+                } else if is_storage_hmac_list {
+                    let (head, eq_val) = match tok.split_once('=') {
+                        Some((h, v)) => (h, Some(v)),
+                        None => (tok.as_str(), None),
+                    };
+                    match head {
+                        "-u" => Some(("service-account", eq_val)),
+                        _ => None,
+                    }
+                } else if is_storage_hmac_update || is_storage_set_iam_policy {
+                    let (head, eq_val) = match tok.split_once('=') {
+                        Some((h, v)) => (h, Some(v)),
+                        None => (tok.as_str(), None),
+                    };
+                    match head {
+                        "-e" => Some(("etag", eq_val)),
+                        _ => None,
+                    }
+                } else if is_storage_sign_url {
+                    let (head, eq_val) = match tok.split_once('=') {
+                        Some((h, v)) => (h, Some(v)),
+                        None => (tok.as_str(), None),
+                    };
+                    match head {
+                        "-d" => Some(("duration", eq_val)),
+                        "-m" => Some(("http-verb", eq_val)),
+                        "-p" => Some(("private-key-password", eq_val)),
+                        "-r" => Some(("region", eq_val)),
+                        _ => None,
+                    }
+                } else if is_storage_notif_create {
+                    let (head, eq_val) = match tok.split_once('=') {
+                        Some((h, v)) => (h, Some(v)),
+                        None => (tok.as_str(), None),
+                    };
+                    match head {
+                        "-m" => Some(("custom-attributes", eq_val)),
+                        "-e" => Some(("event-types", eq_val)),
+                        "-p" => Some(("object-prefix", eq_val)),
+                        "-f" => Some(("payload-format", eq_val)),
+                        "-t" => Some(("topic", eq_val)),
                         _ => None,
                     }
                 } else {
@@ -2440,6 +2596,27 @@ fn parse_argv(
                         'D' => Some("daisy-chain"),
                         _ => None,
                     }
+                } else if is_storage_hmac_list {
+                    match ch {
+                        'a' => Some("all"),
+                        'l' => Some("long"),
+                        _ => None,
+                    }
+                } else if is_storage_restore {
+                    match ch {
+                        'a' => Some("all-versions"),
+                        _ => None,
+                    }
+                } else if is_storage_notif_create {
+                    match ch {
+                        's' => Some("skip-topic-setup"),
+                        _ => None,
+                    }
+                } else if is_storage_objects_set_iam_policy {
+                    match ch {
+                        'r' | 'R' => Some("recursive"),
+                        _ => None,
+                    }
                 } else {
                     None
                 }
@@ -2501,6 +2678,19 @@ fn is_flag_value_token(tok: &str) -> bool {
 /// Exact table of Calliope group-level flags across SDK 594.0.0 so flags placed on their
 /// owning ancestor group remain valid while subcommand flags placed before the leaf are rejected.
 const GROUP_LEVEL_FLAGS: &[(&str, &[&str])] = &[
+    (
+        "components",
+        &[
+            "architecture-override",
+            "operating-system-override",
+            "sdk-root-override",
+            "snapshot-url-override",
+        ],
+    ),
+    (
+        "container accelerator-network-profiles",
+        &["location", "region", "zone"],
+    ),
     ("container clusters", &["location", "region", "zone"]),
     ("container clusters config", &["location", "region", "zone"]),
     ("container node-pools", &["location", "region", "zone"]),
@@ -2532,7 +2722,11 @@ const GROUP_LEVEL_FLAGS: &[(&str, &[&str])] = &[
             "user-workload-authentication-type",
         ],
     ),
-    ("dataproc jobs submit", &["async", "bucket", "region"]),
+    (
+        "dataproc-gdc service-instances spark-applications submit",
+        &["dependency-images"],
+    ),
+    ("dataproc jobs submit", &["async", "bucket", "id", "region"]),
     (
         "dataproc sessions create",
         &[
@@ -2561,7 +2755,30 @@ const GROUP_LEVEL_FLAGS: &[(&str, &[&str])] = &[
     ("dns record-sets transaction", &["transaction-file"]),
     ("emulators datastore", &["data-dir"]),
     ("emulators pubsub", &["data-dir"]),
-    ("run domain-mappings", &["region"]),
+    (
+        "run configurations",
+        &[
+            "cluster",
+            "cluster-location",
+            "context",
+            "kubeconfig",
+            "namespace",
+            "platform",
+            "region",
+        ],
+    ),
+    (
+        "run domain-mappings",
+        &[
+            "cluster",
+            "cluster-location",
+            "context",
+            "kubeconfig",
+            "namespace",
+            "platform",
+            "region",
+        ],
+    ),
     ("run instances", &["region"]),
     ("run instances dev", &["region"]),
     ("run instances logs", &["region"]),
@@ -2570,10 +2787,68 @@ const GROUP_LEVEL_FLAGS: &[(&str, &[&str])] = &[
     ("run jobs executions logs", &["region"]),
     ("run jobs executions tasks", &["region"]),
     ("run jobs logs", &["region"]),
-    ("run multi-region-services", &["region"]),
-    ("run revisions", &["region"]),
+    (
+        "run multi-region-services",
+        &[
+            "cluster",
+            "cluster-location",
+            "context",
+            "kubeconfig",
+            "namespace",
+            "platform",
+            "region",
+        ],
+    ),
+    (
+        "run presets",
+        &[
+            "cluster",
+            "cluster-location",
+            "context",
+            "kubeconfig",
+            "namespace",
+            "platform",
+            "region",
+        ],
+    ),
+    ("run regions", &["platform"]),
+    (
+        "run revisions",
+        &[
+            "cluster",
+            "cluster-location",
+            "context",
+            "kubeconfig",
+            "namespace",
+            "platform",
+            "region",
+        ],
+    ),
     ("run revisions logs", &["region"]),
-    ("run services", &["region"]),
+    (
+        "run routes",
+        &[
+            "cluster",
+            "cluster-location",
+            "context",
+            "kubeconfig",
+            "namespace",
+            "platform",
+            "region",
+        ],
+    ),
+    (
+        "run services",
+        &[
+            "cluster",
+            "cluster-location",
+            "context",
+            "kubeconfig",
+            "namespace",
+            "platform",
+            "region",
+        ],
+    ),
     ("run services logs", &["region"]),
     ("run worker-pools logs", &["region"]),
 ];
