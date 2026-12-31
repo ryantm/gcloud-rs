@@ -1,6 +1,6 @@
 use crate::{
-    CommandOutput, api_get_with_headers, api_list_paginated_with_headers, api_mutate,
-    format_list_with_opts, make_display_options,
+    CommandOutput, api_get_with_headers, api_list_paginated_with_headers, format_list_with_opts,
+    make_display_options,
 };
 use gcloud_core::{GcloudError, Result, RuntimeContext};
 use gcloud_declarative::ParsedCmdArgs;
@@ -309,44 +309,118 @@ fn instances_action(
     }
     let zone = require_zone(ctx, args)?;
     let project = ctx.require_project()?;
-    let (ver, _) = compute_version_and_headers(ctx);
+    let (ver, hdrs) = compute_version_and_headers(ctx);
     gcloud_http::validate_path_segment(&project, "project")?;
     crate::validate_resource_id(&zone, "zone")?;
     let is_async = args.bool_flag("async");
+    let mut query_owned: Vec<(&str, String)> = vec![("alt", "json".to_string())];
+    if action == "stop" {
+        if let Some(dls) = args.flag("discard-local-ssd") {
+            let v = if matches!(dls.to_ascii_lowercase().as_str(), "false" | "0" | "no") {
+                "False"
+            } else {
+                "True"
+            };
+            query_owned.push(("discardLocalSsd", v.to_string()));
+        }
+        if args.bool_flag("no-graceful-shutdown") {
+            query_owned.push(("noGracefulShutdown", "True".to_string()));
+        }
+    }
+    let query_refs: Vec<(&str, &str)> = query_owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
     let mut vals = Vec::new();
     let mut stderr = String::new();
     for name in &args.positionals {
         crate::validate_resource_id(name, "INSTANCE_NAME")?;
-        let op = api_mutate(
+        let op = crate::api_mutate_with_headers(
             ctx,
             "POST",
             "compute",
             COMPUTE_V1,
             &format!("compute/{ver}/projects/{project}/zones/{zone}/instances/{name}/{action}"),
-            &[("alt", "json")],
+            &query_refs,
             None,
+            hdrs.as_ref(),
         )?;
         let val = if is_async {
+            if ctx.user_output_enabled() && matches!(action, "start" | "stop") {
+                let verb = if action == "start" { "Start" } else { "Stop" };
+                let op_link = op
+                    .get("selfLink")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| {
+                        let op_name = op.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                        format!(
+                            "https://compute.googleapis.com/compute/{ver}/projects/{project}/zones/{zone}/operations/{op_name}"
+                        )
+                    });
+                stderr.push_str(&format!(
+                    "{verb} instance in progress for [{op_link}].\nUse [gcloud compute operations describe URI] command to check the status of the operation(s).\n"
+                ));
+            } else if ctx.user_output_enabled() {
+                let fallback_link = format!(
+                    "https://www.googleapis.com/compute/{ver}/projects/{project}/zones/{zone}/instances/{name}"
+                );
+                let target_link = op
+                    .get("targetLink")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&fallback_link);
+                stderr.push_str(&format!("Updated [{target_link}].\n"));
+            }
             op
         } else {
-            crate::poll_lro(ctx, "compute", COMPUTE_V1, op, |v| {
+            let done_op = crate::poll_lro(ctx, "compute", COMPUTE_V1, op, |v| {
                 let op_name = v.get("name")?.as_str()?;
                 crate::validate_resource_id(op_name, "operation").ok()?;
                 Some(format!(
                     "compute/{ver}/projects/{project}/zones/{zone}/operations/{op_name}"
                 ))
-            })?
-        };
-        if ctx.user_output_enabled() {
+            })?;
             let fallback_link = format!(
                 "https://www.googleapis.com/compute/{ver}/projects/{project}/zones/{zone}/instances/{name}"
             );
-            let target_link = val
+            let target_link = done_op
                 .get("targetLink")
                 .and_then(|v| v.as_str())
-                .unwrap_or(&fallback_link);
-            stderr.push_str(&format!("Updated [{target_link}].\n"));
-        }
+                .unwrap_or(&fallback_link)
+                .to_string();
+            if action == "start" {
+                let inst = api_get_with_headers(
+                    ctx,
+                    "compute",
+                    COMPUTE_V1,
+                    &format!("compute/{ver}/projects/{project}/zones/{zone}/instances/{name}"),
+                    &[("alt", "json")],
+                    hdrs.as_ref(),
+                )
+                .unwrap_or(done_op);
+                if ctx.user_output_enabled() {
+                    stderr.push_str(&format!("Updated [{target_link}].\n"));
+                    if let Some(nics) = inst.get("networkInterfaces").and_then(|v| v.as_array()) {
+                        for nic in nics {
+                            if let Some(ip) = nic.get("networkIP").and_then(|v| v.as_str()) {
+                                stderr.push_str(&format!("Instance internal IP is {ip}\n"));
+                            }
+                            if let Some(acs) = nic.get("accessConfigs").and_then(|v| v.as_array()) {
+                                for ac in acs {
+                                    if let Some(nat) = ac.get("natIP").and_then(|v| v.as_str()) {
+                                        stderr
+                                            .push_str(&format!("Instance external IP is {nat}\n"));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                inst
+            } else {
+                if ctx.user_output_enabled() {
+                    stderr.push_str(&format!("Updated [{target_link}].\n"));
+                }
+                done_op
+            }
+        };
         vals.push(val);
     }
     if ctx
@@ -377,22 +451,27 @@ fn instances_delete(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comman
     }
     let zone = require_zone(ctx, args)?;
     let project = ctx.require_project()?;
-    let (ver, _) = compute_version_and_headers(ctx);
+    let (ver, hdrs) = compute_version_and_headers(ctx);
     gcloud_http::validate_path_segment(&project, "project")?;
     crate::validate_resource_id(&zone, "zone")?;
     let is_async = args.bool_flag("async");
+    let mut del_q: Vec<(&str, &str)> = vec![("alt", "json")];
+    if args.bool_flag("no-graceful-shutdown") {
+        del_q.push(("noGracefulShutdown", "True"));
+    }
     let mut vals = Vec::new();
     let mut stderr = String::new();
     for name in &args.positionals {
         crate::validate_resource_id(name, "INSTANCE_NAME")?;
-        let op = api_mutate(
+        let op = crate::api_mutate_with_headers(
             ctx,
             "DELETE",
             "compute",
             COMPUTE_V1,
             &format!("compute/{ver}/projects/{project}/zones/{zone}/instances/{name}"),
-            &[("alt", "json")],
+            &del_q,
             None,
+            hdrs.as_ref(),
         )?;
         let val = if is_async {
             op
@@ -795,8 +874,12 @@ fn format_firewall_rule_list(arr: Option<&Vec<Value>>) -> String {
             if let Some(ports) = r.get("ports").and_then(|v| v.as_array())
                 && !ports.is_empty()
             {
-                let ps: Vec<&str> = ports.iter().filter_map(|p| p.as_str()).collect();
-                Some(format!("{proto}:{}", ps.join(",")))
+                let ps: Vec<String> = ports
+                    .iter()
+                    .filter_map(|p| p.as_str())
+                    .map(|p| format!("{proto}:{p}"))
+                    .collect();
+                Some(ps.join(","))
             } else {
                 Some(proto.to_string())
             }
@@ -974,7 +1057,7 @@ fn operations_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Command
     let project = ctx.require_project()?;
     gcloud_http::validate_path_segment(&project, "project")?;
     let (ver, hdrs) = compute_version_and_headers(ctx);
-    let items = if args.bool_flag("global") {
+    let mut items = if args.bool_flag("global") {
         compute_list_page(
             ctx,
             fetch_all,
@@ -1014,9 +1097,30 @@ fn operations_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Command
             hdrs.as_ref(),
         )?
     };
+    if ctx.flags.format.is_none() {
+        for item in &mut items {
+            // Upstream `TransformOperationHttpStatus`: `httpErrorStatusCode` if non-zero,
+            // else `200` when `status == "DONE"`, else `""`.
+            let http_st = item
+                .get("httpErrorStatusCode")
+                .and_then(|v| v.as_i64())
+                .filter(|&c| c > 0)
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| {
+                    if item.get("status").and_then(|v| v.as_str()) == Some("DONE") {
+                        "200".to_string()
+                    } else {
+                        String::new()
+                    }
+                });
+            if let Some(obj) = item.as_object_mut() {
+                obj.insert("__http_status".into(), json!(http_st));
+            }
+        }
+    }
     let opts = make_display_options(
         ctx,
-        "table(name, operationType:label=TYPE, targetLink.scope():label=TARGET, httpErrorStatusCode:label=HTTP_STATUS, status, insertTime:label=TIMESTAMP)",
+        "table(name, operationType:label=TYPE, targetLink.scope():label=TARGET, __http_status:label=HTTP_STATUS, status, insertTime:label=TIMESTAMP)",
     );
     Ok(format_compute_list(ctx, args, re.as_ref(), items, &opts))
 }

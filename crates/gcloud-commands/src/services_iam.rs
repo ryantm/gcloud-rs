@@ -782,7 +782,13 @@ fn services_toggle(
         }
         let op_name = val.get("name").and_then(|v| v.as_str()).unwrap_or("");
         let stderr = if ctx.user_output_enabled() && !op_name.is_empty() {
-            format!("Operation \"{op_name}\" finished successfully.\n")
+            if is_async {
+                format!(
+                    "Asynchronous operation is in progress... Use the following command to wait for its completion:\n gcloud beta services operations wait {op_name}\n"
+                )
+            } else {
+                format!("Operation \"{op_name}\" finished successfully.\n")
+            }
         } else {
             String::new()
         };
@@ -824,7 +830,13 @@ fn services_toggle(
             if let Some(op_name) = v.get("name").and_then(|n| n.as_str())
                 && !op_name.is_empty()
             {
-                stderr.push_str(&format!("Operation \"{op_name}\" finished successfully.\n"));
+                if is_async {
+                    stderr.push_str(&format!(
+                        "Asynchronous operation is in progress... Use the following command to wait for its completion:\n gcloud beta services operations wait {op_name}\n"
+                    ));
+                } else {
+                    stderr.push_str(&format!("Operation \"{op_name}\" finished successfully.\n"));
+                }
             }
         }
     }

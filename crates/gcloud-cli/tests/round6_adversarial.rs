@@ -236,8 +236,9 @@ fn test_whatwg_path_traversal_blocked_across_commands_and_plugins() {
 
 #[test]
 fn test_http_redirects_redaction_and_proxy_security() {
-    // 1. Base64-padded JSON lines & secret keys in truncated/multiline bodies must be redacted
-    let truncated_json = "{\"access_token\": \"ya29.secret_tok==\n  \"privateKeyData\": \"LS0tLS1CRUdJTi==\",\n  \"data\": \"c2VjcmV0==\"";
+    // 1. Base64-padded JSON lines & secret keys in truncated/multiline bodies must be redacted,
+    //    and Secret Manager `payload.data` must be redacted while non-secret top-level `data` is preserved.
+    let truncated_json = "{\"access_token\": \"ya29.secret_tok==\n  \"privateKeyData\": \"LS0tLS1CRUdJTi==\",\n  \"data\": \"public_non_secret==\"";
     let redacted = redact_body_secrets(truncated_json);
     assert!(
         !redacted.contains("ya29.secret_tok"),
@@ -247,7 +248,17 @@ fn test_http_redirects_redaction_and_proxy_security() {
         !redacted.contains("LS0tLS1CRUdJTi"),
         "leaked privateKeyData: {redacted}"
     );
-    assert!(!redacted.contains("c2VjcmV0"), "leaked data: {redacted}");
+    assert!(
+        redacted.contains("public_non_secret=="),
+        "must not over-redact non-payload data: {redacted}"
+    );
+    let sm_payload =
+        r#"{"name":"projects/p/secrets/s/versions/1","payload":{"data":"c2VjcmV0=="}}"#;
+    let red_sm = redact_body_secrets(sm_payload);
+    assert!(
+        !red_sm.contains("c2VjcmV0"),
+        "leaked Secret Manager payload.data: {red_sm}"
+    );
 
     let loc = "https://example.com/cb?access_token=SECRET123&ok=1#id_token=SECRET456";
     let red_loc = redact_url_secrets(loc);

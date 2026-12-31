@@ -67,6 +67,9 @@ fn cmd_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput>
         }
     }
 
+    ctx.config
+        .validate_active_config_ini()
+        .map_err(|e| wrap_config_err(ctx, e))?;
     let props = ctx
         .config
         .list_effective_properties_opt(&ctx.flags, include_all);
@@ -171,11 +174,14 @@ fn cmd_get(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> 
     })?;
     if raw.ends_with('/') {
         let sec_only = raw.trim_end_matches('/');
+        let msg = if sec_only.is_empty() {
+            "Invalid value for [property]: Must be in the form: [SECTION/]PROPERTY".to_string()
+        } else {
+            "Invalid value for [property]: You cannot call get on a SECTION/. Did you mean `gcloud config list SECTION`?".to_string()
+        };
         return Err(GcloudError::CommandError {
             command: ctx.command_dot_path.clone(),
-            message: format!(
-                "Invalid value for [property]: You cannot call get on a SECTION/. Did you mean `gcloud config list {sec_only}`?"
-            ),
+            message: msg,
         });
     }
     let (sec, prop) = PropertyRegistry::parse_property_name(raw);
@@ -186,9 +192,26 @@ fn cmd_get(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> 
             message: format!("Section [{sec}] has no property [{prop}]."),
         });
     }
-    let raw_val = ctx
-        .config
-        .get_validated_property(sec, prop, &ctx.flags, &ctx.command_dot_path)?
+    ctx.config
+        .validate_active_config_ini()
+        .map_err(|e| wrap_config_err(ctx, e))?;
+    let mut validation_warning: Option<String> = None;
+    let raw_val =
+        match ctx
+            .config
+            .get_validated_property(sec, prop, &ctx.flags, &ctx.command_dot_path)
+        {
+            Ok(v) => v,
+            Err(GcloudError::CommandError { message, .. })
+                if !(sec == "builds" && prop == "timeout") =>
+            {
+                // Match upstream `surface/config/get.py:86-90`: catch `properties.InvalidValueError`,
+                // print WARNING to stderr, and return the raw unvalidated value (exit 0).
+                validation_warning = Some(message);
+                ctx.config.get_property(sec, prop, &ctx.flags)
+            }
+            Err(e) => return Err(e),
+        }
         .or_else(|| {
             if sec == "core" && prop == "universe_domain" {
                 Some("googleapis.com".to_string())
@@ -211,7 +234,9 @@ fn cmd_get(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> 
             ctx.config.active_config_name
         ));
     }
-    if val.is_none() {
+    if let Some(ref warn) = validation_warning {
+        stderr.push_str(&format!("WARNING: {warn}\n"));
+    } else if val.is_none() {
         stderr.push_str("(unset)\n");
     }
 
@@ -414,7 +439,7 @@ fn cmd_configs_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
         })
         .collect();
     let default_fmt = if has_non_default_universe {
-        "table(name, is_active, properties.core.account, properties.core.project, properties.compute.zone:label=COMPUTE_DEFAULT_ZONE, properties.compute.region:label=COMPUTE_DEFAULT_REGION, properties.core.universe_domain:label=UNIVERSE_DOMAIN)"
+        "table(name, is_active, properties.core.account, properties.core.project, properties.core.universe_domain:label=UNIVERSE_DOMAIN, properties.compute.zone:label=COMPUTE_DEFAULT_ZONE, properties.compute.region:label=COMPUTE_DEFAULT_REGION)"
     } else {
         "table(name, is_active, properties.core.account, properties.core.project, properties.compute.zone:label=COMPUTE_DEFAULT_ZONE, properties.compute.region:label=COMPUTE_DEFAULT_REGION)"
     };

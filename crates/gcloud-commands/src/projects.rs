@@ -920,13 +920,19 @@ pub(crate) fn iam_set_policy_from_file(
     normalize_policy_etag(&mut policy);
     let has_version = policy.get("version").is_some();
     let has_audit_configs = policy.get("auditConfigs").is_some();
-    if let Some(obj) = policy.as_object_mut()
-        && obj
+    if let Some(obj) = policy.as_object_mut() {
+        if obj
             .get("bindings")
             .and_then(|v| v.as_array())
             .is_some_and(|a| a.is_empty())
-    {
-        obj.remove("bindings");
+        {
+            obj.remove("bindings");
+        }
+        // Upstream `projects_api.py:248`: always set `policy.version = 3` (MAX_LIBRARY_IAM_SUPPORTED_VERSION)
+        // in the request body even when input policy omitted `version` (while keeping `updateMask` based on input keys).
+        if !has_version {
+            obj.insert("version".into(), json!(3));
+        }
     }
     let mut req_body = serde_json::Map::new();
     req_body.insert("policy".into(), policy);

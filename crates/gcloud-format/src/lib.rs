@@ -1,6 +1,8 @@
 pub mod filter;
 pub mod projection;
 
+pub use projection::{set_active_flag_symbols, take_transform_error};
+
 use serde_json::Value;
 
 #[derive(Debug, Clone, Default)]
@@ -124,7 +126,7 @@ fn validate_format_depth(fmt: &str, depth: usize) -> Result<(), String> {
     }
     if matches!(
         parsed_name.as_str(),
-        "table" | "csv" | "value" | "get" | "multi"
+        "table" | "csv" | "value" | "get" | "multi" | "diff"
     ) && parsed_inner.trim().is_empty()
     {
         return Err(format!(
@@ -714,7 +716,7 @@ fn render_items_depth(
         "csv" => render_csv(items, &attrs, &inner),
         "list" => render_bullet_list(items, &attrs, &inner),
         "get" => render_value(items, &attrs, &inner),
-        "object" => render_python_object(items, is_list),
+        "object" => render_python_object(items, &attrs, is_list),
         "diff" => render_diff(items, &attrs, &inner, depth),
         "config" => {
             if inner.is_empty() {
@@ -728,28 +730,35 @@ fn render_items_depth(
         "multi" => render_multi(items, &attrs, &inner, is_list, depth),
         "text" | "flattened" => render_flattened_projected(items, &attrs, &inner, is_list),
         "json" => {
-            let base_items: Vec<Value> = if inner.is_empty() {
+            let has_proj = !inner.is_empty();
+            let base_items: Vec<Value> = if !has_proj {
                 items.to_vec()
             } else {
                 items.iter().map(|it| project_object(it, &inner)).collect()
             };
-            let transformed = apply_json_yaml_attrs(base_items, &attrs);
+            let transformed = apply_json_yaml_attrs(base_items, &attrs, true, has_proj);
             render_items(&transformed, "json", is_list, explicit_sort)
         }
         "yaml" | "default" | "" => {
-            let base_items: Vec<Value> = if inner.is_empty() {
+            let has_proj = !inner.is_empty();
+            let base_items: Vec<Value> = if !has_proj {
                 items.to_vec()
             } else {
                 items.iter().map(|it| project_object(it, &inner)).collect()
             };
-            let transformed = apply_json_yaml_attrs(base_items, &attrs);
+            let transformed = apply_json_yaml_attrs(base_items, &attrs, false, has_proj);
             render_items(&transformed, "yaml", is_list, explicit_sort)
         }
         _ => render_items(items, "yaml", is_list, explicit_sort),
     }
 }
 
-fn apply_json_yaml_attrs(items: Vec<Value>, attrs: &[String]) -> Vec<Value> {
+fn apply_json_yaml_attrs(
+    items: Vec<Value>,
+    attrs: &[String],
+    is_json: bool,
+    has_projection: bool,
+) -> Vec<Value> {
     let no_undefined = attrs
         .iter()
         .rev()
@@ -759,57 +768,79 @@ fn apply_json_yaml_attrs(items: Vec<Value>, attrs: &[String]) -> Vec<Value> {
             _ => None,
         })
         .unwrap_or(false);
-    let null_str = attrs
-        .iter()
-        .rev()
-        .find_map(|a| a.strip_prefix("null="))
-        .map(unescape_format_attr);
-    if !no_undefined && null_str.is_none() {
+    // `null=` is a YAML-only printer attribute; JSON ignores it.
+    let null_str = if is_json {
+        None
+    } else {
+        attrs
+            .iter()
+            .rev()
+            .find_map(|a| a.strip_prefix("null="))
+            .map(unescape_format_attr)
+    };
+    let prune_nulls = no_undefined && !has_projection;
+    if !prune_nulls && null_str.is_none() {
         return items;
     }
-    fn transform_val(v: Value, no_undefined: bool, null_str: Option<&str>) -> Value {
+    fn transform_val(v: Value, prune_nulls: bool, null_str: Option<&str>) -> Option<Value> {
         match v {
             Value::Null => {
-                if let Some(ns) = null_str {
-                    Value::String(ns.to_string())
+                if prune_nulls {
+                    None
+                } else if let Some(ns) = null_str {
+                    Some(Value::String(ns.to_string()))
                 } else {
-                    Value::Null
+                    Some(Value::Null)
                 }
             }
-            Value::Array(arr) => Value::Array(
+            Value::Array(arr) => Some(Value::Array(
                 arr.into_iter()
-                    .filter(|e| !(no_undefined && e.is_null()))
-                    .map(|e| transform_val(e, no_undefined, null_str))
+                    .filter_map(|e| transform_val(e, prune_nulls, null_str))
                     .collect(),
-            ),
+            )),
             Value::Object(map) => {
+                let was_empty = map.is_empty();
                 let mut out = serde_json::Map::new();
                 for (k, val) in map {
-                    if no_undefined && val.is_null() {
-                        continue;
+                    if let Some(tv) = transform_val(val, prune_nulls, null_str) {
+                        out.insert(k, tv);
                     }
-                    out.insert(k, transform_val(val, no_undefined, null_str));
                 }
-                Value::Object(out)
+                if prune_nulls && !was_empty && out.is_empty() {
+                    None
+                } else {
+                    Some(Value::Object(out))
+                }
             }
-            other => other,
+            other => Some(other),
         }
     }
     items
         .into_iter()
-        .map(|v| transform_val(v, no_undefined, null_str.as_deref()))
+        .map(|v| transform_val(v, prune_nulls, null_str.as_deref()).unwrap_or(Value::Null))
         .collect()
 }
 
 /// Project a resource JSON object down to only the keys requested in `json(...)` / `yaml(...)`,
 /// applying any projection transforms (e.g. `.lower()`, `.yesno(...)`).
 fn project_object(item: &Value, inner: &str) -> Value {
-    let cols = projection::parse_columns(inner);
-    if cols.len() == 1 && (cols[0].key.is_empty() || cols[0].key == ".") {
+    let cols: Vec<projection::ColumnSpec> = projection::parse_columns(inner)
+        .into_iter()
+        .filter(projection::column_enabled_by_if)
+        .collect();
+    if cols.is_empty() {
+        return Value::Null;
+    }
+    if cols.len() == 1 && (cols[0].key == "." || cols[0].key.is_empty()) {
         return if cols[0].transforms.is_empty() {
             item.clone()
-        } else {
+        } else if cols[0].key == "." {
             projection::eval_column_value(item, &cols[0])
+        } else {
+            // Upstream `ResourceProjector`: top-level empty-key transforms (e.g. `json(firstof(...))`)
+            // cannot attach to a projected dict key and produce `null`.
+            let _ = projection::eval_column_value(item, &cols[0]);
+            Value::Null
         };
     }
     let mut root = serde_json::Map::new();
@@ -823,17 +854,12 @@ fn project_object(item: &Value, inner: &str) -> Value {
             }
         } else {
             let val = projection::eval_column_value(item, c);
-            if !val.is_null() {
-                let target_key = if c.key.is_empty() {
-                    c.label.to_ascii_lowercase()
-                } else {
-                    c.key.clone()
-                };
-                insert_projected_path(&mut root, &target_key, val, Some(item));
+            if !val.is_null() && !c.key.is_empty() {
+                insert_projected_path(&mut root, &c.key, val, Some(item));
             }
         }
     }
-    if root.is_empty() && !cols.is_empty() {
+    if root.is_empty() {
         return Value::Null;
     }
     Value::Object(root)
@@ -955,6 +981,57 @@ fn render_config(items: &[Value], attrs: &[String]) -> String {
     ) {
         let mut keys: Vec<&String> = map.keys().collect();
         keys.sort();
+        if is_export || is_unset {
+            // Upstream `config_printer.py`: `export` and `unset` emit keys in unified sorted order.
+            for k in keys {
+                let v = &map[k];
+                match v {
+                    Value::Object(sub) => {
+                        let next_prefix = if section_prefix.is_empty() {
+                            k.clone()
+                        } else {
+                            format!("{section_prefix}.{k}")
+                        };
+                        emit_config_map(sub, &next_prefix, is_export, is_unset, out);
+                    }
+                    Value::Array(arr) => {
+                        let next_prefix = if section_prefix.is_empty() {
+                            k.clone()
+                        } else {
+                            format!("{section_prefix}.{k}")
+                        };
+                        emit_config_array(arr, &next_prefix, is_export, is_unset, out);
+                    }
+                    Value::Null => {
+                        let env_name = if section_prefix.is_empty() {
+                            sanitize_shell_var_name(k)
+                        } else {
+                            sanitize_shell_var_name(&format!("{section_prefix}_{k}"))
+                        };
+                        if is_export {
+                            out.push_str(&format!("{env_name} (unset)\n"));
+                        } else {
+                            out.push_str(&format!("unset {env_name}\n"));
+                        }
+                    }
+                    other => {
+                        let env_name = if section_prefix.is_empty() {
+                            sanitize_shell_var_name(k)
+                        } else {
+                            sanitize_shell_var_name(&format!("{section_prefix}_{k}"))
+                        };
+                        if is_export {
+                            let val =
+                                shell_quote_config_value(&projection::scalar_to_string(other));
+                            out.push_str(&format!("export {env_name}={val}\n"));
+                        } else {
+                            out.push_str(&format!("unset {env_name}\n"));
+                        }
+                    }
+                }
+            }
+            return;
+        }
         let mut scalar_keys = Vec::new();
         let mut sub_keys = Vec::new();
         for k in keys {
@@ -1033,7 +1110,7 @@ fn render_config(items: &[Value], attrs: &[String]) -> String {
     }
 }
 
-fn render_python_object(items: &[Value], is_list: bool) -> String {
+fn render_python_object(items: &[Value], attrs: &[String], is_list: bool) -> String {
     fn repr_val(v: &Value) -> String {
         match v {
             Value::Null => "None".to_string(),
@@ -1066,14 +1143,37 @@ fn render_python_object(items: &[Value], is_list: bool) -> String {
             }
         }
     }
+    let sep = extract_attr_value(attrs, "separator");
+    let term = extract_attr_value(attrs, "terminator");
     if is_list {
         let mut out = String::new();
-        for item in items {
+        for (i, item) in items.iter().enumerate() {
+            if i > 0
+                && let Some(ref s) = sep
+            {
+                out.push_str(s);
+                if !s.ends_with('\n') {
+                    out.push('\n');
+                }
+            }
             out.push_str(&repr_val(item));
+            if let Some(ref t) = term {
+                out.push_str(t);
+                if !t.ends_with('\n') {
+                    out.push('\n');
+                }
+            }
         }
         out
     } else if let Some(first) = items.first() {
-        repr_val(first)
+        let mut out = repr_val(first);
+        if let Some(ref t) = term {
+            out.push_str(t);
+            if !t.ends_with('\n') {
+                out.push('\n');
+            }
+        }
+        out
     } else {
         String::new()
     }
@@ -1404,7 +1504,15 @@ fn collect_flattened_triples(val: &Value, prefix: &str, out: &mut Vec<(String, S
                 collect_flattened_triples(elem, &next, out);
             }
         }
-        Value::Null => {}
+        Value::Null => {
+            if !prefix.is_empty() {
+                out.push((
+                    camel_to_snake_key(prefix),
+                    prefix.to_string(),
+                    "None".into(),
+                ));
+            }
+        }
         other => {
             let s = projection::scalar_to_string(other);
             if !s.is_empty() {
@@ -1912,8 +2020,9 @@ fn render_table(
         return String::new();
     }
 
-    // Apply column sort attributes only if user did NOT supply an explicit `--sort-by`
-    if !explicit_sort {
+    // Upstream `TablePrinter.Finish()` always applies column `:sort=N:reverse` ordering.
+    let _ = explicit_sort;
+    {
         let mut sort_cols: Vec<(usize, usize, bool)> = cols
             .iter()
             .enumerate()
@@ -1977,6 +2086,7 @@ fn render_table(
             .max()
             .unwrap_or(0)
     };
+    let has_any_wrap = cols.iter().any(|c| c.wrap.is_some());
     let table_max_width = attrs
         .iter()
         .rev()
@@ -1984,7 +2094,16 @@ fn render_table(
             a.strip_prefix("width=")
                 .and_then(|n| n.parse::<usize>().ok())
         })
-        .filter(|&n| n > 0);
+        .filter(|&n| n > 0)
+        .or_else(|| has_any_wrap.then_some(80));
+    let table_margin = attrs
+        .iter()
+        .rev()
+        .find_map(|a| {
+            a.strip_prefix("margin=")
+                .and_then(|n| n.parse::<usize>().ok())
+        })
+        .unwrap_or(0);
     let mut widths: Vec<usize> = cols
         .iter()
         .map(|c| {
@@ -1992,50 +2111,48 @@ fn render_table(
             c.width.map(|cw| cw.max(hdr_w)).unwrap_or(hdr_w)
         })
         .collect();
-    for (_, row) in &mut rows {
-        for (i, cell) in row.iter_mut().enumerate() {
-            // Apply column `:wrap=N` when table `[width=N]` is constrained or explicit wrap > 0 with width
-            if let Some(wrap_target) = cols[i].wrap
-                && let Some(limit) = if wrap_target > 0 {
-                    table_max_width.map(|_| wrap_target)
-                } else {
-                    cols[i].width.or(table_max_width)
-                }
-                && limit > 0
-                && char_width(cell) > limit
-            {
-                *cell = wrap_table_cell(cell, limit);
-            }
+    for (_, row) in &rows {
+        for (i, cell) in row.iter().enumerate() {
             let cw = char_width(cell);
             if cw > widths[i] {
                 widths[i] = cw;
             }
         }
     }
+    // Upstream `table_printer.py:505-535`: `:wrap=N` specifies MINIMUM width, wrapping only when
+    // total table width exceeds `(width - margin)` (default terminal width = 80).
     if let Some(max_tw) = table_max_width
+        && has_any_wrap
         && !widths.is_empty()
     {
-        let overhead = widths.len().saturating_sub(1) * pad;
+        let effective_tw = max_tw.saturating_sub(table_margin);
+        let overhead = if boxed {
+            widths.len() * 3 + 1
+        } else {
+            widths.len().saturating_sub(1) * pad
+        };
         let total_w: usize = widths.iter().sum::<usize>() + overhead;
-        if total_w > max_tw {
-            // Shrink wrapped columns first to fit table `[width=N]`
-            let mut excess = total_w - max_tw;
-            for (i, col) in cols.iter().enumerate() {
-                if excess == 0 {
-                    break;
-                }
-                if let Some(w_min) = col.wrap {
-                    let min_w = w_min.max(if no_heading {
-                        1
-                    } else {
-                        char_width(&col.label).min(w_min.max(1))
-                    });
-                    if widths[i] > min_w {
-                        let cut = excess.min(widths[i] - min_w);
-                        widths[i] -= cut;
-                        excess -= cut;
-                        let target = widths[i];
-                        for (_, row) in &mut rows {
+        if total_w > effective_tw {
+            let wrap_indices: Vec<usize> = cols
+                .iter()
+                .enumerate()
+                .filter_map(|(i, c)| c.wrap.map(|_| i))
+                .collect();
+            let non_wrap_w: usize = widths
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| cols[*i].wrap.is_none())
+                .map(|(_, w)| *w)
+                .sum();
+            let avail = effective_tw.saturating_sub(overhead + non_wrap_w);
+            let share = avail / wrap_indices.len().max(1);
+            for i in wrap_indices {
+                let min_w = cols[i].wrap.unwrap_or(0);
+                let target = share.max(min_w.min(widths[i])).max(1);
+                if target < widths[i] {
+                    widths[i] = target;
+                    for (_, row) in &mut rows {
+                        if char_width(&row[i]) > target {
                             row[i] = wrap_table_cell(&row[i], target);
                         }
                     }
@@ -2091,6 +2208,7 @@ fn render_table(
                 .collect::<Vec<_>>()
                 .join("┴")
         );
+        let has_title = title.is_some();
         if let Some(t) = title {
             let title_lines = split_cell_lines(&t);
             let max_t_w = title_lines
@@ -2136,7 +2254,11 @@ fn render_table(
         }
         for (row_pos, (orig_idx, row)) in rows.iter().enumerate() {
             if !subformat_cols.is_empty() && row_pos > 0 {
-                out.push_str(&top_no_title);
+                if has_title {
+                    out.push_str(&title_sep);
+                } else {
+                    out.push_str(&top_no_title);
+                }
             } else if all_box && row_pos > 0 {
                 out.push_str(&mid);
             }
@@ -2516,10 +2638,13 @@ fn csv_escape(s: &str, sep: &str, delim: &str, term: &str) -> String {
 }
 
 fn render_bullet_list(items: &[Value], attrs: &[String], inner: &str) -> String {
-    let cols = if inner.is_empty() {
+    let cols: Vec<projection::ColumnSpec> = if inner.is_empty() {
         vec![]
     } else {
         projection::parse_columns(inner)
+            .into_iter()
+            .filter(projection::column_enabled_by_if)
+            .collect()
     };
     let title = extract_attr_value(attrs, "title");
     let always_title = attrs.iter().any(|a| a.trim() == "always-display-title");
@@ -2569,7 +2694,7 @@ fn render_bullet_list(items: &[Value], attrs: &[String], inner: &str) -> String 
             Value::Number(n) => n.to_string(),
             Value::String(s) => s.clone(),
             Value::Array(_) | Value::Object(_) => {
-                render_python_object(std::slice::from_ref(v), false)
+                render_python_object(std::slice::from_ref(v), &[], false)
                     .trim_end_matches('\n')
                     .to_string()
             }
@@ -2610,13 +2735,19 @@ fn render_bullet_list(items: &[Value], attrs: &[String], inner: &str) -> String 
         } else {
             let vals: Vec<String> = cols
                 .iter()
-                .map(|c| projection::eval_column(item, c))
-                .filter(|s| !s.is_empty())
+                .filter_map(|c| {
+                    let v = projection::eval_column_value(item, c);
+                    if v.is_null() {
+                        None
+                    } else {
+                        Some(projection::scalar_to_string(&v))
+                    }
+                })
                 .collect();
-            if compact {
-                if !vals.is_empty() {
-                    out.push_str(&format!(" - {}\n", vals.join(" ")));
-                }
+            if vals.is_empty() {
+                out.push_str(" - \n");
+            } else if compact {
+                out.push_str(&format!(" - {}\n", vals.join(" ")));
             } else {
                 for (idx, v) in vals.into_iter().enumerate() {
                     if idx == 0 {

@@ -647,7 +647,7 @@ pub fn dispatch_dataproc(
             )?;
             let opts = make_display_options(
                 ctx,
-                "table(clusterName:label=NAME, config.gceClusterConfig.yesno(yes=GCE, no=GKE):label=PLATFORM, config.workerConfig.numInstances:label=PRIMARY_WORKER_COUNT, config.secondaryWorkerConfig.numInstances:label=SECONDARY_WORKER_COUNT, status.state:label=STATUS, config.firstof(gkeClusterConfig.namespacedGkeDeploymentTarget.targetGkeCluster, gceClusterConfig.zoneUri).basename():label=ZONE, config.lifecycleConfig.autoDeleteTime.yesno(yes=true, no=''):label=SCHEDULED_DELETE, config.lifecycleConfig.autoStopTime.yesno(yes=true, no=''):label=SCHEDULED_STOP)",
+                "table(clusterName:label=NAME, config.gceClusterConfig.yesno(yes=GCE, no=GKE):label=PLATFORM, config.workerConfig.numInstances:label=PRIMARY_WORKER_COUNT, config.secondaryWorkerConfig.numInstances:label=SECONDARY_WORKER_COUNT, status.state:label=STATUS, config.firstof(gkeClusterConfig.namespacedGkeDeploymentTarget.targetGkeCluster, gceClusterConfig.zoneUri).basename():label=ZONE, config.lifecycleConfig.autoDeleteTime.yesno(yes=enabled, no=''):label=SCHEDULED_DELETE, config.lifecycleConfig.autoStopTime.yesno(yes=enabled, no=''):label=SCHEDULED_STOP)",
             );
             Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
@@ -772,7 +772,7 @@ pub fn dispatch_dataflow(
                 format!("v1b3/projects/{project}/jobs:aggregated")
             };
             let page_size = ctx.flags.page_size.unwrap_or(20).to_string();
-            let items = api_list_paginated(
+            let mut items = api_list_paginated(
                 ctx,
                 "dataflow",
                 DATAFLOW_V1B3,
@@ -785,9 +785,55 @@ pub fn dispatch_dataflow(
                 "jobs",
                 "pageToken",
             )?;
+            if ctx.flags.format.is_none() {
+                for item in &mut items {
+                    let jtype = match item.get("type").and_then(|v| v.as_str()) {
+                        Some("JOB_TYPE_BATCH") => "Batch".to_string(),
+                        Some("JOB_TYPE_STREAMING") => "Streaming".to_string(),
+                        Some(other) => other.to_string(),
+                        None => String::new(),
+                    };
+                    let state = match item.get("currentState").and_then(|v| v.as_str()) {
+                        Some("JOB_STATE_STOPPED") => "Stopped".to_string(),
+                        Some("JOB_STATE_RUNNING") => "Running".to_string(),
+                        Some("JOB_STATE_DONE") => "Done".to_string(),
+                        Some("JOB_STATE_FAILED") => "Failed".to_string(),
+                        Some("JOB_STATE_CANCELLED") => "Cancelled".to_string(),
+                        Some("JOB_STATE_UPDATED") => "Updated".to_string(),
+                        Some("JOB_STATE_DRAINING") => "Draining".to_string(),
+                        Some("JOB_STATE_DRAINED") => "Drained".to_string(),
+                        Some("JOB_STATE_PENDING") => "Pending".to_string(),
+                        Some("JOB_STATE_CANCELLING") => "Cancelling".to_string(),
+                        Some("JOB_STATE_QUEUED") => "Queued".to_string(),
+                        Some("JOB_STATE_RESOURCE_CLEANING_UP") => {
+                            "Resource Cleaning Up".to_string()
+                        }
+                        Some(other) => other.to_string(),
+                        None => String::new(),
+                    };
+                    let created = item
+                        .get("createTime")
+                        .and_then(|v| v.as_str())
+                        .map(|s| {
+                            chrono::DateTime::parse_from_rfc3339(s)
+                                .map(|dt| {
+                                    dt.with_timezone(&chrono::Utc)
+                                        .format("%Y-%m-%d %H:%M:%S")
+                                        .to_string()
+                                })
+                                .unwrap_or_else(|_| s.to_string())
+                        })
+                        .unwrap_or_default();
+                    if let Some(obj) = item.as_object_mut() {
+                        obj.insert("__type".into(), serde_json::json!(jtype));
+                        obj.insert("__state".into(), serde_json::json!(state));
+                        obj.insert("__created".into(), serde_json::json!(created));
+                    }
+                }
+            }
             let opts = make_display_options(
                 ctx,
-                "table(id:label=JOB_ID, name, type:label=TYPE, createTime:label=CREATION_TIME, currentState:label=STATE, location:label=REGION)",
+                "table(id:label=JOB_ID, name, __type:label=TYPE, __created:label=CREATION_TIME, __state:label=STATE, location:label=REGION)",
             );
             let mut out = format_list_with_opts(ctx, items, &opts);
             out.stderr = format!("{warn_stderr}{}", out.stderr);
@@ -866,7 +912,7 @@ pub fn dispatch_composer(
             }
             let opts = make_display_options(
                 ctx,
-                "table(name.basename():label=NAME, name.segment(3):label=LOCATION, state, createTime)",
+                "table[box](name.basename():label=NAME, name.segment(3):label=LOCATION, state, createTime)",
             );
             Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
@@ -907,7 +953,7 @@ pub fn dispatch_scheduler(
             crate::validate_resource_id(loc, "location")?;
             let project = ctx.require_project()?;
             gcloud_http::validate_path_segment(&project, "project")?;
-            let items = api_list_paginated(
+            let mut items = api_list_paginated(
                 ctx,
                 "cloudscheduler",
                 SCHED_V1,
@@ -916,9 +962,33 @@ pub fn dispatch_scheduler(
                 "jobs",
                 "pageToken",
             )?;
+            if ctx.flags.format.is_none() {
+                for item in &mut items {
+                    let sched = item.get("schedule").and_then(|v| v.as_str()).unwrap_or("");
+                    let tz = item.get("timeZone").and_then(|v| v.as_str()).unwrap_or("");
+                    let sched_tz = if !tz.is_empty() {
+                        format!("{sched} ({tz})")
+                    } else {
+                        sched.to_string()
+                    };
+                    let target_type = if item.get("httpTarget").is_some() {
+                        "HTTP"
+                    } else if item.get("pubsubTarget").is_some() {
+                        "PUBSUB"
+                    } else if item.get("appEngineHttpTarget").is_some() {
+                        "APP_ENGINE_HTTP"
+                    } else {
+                        ""
+                    };
+                    if let Some(obj) = item.as_object_mut() {
+                        obj.insert("__schedule_tz".into(), serde_json::json!(sched_tz));
+                        obj.insert("__target_type".into(), serde_json::json!(target_type));
+                    }
+                }
+            }
             let opts = make_display_options(
                 ctx,
-                "table(name.basename():label=ID, name.segment(3):label=LOCATION, schedule, state)",
+                "table(name.basename():label=ID, name.segment(3):label=LOCATION, __schedule_tz:label='SCHEDULE (TZ)', __target_type:label=TARGET_TYPE, state)",
             );
             Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }

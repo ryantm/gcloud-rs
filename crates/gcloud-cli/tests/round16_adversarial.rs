@@ -632,7 +632,7 @@ fn r16_s4_compute_storage_billing_and_iam_set_policy() {
 fn r16_s4_run_tasks_composer_orgpolicies_and_bq_gsutil() {
     let cfg = temp_dir("s4_b");
 
-    // 1. run jobs list uses Run v1 global endpoint
+    // 1. run jobs list uses Run v1 global endpoint (`/apis/run.googleapis.com/v1/namespaces/{project}/jobs`)
     let (base_run, cap_run, handle_run) =
         spawn_capture_server(vec![(200, vec![], r#"{"items":[]}"#.into())]);
     let out_run = Command::new(gcloud_bin())
@@ -648,7 +648,7 @@ fn r16_s4_run_tasks_composer_orgpolicies_and_bq_gsutil() {
     assert!(
         reqs_run[0]
             .1
-            .starts_with("/v1/projects/p1/locations/-/jobs"),
+            .starts_with("/apis/run.googleapis.com/v1/namespaces/p1/jobs"),
         "path={}",
         reqs_run[0].1
     );

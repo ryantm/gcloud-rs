@@ -807,12 +807,24 @@ pub fn execute_declarative(
             };
             precomputed_param_values.insert(param.arg_name.clone(), out_v);
         } else if is_duration_param(&param.param_type) {
+            let is_arg_parser_dur = param
+                .param_type
+                .to_ascii_lowercase()
+                .contains("arg_parsers");
             let mut vals = Vec::new();
             for raw in &effective_vals {
                 let secs = gcloud_core::parse_duration_seconds(raw, "s").map_err(|msg| {
-                    GcloudError::CommandError {
-                        command: ctx.command_dot_path.clone(),
-                        message: msg,
+                    if is_arg_parser_dur {
+                        GcloudError::InvalidArgument {
+                            command: ctx.command_dot_path.clone(),
+                            flag: format!("--{}", param.arg_name),
+                            message: format!("Failed to parse duration: {msg}"),
+                        }
+                    } else {
+                        GcloudError::CommandError {
+                            command: ctx.command_dot_path.clone(),
+                            message: msg,
+                        }
                     }
                 })?;
                 vals.push(Value::String(format_protobuf_duration(secs)));
@@ -824,13 +836,26 @@ pub fn execute_declarative(
             };
             precomputed_param_values.insert(param.arg_name.clone(), out_v);
         } else if is_datetime_param(&param.param_type) {
+            let is_arg_parser_dt = param
+                .param_type
+                .to_ascii_lowercase()
+                .contains("arg_parsers");
             let mut vals = Vec::new();
             for raw in &effective_vals {
-                let rfc =
-                    parse_declarative_datetime(raw).map_err(|msg| GcloudError::CommandError {
-                        command: ctx.command_dot_path.clone(),
-                        message: msg,
-                    })?;
+                let rfc = parse_declarative_datetime(raw).map_err(|msg| {
+                    if is_arg_parser_dt {
+                        GcloudError::InvalidArgument {
+                            command: ctx.command_dot_path.clone(),
+                            flag: format!("--{}", param.arg_name),
+                            message: format!("Failed to parse date/time: {msg}"),
+                        }
+                    } else {
+                        GcloudError::CommandError {
+                            command: ctx.command_dot_path.clone(),
+                            message: msg,
+                        }
+                    }
+                })?;
                 vals.push(Value::String(rfc));
             }
             let out_v = if param.repeated {
@@ -1193,20 +1218,47 @@ pub fn execute_declarative(
                         message: format!("Unable to read policy file [{policy_path}]: {e}"),
                     }
                 })?;
-                let parsed: Value = serde_json::from_str(&raw)
+                let mut parsed: Value = serde_json::from_str(&raw)
                     .or_else(|_| serde_yaml_ng::from_str(&raw))
                     .map_err(|e| GcloudError::CommandError {
                         command: ctx.command_dot_path.clone(),
                         message: format!("Failed to parse policy file [{policy_path}]: {e}"),
                     })?;
-                let field_path = if let Some(ref p) = spec.iam_set_policy_request_path {
-                    p.clone()
+                let mut mask_fields: Vec<String> = parsed
+                    .as_object()
+                    .map(|m| m.keys().cloned().collect())
+                    .unwrap_or_default();
+                mask_fields.sort();
+                if let Some(ver) = spec.iam_policy_version
+                    && let Some(obj) = parsed.as_object_mut()
+                {
+                    obj.insert("version".into(), Value::Number(ver.into()));
+                }
+                let req_prefix = if let Some(ref p) = spec.iam_set_policy_request_path {
+                    p.strip_suffix(".policy").unwrap_or(p).to_string()
                 } else if let Some(rf) = &method.request_field {
-                    format!("{rf}.policy")
+                    rf.clone()
                 } else {
-                    "policy".to_string()
+                    String::new()
                 };
-                insert_dotted_json(&mut body_root, &field_path, parsed);
+                let policy_path_str = if req_prefix.is_empty() {
+                    "policy".to_string()
+                } else {
+                    format!("{req_prefix}.policy")
+                };
+                insert_dotted_json(&mut body_root, &policy_path_str, parsed);
+                if spec.iam_policy_version.is_some() && !mask_fields.is_empty() {
+                    let mask_path_str = if req_prefix.is_empty() {
+                        "updateMask".to_string()
+                    } else {
+                        format!("{req_prefix}.updateMask")
+                    };
+                    insert_dotted_json(
+                        &mut body_root,
+                        &mask_path_str,
+                        Value::String(mask_fields.join(",")),
+                    );
+                }
             }
             continue;
         }
@@ -1503,20 +1555,26 @@ pub fn execute_declarative(
         }
     }
 
-    // R16-S2-5: Inject `iam.policy_version` on GET_IAM_POLICY commands (`options.requestedPolicyVersion`)
+    // R16-S2-5 + R17-S2-12: Inject `iam.policy_version` on GET_IAM_POLICY commands (`options.requestedPolicyVersion`)
     if spec.command_type.as_deref() == Some("GET_IAM_POLICY")
         && let Some(ver) = spec.iam_policy_version
     {
-        let ver_path = spec
+        let raw_ver_path = spec
             .iam_get_policy_version_path
             .as_deref()
             .unwrap_or("options.requestedPolicyVersion");
         if method.http_method == "GET" {
-            if !query_pairs.iter().any(|(k, _)| k == ver_path) {
-                query_pairs.push((ver_path.to_string(), ver.to_string()));
+            let wire_qname = resolve_iam_version_query_param(raw_ver_path, &method.query_params);
+            if !query_pairs.iter().any(|(k, _)| k == &wire_qname) {
+                query_pairs.push((wire_qname, ver.to_string()));
             }
         } else {
-            insert_dotted_json(&mut body_root, ver_path, Value::Number(ver.into()));
+            let body_path = method
+                .request_field
+                .as_deref()
+                .and_then(|rf| raw_ver_path.strip_prefix(&format!("{rf}.")))
+                .unwrap_or(raw_ver_path);
+            insert_dotted_json(&mut body_root, body_path, Value::Number(ver.into()));
         }
     }
 
@@ -1543,11 +1601,27 @@ pub fn execute_declarative(
         None
     };
 
-    // R16-S2-11: For `update.read_modify_update: true`, seed `body_root` with the fetched resource
-    // and deep-merge the user-provided fields on top.
+    // R16-S2-11 + R17-S2-15: For `update.read_modify_update: true`, seed `body_root` with the fetched
+    // resource and merge user-provided fields on top, replacing (not deep-merging) explicit dict/map
+    // replacement fields so deleted map entries are not resurrected.
     if spec.update_read_modify_update
         && let Some(ref cur) = cur_resource
     {
+        let replace_paths: std::collections::BTreeSet<String> = active_params
+            .iter()
+            .filter(|p| {
+                !p.api_field.is_empty()
+                    && (p.param_type == "dict"
+                        || p.param_type.contains("ArgDict")
+                        || p.api_field.ends_with(".additionalProperties"))
+            })
+            .map(|p| {
+                p.api_field
+                    .strip_suffix(".additionalProperties")
+                    .unwrap_or(&p.api_field)
+                    .to_string()
+            })
+            .collect();
         let mut base_doc = if let Some(rf) = &method.request_field {
             let mut wrap = Map::new();
             wrap.insert(rf.clone(), cur.clone());
@@ -1555,7 +1629,7 @@ pub fn execute_declarative(
         } else {
             cur.clone()
         };
-        deep_merge_json(&mut base_doc, &body_root);
+        deep_merge_json_with_replace(&mut base_doc, &body_root, "", &replace_paths);
         body_root = base_doc;
     }
 
@@ -1840,17 +1914,18 @@ pub fn execute_declarative(
         let eff_policy_ver = spec
             .iam_policy_version
             .or(if supports_cond { Some(3) } else { None });
-        let ver_path = spec
+        let raw_ver_path = spec
             .iam_get_policy_version_path
             .as_deref()
             .unwrap_or("options.requestedPolicyVersion");
         let get_url = if get_m.http_method == "GET"
             && let Some(v) = eff_policy_ver
         {
+            let wire_qname = resolve_iam_version_query_param(raw_ver_path, &get_m.query_params);
             format!(
                 "{}?alt=json&{}={}",
                 join_declarative_url(&base, &get_rel),
-                ver_path,
+                wire_qname,
                 v
             )
         } else {
@@ -1859,7 +1934,12 @@ pub fn execute_declarative(
         let get_body = if get_m.http_method == "POST" {
             let mut gb = Value::Object(Map::new());
             if let Some(v) = eff_policy_ver {
-                insert_dotted_json(&mut gb, ver_path, Value::Number(v.into()));
+                let body_path = get_m
+                    .request_field
+                    .as_deref()
+                    .and_then(|rf| raw_ver_path.strip_prefix(&format!("{rf}.")))
+                    .unwrap_or(raw_ver_path);
+                insert_dotted_json(&mut gb, body_path, Value::Number(v.into()));
             }
             Some(gb)
         } else {
@@ -1900,7 +1980,9 @@ pub fn execute_declarative(
                     command: ctx.command_dot_path.clone(),
                     message: "Unexpected non-object IAM policy response".into(),
                 })?;
-            if condition.is_some() {
+            if let Some(v) = spec.iam_policy_version {
+                obj.insert("version".into(), Value::Number(v.into()));
+            } else if condition.is_some() {
                 obj.insert("version".into(), Value::Number(3.into()));
             }
             let bindings = obj
@@ -1968,8 +2050,26 @@ pub fn execute_declarative(
                 }
             }
             let set_body = if let Some(ref p) = spec.iam_set_policy_request_path {
+                let trimmed = set_m
+                    .request_field
+                    .as_deref()
+                    .and_then(|rf| {
+                        if p == rf {
+                            Some("")
+                        } else {
+                            p.strip_prefix(&format!("{rf}."))
+                        }
+                    })
+                    .unwrap_or(p.as_str());
+                let field_path = if trimmed.is_empty() {
+                    "policy".to_string()
+                } else if trimmed.ends_with(".policy") || trimmed == "policy" {
+                    trimmed.to_string()
+                } else {
+                    format!("{trimmed}.policy")
+                };
                 let mut root = Value::Object(Map::new());
-                insert_dotted_json(&mut root, p, policy);
+                insert_dotted_json(&mut root, &field_path, policy);
                 root
             } else {
                 serde_json::json!({ "policy": policy })
@@ -2527,6 +2627,32 @@ fn substitute_path_template(
                     message: "Must be specified.".into(),
                 });
             }
+        } else if var_name == "resource" && !is_reserved {
+            // R17-S2-13: Compute IAM commands use `use_relative_name: false` with `{resource}` bound
+            // to the primary resource's leaf attribute (e.g. `disk`, `instance`, `image`) or positional[0].
+            let leaf_val = res_spec
+                .and_then(|rs| {
+                    rs.leaf_attribute
+                        .as_deref()
+                        .and_then(|la| lookup_path_var(vars, la))
+                        .or_else(|| {
+                            rs.attributes.last().and_then(|a| {
+                                lookup_path_var(vars, &a.parameter_name)
+                                    .or_else(|| lookup_path_var(vars, &a.attribute_name))
+                            })
+                        })
+                })
+                .or_else(|| args.positionals.first().map(|s| s.as_str()));
+            if let Some(rv) = leaf_val {
+                let leaf = rv.rsplit('/').next().unwrap_or(rv);
+                out.push_str(&encode_path_segment_checked(leaf)?);
+            } else {
+                return Err(GcloudError::InvalidArgument {
+                    command: ctx.command_dot_path.clone(),
+                    flag: "--resource".into(),
+                    message: "Must be specified.".into(),
+                });
+            }
         } else if res_spec.is_none()
             && is_last_placeholder
             && !matches!(
@@ -2969,7 +3095,10 @@ fn is_datetime_param(param_type: &str) -> bool {
         || p == "timestamp"
         || p.ends_with(".datetime")
         || p.ends_with(":datetime")
+        || p.contains("parsedatetime")
+        || p.contains("datetime.parse")
         || p.contains("arg_parsers.datetime")
+        || p.contains("arg_parsers:datetime")
 }
 
 fn parse_declarative_datetime(raw: &str) -> std::result::Result<String, String> {
@@ -2978,11 +3107,12 @@ fn parse_declarative_datetime(raw: &str) -> std::result::Result<String, String> 
         return Err("Failed to parse date/time value: empty string.".to_string());
     }
     if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
-        return Ok(dt
-            .with_timezone(&chrono::Utc)
-            .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true));
+        return Ok(dt.to_rfc3339_opts(
+            chrono::SecondsFormat::Millis,
+            dt.offset().local_minus_utc() == 0,
+        ));
     }
-    // Support YYYY-MM-DDTHH:MM:SS or YYYY-MM-DD HH:MM:SS (naive -> UTC)
+    // Support YYYY-MM-DDTHH:MM:SS or YYYY-MM-DD HH:MM:SS (naive -> local TZ matching `times.ParseDateTime`)
     for fmt in [
         "%Y-%m-%dT%H:%M:%S%.f",
         "%Y-%m-%d %H:%M:%S%.f",
@@ -2992,17 +3122,25 @@ fn parse_declarative_datetime(raw: &str) -> std::result::Result<String, String> 
         "%Y-%m-%d %H:%M",
     ] {
         if let Ok(ndt) = chrono::NaiveDateTime::parse_from_str(s, fmt) {
+            use chrono::TimeZone;
+            if let Some(ldt) = chrono::Local.from_local_datetime(&ndt).earliest() {
+                return Ok(ldt.to_rfc3339_opts(chrono::SecondsFormat::Millis, false));
+            }
             return Ok(ndt
                 .and_utc()
-                .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true));
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
         }
     }
     if let Ok(nd) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d")
         && let Some(ndt) = nd.and_hms_opt(0, 0, 0)
     {
+        use chrono::TimeZone;
+        if let Some(ldt) = chrono::Local.from_local_datetime(&ndt).earliest() {
+            return Ok(ldt.to_rfc3339_opts(chrono::SecondsFormat::Millis, false));
+        }
         return Ok(ndt
             .and_utc()
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
     }
     // Relative ISO-8601 durations like `-P1D`, `P7D`, `+PT2H`, `-PT30M`
     let (sign, body) = if let Some(rest) = s.strip_prefix('-') {
@@ -3020,7 +3158,21 @@ fn parse_declarative_datetime(raw: &str) -> std::result::Result<String, String> 
         let target = now + chrono::Duration::milliseconds(sign * delta_ms);
         return Ok(target.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true));
     }
-    Err(format!("Failed to parse date/time value [{s}]."))
+    Err(format!("Unknown string format: {s}"))
+}
+
+fn resolve_iam_version_query_param(ver_path: &str, query_params: &[String]) -> String {
+    if query_params.iter().any(|q| q == ver_path) {
+        return ver_path.to_string();
+    }
+    let dotted = ver_path.replace('_', ".");
+    if query_params.iter().any(|q| q == &dotted) {
+        return dotted;
+    }
+    if ver_path.contains('_') && !ver_path.contains('.') {
+        return dotted;
+    }
+    ver_path.to_string()
 }
 
 fn is_binary_size_param(param_type: &str) -> bool {
@@ -3048,13 +3200,14 @@ fn parse_binary_size_bytes(raw: &str) -> std::result::Result<u64, String> {
     if !num.is_finite() || num < 0.0 {
         return Err(format!("Invalid binary size [{s}]."));
     }
-    // Upstream `arg_parsers.BinarySize` uses 1024-based units by default for both KB/KiB, GB/GiB, TB/TiB, etc.
+    // Upstream `arg_parsers.BinarySize` defaults unitless numbers to GiB (`default_unit='G'`)
+    // and uses 1024-based units for KB/KiB, GB/GiB, TB/TiB, etc.
     let unit_up = unit_str.to_ascii_uppercase();
     let mult: f64 = match unit_up.as_str() {
-        "" | "B" => 1.0,
+        "B" => 1.0,
         "K" | "KB" | "KIB" => 1024.0,
         "M" | "MB" | "MIB" => 1024.0 * 1024.0,
-        "G" | "GB" | "GIB" => 1024.0 * 1024.0 * 1024.0,
+        "" | "G" | "GB" | "GIB" => 1024.0 * 1024.0 * 1024.0,
         "T" | "TB" | "TIB" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
         "P" | "PB" | "PIB" => 1024.0 * 1024.0 * 1024.0 * 1024.0 * 1024.0,
         _ => {
@@ -3106,9 +3259,6 @@ fn expand_secondary_resource_param(
     let Some(ref sec_coll) = param.secondary_collection else {
         return val.to_string();
     };
-    if val.is_empty() || val.contains('/') {
-        return val.to_string();
-    }
     let wants_relative = param
         .secondary_resource_method_param
         .as_deref()
@@ -3118,7 +3268,17 @@ fn expand_secondary_resource_param(
     if !wants_relative {
         return val.to_string();
     }
+    if val.is_empty() {
+        return val.to_string();
+    }
+    if val.contains('/') {
+        if let Some(stripped) = strip_self_link_prefix(val) {
+            return stripped;
+        }
+        return val.to_string();
+    }
     // Look up the collection's canonical path template in the compiled registry
+    // (checking both `api.collections` and `api.methods.<coll>.get`).
     let Some((api_name, coll_rest)) = sec_coll.split_once('.') else {
         return val.to_string();
     };
@@ -3126,16 +3286,38 @@ fn expand_secondary_resource_param(
         return val.to_string();
     };
     let get_key = format!("{sec_coll}.get");
-    let method_opt = api.methods.get(&get_key).or_else(|| {
-        let suffix = format!(".{coll_rest}.get");
-        api.methods
-            .values()
-            .find(|m| m.method_id.ends_with(&suffix))
-    });
-    let Some(m) = method_opt else {
+    let tpl_owned: Option<String> = api
+        .collections
+        .get(coll_rest)
+        .or_else(|| api.collections.get(sec_coll))
+        .map(|c| {
+            c.flat_paths
+                .get("")
+                .or_else(|| c.flat_paths.values().next())
+                .map(|s| s.as_str())
+                .unwrap_or(&c.path)
+                .to_string()
+        })
+        .or_else(|| {
+            api.methods
+                .get(&get_key)
+                .or_else(|| {
+                    let suffix = format!(".{coll_rest}.get");
+                    api.methods
+                        .values()
+                        .find(|m| m.method_id.ends_with(&suffix))
+                })
+                .map(|m| {
+                    m.flat_path
+                        .as_deref()
+                        .unwrap_or(&m.relative_path)
+                        .to_string()
+                })
+        });
+    let Some(tpl_str) = tpl_owned else {
         return val.to_string();
     };
-    let tpl = m.flat_path.as_deref().unwrap_or(&m.relative_path);
+    let tpl = tpl_str.as_str();
     // Strip leading version prefix like `v1/` or `v1beta1/`
     let clean_tpl = if let Some((first, rest)) = tpl.split_once('/')
         && first.starts_with('v')
@@ -3146,7 +3328,8 @@ fn expand_secondary_resource_param(
     } else {
         tpl
     };
-    // Fill placeholders from path_vars/flags, with `val` filling the final placeholder
+    // Fill placeholders: check param-scoped override flags (e.g. `--<arg>-location`, `--key-ring`)
+    // BEFORE falling back to primary resource `path_vars`.
     let mut out = String::new();
     let mut rest = clean_tpl;
     while let Some(open) = rest.find('{') {
@@ -3160,32 +3343,36 @@ fn expand_secondary_resource_param(
         let is_last = !rem.contains('{');
         if is_last {
             out.push_str(val);
-        } else if let Some(v) = lookup_path_var(path_vars, var_name) {
-            out.push_str(v);
-        } else if var_name.eq_ignore_ascii_case("projectsId")
-            || var_name.eq_ignore_ascii_case("project")
-        {
-            if let Some(p) = lookup_path_var(path_vars, "projectsId")
-                .or_else(|| lookup_path_var(path_vars, "project"))
-            {
-                out.push_str(p);
-            } else {
-                return val.to_string();
-            }
-        } else if var_name.eq_ignore_ascii_case("locationsId")
-            || var_name.eq_ignore_ascii_case("location")
-        {
-            let loc = args
-                .flag(&format!("{}-location", param.arg_name))
-                .or_else(|| lookup_path_var(path_vars, "locationsId"))
-                .or_else(|| lookup_path_var(path_vars, "location"));
-            if let Some(l) = loc {
-                out.push_str(l);
-            } else {
-                return val.to_string();
-            }
         } else {
-            return val.to_string();
+            // Convert camelCase collection var (e.g. `keyRingsId` -> `key-ring`, `locationsId` -> `location`)
+            let base_camel = var_name.strip_suffix("Id").unwrap_or(var_name);
+            let singular_camel = base_camel.strip_suffix('s').unwrap_or(base_camel);
+            let kebab = to_kebab_case(singular_camel);
+            let scoped_flag = format!("{}-{kebab}", param.arg_name);
+            let resolved = args
+                .flag(&scoped_flag)
+                .or_else(|| args.flag(&kebab))
+                .or_else(|| lookup_path_var(path_vars, var_name))
+                .or_else(|| {
+                    if var_name.eq_ignore_ascii_case("projectsId")
+                        || var_name.eq_ignore_ascii_case("project")
+                    {
+                        lookup_path_var(path_vars, "projectsId")
+                            .or_else(|| lookup_path_var(path_vars, "project"))
+                    } else if var_name.eq_ignore_ascii_case("locationsId")
+                        || var_name.eq_ignore_ascii_case("location")
+                    {
+                        lookup_path_var(path_vars, "locationsId")
+                            .or_else(|| lookup_path_var(path_vars, "location"))
+                    } else {
+                        None
+                    }
+                });
+            if let Some(v) = resolved {
+                out.push_str(v);
+            } else {
+                return val.to_string();
+            }
         }
         rest = rem;
     }
@@ -3226,14 +3413,47 @@ fn resolve_api_base_preserving_path(
     resolved
 }
 
-fn deep_merge_json(dst: &mut Value, src: &Value) {
+fn to_kebab_case(s: &str) -> String {
+    let mut out = String::new();
+    for (i, ch) in s.chars().enumerate() {
+        if ch == '_' {
+            out.push('-');
+        } else if ch.is_ascii_uppercase() {
+            if i > 0 {
+                out.push('-');
+            }
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn deep_merge_json_with_replace(
+    dst: &mut Value,
+    src: &Value,
+    cur_path: &str,
+    replace_paths: &std::collections::BTreeSet<String>,
+) {
     match (dst, src) {
         (Value::Object(dmap), Value::Object(smap)) => {
             for (k, sv) in smap {
-                match dmap.get_mut(k) {
-                    Some(dv) if dv.is_object() && sv.is_object() => deep_merge_json(dv, sv),
-                    _ => {
-                        dmap.insert(k.clone(), sv.clone());
+                let child_path = if cur_path.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{cur_path}.{k}")
+                };
+                if replace_paths.contains(&child_path) {
+                    dmap.insert(k.clone(), sv.clone());
+                } else {
+                    match dmap.get_mut(k) {
+                        Some(dv) if dv.is_object() && sv.is_object() => {
+                            deep_merge_json_with_replace(dv, sv, &child_path, replace_paths);
+                        }
+                        _ => {
+                            dmap.insert(k.clone(), sv.clone());
+                        }
                     }
                 }
             }

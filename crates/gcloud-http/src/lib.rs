@@ -663,7 +663,8 @@ impl HttpClient {
                     .retain(|k, _| !k.eq_ignore_ascii_case("x-goog-user-project"));
                 continue;
             }
-            let retryable = matches!(resp.status, 429 | 500 | 502 | 503 | 504);
+            // Match upstream `apitools/base/py/http_wrapper.py:221-225`: retry 429 and all 5xx.
+            let retryable = resp.status == 429 || (500..=599).contains(&resp.status);
             if !retryable || attempt >= max_retries {
                 return Ok(resp);
             }
@@ -1079,7 +1080,6 @@ fn is_sensitive_body_key(key: &str) -> bool {
             | "private_key"
             | "privatekey"
             | "secretdata"
-            | "data"
             | "plaintext"
             | "signedjwt"
             | "signedblob"
@@ -1098,7 +1098,6 @@ fn is_sensitive_body_key(key: &str) -> bool {
             | "securitytoken"
             | "session_token"
             | "sessiontoken"
-            | "code"
     )
 }
 
@@ -1126,7 +1125,7 @@ fn redact_parsed_url_in_place(u: &mut Url) {
                 if is_sensitive_body_key(&kl)
                     || matches!(
                         kl.as_str(),
-                        "key" | "signature" | "x-goog-signature" | "x-goog-credential"
+                        "code" | "key" | "signature" | "x-goog-signature" | "x-goog-credential"
                     )
                 {
                     (k.into_owned(), "---".to_string())
@@ -1182,22 +1181,24 @@ pub fn redact_url_secrets(raw_url: &str) -> String {
     redact_form_secrets(&sanitized)
 }
 
-fn redact_json_value(val: &mut Value) {
+fn redact_json_value(val: &mut Value, parent_key: Option<&str>) {
     match val {
         Value::Object(map) => {
+            let in_secret_payload = parent_key.is_some_and(|p| p.eq_ignore_ascii_case("payload"));
             for (k, v) in map.iter_mut() {
-                if is_sensitive_body_key(k) {
+                if is_sensitive_body_key(k) || (in_secret_payload && k.eq_ignore_ascii_case("data"))
+                {
                     if !v.is_null() {
                         *v = Value::String("---".to_string());
                     }
                 } else {
-                    redact_json_value(v);
+                    redact_json_value(v, Some(k));
                 }
             }
         }
         Value::Array(arr) => {
             for item in arr.iter_mut() {
-                redact_json_value(item);
+                redact_json_value(item, parent_key);
             }
         }
         _ => {}
@@ -1209,7 +1210,7 @@ pub fn redact_body_secrets(raw_body: &str) -> String {
     if (trimmed.starts_with('{') || trimmed.starts_with('['))
         && let Ok(mut val) = serde_json::from_str::<Value>(trimmed)
     {
-        redact_json_value(&mut val);
+        redact_json_value(&mut val, None);
         return serde_json::to_string_pretty(&val).unwrap_or_else(|_| raw_body.to_string());
     }
     // Fallback redaction for form-urlencoded, mixed form+JSON, NDJSON, multipart, or truncated bodies:
@@ -1220,7 +1221,7 @@ pub fn redact_body_secrets(raw_body: &str) -> String {
         if (lt.starts_with('{') || lt.starts_with('['))
             && let Ok(mut val) = serde_json::from_str::<Value>(lt)
         {
-            redact_json_value(&mut val);
+            redact_json_value(&mut val, None);
             out_lines.push(serde_json::to_string(&val).unwrap_or_else(|_| line.to_string()));
         } else {
             let step1 = redact_inline_json_keys(line);
@@ -1743,7 +1744,7 @@ fn resolve_gcloud_proxy_config(ctx: &RuntimeContext) -> Result<Option<ProxyConfi
     let proxy_type_raw = ctx
         .config
         .get_property("proxy", "type", &ctx.flags)
-        .map(|s| s.trim().to_ascii_lowercase())
+        .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
     if proxy_addr.is_some() || proxy_port_raw.is_some() || proxy_type_raw.is_some() {
@@ -1759,7 +1760,7 @@ fn resolve_gcloud_proxy_config(ctx: &RuntimeContext) -> Result<Option<ProxyConfi
         };
         if !matches!(ptype, "http" | "http_no_tunnel" | "socks4" | "socks5") {
             return Err(GcloudError::Message(format!(
-                "Unsupported proxy/type '{ptype}': supported types are http, http_no_tunnel, socks4, socks5"
+                "Invalid value for property [proxy/type]: [{ptype}] is not one of ['http', 'http_no_tunnel', 'socks4', 'socks5']."
             )));
         }
         let port = port_str
@@ -1855,6 +1856,10 @@ fn resolve_env_proxy_for_scheme(is_https: bool) -> Result<Option<ProxyConfig>> {
             })?;
             let p = u
                 .port_or_known_default()
+                .or_else(|| {
+                    matches!(scheme.as_str(), "socks4" | "socks4a" | "socks5" | "socks5h")
+                        .then_some(1080)
+                })
                 .filter(|&p| p >= 1)
                 .ok_or_else(|| {
                     GcloudError::Message(format!(
@@ -2186,13 +2191,26 @@ fn is_user_account_credential_json(val: &Value) -> bool {
     match val.get("type").and_then(|v| v.as_str()).unwrap_or("") {
         "authorized_user" | "" | "external_account_authorized_user" => true,
         "external_account" => {
-            val.get("workforce_pool_user_project")
+            let not_impersonated = val
+                .get("service_account_impersonation_url")
                 .and_then(|v| v.as_str())
-                .is_some_and(|s| !s.is_empty())
-                && val
-                    .get("service_account_impersonation_url")
-                    .and_then(|v| v.as_str())
-                    .is_none_or(|s| s.is_empty())
+                .is_none_or(|s| s.is_empty());
+            let has_wf_project = val
+                .get("workforce_pool_user_project")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.is_empty());
+            let is_wf_audience = val
+                .get("audience")
+                .and_then(|v| v.as_str())
+                .is_some_and(|aud| {
+                    let s = aud
+                        .strip_prefix("//iam.googleapis.com/locations/")
+                        .unwrap_or("");
+                    s.split_once('/').is_some_and(|(loc, rest)| {
+                        !loc.is_empty() && rest.starts_with("workforcePools/")
+                    })
+                });
+            not_impersonated && (has_wf_project || is_wf_audience)
         }
         _ => false,
     }

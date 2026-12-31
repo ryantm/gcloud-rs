@@ -242,8 +242,45 @@ fn compile_sdk(sdk_root: &Path) -> Result<SdkRegistry> {
     infer_implicit_param_types(&mut reg, &msg_types, &explicit_no_repeat);
 
     // 4. Build command group tree & overlay exact public GA tree from STATIC_COMPLETION_CLI_TREE
+    let (mut hidden_ga_paths, mut regional_ep_groups) =
+        scan_surface_hidden_ga_and_regional_endpoints(&surface_dir);
+    for (src_pfx, dst_pfx, track_filter) in &aliases {
+        let allow_ga = track_filter
+            .as_ref()
+            .is_none_or(|ts| ts.contains(&ReleaseTrack::Ga));
+        let src_space = format!("{src_pfx} ");
+        let extra_hidden: Vec<String> = hidden_ga_paths
+            .iter()
+            .filter_map(|p| {
+                if !allow_ga {
+                    return None;
+                }
+                if p == src_pfx {
+                    Some(dst_pfx.to_string())
+                } else {
+                    p.strip_prefix(&src_space).map(|r| format!("{dst_pfx} {r}"))
+                }
+            })
+            .collect();
+        for p in extra_hidden {
+            hidden_ga_paths.insert(p);
+        }
+        let extra_reg: Vec<String> = regional_ep_groups
+            .iter()
+            .filter_map(|p| {
+                if p == src_pfx {
+                    Some(dst_pfx.to_string())
+                } else {
+                    p.strip_prefix(&src_space).map(|r| format!("{dst_pfx} {r}"))
+                }
+            })
+            .collect();
+        for p in extra_reg {
+            regional_ep_groups.insert(p);
+        }
+    }
     build_groups(&mut reg);
-    parse_static_completion_cli_tree(sdk_root, &mut reg);
+    parse_static_completion_cli_tree(sdk_root, &hidden_ga_paths, &regional_ep_groups, &mut reg);
 
     // 5. Compute stats
     let unique_apis: BTreeSet<&str> = reg.apis.values().map(|a| a.name.as_str()).collect();
@@ -3180,9 +3217,119 @@ fn build_groups(reg: &mut SdkRegistry) {
     }
 }
 
+/// Scan `lib/surface` for:
+/// 1) `@base.Hidden` / `hidden: true` commands & groups that are available in GA (so
+///    `parse_static_completion_cli_tree` keeps `ReleaseTrack::Ga` on them while leaving them
+///    hidden from `public_ga_subcommands`/`public_ga_subgroups`), and
+/// 2) `@base.RegionalEndpointsSupported` / `@base.RegionalEndpointsRequired` groups (including
+///    hidden groups absent from `STATIC_COMPLETION_CLI_TREE`, e.g. `saas-runtime`).
+fn scan_surface_hidden_ga_and_regional_endpoints(
+    surface_dir: &Path,
+) -> (BTreeSet<String>, BTreeSet<String>) {
+    let mut hidden_ga = BTreeSet::new();
+    let mut regional_groups = BTreeSet::new();
+    if !surface_dir.exists() {
+        return (hidden_ga, regional_groups);
+    }
+    for entry in WalkDir::new(surface_dir).into_iter().filter_map(|e| e.ok()) {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(rel) = path.strip_prefix(surface_dir) else {
+            continue;
+        };
+        let rel_str = rel.to_string_lossy();
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        if ext != "py" && ext != "yaml" {
+            continue;
+        }
+        let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if fname.starts_with('_') && fname != "__init__.py" && !rel_str.contains("_partials/") {
+            continue;
+        }
+        let Ok(src) = fs::read_to_string(path) else {
+            continue;
+        };
+        // Compute command/group path from relative directory + stem
+        let mut segs: Vec<String> = Vec::new();
+        let is_partial = rel_str.contains("_partials/");
+        for comp in rel.components() {
+            let s = comp.as_os_str().to_string_lossy();
+            if s == "_partials" {
+                continue;
+            }
+            if s == "__init__.py" {
+                continue;
+            }
+            let stem = s
+                .strip_suffix(".py")
+                .or_else(|| s.strip_suffix(".yaml"))
+                .unwrap_or(&s);
+            let stem = if is_partial {
+                stem.trim_start_matches('_')
+                    .strip_suffix("_ga")
+                    .or_else(|| stem.trim_start_matches('_').strip_suffix("_beta"))
+                    .or_else(|| stem.trim_start_matches('_').strip_suffix("_alpha"))
+                    .unwrap_or(stem.trim_start_matches('_'))
+            } else {
+                stem
+            };
+            if !stem.is_empty() {
+                segs.push(stem.replace('_', "-"));
+            }
+        }
+        if segs.is_empty() {
+            continue;
+        }
+        let cmd_path = segs.join(" ");
+        if ext == "py" {
+            if fname == "__init__.py"
+                && (src.contains("RegionalEndpointsSupported")
+                    || src.contains("RegionalEndpointsRequired"))
+            {
+                regional_groups.insert(cmd_path.clone());
+            }
+            if src.contains("@base.Hidden") || src.contains("base.Hidden(") {
+                let tracks = extract_python_release_tracks(&src);
+                let has_ga = tracks
+                    .as_ref()
+                    .is_none_or(|ts| ts.contains(&ReleaseTrack::Ga));
+                if has_ga {
+                    for depth in 1..=segs.len() {
+                        hidden_ga.insert(segs[..depth].join(" "));
+                    }
+                }
+            }
+        } else if ext == "yaml" {
+            let is_hidden_yaml = src
+                .lines()
+                .any(|l| l.trim() == "hidden: true" || l.trim() == "is_hidden: true");
+            if is_hidden_yaml {
+                let mentions_tracks = src.contains("release_tracks:");
+                let has_ga = !mentions_tracks
+                    || src.contains("[GA")
+                    || src.contains("- GA")
+                    || src.contains(", GA");
+                if has_ga {
+                    for depth in 1..=segs.len() {
+                        hidden_ga.insert(segs[..depth].join(" "));
+                    }
+                }
+            }
+        }
+    }
+    (hidden_ga, regional_groups)
+}
+
 /// Parse `$SDK_ROOT/data/cli/gcloud_completions.py` (`STATIC_COMPLETION_CLI_TREE`)
 /// to populate exact non-hidden GA subgroups and subcommands on every `GroupEntry`.
-fn parse_static_completion_cli_tree(sdk_root: &Path, reg: &mut SdkRegistry) {
+fn parse_static_completion_cli_tree(
+    sdk_root: &Path,
+    hidden_ga_paths: &BTreeSet<String>,
+    regional_ep_groups: &BTreeSet<String>,
+    reg: &mut SdkRegistry,
+) {
     let comp_path = sdk_root.join("data/cli/gcloud_completions.py");
     let Ok(text) = fs::read_to_string(&comp_path) else {
         return;
@@ -3316,8 +3463,12 @@ fn parse_static_completion_cli_tree(sdk_root: &Path, reg: &mut SdkRegistry) {
             }
             if !synced_tracks.is_empty() {
                 entry.release_tracks = synced_tracks;
-            } else if cmd_path == "meta" || cmd_path.starts_with("meta ") {
-                // Hidden GA `meta` utility commands remain available in GA
+            } else if cmd_path == "meta"
+                || cmd_path.starts_with("meta ")
+                || hidden_ga_paths.contains(cmd_path)
+            {
+                // Hidden GA commands (e.g. `auth describe`, `meta *`, hidden GA YAMLs)
+                // remain executable in GA while staying omitted from `public_ga_subcommands`.
                 if !entry.release_tracks.contains(&ReleaseTrack::Ga) {
                     entry.release_tracks.push(ReleaseTrack::Ga);
                 }
@@ -3341,7 +3492,10 @@ fn parse_static_completion_cli_tree(sdk_root: &Path, reg: &mut SdkRegistry) {
             }
             if !synced_tracks.is_empty() {
                 group.release_tracks = synced_tracks;
-            } else if grp_path == "meta" || grp_path.starts_with("meta ") {
+            } else if grp_path == "meta"
+                || grp_path.starts_with("meta ")
+                || hidden_ga_paths.contains(grp_path)
+            {
                 if !group.release_tracks.contains(&ReleaseTrack::Ga) {
                     group.release_tracks.push(ReleaseTrack::Ga);
                 }
@@ -3350,6 +3504,42 @@ fn parse_static_completion_cli_tree(sdk_root: &Path, reg: &mut SdkRegistry) {
                 if group.release_tracks.is_empty() {
                     group.release_tracks.push(ReleaseTrack::Alpha);
                 }
+            }
+        }
+    }
+
+    // R17-S2-7: Propagate `--endpoint-mode` from `@base.RegionalEndpointsSupported`/`Required`
+    // groups (including hidden groups absent from `STATIC_COMPLETION_CLI_TREE`, e.g. `saas-runtime`).
+    if !regional_ep_groups.is_empty() {
+        for (cmd_path, entry) in &mut reg.commands {
+            let under_regional = regional_ep_groups
+                .iter()
+                .any(|g| cmd_path == g || cmd_path.starts_with(&format!("{g} ")));
+            if under_regional
+                && let Some(ref mut spec) = entry.declarative
+                && !spec.params.iter().any(|p| p.arg_name == "endpoint-mode")
+            {
+                let mut ep_choices = BTreeMap::new();
+                for c in ["global", "regional", "regional-preferred"] {
+                    ep_choices.insert(c.to_string(), c.to_string());
+                }
+                spec.params.push(DeclarativeParam {
+                    arg_name: "endpoint-mode".to_string(),
+                    api_field: String::new(),
+                    help_text: "Endpoint mode for regional endpoints.".to_string(),
+                    required: false,
+                    repeated: false,
+                    param_type: "str".to_string(),
+                    is_positional: false,
+                    default_value: None,
+                    choices: ep_choices,
+                    append: false,
+                    release_tracks: Vec::new(),
+                    hidden: false,
+                    secondary_collection: None,
+                    secondary_resource_method_param: None,
+                    processor: None,
+                });
             }
         }
     }

@@ -425,54 +425,358 @@ fn bq_display_options(
     }
 }
 
+fn bq_format_epoch_ms(v: &Value) -> String {
+    let ms_opt = v
+        .as_i64()
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()));
+    if let Some(ms) = ms_opt
+        && let Some(dt) = chrono::DateTime::from_timestamp_millis(ms)
+    {
+        return dt
+            .with_timezone(&chrono::Local)
+            .format("%d %b %H:%M:%S")
+            .to_string();
+    }
+    v.as_str()
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| v.to_string())
+}
+
+fn bq_format_timedelta_ms(diff_ms: i64) -> String {
+    let neg = diff_ms < 0;
+    let abs_ms = diff_ms.unsigned_abs();
+    let total_secs = abs_ms / 1000;
+    let rem_ms = abs_ms % 1000;
+    let days = total_secs / 86_400;
+    let rem_secs = total_secs % 86_400;
+    let hours = rem_secs / 3600;
+    let mins = (rem_secs % 3600) / 60;
+    let secs = rem_secs % 60;
+    let prefix = if neg { "-" } else { "" };
+    let day_part = if days == 1 {
+        "1 day, ".to_string()
+    } else if days > 1 {
+        format!("{days} days, ")
+    } else {
+        String::new()
+    };
+    if rem_ms > 0 {
+        format!("{prefix}{day_part}{hours}:{mins:02}:{secs:02}.{rem_ms:03}000")
+    } else {
+        format!("{prefix}{day_part}{hours}:{mins:02}:{secs:02}")
+    }
+}
+
+fn bq_format_labels(v: Option<&Value>) -> String {
+    let Some(obj) = v.and_then(|x| x.as_object()) else {
+        return String::new();
+    };
+    obj.iter()
+        .map(|(k, val)| {
+            let vs = val
+                .as_str()
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| val.to_string());
+            format!("{k}:{vs}")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn bq_format_time_partitioning(v: &Value) -> String {
+    let Some(tp) = v.get("timePartitioning").and_then(|x| x.as_object()) else {
+        return String::new();
+    };
+    let mut s = tp
+        .get("type")
+        .and_then(|x| x.as_str())
+        .unwrap_or("DAY")
+        .to_string();
+    let mut extra = Vec::new();
+    if let Some(f) = tp.get("field").and_then(|x| x.as_str()) {
+        extra.push(format!("field: {f}"));
+    }
+    if let Some(exp) = tp.get("expirationMs").and_then(|x| {
+        x.as_i64()
+            .or_else(|| x.as_str().and_then(|s| s.parse().ok()))
+    }) {
+        extra.push(format!("expirationMs: {exp}"));
+    }
+    if !extra.is_empty() {
+        s.push_str(&format!(" ({})", extra.join(", ")));
+    }
+    s
+}
+
+fn bq_format_clustering(v: &Value) -> String {
+    v.pointer("/clustering/fields")
+        .and_then(|x| x.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default()
+}
+
+fn bq_format_acl(acl: &[Value]) -> String {
+    use std::collections::BTreeMap;
+    type AclKey = (String, Vec<(String, String)>);
+    let mut entries: BTreeMap<AclKey, Vec<String>> = BTreeMap::new();
+    for raw in acl {
+        let Some(obj) = raw.as_object() else {
+            continue;
+        };
+        if let Some(view) = obj.get("view").and_then(|v| v.as_object()) {
+            let p = view.get("projectId").and_then(|v| v.as_str()).unwrap_or("");
+            let d = view.get("datasetId").and_then(|v| v.as_str()).unwrap_or("");
+            let t = view.get("tableId").and_then(|v| v.as_str()).unwrap_or("");
+            entries
+                .entry(("VIEW".to_string(), Vec::new()))
+                .or_default()
+                .push(format!("{p}:{d}.{t}"));
+        } else if let Some(ds) = obj.get("dataset").and_then(|v| v.as_object()) {
+            let ds_ref = ds.get("dataset").and_then(|v| v.as_object());
+            let p = ds_ref
+                .and_then(|r| r.get("projectId"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let d = ds_ref
+                .and_then(|r| r.get("datasetId"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if let Some(targets) = ds.get("targetTypes").and_then(|v| v.as_array()) {
+                for t in targets {
+                    if let Some(ts) = t.as_str() {
+                        entries
+                            .entry((format!("All {ts} in DATASET"), Vec::new()))
+                            .or_default()
+                            .push(format!("{p}:{d}"));
+                    }
+                }
+            }
+        } else if let Some(rt) = obj.get("routine").and_then(|v| v.as_object()) {
+            let p = rt.get("projectId").and_then(|v| v.as_str()).unwrap_or("");
+            let d = rt.get("datasetId").and_then(|v| v.as_str()).unwrap_or("");
+            let r = rt.get("routineId").and_then(|v| v.as_str()).unwrap_or("");
+            let rref = format!("{p}:{d}.{r}");
+            if let Some(role) = obj.get("role").and_then(|v| v.as_str()) {
+                entries
+                    .entry((role.to_string(), Vec::new()))
+                    .or_default()
+                    .push(format!("ROUTINE: {rref}"));
+            } else {
+                entries
+                    .entry(("ROUTINE".to_string(), Vec::new()))
+                    .or_default()
+                    .push(rref);
+            }
+        } else if let Some(role) = obj.get("role").and_then(|v| v.as_str()) {
+            let cond: Vec<(String, String)> = obj
+                .get("condition")
+                .and_then(|c| c.as_object())
+                .map(|cm| {
+                    cm.iter()
+                        .map(|(k, v)| {
+                            (
+                                k.clone(),
+                                v.as_str()
+                                    .map(|s| s.to_string())
+                                    .unwrap_or_else(|| v.to_string()),
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            for (k, v) in obj {
+                if matches!(
+                    k.as_str(),
+                    "role" | "condition" | "view" | "dataset" | "routine"
+                ) {
+                    continue;
+                }
+                if let Some(val_s) = v.as_str() {
+                    entries
+                        .entry((role.to_string(), cond.clone()))
+                        .or_default()
+                        .push(val_s.to_string());
+                }
+            }
+        }
+    }
+    let original_roles = [
+        ("OWNER", "Owners"),
+        ("WRITER", "Writers"),
+        ("READER", "Readers"),
+        ("VIEW", "Authorized Views"),
+    ];
+    let mut lines = Vec::new();
+    for (role, label) in original_roles {
+        if let Some(mut members) = entries.remove(&(role.to_string(), Vec::new())) {
+            members.sort();
+            lines.push(format!("{label}:"));
+            lines.push(
+                members
+                    .iter()
+                    .map(|m| format!("  {m}"))
+                    .collect::<Vec<_>>()
+                    .join(",\n"),
+            );
+        }
+    }
+    for ((role, cond), mut members) in entries {
+        members.sort();
+        let label = original_roles
+            .iter()
+            .find(|(r, _)| *r == role)
+            .map(|(_, l)| *l)
+            .unwrap_or(role.as_str());
+        lines.push(format!("{label}:"));
+        lines.push(
+            members
+                .iter()
+                .map(|m| format!("  {m}"))
+                .collect::<Vec<_>>()
+                .join(",\n"),
+        );
+        if !cond.is_empty() {
+            lines.push("    condition:".to_string());
+            for (k, v) in cond {
+                lines.push(format!("      {k}: {v}"));
+            }
+        }
+    }
+    lines.join("\n")
+}
+
+fn bq_format_schema(schema: &Value) -> String {
+    fn print_fields(fields: &[Value], indent: usize, out: &mut Vec<String>) {
+        let prefix = "|  ".repeat(indent);
+        for f in fields {
+            let name = f.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let ty = f.get("type").and_then(|v| v.as_str()).unwrap_or("STRING");
+            let junction = if ty != "RECORD" { "|" } else { "+" };
+            let mut entry = format!("{junction}- {name}: {}", ty.to_ascii_lowercase());
+            if let Some(ml) = f.get("maxLength") {
+                let mls = ml
+                    .as_str()
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| ml.to_string());
+                entry.push_str(&format!("({mls})"));
+            } else if let Some(prec) = f.get("precision") {
+                let ps = prec
+                    .as_str()
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| prec.to_string());
+                if let Some(scale) = f.get("scale") {
+                    let ss = scale
+                        .as_str()
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| scale.to_string());
+                    entry.push_str(&format!("({ps}, {ss})"));
+                } else {
+                    entry.push_str(&format!("({ps})"));
+                }
+                if let Some(rm) = f.get("roundingMode").and_then(|v| v.as_str()) {
+                    entry.push_str(&format!(" options(rounding_mode=\"{rm}\")"));
+                }
+            }
+            let mode = f.get("mode").and_then(|v| v.as_str()).unwrap_or("NULLABLE");
+            if mode != "NULLABLE" {
+                entry.push_str(&format!(" ({})", mode.to_ascii_lowercase()));
+            }
+            out.push(format!("{prefix}{entry}"));
+            if let Some(sub) = f.get("fields").and_then(|v| v.as_array()) {
+                print_fields(sub, indent + 1, out);
+            }
+        }
+    }
+    let Some(fields) = schema.get("fields").and_then(|v| v.as_array()) else {
+        return String::new();
+    };
+    let mut out = Vec::new();
+    print_fields(fields, 0, &mut out);
+    out.join("\n")
+}
+
 fn render_bq_sparse_table(headers: &[&str], rows: &[Vec<String>]) -> String {
+    // Exact port of upstream `platform/bq/table_formatter.py:SparsePrettyFormatter`
+    // (`junction_char=' '`, `vertical_char=' '`, centered headers, left-aligned cells,
+    // 3-space inter-column gap, 2-space outer margins, multi-line cell support).
     if headers.is_empty() || rows.is_empty() {
         return String::new();
     }
-    let mut widths: Vec<usize> = headers.iter().map(|h| h.chars().count()).collect();
+    let mut widths: Vec<usize> = headers
+        .iter()
+        .map(|h| h.lines().map(|l| l.chars().count()).max().unwrap_or(0))
+        .collect();
     for r in rows {
         for (i, cell) in r.iter().enumerate() {
             if i < widths.len() {
-                widths[i] = widths[i].max(cell.chars().count());
+                for line in cell.lines() {
+                    widths[i] = widths[i].max(line.chars().count());
+                }
             }
         }
     }
+    let pad_center = |s: &str, w: usize| -> String {
+        let len = s.chars().count();
+        let rem = w.saturating_sub(len);
+        let left = rem / 2;
+        let right = rem - left;
+        format!(" {}{}{} ", " ".repeat(left), s, " ".repeat(right))
+    };
+    let pad_left = |s: &str, w: usize| -> String {
+        let len = s.chars().count();
+        let rem = w.saturating_sub(len);
+        format!(" {}{} ", s, " ".repeat(rem))
+    };
     let mut out = String::new();
-    // Header row (2-space indented, 2-space separated, matching upstream bq sparse formatter)
-    out.push_str("  ");
-    for (i, h) in headers.iter().enumerate() {
-        if i > 0 {
-            out.push_str("  ");
-        }
-        if i + 1 == headers.len() {
-            out.push_str(h);
-        } else {
-            out.push_str(&format!("{h:<width$}", width = widths[i]));
-        }
-    }
-    out.push('\n');
-    // Dashed separator row
-    out.push(' ');
-    for (i, w) in widths.iter().enumerate() {
-        if i > 0 {
+    // Header lines (centered)
+    let hdr_lines: Vec<Vec<&str>> = headers
+        .iter()
+        .map(|h| {
+            let ls: Vec<&str> = h.lines().collect();
+            if ls.is_empty() { vec![""] } else { ls }
+        })
+        .collect();
+    let hdr_h = hdr_lines.iter().map(|ls| ls.len()).max().unwrap_or(1);
+    for li in 0..hdr_h {
+        out.push(' ');
+        for (i, ls) in hdr_lines.iter().enumerate() {
+            let text = ls.get(li).copied().unwrap_or("");
+            out.push_str(&pad_center(text, widths[i]));
             out.push(' ');
         }
+        out.push('\n');
+    }
+    // Dashed separator row (`' '.join([''] + ['-'*(w+2) ...] + [''])`)
+    out.push(' ');
+    for w in &widths {
         out.push_str(&"-".repeat(w + 2));
+        out.push(' ');
     }
     out.push('\n');
+    // Data rows (multi-line, top-aligned, left-justified)
     for r in rows {
-        out.push_str("  ");
-        for (i, cell) in r.iter().enumerate() {
-            if i > 0 {
-                out.push_str("  ");
+        let cell_lines: Vec<Vec<&str>> = (0..headers.len())
+            .map(|i| {
+                let s = r.get(i).map(|x| x.as_str()).unwrap_or("");
+                let ls: Vec<&str> = s.lines().collect();
+                if ls.is_empty() { vec![""] } else { ls }
+            })
+            .collect();
+        let row_h = cell_lines.iter().map(|ls| ls.len()).max().unwrap_or(1);
+        for li in 0..row_h {
+            out.push(' ');
+            for (i, ls) in cell_lines.iter().enumerate() {
+                let text = ls.get(li).copied().unwrap_or("");
+                out.push_str(&pad_left(text, widths[i]));
+                out.push(' ');
             }
-            if i + 1 == headers.len() {
-                out.push_str(cell);
-            } else {
-                out.push_str(&format!("{cell:<width$}", width = widths[i]));
-            }
+            out.push('\n');
         }
-        out.push('\n');
     }
     out
 }
@@ -564,75 +868,123 @@ fn format_bq_show_output(ctx: &RuntimeContext, val: &Value) -> String {
             )
         }
         None | Some("sparse") | Some("pretty") => {
+            let is_pretty = explicit_fmt.as_deref() == Some("pretty");
+            let render_kv_table = |cols: &[(&str, String)]| -> String {
+                let hdrs: Vec<&str> = cols.iter().map(|(h, _)| *h).collect();
+                let vals: Vec<String> = cols.iter().map(|(_, v)| v.clone()).collect();
+                if is_pretty {
+                    let cn: Vec<String> = hdrs.iter().map(|s| (*s).to_string()).collect();
+                    let ct = vec!["STRING".to_string(); cn.len()];
+                    let mut m = serde_json::Map::new();
+                    for (h, v) in cols {
+                        m.insert((*h).to_string(), Value::String(v.clone()));
+                    }
+                    render_bq_pretty_table(&cn, &ct, &[Value::Object(m)])
+                } else {
+                    render_bq_sparse_table(&hdrs, &[vals])
+                }
+            };
             let kind = val.get("kind").and_then(|v| v.as_str()).unwrap_or("");
             let id = val.get("id").and_then(|v| v.as_str()).unwrap_or("");
             if kind == "bigquery#dataset" || val.get("datasetReference").is_some() {
-                let loc = val.get("location").and_then(|v| v.as_str()).unwrap_or("");
-                let desc = val
-                    .get("description")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
                 let last_mod = val
                     .get("lastModifiedTime")
+                    .map(bq_format_epoch_ms)
+                    .unwrap_or_default();
+                let acls = val
+                    .get("access")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| bq_format_acl(arr))
+                    .unwrap_or_default();
+                let labels = bq_format_labels(val.get("labels"));
+                let mut cols: Vec<(&str, String)> = vec![
+                    ("Last modified", last_mod),
+                    ("ACLs", acls),
+                    ("Labels", labels),
+                ];
+                if let Some(kms) = val
+                    .pointer("/defaultEncryptionConfiguration/kmsKeyName")
                     .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                let headers = &["Last modified", "Description", "Location"];
-                let rows = vec![vec![
-                    last_mod.to_string(),
-                    desc.to_string(),
-                    loc.to_string(),
-                ]];
-                let tbl = if explicit_fmt.as_deref() == Some("pretty") {
-                    let cn: Vec<String> = headers.iter().map(|s| (*s).to_string()).collect();
-                    let ct = vec!["STRING".to_string(); 3];
-                    let r = vec![json!({
-                        "Last modified": last_mod,
-                        "Description": desc,
-                        "Location": loc,
-                    })];
-                    render_bq_pretty_table(&cn, &ct, &r)
-                } else {
-                    render_bq_sparse_table(headers, &rows)
-                };
+                {
+                    cols.push(("kmsKeyName", kms.to_string()));
+                }
+                if let Some(ty) = val.get("type").and_then(|v| v.as_str()) {
+                    cols.push(("Type", ty.to_string()));
+                }
+                if let Some(mtt) = val.get("maxTimeTravelHours") {
+                    cols.push((
+                        "Max time travel (Hours)",
+                        mtt.as_str()
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| mtt.to_string()),
+                    ));
+                }
+                let tbl = render_kv_table(&cols);
                 format!("Dataset {id}\n\n{tbl}")
             } else if kind == "bigquery#table" || val.get("tableReference").is_some() {
+                let str_num = |k: &str| -> String {
+                    val.get(k)
+                        .and_then(|v| {
+                            v.as_str()
+                                .map(str::to_string)
+                                .or_else(|| v.as_i64().map(|n| n.to_string()))
+                        })
+                        .unwrap_or_default()
+                };
                 let last_mod = val
                     .get("lastModifiedTime")
+                    .map(bq_format_epoch_ms)
+                    .unwrap_or_default();
+                let schema_s = val.get("schema").map(bq_format_schema).unwrap_or_default();
+                let expiration = val
+                    .get("expirationTime")
+                    .map(bq_format_epoch_ms)
+                    .unwrap_or_default();
+                let tp = bq_format_time_partitioning(val);
+                let clustering = bq_format_clustering(val);
+                let labels = bq_format_labels(val.get("labels"));
+                let tbl_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("TABLE");
+                let mut cols: Vec<(&str, String)> = if tbl_type == "VIEW" {
+                    vec![
+                        ("Last modified", last_mod),
+                        ("Schema", schema_s),
+                        ("Type", tbl_type.to_string()),
+                        ("Expiration", expiration),
+                    ]
+                } else if tbl_type == "EXTERNAL" {
+                    let uris = val
+                        .pointer("/externalDataConfiguration/sourceUris")
+                        .and_then(|v| v.as_array())
+                        .map(|a| a.len().to_string())
+                        .unwrap_or_default();
+                    vec![
+                        ("Last modified", last_mod),
+                        ("Schema", schema_s),
+                        ("Type", tbl_type.to_string()),
+                        ("Total URIs", uris),
+                        ("Expiration", expiration),
+                    ]
+                } else {
+                    vec![
+                        ("Last modified", last_mod),
+                        ("Schema", schema_s),
+                        ("Total Rows", str_num("numRows")),
+                        ("Total Bytes", str_num("numBytes")),
+                        ("Expiration", expiration),
+                        ("Time Partitioning", tp),
+                        ("Clustered Fields", clustering),
+                        ("Total Logical Bytes", str_num("numTotalLogicalBytes")),
+                        ("Total Physical Bytes", str_num("numTotalPhysicalBytes")),
+                    ]
+                };
+                cols.push(("Labels", labels));
+                if let Some(kms) = val
+                    .pointer("/encryptionConfiguration/kmsKeyName")
                     .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                let num_rows = val
-                    .get("numRows")
-                    .and_then(|v| {
-                        v.as_str()
-                            .map(str::to_string)
-                            .or_else(|| v.as_i64().map(|n| n.to_string()))
-                    })
-                    .unwrap_or_default();
-                let num_bytes = val
-                    .get("numBytes")
-                    .and_then(|v| {
-                        v.as_str()
-                            .map(str::to_string)
-                            .or_else(|| v.as_i64().map(|n| n.to_string()))
-                    })
-                    .unwrap_or_default();
-                let schema_s = val
-                    .pointer("/schema/fields")
-                    .and_then(|v| v.as_array())
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|f| {
-                                let n = f.get("name")?.as_str()?;
-                                let t = f.get("type").and_then(|x| x.as_str()).unwrap_or("STRING");
-                                Some(format!("{n}:{t}"))
-                            })
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    })
-                    .unwrap_or_default();
-                let headers = &["Last modified", "Schema", "Total Rows", "Total Bytes"];
-                let rows = vec![vec![last_mod.to_string(), schema_s, num_rows, num_bytes]];
-                let tbl = render_bq_sparse_table(headers, &rows);
+                {
+                    cols.push(("kmsKeyName", kms.to_string()));
+                }
+                let tbl = render_kv_table(&cols);
                 format!("Table {id}\n\n{tbl}")
             } else {
                 let opts = bq_display_options(ctx, "json", "", "json");
@@ -889,7 +1241,7 @@ fn execute_bq(
                 let mut seen_tokens: std::collections::HashSet<String> =
                     std::collections::HashSet::new();
                 for _page in 0..10_000usize {
-                    let mut q = vec![("alt", "json")];
+                    let mut q = vec![("alt", "json"), ("projection", "full")];
                     if let Some(mr) = max_results {
                         q.push(("maxResults", mr));
                     }
@@ -925,18 +1277,54 @@ fn execute_bq(
                 return Ok(format_bq_list_output(
                     ctx,
                     items,
-                    &["jobId", "State"],
+                    &["jobId", "Job Type", "State", "Start Time", "Duration"],
                     |it| {
-                        vec![
-                            it.pointer("/jobReference/jobId")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .to_string(),
-                            it.get("state")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .to_string(),
-                        ]
+                        let job_id = it
+                            .pointer("/jobReference/jobId")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let job_type = it
+                            .get("configuration")
+                            .and_then(|c| c.as_object())
+                            .and_then(|m| {
+                                ["query", "load", "extract", "copy"]
+                                    .into_iter()
+                                    .find(|k| m.contains_key(*k))
+                            })
+                            .unwrap_or("")
+                            .to_string();
+                        let raw_state = it
+                            .pointer("/status/state")
+                            .or_else(|| it.get("state"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let state = if raw_state == "DONE" {
+                            let has_err = it
+                                .pointer("/status/errorResult")
+                                .is_some_and(|v| !v.is_null())
+                                || it.get("errorResult").is_some_and(|v| !v.is_null());
+                            if has_err { "FAILURE" } else { "SUCCESS" }
+                        } else {
+                            raw_state
+                        }
+                        .to_string();
+                        let start_val = it.pointer("/statistics/startTime");
+                        let start_time = start_val.map(bq_format_epoch_ms).unwrap_or_default();
+                        let duration = match (
+                            start_val.and_then(|v| {
+                                v.as_i64()
+                                    .or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok()))
+                            }),
+                            it.pointer("/statistics/endTime").and_then(|v| {
+                                v.as_i64()
+                                    .or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok()))
+                            }),
+                        ) {
+                            (Some(st), Some(et)) => bq_format_timedelta_ms(et - st),
+                            _ => String::new(),
+                        };
+                        vec![job_id, job_type, state, start_time, duration]
                     },
                     "jobReference.jobId:label=jobId,state:label=State",
                 ));
@@ -982,7 +1370,13 @@ fn execute_bq(
                 Ok(format_bq_list_output(
                     ctx,
                     items,
-                    &["tableId", "Type"],
+                    &[
+                        "tableId",
+                        "Type",
+                        "Labels",
+                        "Time Partitioning",
+                        "Clustered Fields",
+                    ],
                     |it| {
                         vec![
                             it.pointer("/tableReference/tableId")
@@ -993,6 +1387,9 @@ fn execute_bq(
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("")
                                 .to_string(),
+                            bq_format_labels(it.get("labels")),
+                            bq_format_time_partitioning(it),
+                            bq_format_clustering(it),
                         ]
                     },
                     "tableReference.tableId:label=tableId,type:label=Type",
@@ -1125,7 +1522,7 @@ fn execute_bq(
                     .unwrap_or_else(|| json!([]));
                 return Ok(format!(
                     "{}\n",
-                    serde_json::to_string_pretty(&fields).unwrap_or_else(|_| "[]".into())
+                    serde_json::to_string(&fields).unwrap_or_else(|_| "[]".into())
                 ));
             }
             Ok(format_bq_show_output(ctx, &val))

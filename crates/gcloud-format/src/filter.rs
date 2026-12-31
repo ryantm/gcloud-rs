@@ -707,7 +707,8 @@ fn tokenize(input: &str) -> Vec<Token> {
                     if matches!(w.as_str(), "=" | "!=" | ":" | "~" | "!~" | "<" | "<=" | ">" | ">=")
                         || ends_with_dangling_operator(w)
             );
-        if chars[i] == '-' && !prev_is_value_context && i + 1 < chars.len() {
+        let prev_is_not = matches!(out.last(), Some(Token::Not));
+        if chars[i] == '-' && !prev_is_value_context && !prev_is_not && i + 1 < chars.len() {
             out.push(Token::Not);
             i += 1;
             continue;
@@ -905,7 +906,7 @@ fn eval_term(res: &Value, term: &str) -> bool {
         return eval_comparison(res, lhs, op, &rhs_unescaped);
     }
     // Global substring search matches leaf scalar values only (never JSON keys or punctuation)
-    let needle = normalize_for_search(&unquote_unescape(term));
+    let needle = normalize_for_search_impl(&unquote_unescape(term), false);
     value_contains_scalar_substring(res, &needle)
 }
 
@@ -993,10 +994,20 @@ fn eval_comparison(res: &Value, path: &str, op: &str, rhs: &str) -> bool {
         "!=" => values.iter().any(|v| !value_matches_eq(v, rhs)),
         ":" => values.iter().any(|v| value_matches_has(v, rhs)),
         "~" => Regex::new(rhs)
-            .map(|re| values.iter().any(|v| re.is_match(&value_to_string(v))))
+            .map(|re| {
+                values.iter().any(|v| match v {
+                    Value::Object(_) | Value::Array(_) => false,
+                    _ => re.is_match(&value_to_string(v)),
+                })
+            })
             .unwrap_or(false),
         "!~" => Regex::new(rhs)
-            .map(|re| values.iter().any(|v| !re.is_match(&value_to_string(v))))
+            .map(|re| {
+                values.iter().any(|v| match v {
+                    Value::Object(_) | Value::Array(_) => false,
+                    _ => !re.is_match(&value_to_string(v)),
+                })
+            })
             .unwrap_or(true),
         "<" | "<=" | ">" | ">=" => values.iter().any(|v| compare_ord(v, rhs, op)),
         _ => false,
@@ -1065,7 +1076,46 @@ fn value_matches_has(val: &Value, rhs: &str) -> bool {
     }
 }
 
-fn normalize_for_search(s: &str) -> String {
+fn strip_html_tags(s: &str) -> std::borrow::Cow<'_, str> {
+    if !s.contains('<') {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut in_tag = false;
+    let mut tag_buf = String::new();
+    for ch in s.chars() {
+        if in_tag {
+            if ch == '>' {
+                in_tag = false;
+                tag_buf.clear();
+            } else if ch == '<' {
+                out.push_str(&tag_buf);
+                tag_buf.clear();
+                tag_buf.push('<');
+            } else {
+                tag_buf.push(ch);
+            }
+        } else if ch == '<' {
+            in_tag = true;
+            tag_buf.clear();
+            tag_buf.push('<');
+        } else {
+            out.push(ch);
+        }
+    }
+    if in_tag {
+        out.push_str(&tag_buf);
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+fn normalize_for_search_impl(s: &str, strip_html: bool) -> String {
+    let cleaned = if strip_html {
+        strip_html_tags(s)
+    } else {
+        std::borrow::Cow::Borrowed(s)
+    };
+    let s = cleaned.as_ref();
     if s.is_ascii() {
         return s.to_ascii_lowercase();
     }
@@ -1088,7 +1138,8 @@ fn normalize_for_search(s: &str) -> String {
             out.push(asc.to_ascii_lowercase());
             continue;
         }
-        // Precomposed Latin/Greek/Cyrillic/ligature NFKD base mapping
+        // Precomposed NFKD base mapping (strictly characters that actually decompose under NFKD;
+        // excludes non-decomposing đ/Đ, ħ/Ħ, ı, ł/Ł).
         let mapped: Option<&str> = match ch {
             'À'..='Å'
             | 'à'..='å'
@@ -1104,18 +1155,18 @@ fn normalize_for_search(s: &str) -> String {
             | 'Ạ'..='ặ' => Some("a"),
             'Æ' | 'æ' => Some("æ"),
             'Ç' | 'ç' | 'Ć'..='č' => Some("c"),
-            'Ď' | 'ď' | 'Đ' | 'đ' => Some("d"),
+            'Ď' | 'ď' => Some("d"),
             'È'..='Ë' | 'è'..='ë' | 'Ē'..='ě' | 'Ȅ'..='ȇ' | 'Ȩ' | 'ȩ' | 'Ẹ'..='ệ' => {
                 Some("e")
             }
             'Ĝ'..='ģ' | 'Ǧ' | 'ǧ' | 'Ǵ' | 'ǵ' => Some("g"),
-            'Ĥ' | 'ĥ' | 'Ħ' | 'ħ' | 'Ȟ' | 'ȟ' => Some("h"),
-            'Ì'..='Ï' | 'ì'..='ï' | 'Ĩ'..='ı' | 'Ǐ' | 'ǐ' | 'Ȉ'..='ȋ' | 'Ị'..='ị' => {
+            'Ĥ' | 'ĥ' | 'Ȟ' | 'ȟ' => Some("h"),
+            'Ì'..='Ï' | 'ì'..='ï' | 'Ĩ'..='İ' | 'Ǐ' | 'ǐ' | 'Ȉ'..='ȋ' | 'Ị'..='ị' => {
                 Some("i")
             }
             'Ĵ' | 'ĵ' => Some("j"),
             'Ķ' | 'ķ' | 'Ǩ' | 'ǩ' => Some("k"),
-            'Ĺ'..='ł' => Some("l"),
+            'Ĺ'..='ŀ' => Some("l"),
             'Ñ' | 'ñ' | 'Ń'..='ň' | 'Ǹ' | 'ǹ' => Some("n"),
             'Ò'..='Ö'
             | 'ò'..='ö'
@@ -1169,9 +1220,13 @@ fn normalize_for_search(s: &str) -> String {
     out
 }
 
+fn normalize_for_search(s: &str) -> String {
+    normalize_for_search_impl(s, true)
+}
+
 fn str_matches_has(s: &str, rhs: &str) -> bool {
-    let ns = normalize_for_search(s);
-    let nr = normalize_for_search(rhs);
+    let ns = normalize_for_search_impl(s, true);
+    let nr = normalize_for_search_impl(rhs, false);
     if nr.contains('*') {
         let pat = format!("(?im)^{}$", regex::escape(&nr).replace(r"\*", ".*"));
         Regex::new(&pat).map(|re| re.is_match(&ns)).unwrap_or(false)
@@ -1210,11 +1265,14 @@ fn value_matches_eq(val: &Value, rhs: &str) -> bool {
             numeric_operand_matches(val, rhs)
         }
         Value::Object(map) => map.iter().any(|(k, v)| {
-            normalize_for_search(k) == normalize_for_search(rhs) || value_matches_eq(v, rhs)
+            normalize_for_search(k) == normalize_for_search_impl(rhs, false)
+                || value_matches_eq(v, rhs)
         }),
         Value::Array(arr) => arr.iter().any(|item| value_matches_eq(item, rhs)),
         Value::String(s) => {
-            if s.eq_ignore_ascii_case(rhs) || normalize_for_search(s) == normalize_for_search(rhs) {
+            if s.eq_ignore_ascii_case(rhs)
+                || normalize_for_search(s) == normalize_for_search_impl(rhs, false)
+            {
                 return true;
             }
             if numeric_operand_matches(val, rhs) {

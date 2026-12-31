@@ -145,6 +145,13 @@ pub fn cmd_info(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
         .unwrap_or(&os_ver_full)
         .to_string();
 
+    if args.flag("check-certs").is_some() && !args.bool_flag("run-diagnostics") {
+        return Err(gcloud_core::GcloudError::InvalidArgument {
+            command: ctx.command_dot_path.clone(),
+            flag: "--check-certs".into(),
+            message: "--run-diagnostics must be specified.".into(),
+        });
+    }
     if args.bool_flag("run-diagnostics") && args.bool_flag("show-log") {
         return Err(gcloud_core::GcloudError::InvalidArgument {
             command: ctx.command_dot_path.clone(),

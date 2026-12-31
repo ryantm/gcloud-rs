@@ -94,12 +94,13 @@ fn parse_token_lifetime_and_scopes(
         }
         let parsed_secs = parse_duration_secs(lt.trim());
         match parsed_secs {
-            Some(secs) if (1..=43_200).contains(&secs) => Some(secs),
+            Some(secs) if secs <= 43_200 => Some(secs),
             _ => {
-                return Err(GcloudError::CommandError {
+                return Err(GcloudError::InvalidArgument {
                     command: ctx.command_dot_path.clone(),
+                    flag: "--lifetime".into(),
                     message: format!(
-                        "Invalid value for [--lifetime]: Invalid lifetime duration [{lt}]: must be between 1s and 43200s (12h)."
+                        "Invalid lifetime duration [{lt}]: must be between 0s and 43200s (12h)."
                     ),
                 });
             }
@@ -293,12 +294,22 @@ fn cmd_print_identity_token(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Resul
 fn cmd_adc_revoke(ctx: &RuntimeContext) -> Result<CommandOutput> {
     let adc_path = AuthManager::adc_path(ctx);
     if !adc_path.exists() {
+        let stderr = if ctx.user_output_enabled() {
+            "Application Default Credentials have not been set up, nothing to revoke.\n".to_string()
+        } else {
+            String::new()
+        };
+        return Ok(CommandOutput::with_stderr(String::new(), stderr));
+    }
+    if let Ok(raw) = std::fs::read_to_string(&adc_path)
+        && let Ok(doc) = serde_json::from_str::<serde_json::Value>(&raw)
+        && doc.get("type").and_then(|v| v.as_str()) == Some("service_account")
+    {
         return Err(GcloudError::CommandError {
             command: ctx.command_dot_path.clone(),
-            message: format!(
-                "Application Default Credentials file [{}] does not exist.",
-                adc_path.display()
-            ),
+            message:
+                "The given credential file is a service account credential, and cannot be revoked."
+                    .into(),
         });
     }
     std::fs::remove_file(&adc_path).map_err(|e| GcloudError::CommandError {
@@ -350,6 +361,13 @@ fn cmd_adc_set_quota_project(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Resu
             command: ctx.command_dot_path.clone(),
             message: "ADC file does not contain a JSON object.".into(),
         })?;
+    let cred_type = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    if cred_type != "authorized_user" {
+        return Err(GcloudError::CommandError {
+            command: ctx.command_dot_path.clone(),
+            message: "The application default credentials are not user credentials, quota project cannot be added.".into(),
+        });
+    }
     obj.insert("quota_project_id".to_string(), json!(quota_proj));
     let updated = serde_json::to_string_pretty(&doc).unwrap_or_default();
     std::fs::write(&adc_path, format!("{updated}\n")).map_err(|e| GcloudError::CommandError {

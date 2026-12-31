@@ -16,6 +16,8 @@ use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+const CLOUDSDK_CLIENT_ID: &str = "32555940559.apps.googleusercontent.com";
+
 const CLOUDSDK_SCOPES: &[&str] = &[
     "openid",
     "https://www.googleapis.com/auth/userinfo.email",
@@ -480,15 +482,17 @@ impl AuthManager {
                 .get_explicit_property("auth", "impersonate_service_account", &ctx.flags)
             && !target_sa_chain.is_empty()
         {
-            let aud =
-                audience
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| GcloudError::CommandError {
-                        command: ctx.command_dot_path.clone(),
-                        message:
-                            "Must provide [--audiences] when using service account impersonation."
-                                .into(),
-                    })?;
+            if gce_token_format.is_some() || gce_include_license {
+                return Err(GcloudError::CommandError {
+                    command: ctx.command_dot_path.clone(),
+                    message:
+                        "'--token-format' or '--include-license' can only be used for GCE accounts."
+                            .into(),
+                });
+            }
+            let aud = audience
+                .filter(|s| !s.is_empty())
+                .unwrap_or(CLOUDSDK_CLIENT_ID);
             let parts = Self::parse_impersonation_chain(&target_sa_chain)?;
             let final_sa = *parts.last().expect("non-empty impersonation chain");
             Self::warn_impersonation_once(ctx, final_sa);
@@ -564,19 +568,39 @@ impl AuthManager {
             })?;
             match val.get("type").and_then(|v| v.as_str()).unwrap_or("") {
                 "service_account" => {
-                    let aud = audience.filter(|s| !s.is_empty()).ok_or_else(|| {
-                        GcloudError::CommandError {
+                    if include_email {
+                        return Err(GcloudError::CommandError {
                             command: ctx.command_dot_path.clone(),
-                            message: "Must provide [--audiences] for service account credentials."
-                                .into(),
-                        }
-                    })?;
+                            message: "Invalid account type for '--include-email'. Can only be used for impersonated accounts or GCE accounts.".into(),
+                        });
+                    }
+                    if gce_token_format.is_some() || gce_include_license {
+                        return Err(GcloudError::CommandError {
+                            command: ctx.command_dot_path.clone(),
+                            message: "'--token-format' or '--include-license' can only be used for GCE accounts.".into(),
+                        });
+                    }
+                    let aud = audience
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(CLOUDSDK_CLIENT_ID);
                     let sa: ServiceAccountKey = serde_json::from_value(val).map_err(|e| {
                         GcloudError::AuthError(format!("Invalid service account JSON: {e}"))
                     })?;
                     return Self::exchange_service_account_id_token(ctx, http, &sa, aud);
                 }
                 "authorized_user" | "" => {
+                    if include_email {
+                        return Err(GcloudError::CommandError {
+                            command: ctx.command_dot_path.clone(),
+                            message: "Invalid account type for '--include-email'. Can only be used for impersonated accounts or GCE accounts.".into(),
+                        });
+                    }
+                    if gce_token_format.is_some() || gce_include_license {
+                        return Err(GcloudError::CommandError {
+                            command: ctx.command_dot_path.clone(),
+                            message: "'--token-format' or '--include-license' can only be used for GCE accounts.".into(),
+                        });
+                    }
                     let au: AuthorizedUserCreds = serde_json::from_value(val).map_err(|e| {
                         GcloudError::AuthError(format!("Invalid authorized_user JSON: {e}"))
                     })?;
@@ -591,14 +615,15 @@ impl AuthManager {
                     )));
                 }
                 "impersonated_service_account" => {
-                    let aud = audience.filter(|s| !s.is_empty()).ok_or_else(|| {
-                        GcloudError::CommandError {
+                    if gce_token_format.is_some() || gce_include_license {
+                        return Err(GcloudError::CommandError {
                             command: ctx.command_dot_path.clone(),
-                            message:
-                                "Must provide [--audiences] for impersonated service account credentials."
-                                    .into(),
-                        }
-                    })?;
+                            message: "'--token-format' or '--include-license' can only be used for GCE accounts.".into(),
+                        });
+                    }
+                    let aud = audience
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(CLOUDSDK_CLIENT_ID);
                     let src = val.get("source_credentials").ok_or_else(|| {
                         GcloudError::AuthError(
                             "impersonated_service_account missing source_credentials".into(),
@@ -668,11 +693,13 @@ impl AuthManager {
         if let Some(account) = ctx.account() {
             let Some(cred_json) = Self::read_stored_credential(ctx, &account)? else {
                 // Allow GCE VM metadata account if explicitly matching
+                let gce_aud = audience
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(CLOUDSDK_CLIENT_ID);
                 if check_gce
-                    && let Some(aud) = audience.filter(|s| !s.is_empty())
                     && let Ok(tok) = Self::fetch_metadata_identity_token_for(
                         &account,
-                        aud,
+                        gce_aud,
                         gce_token_format,
                         gce_include_license,
                     )
@@ -688,17 +715,39 @@ impl AuthManager {
             })?;
             let cred_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
             if cred_type == "service_account" {
-                let aud = audience.filter(|s| !s.is_empty()).ok_or_else(|| {
-                    GcloudError::CommandError {
+                if include_email {
+                    return Err(GcloudError::CommandError {
                         command: ctx.command_dot_path.clone(),
-                        message: "Must provide [--audiences] for service account credentials."
-                            .into(),
-                    }
-                })?;
+                        message: "Invalid account type for '--include-email'. Can only be used for impersonated accounts or GCE accounts.".into(),
+                    });
+                }
+                if gce_token_format.is_some() || gce_include_license {
+                    return Err(GcloudError::CommandError {
+                        command: ctx.command_dot_path.clone(),
+                        message: "'--token-format' or '--include-license' can only be used for GCE accounts.".into(),
+                    });
+                }
+                let aud = audience
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(CLOUDSDK_CLIENT_ID);
                 let sa: ServiceAccountKey = serde_json::from_value(val).map_err(|e| {
                     GcloudError::AuthError(format!("Invalid service account JSON: {e}"))
                 })?;
                 return Self::exchange_service_account_id_token(ctx, http, &sa, aud);
+            }
+            if include_email {
+                return Err(GcloudError::CommandError {
+                    command: ctx.command_dot_path.clone(),
+                    message: "Invalid account type for '--include-email'. Can only be used for impersonated accounts or GCE accounts.".into(),
+                });
+            }
+            if gce_token_format.is_some() || gce_include_license {
+                return Err(GcloudError::CommandError {
+                    command: ctx.command_dot_path.clone(),
+                    message:
+                        "'--token-format' or '--include-license' can only be used for GCE accounts."
+                            .into(),
+                });
             }
             // Authorized user: check cached id_token first, then refresh via OAuth2 token endpoint
             if let Some(id_tok) = Self::read_cached_id_token(ctx, &account)?
@@ -731,10 +780,12 @@ impl AuthManager {
             )));
         }
         // 4. GCE metadata server (standard gcloud CLI never falls back to ADC / GOOGLE_APPLICATION_CREDENTIALS)
+        let gce_aud = audience
+            .filter(|s| !s.is_empty())
+            .unwrap_or(CLOUDSDK_CLIENT_ID);
         if check_gce
-            && let Some(aud) = audience.filter(|s| !s.is_empty())
             && let Ok(tok) =
-                Self::fetch_metadata_identity_token(aud, gce_token_format, gce_include_license)
+                Self::fetch_metadata_identity_token(gce_aud, gce_token_format, gce_include_license)
         {
             return Ok(tok);
         }
@@ -1456,9 +1507,17 @@ impl AuthManager {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
+        // Upstream `HandleUniverseDomainConflict`: a key file omitting `universe_domain` belongs to
+        // `googleapis.com`, NEVER silently re-tagged to the active non-default `core/universe_domain`.
         let effective_universe = cred_universe
             .clone()
-            .unwrap_or_else(|| ctx.universe_domain());
+            .unwrap_or_else(|| "googleapis.com".to_string());
+        let configured_universe = ctx.universe_domain();
+        if configured_universe != effective_universe {
+            eprintln!(
+                "WARNING: The universe domain of the credential [{effective_universe}] does not match the current core/universe_domain [{configured_universe}]."
+            );
+        }
         let db_path = Self::credentials_db_path(ctx);
         let db_key = Self::format_db_account_id_for_universe(account, &effective_universe);
         let conn = Self::init_credentials_db(&db_path)?;
@@ -1558,7 +1617,12 @@ impl AuthManager {
             let res: std::result::Result<String, _> = conn.query_row(
                 "SELECT value FROM credentials WHERE account_id = ?1",
                 rusqlite::params![cid],
-                |row| row.get(0),
+                |row| match row.get_ref(0)? {
+                    rusqlite::types::ValueRef::Text(b) | rusqlite::types::ValueRef::Blob(b) => {
+                        Ok(String::from_utf8_lossy(b).into_owned())
+                    }
+                    _ => Err(rusqlite::Error::InvalidQuery),
+                },
             );
             if let Ok(raw) = res {
                 let parsed: serde_json::Value =
@@ -2000,60 +2064,91 @@ impl AuthManager {
                 .filter(|s| !s.is_empty());
 
             let parse_exec_response = |out_json: &Value, require_exp: bool| -> Result<String> {
-                let ver = out_json.get("version").and_then(|v| v.as_i64());
-                if ver.is_some_and(|v| v != 1) {
+                let ver = out_json
+                    .get("version")
+                    .and_then(|v| v.as_i64())
+                    .ok_or_else(|| {
+                        GcloudError::AuthError(
+                            "The executable response is missing the version field.".into(),
+                        )
+                    })?;
+                if ver != 1 {
                     return Err(GcloudError::AuthError(format!(
-                        "Unsupported external_account executable response version: {}",
-                        ver.unwrap()
+                        "Executable returned unsupported version {ver}."
                     )));
                 }
-                if out_json.get("success").and_then(|v| v.as_bool()) != Some(true) {
-                    let msg = out_json
-                        .get("message")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("executable returned success=false");
+                let success = out_json
+                    .get("success")
+                    .and_then(|v| v.as_bool())
+                    .ok_or_else(|| {
+                        GcloudError::AuthError(
+                            "The executable response is missing the success field.".into(),
+                        )
+                    })?;
+                if !success {
+                    let Some(code) = out_json.get("code") else {
+                        return Err(GcloudError::AuthError(
+                            "Error code and message fields are required in the response.".into(),
+                        ));
+                    };
+                    let Some(msg) = out_json.get("message").and_then(|v| v.as_str()) else {
+                        return Err(GcloudError::AuthError(
+                            "Error code and message fields are required in the response.".into(),
+                        ));
+                    };
                     return Err(GcloudError::AuthError(format!(
-                        "external_account executable error: {msg}"
+                        "Executable returned unsuccessful response: code: {code}, message: {msg}."
                     )));
                 }
                 let exp_opt = out_json.get("expiration_time").and_then(|v| v.as_i64());
-                if require_exp && exp_opt.is_none() {
-                    return Err(GcloudError::AuthError(
-                        "external_account executable output_file response missing expiration_time"
-                            .into(),
-                    ));
-                }
                 if let Some(exp) = exp_opt
                     && exp <= Utc::now().timestamp()
                 {
                     return Err(GcloudError::AuthError(
-                        "external_account executable token is expired".into(),
+                        "The token returned by the executable is expired.".into(),
                     ));
                 }
-                let resp_tt = out_json.get("token_type").and_then(|v| v.as_str());
-                if resp_tt == Some("urn:ietf:params:oauth:token-type:saml2") {
-                    out_json
+                let resp_tt = out_json
+                    .get("token_type")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| {
+                        GcloudError::AuthError(
+                            "The executable response is missing the token_type field.".into(),
+                        )
+                    })?;
+                let tok = match resp_tt {
+                    "urn:ietf:params:oauth:token-type:jwt"
+                    | "urn:ietf:params:oauth:token-type:id_token" => out_json
+                        .get("id_token")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| {
+                            GcloudError::AuthError(
+                                "external_account executable output missing id_token".into(),
+                            )
+                        })?
+                        .to_string(),
+                    "urn:ietf:params:oauth:token-type:saml2" => out_json
                         .get("saml_response")
                         .and_then(|v| v.as_str())
                         .ok_or_else(|| {
                             GcloudError::AuthError(
                                 "external_account executable output missing saml_response".into(),
                             )
-                        })
-                        .map(|s| s.to_string())
-                } else {
-                    out_json
-                        .get("id_token")
-                        .or_else(|| out_json.get("saml_response"))
-                        .and_then(|v| v.as_str())
-                        .ok_or_else(|| {
-                            GcloudError::AuthError(
-                                "external_account executable output missing id_token/saml_response"
-                                    .into(),
-                            )
-                        })
-                        .map(|s| s.to_string())
+                        })?
+                        .to_string(),
+                    _ => {
+                        return Err(GcloudError::AuthError(
+                            "Executable returned unsupported token type.".into(),
+                        ));
+                    }
+                };
+                if require_exp && exp_opt.is_none() {
+                    return Err(GcloudError::AuthError(
+                        "external_account executable output_file response missing expiration_time"
+                            .into(),
+                    ));
                 }
+                Ok(tok)
             };
 
             let cached_from_output_file = output_file
@@ -2074,6 +2169,13 @@ impl AuthManager {
                         "external_account executable command is empty".into(),
                     ));
                 }
+                let imp_email = val
+                    .get("service_account_impersonation_url")
+                    .and_then(|v| v.as_str())
+                    .and_then(|imp| imp.split("/serviceAccounts/").nth(1))
+                    .and_then(|sa_part| sa_part.split(':').next())
+                    .filter(|email| !email.is_empty())
+                    .map(ToString::to_string);
                 let mut cmd = std::process::Command::new(&argv[0]);
                 cmd.args(&argv[1..])
                     .env("GOOGLE_EXTERNAL_ACCOUNT_AUDIENCE", audience)
@@ -2082,23 +2184,38 @@ impl AuthManager {
                     .env("GOOGLE_EXTERNAL_ACCOUNT_REVOKE", "0")
                     .stdout(std::process::Stdio::piped())
                     .stderr(std::process::Stdio::piped());
+                if let Some(ref email) = imp_email {
+                    cmd.env("GOOGLE_EXTERNAL_ACCOUNT_IMPERSONATED_EMAIL", email);
+                    cmd.env("GOOGLE_EXTERNAL_ACCOUNT_ID", email);
+                } else if let Some(acct) = ctx.account() {
+                    cmd.env("GOOGLE_EXTERNAL_ACCOUNT_ID", acct);
+                }
                 if let Some(of) = output_file {
                     cmd.env("GOOGLE_EXTERNAL_ACCOUNT_OUTPUT_FILE", of);
-                }
-                if let Some(imp) = val
-                    .get("service_account_impersonation_url")
-                    .and_then(|v| v.as_str())
-                    && let Some(sa_part) = imp.split("/serviceAccounts/").nth(1)
-                    && let Some(email) = sa_part.split(':').next()
-                    && !email.is_empty()
-                {
-                    cmd.env("GOOGLE_EXTERNAL_ACCOUNT_IMPERSONATED_EMAIL", email);
                 }
                 let mut child = cmd.spawn().map_err(|e| {
                     GcloudError::AuthError(format!(
                         "Failed to run external_account executable [{cmd_str}]: {e}"
                     ))
                 })?;
+                // Drain stdout and stderr concurrently on reader threads so >64 KiB output
+                // can never deadlock the child pipe while polling with `timeout_ms`.
+                let stdout_handle = child.stdout.take().map(|mut out| {
+                    std::thread::spawn(move || {
+                        use std::io::Read;
+                        let mut buf = Vec::new();
+                        let _ = out.read_to_end(&mut buf);
+                        buf
+                    })
+                });
+                let stderr_handle = child.stderr.take().map(|mut err| {
+                    std::thread::spawn(move || {
+                        use std::io::Read;
+                        let mut buf = Vec::new();
+                        let _ = err.read_to_end(&mut buf);
+                        buf
+                    })
+                });
                 let deadline =
                     std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
                 let status = loop {
@@ -2108,6 +2225,12 @@ impl AuthManager {
                             if std::time::Instant::now() >= deadline {
                                 let _ = child.kill();
                                 let _ = child.wait();
+                                if let Some(h) = stdout_handle {
+                                    let _ = h.join();
+                                }
+                                if let Some(h) = stderr_handle {
+                                    let _ = h.join();
+                                }
                                 return Err(GcloudError::AuthError(format!(
                                     "external_account executable timed out after {timeout_ms}ms"
                                 )));
@@ -2121,22 +2244,45 @@ impl AuthManager {
                         }
                     }
                 };
+                let stdout_bytes = stdout_handle
+                    .and_then(|h| h.join().ok())
+                    .unwrap_or_default();
+                let stderr_bytes = stderr_handle
+                    .and_then(|h| h.join().ok())
+                    .unwrap_or_default();
                 if !status.success() {
+                    let err_msg = String::from_utf8_lossy(&stderr_bytes);
                     return Err(GcloudError::AuthError(format!(
-                        "external_account executable failed with status {status}"
+                        "external_account executable failed with status {status}: {err_msg}"
                     )));
                 }
-                use std::io::Read;
-                let mut stdout_bytes = Vec::new();
-                if let Some(mut out) = child.stdout.take() {
-                    let _ = out.read_to_end(&mut stdout_bytes);
-                }
-                let out_json: Value = serde_json::from_slice(&stdout_bytes).map_err(|e| {
-                    GcloudError::AuthError(format!(
-                        "Failed to parse external_account executable JSON output: {e}"
-                    ))
-                })?;
-                parse_exec_response(&out_json, output_file.is_some())?
+                // Match `pluggable.py:233-239`: parse stdout if non-empty; otherwise fall back to
+                // reading `output_file` written by the executable. Fresh runs do NOT require
+                // `expiration_time`.
+                let out_json: Value = if !stdout_bytes.iter().all(|b| b.is_ascii_whitespace()) {
+                    serde_json::from_slice(&stdout_bytes).map_err(|e| {
+                        GcloudError::AuthError(format!(
+                            "Failed to parse external_account executable JSON output: {e}"
+                        ))
+                    })?
+                } else if let Some(of) = output_file {
+                    let file_raw = fs::read_to_string(of).map_err(|e| {
+                        GcloudError::AuthError(format!(
+                            "Failed to read external_account executable output_file [{of}]: {e}"
+                        ))
+                    })?;
+                    serde_json::from_str(&file_raw).map_err(|e| {
+                        GcloudError::AuthError(format!(
+                            "Failed to parse external_account executable output_file JSON: {e}"
+                        ))
+                    })?
+                } else {
+                    return Err(GcloudError::AuthError(
+                        "Failed to parse external_account executable JSON output: empty output"
+                            .into(),
+                    ));
+                };
+                parse_exec_response(&out_json, false)?
             }
         } else {
             return Err(GcloudError::AuthError(
@@ -2183,15 +2329,35 @@ impl AuthManager {
             ("subject_token", subject_token),
             ("subject_token_type", subject_token_type.to_string()),
         ];
-        if let Some(wf) = val
-            .get("workforce_pool_user_project")
+        let client_id = val
+            .get("client_id")
             .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty());
+        let client_secret = val
+            .get("client_secret")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty());
+        let has_client_auth = client_id.is_some() && client_secret.is_some();
+        // Match `external_account.py:505` + `sts.py:158`: omit `options` when client_id is set,
+        // and pre-quote the Python-style JSON string before form-encoding when `options` is sent.
+        if !has_client_auth
+            && let Some(wf) = val
+                .get("workforce_pool_user_project")
+                .and_then(|v| v.as_str())
             && !wf.is_empty()
         {
-            form_pairs.push((
-                "options",
-                serde_json::json!({ "userProject": wf }).to_string(),
-            ));
+            const QUOTE_SET: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+                .remove(b'-')
+                .remove(b'.')
+                .remove(b'_')
+                .remove(b'~')
+                .remove(b'/');
+            let py_json = format!(
+                "{{\"userProject\": {}}}",
+                serde_json::to_string(wf).unwrap_or_else(|_| format!("\"{wf}\""))
+            );
+            let pre_quoted = percent_encoding::utf8_percent_encode(&py_json, QUOTE_SET).to_string();
+            form_pairs.push(("options", pre_quoted));
         }
         let form_refs: Vec<(&str, &str)> =
             form_pairs.iter().map(|(k, v)| (*k, v.as_str())).collect();
@@ -2199,6 +2365,10 @@ impl AuthManager {
         let mut sts_hdrs = IndexMap::new();
         sts_hdrs.insert("user-agent".into(), ctx.build_user_agent());
         sts_hdrs.insert("accept".into(), "application/json".into());
+        if let (Some(cid), Some(csec)) = (client_id, client_secret) {
+            let b64 = base64::engine::general_purpose::STANDARD.encode(format!("{cid}:{csec}"));
+            sts_hdrs.insert("authorization".into(), format!("Basic {b64}"));
+        }
         sts_hdrs.insert(
             "content-type".into(),
             "application/x-www-form-urlencoded".into(),
@@ -2858,15 +3028,19 @@ impl AuthManager {
             let mut hdrs = IndexMap::new();
             hdrs.insert("x-aws-ec2-metadata-token-ttl-seconds".into(), "300".into());
             hdrs.insert("user-agent".into(), ctx.build_user_agent());
-            http.execute_no_redirects(&HttpRequest {
+            let resp = http.execute_no_redirects(&HttpRequest {
                 method: "PUT".into(),
                 url: imds_url.to_string(),
                 headers: hdrs,
                 body: Vec::new(),
-            })
-            .ok()
-            .filter(|r| r.is_success())
-            .map(|r| r.text().trim().to_string())
+            })?;
+            if !resp.is_success() {
+                return Err(GcloudError::AuthError(format!(
+                    "Unable to retrieve AWS Session Token from [{imds_url}] (HTTP {}).",
+                    resp.status
+                )));
+            }
+            Some(resp.text().trim().to_string())
         } else {
             None
         };
@@ -2974,7 +3148,26 @@ impl AuthManager {
         } else {
             parsed.path()
         };
-        let canonical_query = parsed.query().unwrap_or("");
+        const SIGV4_QUERY_SET: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+            .remove(b'-')
+            .remove(b'.')
+            .remove(b'_')
+            .remove(b'~');
+        let mut canon_pairs: Vec<(String, String)> = parsed
+            .query_pairs()
+            .map(|(k, v)| {
+                (
+                    percent_encoding::utf8_percent_encode(&k, SIGV4_QUERY_SET).to_string(),
+                    percent_encoding::utf8_percent_encode(&v, SIGV4_QUERY_SET).to_string(),
+                )
+            })
+            .collect();
+        canon_pairs.sort();
+        let canonical_query = canon_pairs
+            .into_iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("&");
         let now = Utc::now();
         let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
         let date_stamp = now.format("%Y%m%d").to_string();

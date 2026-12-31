@@ -670,6 +670,20 @@ pub fn api_mutate(
     query: &[(&str, &str)],
     body: Option<&Value>,
 ) -> Result<Value> {
+    api_mutate_with_headers(ctx, method, api_name, default_base, path, query, body, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn api_mutate_with_headers(
+    ctx: &RuntimeContext,
+    method: &str,
+    api_name: &str,
+    default_base: &str,
+    path: &str,
+    query: &[(&str, &str)],
+    body: Option<&Value>,
+    extra_headers: Option<&indexmap::IndexMap<String, String>>,
+) -> Result<Value> {
     validate_api_path(&ctx.command_dot_path, path)?;
     let http = HttpClient::from_context(ctx)?;
     let token = AuthManager::get_access_token(ctx, &http)?;
@@ -681,7 +695,7 @@ pub fn api_mutate(
     } else {
         format!("{joined}?{qs}")
     };
-    let resp = http.api_request(ctx, method, &url, Some(&token), body, None)?;
+    let resp = http.api_request(ctx, method, &url, Some(&token), body, extra_headers)?;
     if !resp.is_success() {
         return Err(format_api_error(&ctx.command_dot_path, &resp));
     }

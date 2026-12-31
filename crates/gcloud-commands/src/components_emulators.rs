@@ -128,7 +128,19 @@ pub fn dispatch_emulators(
                     detail: String::new(),
                 });
             }
-            let vars: &[&str] = match *svc {
+            let env_yaml_keys: Option<Vec<String>> = args
+                .flag("data-dir")
+                .map(|d| PathBuf::from(d).join("env.yaml"))
+                .filter(|p| p.is_file())
+                .and_then(|p| fs::read_to_string(p).ok())
+                .and_then(|raw| serde_yaml_ng::from_str::<Value>(&raw).ok())
+                .and_then(|v| v.as_object().cloned())
+                .map(|m| {
+                    let mut ks: Vec<String> = m.keys().cloned().collect();
+                    ks.sort();
+                    ks
+                });
+            let default_vars: &[&str] = match *svc {
                 "pubsub" => &["PUBSUB_EMULATOR_HOST"],
                 "firestore" => &["FIRESTORE_EMULATOR_HOST"],
                 "datastore" => &[
@@ -142,6 +154,8 @@ pub fn dispatch_emulators(
                 "spanner" => &["SPANNER_EMULATOR_HOST"],
                 _ => &[],
             };
+            let vars: Vec<String> = env_yaml_keys
+                .unwrap_or_else(|| default_vars.iter().map(|s| (*s).to_string()).collect());
             if ctx
                 .flags
                 .format
@@ -150,8 +164,8 @@ pub fn dispatch_emulators(
                 .is_some_and(|s| !s.is_empty())
             {
                 let mut map = serde_json::Map::new();
-                for v in vars {
-                    map.insert((*v).to_string(), serde_json::Value::Null);
+                for v in &vars {
+                    map.insert(v.clone(), serde_json::Value::Null);
                 }
                 let val = serde_json::Value::Object(map);
                 let opts = make_display_options(ctx, "config[unset]");
@@ -249,13 +263,18 @@ fn components_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Command
             } else {
                 Value::Null
             };
+            let latest_ver: Value = if only_local {
+                Value::Null
+            } else {
+                json!(ctx.sdk_version)
+            };
             json!({
                 "current_version_string": current_ver,
                 "gdu_only": false,
                 "id": c.id,
                 "is_configuration": false,
                 "is_hidden": false,
-                "latest_version_string": ctx.sdk_version,
+                "latest_version_string": latest_ver,
                 "name": c.display_name,
                 "platform": {
                     "architecture": {
@@ -282,11 +301,11 @@ fn components_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Command
     }
     cols.push("name:label=Name");
     if show_versions {
-        cols.push("current_version_string:label=Installed");
-        cols.push("latest_version_string:label=Latest");
+        cols.push("current_version_string:align=right:label=Installed");
+        cols.push("latest_version_string:align=right:label=Latest");
     }
     cols.push("id:label=ID");
-    cols.push("size:label=Size");
+    cols.push("size.size(zero=\"\",min=1048576):align=right:label=Size");
     if show_platform {
         cols.push("platform.architecture.id:label=ARCHITECTURE");
         cols.push("platform.operating_system.id:label=OPERATING_SYSTEM");
@@ -296,10 +315,17 @@ fn components_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Command
     let stdout = format_list(items, &opts);
     let stderr = if ctx.user_output_enabled() {
         if only_local {
-            format!(
-                "\nYour current Google Cloud CLI version is: {}\n",
-                ctx.sdk_version
-            )
+            if ctx.flags.format.is_none() {
+                format!(
+                    "\nYour current Google Cloud CLI version is: {}\n\nTo install or remove components at your current Google Cloud CLI version [{}], run:\n  $ gcloud components install COMPONENT_ID\n  $ gcloud components remove COMPONENT_ID\n\nTo update your Google Cloud CLI installation to the latest version [{}], run:\n  $ gcloud components update\n\n",
+                    ctx.sdk_version, ctx.sdk_version, ctx.sdk_version
+                )
+            } else {
+                format!(
+                    "\nYour current Google Cloud CLI version is: {}\n",
+                    ctx.sdk_version
+                )
+            }
         } else if ctx.flags.format.is_none() {
             format!(
                 "\nYour current Google Cloud CLI version is: {}\nThe latest available version is: {}\n\nTo install or remove components at your current Google Cloud CLI version [{}], run:\n  $ gcloud components install COMPONENT_ID\n  $ gcloud components remove COMPONENT_ID\n\nTo update your Google Cloud CLI installation to the latest version [{}], run:\n  $ gcloud components update\n\n",

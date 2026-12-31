@@ -74,7 +74,10 @@ pub fn dispatch_tasks(
                 "queues",
                 "pageToken",
             )?;
-            let opts = make_display_options(ctx, "table(name.basename():label=QUEUE_NAME, state)");
+            let opts = make_display_options(
+                ctx,
+                "table(name.basename():label=QUEUE_NAME, state, rateLimits.maxConcurrentDispatches:label=MAX_NUM_OF_TASKS, rateLimits.maxDispatchesPerSecond:label='MAX_RATE (/sec)', retryConfig.maxAttempts:label=MAX_ATTEMPTS)",
+            );
             Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         ["queues", "describe"] => {
@@ -255,7 +258,7 @@ pub fn dispatch_eventarc(
             if loc != "-" {
                 crate::validate_resource_id(&loc, "location")?;
             }
-            let items = api_list_paginated(
+            let mut items = api_list_paginated(
                 ctx,
                 "eventarc",
                 EVENTARC_V1,
@@ -264,9 +267,64 @@ pub fn dispatch_eventarc(
                 "triggers",
                 "pageToken",
             )?;
+            if ctx.flags.format.is_none() {
+                for item in &mut items {
+                    let ev_type = item
+                        .get("eventFilters")
+                        .and_then(|v| v.as_array())
+                        .and_then(|arr| {
+                            arr.iter().find_map(|f| {
+                                if f.get("attribute").and_then(|a| a.as_str()) == Some("type") {
+                                    f.get("value").and_then(|v| v.as_str()).map(str::to_string)
+                                } else {
+                                    None
+                                }
+                            })
+                        })
+                        .unwrap_or_default();
+                    let dest = if let Some(cr) = item.pointer("/destination/cloudRun") {
+                        let svc = cr.get("service").and_then(|v| v.as_str()).unwrap_or("");
+                        format!("Cloud Run service: {svc}")
+                    } else if let Some(cf) = item
+                        .pointer("/destination/cloudFunction")
+                        .and_then(|v| v.as_str())
+                    {
+                        format!("Cloud Function: {}", cf.rsplit('/').next().unwrap_or(cf))
+                    } else if let Some(wf) = item
+                        .pointer("/destination/workflow")
+                        .and_then(|v| v.as_str())
+                    {
+                        format!("Workflow: {}", wf.rsplit('/').next().unwrap_or(wf))
+                    } else if let Some(gke) = item.pointer("/destination/gke") {
+                        let svc = gke.get("service").and_then(|v| v.as_str()).unwrap_or("");
+                        format!("GKE service: {svc}")
+                    } else if let Some(uri) = item
+                        .pointer("/destination/httpEndpoint/uri")
+                        .and_then(|v| v.as_str())
+                    {
+                        format!("HTTP endpoint: {uri}")
+                    } else {
+                        String::new()
+                    };
+                    let active = if item
+                        .get("conditions")
+                        .and_then(|v| v.as_object())
+                        .is_none_or(|m| m.is_empty())
+                    {
+                        "Yes"
+                    } else {
+                        "No"
+                    };
+                    if let Some(obj) = item.as_object_mut() {
+                        obj.insert("__type".into(), serde_json::json!(ev_type));
+                        obj.insert("__destination".into(), serde_json::json!(dest));
+                        obj.insert("__active".into(), serde_json::json!(active));
+                    }
+                }
+            }
             let opts = make_display_options(
                 ctx,
-                "table(name.basename():label=NAME, eventFilters.filter(attribute:type).value:label=TYPE, name.segment(3):label=LOCATION)",
+                "table(name.basename():label=NAME, __type:label=TYPE, __destination:label=DESTINATION, __active:label=ACTIVE, name.segment(3):label=LOCATION)",
             );
             Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
@@ -290,7 +348,10 @@ pub fn dispatch_eventarc(
                 "channels",
                 "pageToken",
             )?;
-            let opts = make_display_options(ctx, "table(name.basename():label=NAME, state)");
+            let opts = make_display_options(
+                ctx,
+                "table(name.basename():label=INSTANCE_NAME, name.segment(3):label=REGION, authorizedNetwork.basename():label=NETWORK, nodeCount:label=NODE_COUNT, nodeConfig.cpuCount:label=NODE_CPU, nodeConfig.memorySizeMb:label=NODE_MB, memcacheVersion:label=MEMCACHED_VERSION, state:label=STATUS, createTime.date():label=CREATE_TIME, updateTime.date():label=UPDATE_TIME)",
+            );
             Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         _ => Ok(None),
@@ -328,7 +389,7 @@ pub fn dispatch_redis(
             )?;
             let opts = make_display_options(
                 ctx,
-                "table(name.basename():label=INSTANCE_NAME, name.segment(3):label=REGION, redisVersion:label=VERSION, tier, memorySizeGb:label=SIZE_GB, host, port, state:label=STATUS)",
+                "table(name.basename():label=INSTANCE_NAME, redisVersion:label=VERSION, name.segment(3):label=REGION, tier, memorySizeGb:label=SIZE_GB, host, port, authorizedNetwork.basename():label=NETWORK, reservedIpRange:label=RESERVED_IP, state:label=STATUS, createTime.date():label=CREATE_TIME)",
             );
             Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
@@ -386,7 +447,10 @@ pub fn dispatch_memcache(
                 "instances",
                 "pageToken",
             )?;
-            let opts = make_display_options(ctx, "table(name.basename():label=NAME, state)");
+            let opts = make_display_options(
+                ctx,
+                "table(name.basename():label=INSTANCE_NAME, name.segment(3):label=REGION, authorizedNetwork.basename():label=NETWORK, nodeCount:label=NODE_COUNT, nodeConfig.cpuCount:label=NODE_CPU, nodeConfig.memorySizeMb:label=NODE_MB, memcacheVersion:label=MEMCACHED_VERSION, state:label=STATUS, createTime.date():label=CREATE_TIME, updateTime.date():label=UPDATE_TIME)",
+            );
             Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         _ => Ok(None),
@@ -425,7 +489,7 @@ pub fn dispatch_filestore(
             )?;
             let opts = make_display_options(
                 ctx,
-                "table(name.basename():label=INSTANCE_NAME, name.segment(3):label=LOCATION, tier, state)",
+                "table(name.basename():label=INSTANCE_NAME, name.segment(3):label=LOCATION, tier, fileShares[0].capacityGb:label=CAPACITY_GB, fileShares[0].name:label=FILE_SHARE_NAME, networks[0].ipAddresses[0]:label=IP_ADDRESS, state, createTime.date():label=CREATE_TIME)",
             );
             Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
@@ -550,7 +614,7 @@ pub fn dispatch_app(
                         "appengine",
                         APPENGINE_V1,
                         &format!("v1/apps/{project}/services"),
-                        &[("alt", "json")],
+                        &[("alt", "json"), ("pageSize", "100")],
                         "services",
                         "pageToken",
                     )?;
@@ -561,6 +625,7 @@ pub fn dispatch_app(
                         })
                         .collect()
                 };
+            let hide_no_traffic = args.bool_flag("hide-no-traffic");
             let mut items = Vec::new();
             for (sid, svc_obj) in services_info {
                 let allocs = svc_obj
@@ -571,7 +636,7 @@ pub fn dispatch_app(
                     "appengine",
                     APPENGINE_V1,
                     &format!("v1/apps/{project}/services/{sid}/versions"),
-                    &[("alt", "json")],
+                    &[("alt", "json"), ("pageSize", "100")],
                     "versions",
                     "pageToken",
                 )?;
@@ -581,22 +646,44 @@ pub fn dispatch_app(
                         .and_then(|m| m.get(vid))
                         .and_then(|x| x.as_f64())
                         .unwrap_or(0.0);
+                    if hide_no_traffic && split == 0.0 {
+                        continue;
+                    }
                     let deployed = v
                         .get("createTime")
                         .cloned()
                         .unwrap_or(serde_json::Value::Null);
-                    items.push(serde_json::json!({
+                    let deployed_local = deployed
+                        .as_str()
+                        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                        .map(|dt| {
+                            dt.with_timezone(&chrono::Local)
+                                .format("%Y-%m-%dT%H:%M:%S%:z")
+                                .to_string()
+                        })
+                        .unwrap_or_else(|| "-".to_string());
+                    let mut entry = serde_json::json!({
                         "service": sid,
                         "id": vid,
                         "traffic_split": split,
                         "last_deployed_time": deployed,
                         "version": v,
-                    }));
+                    });
+                    if ctx.flags.format.is_none()
+                        && let Some(obj) = entry.as_object_mut()
+                    {
+                        obj.insert(
+                            "__traffic_split".into(),
+                            serde_json::json!(format!("{split:.2}")),
+                        );
+                        obj.insert("__last_deployed".into(), serde_json::json!(deployed_local));
+                    }
+                    items.push(entry);
                 }
             }
             let opts = make_display_options(
                 ctx,
-                "table(service, version.id:label=VERSION.ID, traffic_split.format('{0:.2f}'):label=TRAFFIC_SPLIT, last_deployed_time.date('%Y-%m-%dT%H:%M:%S%Oz', undefined='-'):label=LAST_DEPLOYED, version.servingStatus:label=SERVING_STATUS)",
+                "table(service, version.id:label=VERSION.ID, __traffic_split:label=TRAFFIC_SPLIT, __last_deployed:label=LAST_DEPLOYED, version.servingStatus:label=SERVING_STATUS)",
             );
             Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
@@ -821,10 +908,8 @@ For detailed information on this command and its flags, run:
                         .rsplit('/')
                         .next()
                         .unwrap_or("");
-                    let etag = p
-                        .get("etag")
-                        .or_else(|| p.get("spec").and_then(|s| s.get("etag")))
-                        .cloned();
+                    // Upstream `surface/org_policies/list.py:115`: strictly top-level `policy.etag`.
+                    let etag = p.get("etag").cloned();
                     let mut bool_policy = "-";
                     let mut list_policy = "-";
                     for spec_key in ["spec", "dryRunSpec"] {
@@ -909,7 +994,10 @@ For detailed information on this command and its flags, run:
                 "caPools",
                 "pageToken",
             )?;
-            let opts = make_display_options(ctx, "table(name.basename():label=NAME, tier)");
+            let opts = make_display_options(
+                ctx,
+                "table(name.basename():label=NAME, name.segment(3):label=LOCATION, tier)",
+            );
             Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         ("endpoints", ["services", "list"]) => {
@@ -923,7 +1011,10 @@ For detailed information on this command and its flags, run:
                 "services",
                 "pageToken",
             )?;
-            let opts = make_display_options(ctx, "table(serviceName:label=NAME)");
+            let opts = make_display_options(
+                ctx,
+                "table(serviceName:label=NAME, serviceConfig.title:label=TITLE)",
+            );
             Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         ("api-gateway", ["apis", "list"]) => {
@@ -940,7 +1031,7 @@ For detailed information on this command and its flags, run:
             )?;
             let opts = make_display_options(
                 ctx,
-                "table(name.basename():label=API_ID, displayName, state)",
+                "table(name.basename():label=API_ID, displayName, managedService, state, createTime)",
             );
             Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }

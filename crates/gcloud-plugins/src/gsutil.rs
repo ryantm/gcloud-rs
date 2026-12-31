@@ -544,18 +544,19 @@ fn execute_gsutil(
                     })
                     .unwrap_or(0);
                 if ls_full {
-                    out.push_str(&format_gsutil_stat_object(&uri, o));
+                    out.push_str(&format_gsutil_stat_object(&uri, o, true));
                 } else if ls_long {
                     let sz_s = if ls_human {
                         format_gsutil_human_bytes(sz)
                     } else {
                         sz.to_string()
                     };
-                    let ts = o
-                        .get("updated")
-                        .or_else(|| o.get("timeCreated"))
+                    let raw_ts = o
+                        .get("timeCreated")
+                        .or_else(|| o.get("updated"))
                         .and_then(|v| v.as_str())
                         .unwrap_or("");
+                    let ts = format_gsutil_ls_timestamp(raw_ts);
                     if ls_etag {
                         let et = o.get("etag").and_then(|v| v.as_str()).unwrap_or("");
                         out.push_str(&format!("{sz_s:>10}  {ts}  {uri}  etag={et}\n"));
@@ -595,13 +596,7 @@ fn execute_gsutil(
                         for b in items {
                             if let Some(n) = b.get("name").and_then(|v| v.as_str()) {
                                 if ls_full {
-                                    out.push_str(&format!("gs://{n}/ :\n"));
-                                    if let Some(sc) = b.get("storageClass").and_then(|v| v.as_str()) {
-                                        out.push_str(&format!("\tStorage class:\t\t\t{sc}\n"));
-                                    }
-                                    if let Some(loc) = b.get("location").and_then(|v| v.as_str()) {
-                                        out.push_str(&format!("\tLocation constraint:\t\t{loc}\n"));
-                                    }
+                                    out.push_str(&format_gsutil_bucket_full(n, b));
                                 } else {
                                     out.push_str(&format!("gs://{n}/\n"));
                                 }
@@ -632,13 +627,7 @@ fn execute_gsutil(
                         .and_then(|v| v.as_str())
                         .unwrap_or(b);
                     if ls_full {
-                        out.push_str(&format!("gs://{name}/ :\n"));
-                        if let Some(sc) = val.get("storageClass").and_then(|v| v.as_str()) {
-                            out.push_str(&format!("\tStorage class:\t\t\t{sc}\n"));
-                        }
-                        if let Some(loc) = val.get("location").and_then(|v| v.as_str()) {
-                            out.push_str(&format!("\tLocation constraint:\t\t{loc}\n"));
-                        }
+                        out.push_str(&format_gsutil_bucket_full(name, &val));
                     } else {
                         out.push_str(&format!("gs://{name}/\n"));
                     }
@@ -1845,7 +1834,15 @@ fn execute_gsutil(
                                     }
                                 } else {
                                     deleted += 1;
-                                    out.push_str(&format!("Removing gs://{b}/{name}...\n"));
+                                    if (all_versions || explicit_gen.is_some())
+                                        && let Some(ref g) = item_gen
+                                    {
+                                        out.push_str(&format!(
+                                            "Removing gs://{b}/{name}#{g}...\n"
+                                        ));
+                                    } else {
+                                        out.push_str(&format!("Removing gs://{b}/{name}...\n"));
+                                    }
                                 }
                             }
                         }
@@ -1932,12 +1929,10 @@ fn execute_gsutil(
             Ok(Vec::new())
         }
         "stat" => {
-            let mut stat_quiet = quiet;
+            // Upstream `platform/gsutil/gslib/commands/stat.py`: `supported_sub_args=''`.
+            // Only global `-q` (before `stat`) suppresses output; subcommand `-q` is invalid.
+            let stat_quiet = quiet;
             for a in args.iter().skip(1).take_while(|a| a.as_str() != "--") {
-                if a == "-q" {
-                    stat_quiet = true;
-                    continue;
-                }
                 if a.starts_with('-') && a.len() > 1 {
                     return Err(gcloud_core::GcloudError::Message(format!(
                         "CommandException: Incorrect option(s) specified: '{a}' for stat command."
@@ -1993,7 +1988,11 @@ fn execute_gsutil(
                         }
                         let v = resp.json()?;
                         if !stat_quiet {
-                            out.push_str(&format_gsutil_stat_object(&format!("gs://{b}/{o}"), &v));
+                            out.push_str(&format_gsutil_stat_object(
+                                &format!("gs://{b}/{o}"),
+                                &v,
+                                false,
+                            ));
                         }
                     }
                     StatTarget::Wildcard(b, enc_b, pat) => {
@@ -2001,34 +2000,50 @@ fn execute_gsutil(
                             let b1 = pat.split('*').next().unwrap_or(pat);
                             b1.split('?').next().unwrap_or(b1)
                         };
-                        let mut q = vec![("alt", "json"), ("projection", "noAcl")];
-                        if !pre.is_empty() {
-                            q.push(("prefix", pre));
-                        }
-                        let qs = build_query_string(&q);
-                        let url = format!(
-                            "{}?{qs}",
-                            join_gcs_url(&base, &format!("storage/v1/b/{enc_b}/o"))
-                        );
-                        let resp = http.api_request(ctx, "GET", &url, Some(&tok), None, None)?;
-                        if !resp.is_success() {
-                            return Err(format_api_error("gsutil.stat", &resp));
-                        }
-                        let val = resp.json()?;
                         let mut matched = 0usize;
-                        if let Some(items) = val.get("items").and_then(|v| v.as_array()) {
-                            for o in items {
-                                if let Some(n) = o.get("name").and_then(|v| v.as_str())
-                                    && gs_glob_match(pat, n)
-                                {
-                                    matched += 1;
-                                    if !stat_quiet {
-                                        out.push_str(&format_gsutil_stat_object(
-                                            &format!("gs://{b}/{n}"),
-                                            o,
-                                        ));
+                        let mut page_token: Option<String> = None;
+                        let mut seen_tokens: std::collections::HashSet<String> =
+                            std::collections::HashSet::new();
+                        for _page in 0..10_000usize {
+                            let mut q = vec![("alt", "json"), ("projection", "noAcl")];
+                            if !pre.is_empty() {
+                                q.push(("prefix", pre));
+                            }
+                            if let Some(ref pt) = page_token {
+                                q.push(("pageToken", pt.as_str()));
+                            }
+                            let qs = build_query_string(&q);
+                            let url = format!(
+                                "{}?{qs}",
+                                join_gcs_url(&base, &format!("storage/v1/b/{enc_b}/o"))
+                            );
+                            let resp =
+                                http.api_request(ctx, "GET", &url, Some(&tok), None, None)?;
+                            if !resp.is_success() {
+                                return Err(format_api_error("gsutil.stat", &resp));
+                            }
+                            let val = resp.json()?;
+                            if let Some(items) = val.get("items").and_then(|v| v.as_array()) {
+                                for o in items {
+                                    if let Some(n) = o.get("name").and_then(|v| v.as_str())
+                                        && gs_glob_match(pat, n)
+                                    {
+                                        matched += 1;
+                                        if !stat_quiet {
+                                            out.push_str(&format_gsutil_stat_object(
+                                                &format!("gs://{b}/{n}"),
+                                                o,
+                                                false,
+                                            ));
+                                        }
                                     }
                                 }
+                            }
+                            match val.get("nextPageToken").and_then(|v| v.as_str()) {
+                                Some(pt) if !pt.is_empty() && seen_tokens.insert(pt.to_string()) => {
+                                    page_token = Some(pt.to_string());
+                                }
+                                _ => break,
                             }
                         }
                         if matched == 0 {
@@ -2048,27 +2063,226 @@ fn execute_gsutil(
 }
 
 fn format_gsutil_human_bytes(bytes: u64) -> String {
-    const UNITS: &[(&str, f64)] = &[
-        ("TiB", 1099511627776.0),
-        ("GiB", 1073741824.0),
-        ("MiB", 1048576.0),
-        ("KiB", 1024.0),
+    // Exact port of `platform/gsutil/gslib/utils/unit_util.py:MakeHumanReadable`:
+    // rounds to 2 decimal places and formats with `%g %s` (no trailing `.00` / `.0`).
+    const UNITS: &[(&str, u32)] = &[
+        ("EiB", 60),
+        ("PiB", 50),
+        ("TiB", 40),
+        ("GiB", 30),
+        ("MiB", 20),
+        ("KiB", 10),
     ];
-    for (unit, div) in UNITS {
-        if (bytes as f64) >= *div {
-            return format!("{:.2} {unit}", (bytes as f64) / *div);
+    for &(unit, shift) in UNITS {
+        let div = 1u64 << shift;
+        if bytes >= div {
+            let rounded = ((bytes as f64 / div as f64) * 100.0).round() / 100.0;
+            let mut s = format!("{rounded:.2}");
+            if s.contains('.') {
+                while s.ends_with('0') {
+                    s.pop();
+                }
+                if s.ends_with('.') {
+                    s.pop();
+                }
+            }
+            return format!("{s} {unit}");
         }
     }
     format!("{bytes} B")
 }
 
-fn format_gsutil_stat_object(uri: &str, v: &serde_json::Value) -> String {
+fn format_gsutil_ls_timestamp(raw: &str) -> String {
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(raw) {
+        return dt
+            .with_timezone(&chrono::Utc)
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
+    }
+    raw.to_string()
+}
+
+fn format_gsutil_rfc2822_gmt(raw: &str) -> String {
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(raw) {
+        return dt
+            .with_timezone(&chrono::Utc)
+            .format("%a, %d %b %Y %H:%M:%S GMT")
+            .to_string();
+    }
+    raw.to_string()
+}
+
+fn format_gsutil_bucket_full(name: &str, b: &serde_json::Value) -> String {
+    // Exact port of `platform/gsutil/gslib/commands/ls.py:_PrintBucketInfo` (ListingStyle.LONG_LONG).
+    let py_bool_opt = |v: Option<&serde_json::Value>| -> &'static str {
+        match v.and_then(|x| x.as_bool()) {
+            Some(true) => "True",
+            Some(false) => "False",
+            None => "None",
+        }
+    };
+    let present = |k: &str| -> &'static str {
+        if b.get(k).is_some_and(|v| !v.is_null()) {
+            "Present"
+        } else {
+            "None"
+        }
+    };
+    let sc = b
+        .get("storageClass")
+        .and_then(|v| v.as_str())
+        .unwrap_or("None");
+    let loc = b.get("location").and_then(|v| v.as_str()).unwrap_or("None");
+    let mut out = format!("gs://{name}/ :\n");
+    out.push_str(&format!("\tStorage class:\t\t\t{sc}\n"));
+    if let Some(lt) = b.get("locationType").and_then(|v| v.as_str()) {
+        out.push_str(&format!("\tLocation type:\t\t\t{lt}\n"));
+    }
+    out.push_str(&format!("\tLocation constraint:\t\t{loc}\n"));
+    if let Some(locs) = b
+        .pointer("/customPlacementConfig/dataLocations")
+        .and_then(|v| v.as_array())
+    {
+        let items: Vec<String> = locs
+            .iter()
+            .filter_map(|x| x.as_str().map(|s| format!("'{s}'")))
+            .collect();
+        out.push_str(&format!(
+            "\tPlacement locations:\t\t[{}]\n",
+            items.join(", ")
+        ));
+    }
+    out.push_str(&format!(
+        "\tVersioning enabled:\t\t{}\n",
+        py_bool_opt(b.pointer("/versioning/enabled"))
+    ));
+    out.push_str(&format!(
+        "\tLogging configuration:\t\t{}\n",
+        present("logging")
+    ));
+    out.push_str(&format!(
+        "\tWebsite configuration:\t\t{}\n",
+        present("website")
+    ));
+    out.push_str(&format!("\tCORS configuration: \t\t{}\n", present("cors")));
+    out.push_str(&format!(
+        "\tLifecycle configuration:\t{}\n",
+        present("lifecycle")
+    ));
+    out.push_str(&format!(
+        "\tRequester Pays enabled:\t\t{}\n",
+        py_bool_opt(b.pointer("/billing/requesterPays"))
+    ));
+    if b.get("retentionPolicy").is_some_and(|v| !v.is_null()) {
+        out.push_str("\tRetention Policy:\t\tPresent\n");
+    }
+    if let Some(eh) = b.get("defaultEventBasedHold").and_then(|v| v.as_bool()) {
+        out.push_str(&format!(
+            "\tDefault Event-Based Hold:\t{}\n",
+            if eh { "True" } else { "False" }
+        ));
+    }
+    let labels_s = if let Some(lbls) = b.get("labels").filter(|v| !v.is_null()) {
+        let pretty = serde_json::to_string_pretty(lbls).unwrap_or_else(|_| "None".into());
+        if pretty.contains('\n') {
+            format!("\n\t  {}", pretty.replace('\n', "\n\t  "))
+        } else {
+            pretty
+        }
+    } else {
+        "None".to_string()
+    };
+    out.push_str(&format!("\tLabels:\t\t\t\t{labels_s}\n"));
+    let kms = b
+        .pointer("/encryption/defaultKmsKeyName")
+        .and_then(|v| v.as_str())
+        .unwrap_or("None");
+    out.push_str(&format!("\tDefault KMS key:\t\t{kms}\n"));
+    if let Some(t) = b.get("timeCreated").and_then(|v| v.as_str()) {
+        out.push_str(&format!(
+            "\tTime created:\t\t\t{}\n",
+            format_gsutil_rfc2822_gmt(t)
+        ));
+    }
+    if let Some(t) = b.get("updated").and_then(|v| v.as_str()) {
+        out.push_str(&format!(
+            "\tTime updated:\t\t\t{}\n",
+            format_gsutil_rfc2822_gmt(t)
+        ));
+    }
+    if let Some(mg) = b.get("metageneration").and_then(|v| {
+        v.as_str()
+            .map(|s| s.to_string())
+            .or_else(|| v.as_i64().map(|n| n.to_string()))
+    }) {
+        out.push_str(&format!("\tMetageneration:\t\t\t{mg}\n"));
+    }
+    if let Some(bpo) = b
+        .pointer("/iamConfiguration/bucketPolicyOnly/enabled")
+        .or_else(|| b.pointer("/iamConfiguration/uniformBucketLevelAccess/enabled"))
+        .and_then(|v| v.as_bool())
+    {
+        out.push_str(&format!(
+            "\tBucket Policy Only enabled:\t{}\n",
+            if bpo { "True" } else { "False" }
+        ));
+    }
+    if b.pointer("/autoclass/enabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+        && let Some(tt) = b.pointer("/autoclass/toggleTime").and_then(|v| v.as_str())
+    {
+        let date_s = chrono::DateTime::parse_from_rfc3339(tt)
+            .map(|dt| {
+                dt.with_timezone(&chrono::Utc)
+                    .format("%a, %d %b %Y")
+                    .to_string()
+            })
+            .unwrap_or_else(|_| tt.to_string());
+        out.push_str(&format!("\tAutoclass:\t\t\tEnabled on {date_s}\n"));
+    }
+    if let Some(pap) = b
+        .pointer("/iamConfiguration/publicAccessPrevention")
+        .and_then(|v| v.as_str())
+    {
+        out.push_str(&format!("\tPublic access prevention:\t{pap}\n"));
+    }
+    if let Some(rpo) = b.get("rpo").and_then(|v| v.as_str()) {
+        out.push_str(&format!("\tRPO:\t\t\t\t{rpo}\n"));
+    }
+    if let Some(pzs) = b.get("satisfiesPZS").and_then(|v| v.as_bool())
+        && pzs
+    {
+        out.push_str("\tSatisfies PZS:\t\t\tTrue\n");
+    }
+    let acl_s = b
+        .get("acl")
+        .filter(|v| !v.is_null())
+        .map(|v| serde_json::to_string(v).unwrap_or_else(|_| "[]".into()))
+        .unwrap_or_else(|| "[]".into());
+    let dacl_s = b
+        .get("defaultObjectAcl")
+        .filter(|v| !v.is_null())
+        .map(|v| serde_json::to_string(v).unwrap_or_else(|_| "[]".into()))
+        .unwrap_or_else(|| "[]".into());
+    out.push_str(&format!("\tACL:\t\t\t\t{acl_s}\n"));
+    out.push_str(&format!("\tDefault ACL:\t\t\t{dacl_s}\n"));
+    out
+}
+
+fn format_gsutil_stat_object(uri: &str, v: &serde_json::Value, incl_acl: bool) -> String {
     let mut out = format!("{uri}:\n");
     if let Some(t) = v.get("timeCreated").and_then(|x| x.as_str()) {
-        out.push_str(&format!("    Creation time:          {t}\n"));
+        out.push_str(&format!(
+            "    Creation time:          {}\n",
+            format_gsutil_rfc2822_gmt(t)
+        ));
     }
     if let Some(t) = v.get("updated").and_then(|x| x.as_str()) {
-        out.push_str(&format!("    Update time:            {t}\n"));
+        out.push_str(&format!(
+            "    Update time:            {}\n",
+            format_gsutil_rfc2822_gmt(t)
+        ));
     }
     if let Some(sc) = v.get("storageClass").and_then(|x| x.as_str()) {
         out.push_str(&format!("    Storage class:          {sc}\n"));
@@ -2108,11 +2322,13 @@ fn format_gsutil_stat_object(uri: &str, v: &serde_json::Value) -> String {
     }) {
         out.push_str(&format!("    Metageneration:         {mg}\n"));
     }
-    if let Some(acl) = v.get("acl").filter(|x| !x.is_null()) {
-        out.push_str(&format!(
-            "    ACL:                    {}\n",
-            serde_json::to_string(acl).unwrap_or_default()
-        ));
+    if incl_acl {
+        let acl_s = v
+            .get("acl")
+            .filter(|x| !x.is_null())
+            .map(|acl| serde_json::to_string(acl).unwrap_or_else(|_| "[]".into()))
+            .unwrap_or_else(|| "[]".into());
+        out.push_str(&format!("    ACL:                    {acl_s}\n"));
     }
     out
 }

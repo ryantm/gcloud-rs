@@ -206,68 +206,127 @@ impl ConfigStore {
         write_res
     }
 
-    pub fn read_ini(path: &Path) -> BTreeMap<String, BTreeMap<String, String>> {
+    pub fn read_ini_strict(path: &Path) -> Result<BTreeMap<String, BTreeMap<String, String>>> {
         let mut raw_sections: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
-        let Ok(content) = fs::read_to_string(path) else {
-            return raw_sections;
+        let mut defaults: BTreeMap<String, String> = BTreeMap::new();
+        let content = match fs::read_to_string(path) {
+            Ok(c) => c,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(raw_sections),
+            Err(e) => return Err(e.into()),
         };
         let content = content.strip_prefix('\u{feff}').unwrap_or(&content);
-        let mut current_section = "core".to_string();
-        let mut last_key: Option<String> = None;
-        for raw_line in content.lines() {
+        let mut current_section: Option<String> = None;
+        let mut last_key: Option<(bool, String)> = None;
+        for (idx, raw_line) in content.lines().enumerate() {
+            let line_no = idx + 1;
             let trimmed = raw_line.trim();
             if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
                 continue;
             }
             // Indented continuation line (Python `configparser.ConfigParser` multiline values)
-            if (raw_line.starts_with(' ') || raw_line.starts_with('\t'))
-                && let Some(ref lk) = last_key
-            {
-                if let Some(val) = raw_sections
-                    .get_mut(&current_section)
-                    .and_then(|m| m.get_mut(lk))
-                {
-                    val.push('\n');
-                    val.push_str(trimmed);
+            if raw_line.starts_with(' ') || raw_line.starts_with('\t') {
+                if let Some((is_default, ref lk)) = last_key {
+                    let target_map = if is_default {
+                        Some(&mut defaults)
+                    } else {
+                        current_section
+                            .as_deref()
+                            .and_then(|s| raw_sections.get_mut(s))
+                    };
+                    if let Some(val) = target_map.and_then(|m| m.get_mut(lk)) {
+                        val.push('\n');
+                        val.push_str(trimmed);
+                    }
+                    continue;
                 }
-                continue;
+                return Err(GcloudError::Message(format!(
+                    "PropertiesParseError: Source contains parsing errors: '{}' [line {line_no}]: {:?}",
+                    path.display(),
+                    raw_line
+                )));
             }
             if trimmed.starts_with('[') && trimmed.ends_with(']') {
                 let sec = trimmed[1..trimmed.len() - 1].trim();
-                current_section = crate::properties::canonical_section(sec).to_string();
-                raw_sections.entry(current_section.clone()).or_default();
+                if sec.is_empty() {
+                    return Err(GcloudError::Message(format!(
+                        "PropertiesParseError: Source contains parsing errors: '{}' [line {line_no}]: {:?}",
+                        path.display(),
+                        raw_line
+                    )));
+                }
+                if sec == "DEFAULT" {
+                    current_section = Some("DEFAULT".to_string());
+                } else {
+                    let canon = crate::properties::canonical_section(sec).to_string();
+                    raw_sections.entry(canon.clone()).or_default();
+                    current_section = Some(canon);
+                }
                 last_key = None;
                 continue;
             }
+            let Some(ref cur_sec) = current_section else {
+                return Err(GcloudError::Message(format!(
+                    "PropertiesParseError: File contains no section headers.\nfile: '{}', line: {line_no}\n{:?}",
+                    path.display(),
+                    raw_line
+                )));
+            };
             let delim_pos = match (trimmed.find('='), trimmed.find(':')) {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (Some(a), None) => Some(a),
                 (None, Some(b)) => Some(b),
                 (None, None) => None,
             };
-            if let Some(pos) = delim_pos {
-                let k = trimmed[..pos].trim().to_ascii_lowercase();
-                let v = trimmed[pos + 1..].trim().to_string();
-                if !k.is_empty() {
-                    raw_sections
-                        .entry(current_section.clone())
-                        .or_default()
-                        .insert(k.clone(), v);
-                    last_key = Some(k);
-                }
+            let Some(pos) = delim_pos else {
+                return Err(GcloudError::Message(format!(
+                    "PropertiesParseError: Source contains parsing errors: '{}' [line {line_no}]: {:?}",
+                    path.display(),
+                    raw_line
+                )));
+            };
+            let k = trimmed[..pos].trim().to_ascii_lowercase();
+            let v = trimmed[pos + 1..].trim().to_string();
+            if k.is_empty() {
+                return Err(GcloudError::Message(format!(
+                    "PropertiesParseError: Source contains parsing errors: '{}' [line {line_no}]: {:?}",
+                    path.display(),
+                    raw_line
+                )));
+            }
+            if cur_sec == "DEFAULT" {
+                defaults.insert(k.clone(), v);
+                last_key = Some((true, k));
+            } else {
+                raw_sections
+                    .entry(cur_sec.clone())
+                    .or_default()
+                    .insert(k.clone(), v);
+                last_key = Some((false, k));
             }
         }
-        // Apply Python `ConfigParser` basic interpolation (`%(key)s`) and `%%` -> `%` unescaping
+        // Apply Python `ConfigParser` basic interpolation (`%(key)s` consulting section + [DEFAULT])
+        // and `%%` -> `%` unescaping. `[DEFAULT]` itself is omitted from returned sections.
         let mut sections: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
         for (sec, map) in &raw_sections {
             let mut resolved_map = BTreeMap::new();
             for (k, v) in map {
-                let interp = interpolate_ini_value(v, map, 0);
+                let interp = interpolate_ini_value_strict(v, map, &defaults, sec, k, 0)?;
                 resolved_map.insert(k.clone(), interp);
             }
             sections.insert(sec.clone(), resolved_map);
         }
-        sections
+        Ok(sections)
+    }
+
+    pub fn read_ini(path: &Path) -> BTreeMap<String, BTreeMap<String, String>> {
+        Self::read_ini_strict(path).unwrap_or_default()
+    }
+
+    pub fn validate_active_config_ini(&self) -> Result<()> {
+        if self.active_config_name != "NONE" && self.validate_active_config().is_ok() {
+            let _ = Self::read_ini_strict(&self.active_config_file())?;
+        }
+        Ok(())
     }
 
     pub fn write_ini(
@@ -286,8 +345,15 @@ impl ConfigStore {
             first = false;
             out.push_str(&format!("[{sec}]\n"));
             for (k, v) in props {
-                let escaped = v.replace('%', "%%");
-                out.push_str(&format!("{k} = {escaped}\n"));
+                // Match upstream `_EscapePercentSign`: skip escaping if `%%` is already present.
+                let escaped = if v.contains("%%") {
+                    v.clone()
+                } else {
+                    v.replace('%', "%%")
+                };
+                // Indent continuation lines so Python `configparser.ConfigParser` reads them back.
+                let formatted = escaped.replace('\n', "\n\t");
+                out.push_str(&format!("{k} = {formatted}\n"));
             }
         }
         let file_name = path
@@ -390,21 +456,14 @@ impl ConfigStore {
         }
 
         // 2. Environment variables: CLOUDSDK_<SECTION>_<NAME>
-        // An explicit empty env var (`CLOUDSDK_FOO_BAR=""`) clears/overrides any persisted INI,
-        // installation, or default value (matches upstream `core/properties`).
+        // Upstream `EnvironmentName` keeps section hyphens intact (e.g. CLOUDSDK_INFRA-MANAGER_LOCATION).
         let env_key = format!(
             "CLOUDSDK_{}_{}",
-            section.replace('-', "_").to_ascii_uppercase(),
+            section.to_ascii_uppercase(),
             name.to_ascii_uppercase()
         );
         if let Ok(val) = std::env::var(&env_key) {
             return Some(val);
-        }
-        if section == "infra-manager" {
-            let alias_key = format!("CLOUDSDK_INFRAMANAGER_{}", name.to_ascii_uppercase());
-            if let Ok(val) = std::env::var(&alias_key) {
-                return Some(val);
-            }
         }
 
         // 3. Active configuration INI file
@@ -427,7 +486,12 @@ impl ConfigStore {
             }
         }
 
-        // 4. Default from registry
+        // 4. Property callbacks (e.g., `metrics/agent_name` -> `GetAgentName`)
+        if section == "metrics" && name == "agent_name" {
+            return detect_ai_agent();
+        }
+
+        // 5. Default from registry
         self.registry
             .get(section, name)
             .and_then(|d| d.default)
@@ -492,17 +556,11 @@ impl ConfigStore {
 
         let env_key = format!(
             "CLOUDSDK_{}_{}",
-            section.replace('-', "_").to_ascii_uppercase(),
+            section.to_ascii_uppercase(),
             name.to_ascii_uppercase()
         );
         if let Ok(val) = std::env::var(&env_key) {
             return Some(val);
-        }
-        if section == "infra-manager" {
-            let alias_key = format!("CLOUDSDK_INFRAMANAGER_{}", name.to_ascii_uppercase());
-            if let Ok(val) = std::env::var(&alias_key) {
-                return Some(val);
-            }
         }
 
         if self.active_config_name != "NONE" && self.validate_active_config().is_ok() {
@@ -530,7 +588,8 @@ impl ConfigStore {
         command: &str,
     ) -> Result<()> {
         let sec = crate::properties::canonical_section(section);
-        if val.is_empty() || val.eq_ignore_ascii_case("none") {
+        let is_bool = self.registry.get(sec, name).is_some_and(|d| d.is_bool);
+        if is_bool && (val.is_empty() || val.eq_ignore_ascii_case("none")) {
             return Ok(());
         }
         if let Err(e) = Self::validate_ini_kv(sec, name, val) {
@@ -604,6 +663,7 @@ impl ConfigStore {
         flags: &GlobalFlags,
         command: &str,
     ) -> Result<Option<String>> {
+        self.validate_active_config_ini()?;
         let val = self.get_property(section, name, flags);
         if let Some(ref v) = val {
             self.validate_property_value(section, name, v, command)?;
@@ -646,17 +706,11 @@ impl ConfigStore {
         }
         let env_key = format!(
             "CLOUDSDK_{}_{}",
-            section.replace('-', "_").to_ascii_uppercase(),
+            section.to_ascii_uppercase(),
             name.to_ascii_uppercase()
         );
         if let Ok(v) = std::env::var(&env_key) {
             return Some((v, "ENVIRONMENT", "environment"));
-        }
-        if section == "infra-manager" {
-            let alias_key = format!("CLOUDSDK_INFRAMANAGER_{}", name.to_ascii_uppercase());
-            if let Ok(v) = std::env::var(&alias_key) {
-                return Some((v, "ENVIRONMENT", "environment"));
-            }
         }
         if self.active_config_name != "NONE" && self.validate_active_config().is_ok() {
             let ini = Self::read_ini(&self.active_config_file());
@@ -693,13 +747,11 @@ impl ConfigStore {
             || section.contains('\r')
             || name.contains('\n')
             || name.contains('\r')
-            || value.contains('\n')
             || value.contains('\r')
         {
             return Err(GcloudError::CommandError {
                 command: "gcloud.config.set".into(),
-                message: "Property sections, names, and values may not contain newline characters."
-                    .into(),
+                message: "Property sections and names may not contain newline characters.".into(),
             });
         }
         if section.is_empty()
@@ -879,7 +931,7 @@ impl ConfigStore {
         if self.active_config_name == "default" {
             self.ensure_default_config()?;
         }
-        let mut ini = Self::read_ini(&path);
+        let mut ini = Self::read_ini_strict(&path)?;
         ini.entry(section.to_string())
             .or_default()
             .insert(name.to_string(), value.to_string());
@@ -896,7 +948,7 @@ impl ConfigStore {
             message: "Unable to locate Google Cloud SDK installation directory.".into(),
         })?;
         let path = root.join("properties");
-        let mut ini = Self::read_ini(&path);
+        let mut ini = Self::read_ini_strict(&path)?;
         ini.entry(section.to_string())
             .or_default()
             .insert(name.to_string(), value.to_string());
@@ -940,7 +992,7 @@ impl ConfigStore {
                 ),
             });
         }
-        let mut ini = Self::read_ini(&path);
+        let mut ini = Self::read_ini_strict(&path)?;
         let removed = ini.get_mut(section).and_then(|m| m.remove(name)).is_some();
         if removed {
             Self::write_ini(&path, &ini)?;
@@ -1804,7 +1856,7 @@ fn get_valid_mcp_metrics_string() -> String {
 fn warn_if_env_overridden(section: &str, name: &str) {
     let env_key = format!(
         "CLOUDSDK_{}_{}",
-        section.replace('-', "_").to_ascii_uppercase(),
+        section.to_ascii_uppercase(),
         name.to_ascii_uppercase()
     );
     if let Ok(env_val) = std::env::var(&env_key)
@@ -1816,13 +1868,21 @@ fn warn_if_env_overridden(section: &str, name: &str) {
     }
 }
 
-fn interpolate_ini_value(
+fn interpolate_ini_value_strict(
     raw: &str,
     section_map: &BTreeMap<String, String>,
+    defaults: &BTreeMap<String, String>,
+    section: &str,
+    key: &str,
     depth: usize,
-) -> String {
-    if depth >= 10 || !raw.contains('%') {
-        return raw.replace("%%", "%");
+) -> Result<String> {
+    if depth >= 10 {
+        return Err(GcloudError::Message(format!(
+            "InterpolationDepthError: Recursion limit exceeded in value substitution: option '{key}' in section '{section}'"
+        )));
+    }
+    if !raw.contains('%') {
+        return Ok(raw.to_string());
     }
     let bytes = raw.as_bytes();
     let mut out = String::with_capacity(raw.len());
@@ -1839,18 +1899,33 @@ fn interpolate_ini_value(
                 && let Some(end_rel) = raw[i + 2..].find(")s")
             {
                 let ref_key = raw[i + 2..i + 2 + end_rel].to_ascii_lowercase();
-                if let Some(target) = section_map.get(&ref_key) {
-                    out.push_str(&interpolate_ini_value(target, section_map, depth + 1));
+                if let Some(target) = section_map.get(&ref_key).or_else(|| defaults.get(&ref_key)) {
+                    let resolved = interpolate_ini_value_strict(
+                        target,
+                        section_map,
+                        defaults,
+                        section,
+                        key,
+                        depth + 1,
+                    )?;
+                    out.push_str(&resolved);
                     i += 2 + end_rel + 2;
                     continue;
                 }
+                return Err(GcloudError::Message(format!(
+                    "InterpolationMissingOptionError: Bad value substitution: option '{key}' in section '{section}' contains an interpolation key '{ref_key}' which is not a valid option name."
+                )));
             }
+            return Err(GcloudError::Message(format!(
+                "InterpolationSyntaxError: '%' must be followed by '%' or '(', found: {:?}",
+                &raw[i..]
+            )));
         }
         let ch = raw[i..].chars().next().unwrap();
         out.push(ch);
         i += ch.len_utf8();
     }
-    out
+    Ok(out)
 }
 
 fn is_valid_netloc_host(host: &str) -> bool {
@@ -2042,8 +2117,8 @@ pub fn parse_duration_seconds(raw: &str, default_suffix: &str) -> std::result::R
         return Ok(sign * total);
     }
 
-    // Bare number -> use default_suffix
-    if body.chars().all(|c| c.is_ascii_digit() || c == '.') {
+    // Bare integer -> use default_suffix (matches upstream `times.ParseDuration` `int(string)`)
+    if body.chars().all(|c| c.is_ascii_digit()) {
         let val: f64 = body
             .parse()
             .map_err(|_| format!("Invalid duration [{raw}]."))?;
@@ -2092,11 +2167,10 @@ pub fn parse_duration_seconds(raw: &str, default_suffix: &str) -> std::result::R
         let val: f64 = num_buf
             .parse()
             .map_err(|_| format!("Invalid number '{num_buf}' in duration [{raw}]."))?;
-        let unit_str = if unit_buf.is_empty() {
-            default_suffix
-        } else {
-            unit_buf.as_str()
-        };
+        if unit_buf.is_empty() {
+            return Err("Duration must end with time part character.".into());
+        }
+        let unit_str = unit_buf.as_str();
         let mult = duration_unit_mult(unit_str)
             .ok_or_else(|| format!("Unknown duration unit '{unit_str}' in [{raw}]."))?;
         total += val * mult;
@@ -2105,7 +2179,9 @@ pub fn parse_duration_seconds(raw: &str, default_suffix: &str) -> std::result::R
     if !any {
         return Err(format!("Invalid duration [{raw}]."));
     }
-    Ok(sign * total)
+    // Upstream `times.ParseDuration` has microsecond resolution (`10ns` truncates to `0s`).
+    let total_us = (total * 1_000_000.0).trunc() / 1_000_000.0;
+    Ok(sign * total_us)
 }
 
 fn duration_unit_mult(unit: &str) -> Option<f64> {

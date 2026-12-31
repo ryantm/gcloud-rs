@@ -49,7 +49,7 @@ pub fn dispatch_run(
                     true,
                 ),
             };
-            let items = api_list_paginated_eager(
+            let mut items = api_list_paginated_eager(
                 ctx,
                 "run",
                 &base,
@@ -58,10 +58,35 @@ pub fn dispatch_run(
                 "items",
                 "continue",
             )?;
+            if ctx.flags.format.is_none() {
+                for item in &mut items {
+                    let conds = item
+                        .pointer("/status/conditions")
+                        .and_then(|v| v.as_array());
+                    let ready = conds.and_then(|arr| {
+                        arr.iter()
+                            .find(|c| c.get("type").and_then(|t| t.as_str()) == Some("Ready"))
+                            .or_else(|| arr.first())
+                    });
+                    let sym = match ready.and_then(|c| c.get("status").and_then(|s| s.as_str())) {
+                        Some("True") => "✔",
+                        Some("False") => "X",
+                        _ => "!",
+                    };
+                    let last_at = ready
+                        .and_then(|c| c.get("lastTransitionTime").and_then(|s| s.as_str()))
+                        .unwrap_or("")
+                        .to_string();
+                    if let Some(obj) = item.as_object_mut() {
+                        obj.insert("__ready_sym".into(), json!(sym));
+                        obj.insert("__last_deployed_at".into(), json!(last_at));
+                    }
+                }
+            }
             let default_fmt = if is_global {
-                "table(metadata.name:label=SERVICE, metadata.labels.'cloud.googleapis.com/location':label=REGION, status.url:label=URL, metadata.annotations.'serving.knative.dev/lastModifier':label='LAST DEPLOYED BY', status.conditions[0].lastTransitionTime:label='LAST DEPLOYED AT')"
+                "table(__ready_sym:label='', metadata.name:label=SERVICE, metadata.labels.'cloud.googleapis.com/location':label=REGION, status.url:label=URL, metadata.annotations.'serving.knative.dev/lastModifier':label='LAST DEPLOYED BY', __last_deployed_at:label='LAST DEPLOYED AT')"
             } else {
-                "table(metadata.name:label=SERVICE, status.url:label=URL, metadata.annotations.'serving.knative.dev/lastModifier':label='LAST DEPLOYED BY', status.conditions[0].lastTransitionTime:label='LAST DEPLOYED AT')"
+                "table(__ready_sym:label='', metadata.name:label=SERVICE, status.url:label=URL, metadata.annotations.'serving.knative.dev/lastModifier':label='LAST DEPLOYED BY', __last_deployed_at:label='LAST DEPLOYED AT')"
             };
             let opts = make_display_options(ctx, default_fmt);
             Ok(Some(format_list_with_opts(ctx, items, &opts)))
@@ -106,10 +131,10 @@ pub fn dispatch_run(
                 }
                 _ => (
                     RUN_V1.to_string(),
-                    format!("v1/projects/{project}/locations/-/jobs"),
+                    format!("apis/run.googleapis.com/v1/namespaces/{project}/jobs"),
                 ),
             };
-            let items = api_list_paginated_eager(
+            let mut items = api_list_paginated_eager(
                 ctx,
                 "run",
                 &base,
@@ -118,9 +143,50 @@ pub fn dispatch_run(
                 "items",
                 "continue",
             )?;
+            if ctx.flags.format.is_none() {
+                let fmt_run_ts = |raw: &str| -> String {
+                    chrono::DateTime::parse_from_rfc3339(raw)
+                        .map(|dt| {
+                            dt.with_timezone(&chrono::Utc)
+                                .format("%Y-%m-%d %H:%M:%S UTC")
+                                .to_string()
+                        })
+                        .unwrap_or_else(|_| raw.to_string())
+                };
+                for item in &mut items {
+                    let conds = item
+                        .pointer("/status/conditions")
+                        .and_then(|v| v.as_array());
+                    let ready = conds.and_then(|arr| {
+                        arr.iter()
+                            .find(|c| c.get("type").and_then(|t| t.as_str()) == Some("Ready"))
+                            .or_else(|| arr.first())
+                    });
+                    let sym = match ready.and_then(|c| c.get("status").and_then(|s| s.as_str())) {
+                        Some("True") => "✔",
+                        Some("False") => "X",
+                        _ => "!",
+                    };
+                    let last_run = item
+                        .pointer("/status/latestCreatedExecution/creationTimestamp")
+                        .and_then(|v| v.as_str())
+                        .map(fmt_run_ts)
+                        .unwrap_or_default();
+                    let created_at = item
+                        .pointer("/metadata/creationTimestamp")
+                        .and_then(|v| v.as_str())
+                        .map(fmt_run_ts)
+                        .unwrap_or_default();
+                    if let Some(obj) = item.as_object_mut() {
+                        obj.insert("__ready_sym".into(), json!(sym));
+                        obj.insert("__last_run_at".into(), json!(last_run));
+                        obj.insert("__created_at".into(), json!(created_at));
+                    }
+                }
+            }
             let opts = make_display_options(
                 ctx,
-                "table(metadata.name:label=JOB, metadata.labels.'cloud.googleapis.com/location':label=REGION, status.latestCreatedExecution.creationTimestamp:label='LAST RUN AT', metadata.creationTimestamp:label=CREATED, metadata.annotations.'run.googleapis.com/creator':label='CREATED BY')",
+                "table(__ready_sym:label='', metadata.name:label=JOB, metadata.labels.'cloud.googleapis.com/location':label=REGION, __last_run_at:label='LAST RUN AT', __created_at:label=CREATED, metadata.annotations.'run.googleapis.com/creator':label='CREATED BY')",
             );
             Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
@@ -167,7 +233,7 @@ pub fn dispatch_container(
                 .unwrap_or_default();
             let opts = make_display_options(
                 ctx,
-                "table(name, zone:label=LOCATION, currentMasterVersion:label=MASTER_VERSION, endpoint:label=MASTER_IP, nodeConfig.machineType:label=MACHINE_TYPE, currentNodeVersion:label=NODE_VERSION, currentNodeCount:label=NUM_NODES, status, firstof(networkConfig.stackType, 'IPV4'):label=STACK_TYPE)",
+                "table(name, zone:label=LOCATION, currentMasterVersion:label=MASTER_VERSION, endpoint:label=MASTER_IP, nodeConfig.machineType:label=MACHINE_TYPE, currentNodeVersion:label=NODE_VERSION, currentNodeCount:label=NUM_NODES, status, networkConfig.stackType.basename(undefined='IPV4'):label=STACK_TYPE)",
             );
             Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
@@ -516,11 +582,7 @@ pub fn dispatch_pubsub(
                 .is_some_and(|s| !s.is_empty())
             {
                 let opts = make_display_options(ctx, "yaml");
-                if created.len() == 1 {
-                    format_single(&created[0], &opts)
-                } else {
-                    format_list_with_opts(ctx, created, &opts).stdout
-                }
+                format_list_with_opts(ctx, created, &opts).stdout
             } else {
                 String::new()
             };
@@ -675,6 +737,7 @@ pub fn dispatch_pubsub(
                 let full =
                     full_resource(ctx, &format!("projects/{project}/subscriptions"), sub_name)?;
                 let mut body = serde_json::Map::new();
+                body.insert("name".into(), json!(full));
                 body.insert("topic".into(), json!(full_topic));
                 if let Some(ack) = parsed_ack {
                     body.insert("ackDeadlineSeconds".into(), json!(ack));
@@ -721,11 +784,7 @@ pub fn dispatch_pubsub(
             }
             let stdout = if ctx.flags.format.is_some() {
                 let opts = make_display_options(ctx, "yaml");
-                if created.len() == 1 {
-                    format_single(&created[0], &opts)
-                } else {
-                    format_list_with_opts(ctx, created, &opts).stdout
-                }
+                format_list_with_opts(ctx, created, &opts).stdout
             } else {
                 String::new()
             };
@@ -854,7 +913,7 @@ pub fn dispatch_secrets(
             Ok(Some(format_list_output(
                 ctx,
                 items,
-                "table(name.basename():label=NAME, createTime.date():label=CREATED, replication.userManaged.yesno(yes=user-managed, no=automatic):label=REPLICATION_POLICY, firstof(replication.userManaged.replicas.location, '-'):label=LOCATIONS)",
+                "table(name.basename():label=NAME, createTime.date():label=CREATED, replication.userManaged.yesno(yes=user-managed, no=automatic):label=REPLICATION_POLICY, replication.userManaged.replicas.location.list(undefined='-'):label=LOCATIONS)",
             )))
         }
         ["describe"] => {
@@ -886,7 +945,7 @@ pub fn dispatch_secrets(
             )?;
             let opts = make_display_options(
                 ctx,
-                "table(name.basename():label=NAME, state.lower():label=STATE, createTime.date():label=CREATED, firstof(destroyTime, '-'):label=DESTROYED)",
+                "table(name.basename():label=NAME, state.lower():label=STATE, createTime.date():label=CREATED, destroyTime.date(undefined='-'):label=DESTROYED)",
             );
             Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
@@ -1409,7 +1468,7 @@ pub fn dispatch_sql(
             if !is_token_file {
                 extra_hdrs.insert("X-Goog-User-Project".to_string(), project.clone());
             }
-            let items = api_list_paginated_eager_with_headers(
+            let mut items = api_list_paginated_eager_with_headers(
                 ctx,
                 "sql",
                 SQL_V1,
@@ -1423,9 +1482,35 @@ pub fn dispatch_sql(
                     Some(&extra_hdrs)
                 },
             )?;
+            if ctx.flags.format.is_none() {
+                for item in &mut items {
+                    let ips = item.get("ipAddresses").and_then(|v| v.as_array());
+                    let find_ip = |ty: &str| -> String {
+                        ips.and_then(|arr| {
+                            arr.iter().find_map(|entry| {
+                                if entry.get("type").and_then(|v| v.as_str()) == Some(ty) {
+                                    entry
+                                        .get("ipAddress")
+                                        .and_then(|v| v.as_str())
+                                        .map(str::to_string)
+                                } else {
+                                    None
+                                }
+                            })
+                        })
+                        .unwrap_or_else(|| "-".to_string())
+                    };
+                    let primary = find_ip("PRIMARY");
+                    let private = find_ip("PRIVATE");
+                    if let Some(obj) = item.as_object_mut() {
+                        obj.insert("__primary_ip".into(), json!(primary));
+                        obj.insert("__private_ip".into(), json!(private));
+                    }
+                }
+            }
             let opts = make_display_options(
                 ctx,
-                "table(name, databaseVersion:label=DATABASE_VERSION, firstof(gceZone, region):label=LOCATION, settings.tier:label=TIER, ipAddresses[0].ipAddress:label=PRIMARY_ADDRESS, firstof(ipAddresses[1].ipAddress, '-'):label=PRIVATE_ADDRESS, state:label=STATUS)",
+                "table(name, databaseVersion:label=DATABASE_VERSION, firstof(gceZone, region):label=LOCATION, settings.tier:label=TIER, __primary_ip:label=PRIMARY_ADDRESS, __private_ip:label=PRIVATE_ADDRESS, state:label=STATUS)",
             );
             Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
@@ -1608,7 +1693,7 @@ pub fn dispatch_artifacts(
             };
             let opts = make_display_options(
                 ctx,
-                "table(name.basename():label=REPOSITORY, format, mode, description, name.segment(3):label=LOCATION, labels, firstof(kmsKeyName, 'Google-managed key'):label=ENCRYPTION, createTime.date():label=CREATE_TIME, updateTime:label=UPDATE_TIME, sizeBytes.size(zero='0', precision=3, units_out=M):label='SIZE (MB)')",
+                "table(name.basename():label=REPOSITORY, format, mode, description, name.segment(3):label=LOCATION, labels, kmsKeyName.yesno(yes='Customer-managed key', no='Google-managed key'):label=ENCRYPTION, createTime.date():label=CREATE_TIME, updateTime:label=UPDATE_TIME, sizeBytes.size(zero='0', precision=3, units_out=M):label='SIZE (MB)')",
             );
             let mut stdout = format_list(items, &opts);
             if ctx.flags.format.is_none() && !stdout.is_empty() {
@@ -1668,7 +1753,7 @@ pub fn dispatch_builds(
             if args.bool_flag("ongoing") {
                 q.push(("filter", "status=\"WORKING\" OR status=\"QUEUED\""));
             }
-            let items = api_list_paginated(
+            let mut items = api_list_paginated(
                 ctx,
                 "cloudbuild",
                 BUILD_V1,
@@ -1677,9 +1762,94 @@ pub fn dispatch_builds(
                 "builds",
                 "pageToken",
             )?;
+            if ctx.flags.format.is_none() {
+                for item in &mut items {
+                    let dur_str = match (
+                        item.get("startTime")
+                            .and_then(|v| v.as_str())
+                            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()),
+                        item.get("finishTime")
+                            .and_then(|v| v.as_str())
+                            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()),
+                    ) {
+                        (Some(st), Some(fi)) => {
+                            let secs = (fi - st).num_seconds().max(0);
+                            if secs >= 3600 {
+                                let h = secs / 3600;
+                                let m = (secs % 3600) / 60;
+                                let s = secs % 60;
+                                if m > 0 && s > 0 {
+                                    format!("{h}H{m}M{s}S")
+                                } else if m > 0 {
+                                    format!("{h}H{m}M")
+                                } else if s > 0 {
+                                    format!("{h}H{s}S")
+                                } else {
+                                    format!("{h}H")
+                                }
+                            } else if secs >= 60 {
+                                let m = secs / 60;
+                                let s = secs % 60;
+                                if s > 0 {
+                                    format!("{m}M{s}S")
+                                } else {
+                                    format!("{m}M")
+                                }
+                            } else {
+                                format!("{secs}S")
+                            }
+                        }
+                        _ => "-".to_string(),
+                    };
+                    let src_str = if let Some(ss) = item.pointer("/source/storageSource") {
+                        let b = ss.get("bucket").and_then(|v| v.as_str()).unwrap_or("");
+                        let o = ss.get("object").and_then(|v| v.as_str()).unwrap_or("");
+                        if !b.is_empty() && !o.is_empty() {
+                            format!("gs://{b}/{o}")
+                        } else {
+                            "-".to_string()
+                        }
+                    } else if let Some(rs) = item.pointer("/source/repoSource") {
+                        let repo = rs.get("repoName").and_then(|v| v.as_str()).unwrap_or("");
+                        let rev = rs
+                            .get("commitSha")
+                            .or_else(|| rs.get("branchName"))
+                            .or_else(|| rs.get("tagName"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        if !repo.is_empty() && !rev.is_empty() {
+                            format!("{repo}@{rev}")
+                        } else if !repo.is_empty() {
+                            repo.to_string()
+                        } else {
+                            "-".to_string()
+                        }
+                    } else {
+                        "-".to_string()
+                    };
+                    let imgs_str = item
+                        .pointer("/results/images")
+                        .and_then(|v| v.as_array())
+                        .filter(|a| !a.is_empty())
+                        .map(|arr| {
+                            let first = arr[0].get("name").and_then(|v| v.as_str()).unwrap_or("-");
+                            if arr.len() > 1 {
+                                format!("{first} (+{} more)", arr.len() - 1)
+                            } else {
+                                first.to_string()
+                            }
+                        })
+                        .unwrap_or_else(|| "-".to_string());
+                    if let Some(obj) = item.as_object_mut() {
+                        obj.insert("__duration".into(), json!(dur_str));
+                        obj.insert("__source".into(), json!(src_str));
+                        obj.insert("__images".into(), json!(imgs_str));
+                    }
+                }
+            }
             let opts = make_display_options(
                 ctx,
-                "table(id, createTime.date('%Y-%m-%dT%H:%M:%S%Oz', undefined='-'):label=CREATE_TIME, firstof(duration, '-'):label=DURATION, firstof(source, '-'):label=SOURCE, firstof(images, '-'):label=IMAGES, status)",
+                "table(id, createTime.date('%Y-%m-%dT%H:%M:%S%Oz', undefined='-'):label=CREATE_TIME, __duration:label=DURATION, __source:label=SOURCE, __images:label=IMAGES, status)",
             );
             Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }

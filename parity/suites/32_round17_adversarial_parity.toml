@@ -1,0 +1,107 @@
+suite = "round17_adversarial_parity"
+
+[[cases]]
+name = "bare_double_dash_projects_list_exit_2"
+args = ["projects", "list", "--"]
+check_stderr = false
+
+[[cases]]
+name = "bare_double_dash_auth_list_exit_2"
+args = ["auth", "list", "--"]
+check_stderr = false
+
+[[cases]]
+name = "short_flag_before_subcommand_exit_2"
+args = ["-l", "storage", "ls"]
+check_stderr = false
+
+[[cases]]
+name = "storage_rsync_fabricated_short_d_exit_2"
+args = ["storage", "rsync", "-d", "gs://a", "gs://b"]
+check_stderr = false
+
+[[cases]]
+name = "hidden_ga_auth_describe_help_exact"
+args = ["auth", "describe", "--help"]
+check_stderr = true
+
+[[cases]]
+name = "regional_endpoints_saas_runtime_short_help"
+args = ["beta", "saas-runtime", "units", "list", "-h"]
+check_stderr = true
+
+[[cases]]
+name = "format_diff_unsupported_exit_1"
+args = ["config", "configurations", "list", "--format=diff"]
+check_stderr = false
+
+[[cases]]
+name = "format_transform_error_exit_1"
+args = ["config", "configurations", "list", "--format=value(name.error(\"boom\"))"]
+check_stderr = false
+
+[[cases]]
+name = "format_transform_notnull_with_arg_exit_1"
+args = ["config", "configurations", "list", "--format=value(name.notnull(\"x\"))"]
+check_stderr = false
+
+[[cases]]
+name = "format_json_empty_key_transform_null_exact"
+args = ["config", "configurations", "list", "--format=json(firstof(name))"]
+check_stderr = true
+
+[[cases]]
+name = "format_json_no_undefined_exact"
+args = ["config", "configurations", "list", "--format=json[no-undefined](name,nonexistent)"]
+check_stderr = true
+
+[[cases]]
+name = "format_flattened_nested_null_exact"
+args = ["config", "configurations", "list", "--format=flattened(properties.core)"]
+check_stderr = true
+
+[[cases]]
+name = "format_object_separator_terminator_exact"
+args = ["config", "list", "component_manager/", "--format=object[separator='|',terminator=';']"]
+check_stderr = true
+
+[[cases]]
+name = "format_config_export_exact"
+args = ["config", "configurations", "list", "--format=config[export](name,is_active)"]
+check_stderr = true
+
+[[cases]]
+name = "format_table_sort_reverse_exact"
+args = ["config", "configurations", "list", "--format=table(name:sort=1:reverse,is_active)"]
+check_stderr = true
+
+[[cases]]
+name = "format_list_empty_string_exact"
+args = ["config", "configurations", "list", "--format=list(nonexistent)"]
+check_stderr = true
+
+[[cases]]
+name = "info_check_certs_requires_run_diagnostics_exit_2"
+args = ["info", "--check-certs=example.com"]
+check_stderr = false
+
+[[cases]]
+name = "config_get_trailing_slash_exit_1"
+args = ["config", "get", "compute/"]
+check_stderr = false
+
+[[cases]]
+name = "auth_print_access_token_bad_lifetime_exit_2"
+args = ["auth", "print-access-token", "--lifetime=bad", "--impersonate-service-account=a@b.iam.gserviceaccount.com"]
+check_stderr = false
+
+[[cases]]
+name = "filter_double_dash_value_not_negated"
+args = ["config", "configurations", "list", "--filter=--name=default", "--format=json"]
+check_stderr = false
+
+[[cases]]
+name = "filter_regex_on_dict_returns_false"
+args = ["projects", "list", "--filter=labels~.*", "--format=json"]
+use_mock = true
+check_stderr = false

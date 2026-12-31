@@ -102,11 +102,14 @@ fn strip_gs_bucket<'a>(ctx: &RuntimeContext, raw: &'a str) -> Result<(&'a str, O
 }
 
 fn format_readable_size(bytes: u64) -> String {
+    if bytes == 0 {
+        return "0B".to_string();
+    }
     const UNITS: &[(&str, f64)] = &[
         ("TiB", 1099511627776.0),
         ("GiB", 1073741824.0),
         ("MiB", 1048576.0),
-        ("KiB", 1024.0),
+        ("kiB", 1024.0),
     ];
     for (unit, div) in UNITS {
         if (bytes as f64) >= *div {
@@ -114,6 +117,119 @@ fn format_readable_size(bytes: u64) -> String {
         }
     }
     format!("{:.2}B", bytes as f64)
+}
+
+fn format_bucket_full_metadata(bname: &str, b: &serde_json::Value) -> String {
+    let mut out = format!("gs://{bname}/ :\n");
+    let mut push_kv = |label: &str, val: String| {
+        out.push_str(&format!("  {label:<29}{val}\n"));
+    };
+    let st_class = b
+        .get("storageClass")
+        .and_then(|v| v.as_str())
+        .unwrap_or("None");
+    push_kv("Storage class:", st_class.to_string());
+    let loc_type = b
+        .get("locationType")
+        .and_then(|v| v.as_str())
+        .unwrap_or("None");
+    push_kv("Location type:", loc_type.to_string());
+    let loc = b.get("location").and_then(|v| v.as_str()).unwrap_or("None");
+    push_kv("Location constraint:", loc.to_string());
+    let ver = b
+        .get("versioning")
+        .and_then(|v| v.get("enabled"))
+        .and_then(|v| v.as_bool())
+        .map(|b| if b { "True" } else { "False" })
+        .unwrap_or("None");
+    push_kv("Versioning enabled:", ver.to_string());
+    let logging = if b.get("logging").is_some_and(|v| !v.is_null()) {
+        "Present"
+    } else {
+        "None"
+    };
+    push_kv("Logging configuration:", logging.to_string());
+    let website = if b.get("website").is_some_and(|v| !v.is_null()) {
+        "Present"
+    } else {
+        "None"
+    };
+    push_kv("Website configuration:", website.to_string());
+    let cors = if b
+        .get("cors")
+        .and_then(|v| v.as_array())
+        .is_some_and(|a| !a.is_empty())
+    {
+        "Present"
+    } else {
+        "None"
+    };
+    push_kv("CORS configuration:", cors.to_string());
+    let lifecycle = if b.get("lifecycle").is_some_and(|v| !v.is_null()) {
+        "Present"
+    } else {
+        "None"
+    };
+    push_kv("Lifecycle configuration:", lifecycle.to_string());
+    let req_pays = b
+        .get("billing")
+        .and_then(|v| v.get("requesterPays"))
+        .and_then(|v| v.as_bool())
+        .map(|b| if b { "True" } else { "False" })
+        .unwrap_or("None");
+    push_kv("Requester Pays enabled:", req_pays.to_string());
+    let labels = b
+        .get("labels")
+        .filter(|v| !v.is_null())
+        .map(|v| serde_json::to_string(v).unwrap_or_else(|_| "None".into()))
+        .unwrap_or_else(|| "None".to_string());
+    push_kv("Labels:", labels);
+    let kms = b
+        .get("encryption")
+        .and_then(|v| v.get("defaultKmsKeyName"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("None");
+    push_kv("Default KMS key:", kms.to_string());
+    if let Some(t) = b.get("timeCreated").and_then(|v| v.as_str()) {
+        push_kv("Time created:", format_storage_ls_utc(t));
+    }
+    if let Some(t) = b.get("updated").and_then(|v| v.as_str()) {
+        push_kv("Time updated:", format_storage_ls_utc(t));
+    }
+    if let Some(mg) = b.get("metageneration") {
+        let ms = mg
+            .as_str()
+            .map(str::to_string)
+            .unwrap_or_else(|| mg.to_string());
+        push_kv("Metageneration:", ms);
+    }
+    let ubla = b
+        .get("iamConfiguration")
+        .and_then(|v| v.get("uniformBucketLevelAccess"))
+        .and_then(|v| v.get("enabled"))
+        .and_then(|v| v.as_bool())
+        .map(|b| if b { "True" } else { "False" })
+        .unwrap_or("False");
+    push_kv("Bucket Policy Only enabled:", ubla.to_string());
+    let pap = b
+        .get("iamConfiguration")
+        .and_then(|v| v.get("publicAccessPrevention"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("inherited");
+    push_kv("Public access prevention:", pap.to_string());
+    let acl = b
+        .get("acl")
+        .filter(|v| !v.is_null())
+        .map(|v| serde_json::to_string(v).unwrap_or_else(|_| "[]".into()))
+        .unwrap_or_else(|| "[]".to_string());
+    push_kv("ACL:", acl);
+    let dacl = b
+        .get("defaultObjectAcl")
+        .filter(|v| !v.is_null())
+        .map(|v| serde_json::to_string(v).unwrap_or_else(|_| "[]".into()))
+        .unwrap_or_else(|| "[]".to_string());
+    push_kv("Default ACL:", dacl);
+    out
 }
 
 fn format_storage_ls_utc(rfc3339: &str) -> String {
@@ -264,6 +380,8 @@ fn storage_ls(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
                                     "url": format!("gs://{bname}/"),
                                     "metadata": b,
                                 }));
+                            } else if want_full {
+                                stdout.push_str(&format_bucket_full_metadata(bname, b));
                             } else {
                                 stdout.push_str(&format!("gs://{bname}/\n"));
                             }
@@ -288,6 +406,8 @@ fn storage_ls(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
                         "url": format!("gs://{bname}/"),
                         "metadata": val,
                     }));
+                } else if want_full {
+                    stdout.push_str(&format_bucket_full_metadata(bname, &val));
                 } else {
                     stdout.push_str(&format!("gs://{bname}/\n"));
                 }
@@ -515,42 +635,44 @@ fn storage_ls(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
                 stdout.push_str(&format!("{url}:\n"));
                 if let Some(t) = obj.get("timeCreated").and_then(|v| v.as_str()) {
                     let ts = format_storage_ls_utc(t);
-                    stdout.push_str(&format!("  Creation Time:                  {ts}\n"));
+                    stdout.push_str(&format!("  {:<29}{ts}\n", "Creation Time:"));
                 }
                 if let Some(t) = obj.get("updated").and_then(|v| v.as_str()) {
                     let ts = format_storage_ls_utc(t);
-                    stdout.push_str(&format!("  Update Time:                    {ts}\n"));
+                    stdout.push_str(&format!("  {:<29}{ts}\n", "Update Time:"));
                 }
                 if let Some(sc) = obj.get("storageClass").and_then(|v| v.as_str()) {
-                    stdout.push_str(&format!("  Storage Class:                  {sc}\n"));
+                    stdout.push_str(&format!("  {:<29}{sc}\n", "Storage Class:"));
                 }
-                stdout.push_str(&format!("  Content-Length:                 {size}\n"));
+                stdout.push_str(&format!("  {:<29}{size}\n", "Content-Length:"));
                 if let Some(ct) = obj.get("contentType").and_then(|v| v.as_str()) {
-                    stdout.push_str(&format!("  Content-Type:                   {ct}\n"));
+                    stdout.push_str(&format!("  {:<29}{ct}\n", "Content-Type:"));
                 }
                 if let Some(c) = obj.get("crc32c").and_then(|v| v.as_str()) {
-                    stdout.push_str(&format!("  Hash (CRC32C):                  {c}\n"));
+                    stdout.push_str(&format!("  {:<29}{c}\n", "Hash (CRC32C):"));
                 }
                 if let Some(m) = obj.get("md5Hash").and_then(|v| v.as_str()) {
-                    stdout.push_str(&format!("  Hash (MD5):                     {m}\n"));
+                    stdout.push_str(&format!("  {:<29}{m}\n", "Hash (MD5):"));
                 }
                 if let Some(e) = obj.get("etag").and_then(|v| v.as_str()) {
-                    stdout.push_str(&format!("  ETag:                           {e}\n"));
+                    stdout.push_str(&format!("  {:<29}{e}\n", "ETag:"));
                 }
                 if let Some(ref g) = gen_s {
-                    stdout.push_str(&format!("  Generation:                     {g}\n"));
+                    stdout.push_str(&format!("  {:<29}{g}\n", "Generation:"));
                 }
                 if let Some(mg) = obj.get("metageneration") {
                     let ms = mg
                         .as_str()
                         .map(str::to_string)
                         .unwrap_or_else(|| mg.to_string());
-                    stdout.push_str(&format!("  Metageneration:                 {ms}\n"));
+                    stdout.push_str(&format!("  {:<29}{ms}\n", "Metageneration:"));
                 }
-                if let Some(acl) = obj.get("acl").filter(|v| !v.is_null()) {
-                    let acl_s = serde_json::to_string(acl).unwrap_or_default();
-                    stdout.push_str(&format!("  ACL:                            {acl_s}\n"));
-                }
+                let acl_s = obj
+                    .get("acl")
+                    .filter(|v| !v.is_null())
+                    .map(|acl| serde_json::to_string(acl).unwrap_or_else(|_| "[]".into()))
+                    .unwrap_or_else(|| "[]".to_string());
+                stdout.push_str(&format!("  {:<29}{acl_s}\n", "ACL:"));
             } else if want_long {
                 let updated = obj
                     .get("updated")
@@ -592,7 +714,7 @@ fn storage_ls(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
             "{}\n",
             serde_json::to_string_pretty(&json_entries).unwrap_or_else(|_| "[]".into())
         );
-    } else if (want_long || want_full) && total_objects > 0 {
+    } else if (want_long || want_full) && !unmatched {
         let total_human = format_readable_size(total_bytes);
         stdout.push_str(&format!(
             "TOTAL: {total_objects} objects, {total_bytes} bytes ({total_human})\n"
@@ -613,10 +735,11 @@ fn storage_ls(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
 }
 
 fn format_gcs_timestamp(rfc3339: &str) -> String {
+    // Upstream `command_lib/storage/resources/resource_util.py:get_formatted_string_from_datetime_object`:
+    // `datetime_object.strftime('%Y-%m-%dT%H:%M:%S%z')` preserves the parsed offset
+    // (`+0000` for UTC `Z` from live GCS, `-0800` for local-offset timestamps from emulators).
     if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(rfc3339) {
-        dt.with_timezone(&chrono::Local)
-            .format("%Y-%m-%dT%H:%M:%S%z")
-            .to_string()
+        dt.format("%Y-%m-%dT%H:%M:%S%z").to_string()
     } else {
         rfc3339.to_string()
     }
@@ -1373,6 +1496,7 @@ fn storage_cat(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutp
     let token = AuthManager::get_access_token(ctx, &http)?;
     let base = ctx.resolve_api_base_url("storage", STORAGE_V1);
     let mut out_bytes: Vec<u8> = Vec::new();
+    let mut stderr = String::new();
     for (raw, rel_path, generation) in targets {
         let mut q = vec![("alt", "media")];
         if let Some(ref g) = generation {
@@ -1387,11 +1511,16 @@ fn storage_cat(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutp
             return Err(format_api_error(&ctx.command_dot_path, &resp));
         }
         if display_url {
-            out_bytes.extend_from_slice(format!("==> {raw} <==\n").as_bytes());
+            stderr.push_str(&format!("==> {raw} <==\n"));
         }
         out_bytes.extend_from_slice(&resp.body);
     }
-    Ok(CommandOutput::ok_bytes(out_bytes))
+    Ok(CommandOutput {
+        stdout: String::new(),
+        stdout_bytes: Some(out_bytes),
+        stderr,
+        exit_code: 0,
+    })
 }
 
 fn gcs_glob_match(pat: &str, text: &str) -> bool {

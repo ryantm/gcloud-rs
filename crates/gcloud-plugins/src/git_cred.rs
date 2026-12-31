@@ -6,9 +6,13 @@ use std::io::Read;
 pub fn run_git_credential(args: &[String]) -> i32 {
     let mut action: Option<&str> = None;
     let mut extra_pos: Vec<&str> = Vec::new();
+    // Upstream `bin/git-credential-gcloud.sh` invokes `gcloud auth git-helper --ignore-unknown "$@"`,
+    // so `--ignore-unknown` defaults to `true` unless overridden by `--no-ignore-unknown`.
+    let mut ignore_unknown = true;
     for a in args {
         match a.as_str() {
-            "--ignore-unknown" | "--no-ignore-unknown" => continue,
+            "--ignore-unknown" => ignore_unknown = true,
+            "--no-ignore-unknown" => ignore_unknown = false,
             "-h" | "--help" => {
                 println!("Usage: gcloud auth git-helper METHOD [--ignore-unknown]");
                 return 0;
@@ -38,8 +42,13 @@ pub fn run_git_credential(args: &[String]) -> i32 {
         return 2;
     };
     if !matches!(action, "get" | "store") {
-        // `--ignore-unknown` (always passed by `git-credential-gcloud.sh`) ignores unknown methods like `erase`.
-        return 0;
+        if ignore_unknown {
+            return 0;
+        }
+        eprintln!(
+            "ERROR: (gcloud.auth.git-helper) Unexpected method [{action}]. One of [get, store] expected."
+        );
+        return 1;
     }
 
     let mut input = String::new();
