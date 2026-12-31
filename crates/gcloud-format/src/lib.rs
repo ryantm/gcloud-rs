@@ -425,10 +425,11 @@ fn resolve_effective_format(fmt: &str, default_format: &str) -> String {
         return default_format.trim().to_string();
     }
     // In upstream Python gcloud, `--format=default` explicitly selects YAML (not the command's
-    // table/config default); only `[...]` and `(...)` modifier expressions merge onto `default_format`.
-    if f.starts_with('[') || f.starts_with('(') {
-        let (def_name, mut def_attrs, def_inner) = parse_format_expr(default_format.trim());
-        let (_, add_attrs, add_inner) = parse_format_expr(f);
+    // table/config default); `[...]`, `(...)`, and `:(...)` modifier expressions merge onto `default_format`.
+    if f.starts_with('[') || f.starts_with('(') || f.starts_with(':') {
+        let (def_name, mut def_attrs, def_inner, def_key_only, _) =
+            parse_format_expr_with_key_only(default_format.trim());
+        let (_, add_attrs, add_inner, add_key_only, _) = parse_format_expr_with_key_only(f);
         let base_name = if def_name.is_empty() {
             "yaml".to_string()
         } else {
@@ -440,6 +441,12 @@ fn resolve_effective_format(fmt: &str, default_format: &str) -> String {
         } else {
             def_inner
         };
+        let final_key_only = match (def_key_only.is_empty(), add_key_only.is_empty()) {
+            (true, true) => String::new(),
+            (false, true) => def_key_only,
+            (true, false) => add_key_only,
+            (false, false) => format!("{def_key_only}, {add_key_only}"),
+        };
         let mut merged = base_name;
         if !def_attrs.is_empty() {
             merged.push('[');
@@ -449,6 +456,11 @@ fn resolve_effective_format(fmt: &str, default_format: &str) -> String {
         if !final_inner.is_empty() {
             merged.push('(');
             merged.push_str(&final_inner);
+            merged.push(')');
+        }
+        if !final_key_only.is_empty() {
+            merged.push_str(":(");
+            merged.push_str(&final_key_only);
             merged.push(')');
         }
         return merged;
@@ -978,6 +990,17 @@ pub fn format_single(item: &Value, opts: &DisplayOptions) -> String {
             items.truncate(limit);
         }
         if items.is_empty() {
+            let raw_fmt = opts
+                .format
+                .as_deref()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(opts.default_format.as_str());
+            let fmt_owned = resolve_effective_format(raw_fmt, &opts.default_format);
+            let fmt = fmt_owned.as_str();
+            if fmt == "json" || fmt.starts_with("json[") || fmt.starts_with("json(") {
+                return render_items(&[], fmt, true, &opts.sort_by);
+            }
             return String::new();
         }
         let sorted = sort_json_keys(&items[0]);
@@ -1140,7 +1163,13 @@ fn render_items_depth(
         let mut extra_sort: Vec<String> = sort_by.to_vec();
         let mut cur_items: Vec<Value> = items.to_vec();
         for seg in &composed[..composed.len() - 1] {
-            let (_, seg_attrs, seg_inner, seg_ko, _) = parse_format_expr_with_key_only(seg);
+            let expanded_seg = if alias_map.is_empty() {
+                seg.clone()
+            } else {
+                expand_aliases_in_format(seg, &alias_map)
+            };
+            let (_, seg_attrs, seg_inner, seg_ko, _) =
+                parse_format_expr_with_key_only(&expanded_seg);
             let do_json_decode = seg_attrs
                 .iter()
                 .rev()
@@ -1800,6 +1829,31 @@ fn render_config(items: &[Value], attrs: &[String]) -> String {
     } else {
         body
     }
+}
+
+pub(crate) fn py_str_value(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        other => py_repr_value(other),
+    }
+}
+
+pub(crate) fn py_ascii_value(v: &Value) -> String {
+    let repr = py_repr_value(v);
+    let mut out = String::with_capacity(repr.len());
+    for ch in repr.chars() {
+        let code = ch as u32;
+        if code < 0x80 {
+            out.push(ch);
+        } else if code <= 0xFF {
+            out.push_str(&format!("\\x{code:02x}"));
+        } else if code <= 0xFFFF {
+            out.push_str(&format!("\\u{code:04x}"));
+        } else {
+            out.push_str(&format!("\\U{code:08x}"));
+        }
+    }
+    out
 }
 
 fn py_repr_value(v: &Value) -> String {

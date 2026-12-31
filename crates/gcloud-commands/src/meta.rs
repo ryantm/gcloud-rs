@@ -311,8 +311,17 @@ pub fn cmd_info(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
     let has_gcloud_proxy = props.get("proxy").is_some_and(|pm| {
         pm.contains_key("address") && pm.contains_key("port") && pm.contains_key("type")
     });
+    let empty_env_proxy = || {
+        json!({
+            "address": serde_json::Value::Null,
+            "password": serde_json::Value::Null,
+            "port": serde_json::Value::Null,
+            "type": serde_json::Value::Null,
+            "username": serde_json::Value::Null,
+        })
+    };
     let env_proxy_val: serde_json::Value = if has_gcloud_proxy {
-        json!({})
+        empty_env_proxy()
     } else {
         let pick_env = |lo: &str, hi: &str| -> Option<String> {
             match std::env::var(lo) {
@@ -325,9 +334,15 @@ pub fn cmd_info(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
         if let Some(raw_p) = raw_proxy {
-            let (scheme, rest) = match raw_p.split_once("://") {
+            let (raw_scheme, rest) = match raw_p.split_once("://") {
                 Some((sc, r)) => (sc.to_ascii_lowercase(), r),
                 None => ("http".to_string(), raw_p.as_str()),
+            };
+            // Upstream `REVERSE_PROXY_TYPE_MAP` maps both `http://` and `https://` to `"http"`.
+            let scheme = if raw_scheme == "https" {
+                "http".to_string()
+            } else {
+                raw_scheme
             };
             let authority = rest.split('/').next().unwrap_or(rest);
             let (creds, hostport) = match authority.rsplit_once('@') {
@@ -389,7 +404,7 @@ pub fn cmd_info(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
             m.insert("username".into(), username);
             serde_json::Value::Object(m)
         } else {
-            json!({})
+            empty_env_proxy()
         }
     };
 
@@ -584,7 +599,7 @@ pub fn cmd_info(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
         }
     }
     if let Some(ep) = env_proxy_val.as_object()
-        && !ep.is_empty()
+        && ep.get("address").is_some_and(|v| !v.is_null())
     {
         stdout.push_str("\nEnvironmental Proxy Settings:\n");
         for k in ["type", "address", "port", "username", "password"] {

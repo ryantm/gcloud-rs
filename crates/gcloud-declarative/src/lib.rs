@@ -440,11 +440,15 @@ pub fn execute_declarative(
         .collect();
 
     // Validate exact positional argument arity BEFORE auth / network I/O
+    let has_only_policy_file_pos = !positional_params.is_empty()
+        && positional_params
+            .iter()
+            .all(|p| p.api_field == "__policy_file__");
     if !args.positionals.is_empty() {
         let template_check = method.flat_path.as_deref().unwrap_or(&method.relative_path);
         let res_pos_slot = if res_spec.is_some() {
             spec.resource_is_positional
-        } else if !positional_params.is_empty() {
+        } else if !positional_params.is_empty() && !has_only_policy_file_pos {
             false
         } else {
             spec.resource_is_positional
@@ -503,7 +507,9 @@ pub fn execute_declarative(
     let mut pos_param_values: std::collections::HashMap<String, Vec<String>> =
         std::collections::HashMap::new();
     {
-        let mut next_pos = if res_spec.is_some() && spec.resource_is_positional {
+        let mut next_pos = if (res_spec.is_some() && spec.resource_is_positional)
+            || (res_spec.is_none() && has_only_policy_file_pos && spec.resource_is_positional)
+        {
             1usize
         } else {
             0usize
@@ -694,6 +700,26 @@ pub fn execute_declarative(
                             });
                         };
                         seen_keys.insert(sf.arg_name.clone());
+                        if !sf.choices.is_empty() {
+                            let low = val_t.to_ascii_lowercase();
+                            let up = val_t.to_ascii_uppercase().replace('-', "_");
+                            let valid_enum = sf.choices.contains_key(val_t)
+                                || sf.choices.contains_key(&low)
+                                || sf.choices.values().any(|ev| ev == val_t || ev == &up);
+                            if !valid_enum {
+                                let allowed: Vec<&str> =
+                                    sf.choices.keys().map(|k| k.as_str()).collect();
+                                return Err(GcloudError::InvalidArgument {
+                                    command: ctx.command_dot_path.clone(),
+                                    flag: format!("--{}", param.arg_name),
+                                    message: format!(
+                                        "Invalid value for key [{}]: [{val_t}] must be one of [{}].",
+                                        sf.arg_name,
+                                        allowed.join(", ")
+                                    ),
+                                });
+                            }
+                        }
                         let type_ok = match sf.param_type.as_str() {
                             "int" | "long" | "int32" | "int64" => val_t.parse::<i64>().is_ok(),
                             "uint32" | "uint64" => val_t.parse::<u64>().is_ok(),
@@ -716,16 +742,18 @@ pub fn execute_declarative(
                         }
                     }
                 }
-                for sf in spec_fields {
-                    if sf.required && !seen_keys.contains(&sf.arg_name) {
-                        return Err(GcloudError::InvalidArgument {
-                            command: ctx.command_dot_path.clone(),
-                            flag: format!("--{}", param.arg_name),
-                            message: format!(
-                                "Key [{}] required in dict arg but not provided",
-                                sf.arg_name
-                            ),
-                        });
+                if !param.api_field.starts_with("__remove_list__") {
+                    for sf in spec_fields {
+                        if sf.required && !seen_keys.contains(&sf.arg_name) {
+                            return Err(GcloudError::InvalidArgument {
+                                command: ctx.command_dot_path.clone(),
+                                flag: format!("--{}", param.arg_name),
+                                message: format!(
+                                    "Key [{}] required in dict arg but not provided",
+                                    sf.arg_name
+                                ),
+                            });
+                        }
                     }
                 }
             }
@@ -1453,10 +1481,10 @@ pub fn execute_declarative(
         && !proj.is_empty()
         && !proj.chars().all(|c| c.is_ascii_digit())
     {
-        let crm_base = ctx.resolve_api_base_url(
+        let crm_base = ctx.try_resolve_api_base_url(
             "cloudresourcemanager",
             "https://cloudresourcemanager.googleapis.com/",
-        );
+        )?;
         let enc_proj = encode_path_segment_checked(&proj)?;
         let crm_url = format!(
             "{}?alt=json",
@@ -1751,35 +1779,10 @@ pub fn execute_declarative(
             } else {
                 pos_vals.last().into_iter().collect()
             };
-            let mut built_objs: Vec<Value> = Vec::new();
-            for raw in src_vals {
-                let mut obj = Value::Object(Map::new());
-                for entry in split_gcloud_list_value(raw) {
-                    if let Some((k, v)) = entry.split_once('=') {
-                        let key_t = k.trim();
-                        let val_t = v.trim();
-                        if let Some(sf) = spec_fields
-                            .iter()
-                            .find(|f| f.arg_name == key_t || f.api_field == key_t)
-                        {
-                            insert_dotted_json_raw(
-                                &mut obj,
-                                &sf.api_field,
-                                parse_typed_value(val_t, &sf.param_type),
-                                &[],
-                            );
-                        } else {
-                            insert_dotted_json_raw(
-                                &mut obj,
-                                key_t,
-                                Value::String(val_t.to_string()),
-                                &[],
-                            );
-                        }
-                    }
-                }
-                built_objs.push(obj);
-            }
+            let built_objs: Vec<Value> = src_vals
+                .into_iter()
+                .map(|raw| build_arg_dict_object(raw, spec_fields))
+                .collect();
             if !target_field.is_empty() {
                 let out_val = if param.repeated || param.append {
                     Value::Array(built_objs)
@@ -1890,8 +1893,8 @@ pub fn execute_declarative(
     #[derive(Default)]
     struct ListPatch {
         clear: bool,
-        remove_vals: Vec<String>,
-        add_vals: Vec<(String, String)>, // (mapped_val, param_type)
+        remove_vals: Vec<Value>,
+        add_vals: Vec<Value>,
     }
     let mut map_patches: BTreeMap<String, MapPatch> = BTreeMap::new();
     let mut list_patches: BTreeMap<String, ListPatch> = BTreeMap::new();
@@ -1986,16 +1989,27 @@ pub fn execute_declarative(
             let vals = args.flag_values(&param.arg_name);
             if !target.is_empty() && !vals.is_empty() {
                 let entry = list_patches.entry(target).or_default();
-                let src: Vec<&String> = if param.append {
+                let src: Vec<&String> = if param.append || param.repeated {
                     vals.iter().collect()
                 } else {
                     vals.last().into_iter().collect()
                 };
-                for raw in src {
-                    for v in split_gcloud_list_value(raw) {
-                        let vt = v.trim();
-                        if !vt.is_empty() {
-                            entry.remove_vals.push(map_choice_value(param, vt));
+                if let Some(spec_fields) = spec.arg_dict_specs.get(&param.arg_name) {
+                    for raw in src {
+                        entry
+                            .remove_vals
+                            .push(build_arg_dict_object(raw, spec_fields));
+                    }
+                } else {
+                    for raw in src {
+                        for v in split_gcloud_list_value(raw) {
+                            let vt = v.trim();
+                            if !vt.is_empty() {
+                                entry.remove_vals.push(parse_typed_value(
+                                    &map_choice_value(param, vt),
+                                    &param.param_type,
+                                ));
+                            }
                         }
                     }
                 }
@@ -2004,18 +2018,25 @@ pub fn execute_declarative(
             let vals = args.flag_values(&param.arg_name);
             if !target.is_empty() && !vals.is_empty() {
                 let entry = list_patches.entry(target).or_default();
-                let src: Vec<&String> = if param.append {
+                let src: Vec<&String> = if param.append || param.repeated {
                     vals.iter().collect()
                 } else {
                     vals.last().into_iter().collect()
                 };
-                for raw in src {
-                    for v in split_gcloud_list_value(raw) {
-                        let vt = v.trim();
-                        if !vt.is_empty() {
-                            entry
-                                .add_vals
-                                .push((map_choice_value(param, vt), param.param_type.clone()));
+                if let Some(spec_fields) = spec.arg_dict_specs.get(&param.arg_name) {
+                    for raw in src {
+                        entry.add_vals.push(build_arg_dict_object(raw, spec_fields));
+                    }
+                } else {
+                    for raw in src {
+                        for v in split_gcloud_list_value(raw) {
+                            let vt = v.trim();
+                            if !vt.is_empty() {
+                                entry.add_vals.push(parse_typed_value(
+                                    &map_choice_value(param, vt),
+                                    &param.param_type,
+                                ));
+                            }
                         }
                     }
                 }
@@ -2089,7 +2110,7 @@ pub fn execute_declarative(
                     .values()
                     .any(|p| !p.clear && (!p.remove_vals.is_empty() || !p.add_vals.is_empty()))));
     let cur_resource: Option<Value> = if needs_get {
-        let get_base = resolve_api_base_preserving_path(ctx, api_name, &default_base);
+        let get_base = resolve_api_base_preserving_path(ctx, api_name, &default_base)?;
         let get_url = format!(
             "{}?alt=json",
             join_declarative_url(&get_base, &resolved_path)
@@ -2179,20 +2200,44 @@ pub fn execute_declarative(
         }
         if !patch.remove_vals.is_empty() {
             merged.retain(|item| {
-                let s = match item {
-                    Value::String(s) => s.clone(),
-                    other => other.to_string(),
-                };
-                !patch.remove_vals.iter().any(|r| r == &s)
+                !patch.remove_vals.iter().any(|r| {
+                    if item == r {
+                        return true;
+                    }
+                    // Also support string comparison when removing scalar entries
+                    if let (Some(is), Some(rs)) = (item.as_str(), r.as_str()) {
+                        return is == rs;
+                    }
+                    false
+                })
             });
         }
-        for (v, ptype) in &patch.add_vals {
-            let parsed = parse_typed_value(v, ptype);
-            if !merged.contains(&parsed) {
-                merged.push(parsed);
+        for parsed in &patch.add_vals {
+            if !merged.contains(parsed) {
+                merged.push(parsed.clone());
             }
         }
-        insert_dotted_json(&mut body_root, field, Value::Array(merged));
+        if merged.is_empty()
+            && patch.remove_vals.iter().any(|v| v.is_object())
+            && let Some((parent_path, leaf_key)) = field.rsplit_once('.')
+        {
+            // Upstream apitools MessageToJson omits empty repeated message fields while retaining
+            // the enclosing parent message `{}` (paired with `updateMask` on `field`).
+            if lookup_dotted_json(&body_root, parent_path).is_none() {
+                insert_dotted_json(&mut body_root, parent_path, Value::Object(Map::new()));
+            }
+            if let Some(obj) = parent_path
+                .split('.')
+                .try_fold(&mut body_root, |node, seg| {
+                    node.as_object_mut().and_then(|m| m.get_mut(seg))
+                })
+                .and_then(|n| n.as_object_mut())
+            {
+                obj.remove(leaf_key);
+            }
+        } else {
+            insert_dotted_json(&mut body_root, field, Value::Array(merged));
+        }
     }
 
     for field in &scalar_clears {
@@ -2297,7 +2342,7 @@ pub fn execute_declarative(
         }
     }
 
-    let base = resolve_api_base_preserving_path(ctx, api_name, &default_base);
+    let base = resolve_api_base_preserving_path(ctx, api_name, &default_base)?;
     let qrefs: Vec<(&str, &str)> = query_pairs
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
@@ -2455,6 +2500,10 @@ pub fn execute_declarative(
                     .unwrap_or("resource");
                 eprintln!("Request not sent for [{res_label}]: No changes detected.");
                 return Ok(String::new());
+            } else if !get_resp.is_success() {
+                // Upstream `yaml_command_translator.py:1685-1691`: propagate non-404 GET errors
+                // (and 404 when `!import_create_if_not_exists`) instead of sending PATCH/PUT.
+                return Err(format_api_error(&ctx.command_dot_path, &get_resp));
             }
         }
         if let Some(rf) = method.request_field.as_deref().filter(|f| !f.is_empty()) {
@@ -3764,6 +3813,47 @@ fn find_top_level_char(s: &str, target: char) -> Option<usize> {
     None
 }
 
+fn build_arg_dict_object(raw: &str, spec_fields: &[gcloud_registry::ArgDictSpecField]) -> Value {
+    let mut obj = Value::Object(Map::new());
+    for entry in split_gcloud_list_value(raw) {
+        if let Some((k, v)) = entry.split_once('=') {
+            let key_t = k.trim();
+            let val_t = v.trim();
+            if let Some(sf) = spec_fields
+                .iter()
+                .find(|f| f.arg_name == key_t || f.api_field == key_t)
+            {
+                let mapped = if !sf.choices.is_empty() {
+                    let low = val_t.to_ascii_lowercase();
+                    let up = val_t.to_ascii_uppercase().replace('-', "_");
+                    sf.choices
+                        .get(val_t)
+                        .or_else(|| sf.choices.get(&low))
+                        .cloned()
+                        .or_else(|| {
+                            sf.choices
+                                .values()
+                                .find(|ev| *ev == val_t || *ev == &up)
+                                .cloned()
+                        })
+                        .unwrap_or_else(|| val_t.to_string())
+                } else {
+                    val_t.to_string()
+                };
+                insert_dotted_json_raw(
+                    &mut obj,
+                    &sf.api_field,
+                    parse_typed_value(&mapped, &sf.param_type),
+                    &[],
+                );
+            } else {
+                insert_dotted_json_raw(&mut obj, key_t, Value::String(val_t.to_string()), &[]);
+            }
+        }
+    }
+    obj
+}
+
 fn parse_typed_value(s: &str, param_type: &str) -> Value {
     match param_type {
         "int" | "int32" | "uint32" => s
@@ -4278,10 +4368,10 @@ fn resolve_api_base_preserving_path(
     ctx: &RuntimeContext,
     api_name: &str,
     default_base: &str,
-) -> String {
-    let resolved = ctx.resolve_api_base_url(api_name, default_base);
+) -> Result<String> {
+    let resolved = ctx.try_resolve_api_base_url(api_name, default_base)?;
     if resolved == default_base {
-        return resolved;
+        return Ok(resolved);
     }
     // If user overrode `api_endpoint_overrides/<api>` to an origin-only URL (e.g. `http://127.0.0.1:8080/`),
     // preserve the path prefix from `default_base` (e.g. `compute/v1/`) when `default_base` has one.
@@ -4290,10 +4380,10 @@ fn resolve_api_base_preserving_path(
         let res_path = res_u.path().trim_matches('/');
         if !def_path.is_empty() && res_path.is_empty() {
             let base_trim = resolved.trim_end_matches('/');
-            return format!("{base_trim}/{def_path}/");
+            return Ok(format!("{base_trim}/{def_path}/"));
         }
     }
-    resolved
+    Ok(resolved)
 }
 
 fn to_kebab_case(s: &str) -> String {

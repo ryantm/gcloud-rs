@@ -351,6 +351,79 @@ fn has_gs_glob_meta(s: &str) -> bool {
     s.contains('*') || s.contains('?') || (s.contains('[') && s.contains(']'))
 }
 
+/// Python `fnmatch.fnmatch` semantics (`*` matches any sequence including `/`, `?` matches any
+/// single char including `/`, `[...]` / `[!...]` matches character classes including `/`).
+fn py_fnmatch(pat: &str, text: &str) -> bool {
+    fn match_cc(p: &[char], start: usize, ch: char) -> Option<(bool, usize)> {
+        let mut idx = start + 1;
+        if idx >= p.len() {
+            return None;
+        }
+        let negate = if p[idx] == '!' {
+            idx += 1;
+            true
+        } else {
+            false
+        };
+        let mut matched = false;
+        let first_idx = idx;
+        while idx < p.len() {
+            if p[idx] == ']' && idx > first_idx {
+                let final_match = if negate { !matched } else { matched };
+                return Some((final_match, idx + 1));
+            }
+            if idx + 2 < p.len() && p[idx + 1] == '-' && p[idx + 2] != ']' {
+                if ch >= p[idx] && ch <= p[idx + 2] {
+                    matched = true;
+                }
+                idx += 3;
+            } else {
+                if ch == p[idx] {
+                    matched = true;
+                }
+                idx += 1;
+            }
+        }
+        None
+    }
+    fn rec(
+        p: &[char],
+        t: &[char],
+        memo: &mut Vec<Vec<Option<bool>>>,
+        pi: usize,
+        ti: usize,
+    ) -> bool {
+        if let Some(cached) = memo[pi][ti] {
+            return cached;
+        }
+        let res = if pi == p.len() {
+            ti == t.len()
+        } else if p[pi] == '*' {
+            rec(p, t, memo, pi + 1, ti) || (ti < t.len() && rec(p, t, memo, pi, ti + 1))
+        } else if p[pi] == '?' {
+            ti < t.len() && rec(p, t, memo, pi + 1, ti + 1)
+        } else if p[pi] == '[' {
+            if ti < t.len() {
+                if let Some((ok, next_pi)) = match_cc(p, pi, t[ti]) {
+                    ok && rec(p, t, memo, next_pi, ti + 1)
+                } else {
+                    t[ti] == '[' && rec(p, t, memo, pi + 1, ti + 1)
+                }
+            } else {
+                false
+            }
+        } else {
+            ti < t.len() && p[pi] == t[ti] && rec(p, t, memo, pi + 1, ti + 1)
+        };
+        memo[pi][ti] = Some(res);
+        res
+    }
+    let p: Vec<char> = pat.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let mut memo = vec![vec![None; t.len() + 1]; p.len() + 1];
+    rec(&p, &t, &mut memo, 0, 0)
+}
+
 fn gs_glob_match(pat: &str, text: &str) -> bool {
     fn match_char_class(p: &[char], start: usize, ch: char) -> Option<(bool, usize)> {
         let mut idx = start + 1;
@@ -1427,7 +1500,9 @@ fn execute_gsutil(
                 let mut custom_meta = serde_json::Map::new();
                 for (hk, hv) in global_headers {
                     let low = hk.to_ascii_lowercase();
-                    if let Some(mk) = low.strip_prefix("x-goog-meta-") {
+                    if low.starts_with("x-goog-meta-") {
+                        // Preserve original case of custom metadata key after `x-goog-meta-`.
+                        let mk = &hk["x-goog-meta-".len()..];
                         custom_meta.insert(mk.to_string(), json!(hv));
                     } else {
                         match low.as_str() {
@@ -2163,14 +2238,10 @@ fn execute_gsutil(
                                 } else {
                                     format!("gs://{b}/{n}")
                                 };
-                                if exclude_globs.iter().any(|pat| {
-                                    gs_glob_match(pat, &full_uri)
-                                        || (!pat.contains('/')
-                                            && gs_glob_match(
-                                                pat,
-                                                n.rsplit('/').next().unwrap_or(n),
-                                            ))
-                                }) {
+                                // Upstream `gsutil du -e / -X`: Python `fnmatch.fnmatch(full_uri, pat)`
+                                // (`*` matches `/` too, anchored against the full `gs://...` URL,
+                                // with no bare-basename fallback).
+                                if exclude_globs.iter().any(|pat| py_fnmatch(pat, &full_uri)) {
                                     continue;
                                 }
                                 matched_any = true;
@@ -2261,11 +2332,25 @@ fn execute_gsutil(
                         match opt {
                             "-p" => proj_override = Some(val),
                             "-l" => loc_override = Some(val),
-                            "-c" | "-s" => class_override = Some(val),
+                            "-c" | "-s" => {
+                                let norm = match val.to_ascii_lowercase().as_str() {
+                                    "std" | "standard" => "STANDARD",
+                                    "nearline" => "NEARLINE",
+                                    "coldline" => "COLDLINE",
+                                    "archive" => "ARCHIVE",
+                                    "dra" | "durable_reduced_availability" => {
+                                        "DURABLE_REDUCED_AVAILABILITY"
+                                    }
+                                    "multi_regional" | "mra" => "MULTI_REGIONAL",
+                                    "regional" => "REGIONAL",
+                                    _ => val,
+                                };
+                                class_override = Some(norm);
+                            }
                             "-b" => {
                                 ubla_override = match val.to_ascii_lowercase().as_str() {
-                                    "on" | "true" | "1" => Some(true),
-                                    "off" | "false" | "0" => Some(false),
+                                    "on" => Some(true),
+                                    "off" => Some(false),
                                     _ => {
                                         return Err(gcloud_core::GcloudError::Message(format!(
                                             "CommandException: Invalid value '{val}' for -b (expected 'on' or 'off')."
@@ -2339,6 +2424,34 @@ fn execute_gsutil(
             } else {
                 None
             };
+            let validated_rpo: Option<String> = if let Some(rpo) = rpo_override {
+                let up = rpo.to_ascii_uppercase();
+                if matches!(up.as_str(), "ASYNC_TURBO" | "DEFAULT") {
+                    Some(up)
+                } else {
+                    return Err(gcloud_core::GcloudError::Message(format!(
+                        "CommandException: Invalid value '{rpo}' for --rpo (expected 'ASYNC_TURBO' or 'DEFAULT')."
+                    )));
+                }
+            } else {
+                None
+            };
+            let validated_placement: Option<Vec<String>> = if let Some(pl) = placement_override {
+                if pl.chars().any(char::is_whitespace) {
+                    return Err(gcloud_core::GcloudError::Message(format!(
+                        "CommandException: Invalid --placement '{pl}': expected 2 comma-separated regions with no spaces."
+                    )));
+                }
+                let locs: Vec<String> = pl.split(',').map(|s| s.to_string()).collect();
+                if locs.len() != 2 || locs.iter().any(|s| s.is_empty()) {
+                    return Err(gcloud_core::GcloudError::Message(format!(
+                        "CommandException: Invalid --placement '{pl}': expected exactly 2 comma-separated regions."
+                    )));
+                }
+                Some(locs)
+            } else {
+                None
+            };
             let mut validated_buckets = Vec::with_capacity(targets.len());
             for t in targets {
                 let (b, obj) = parse_gs_url("mb", t)?;
@@ -2368,7 +2481,7 @@ fn execute_gsutil(
                 if let Some(c) = class_override {
                     body.insert("storageClass".into(), json!(c));
                 }
-                if let Some(rpo) = rpo_override {
+                if let Some(ref rpo) = validated_rpo {
                     body.insert("rpo".into(), json!(rpo));
                 }
                 if let Some(kms) = kms_key_override {
@@ -2377,18 +2490,11 @@ fn execute_gsutil(
                 if autoclass_enabled {
                     body.insert("autoclass".into(), json!({"enabled": true}));
                 }
-                if let Some(pl) = placement_override {
-                    let locs: Vec<String> = pl
-                        .split(',')
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                        .collect();
-                    if !locs.is_empty() {
-                        body.insert(
-                            "customPlacementConfig".into(),
-                            json!({"dataLocations": locs}),
-                        );
-                    }
+                if let Some(ref locs) = validated_placement {
+                    body.insert(
+                        "customPlacementConfig".into(),
+                        json!({"dataLocations": locs}),
+                    );
                 }
                 if let Some(secs) = validated_retention_secs {
                     body.insert(

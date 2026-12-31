@@ -40,6 +40,7 @@ fn test_crlf_header_injection_rejected_and_http_oversized_cl_no_oom() {
     let (base, captured, _h) = spawn_capture_http_server(vec![
         "HTTP/1.1 200 OK\r\nContent-Length: 999999999999\r\n\r\n".to_string(),
     ]);
+    let base_slash = format!("{base}/");
     // 1. CRLF injection via CLOUDSDK_BILLING_QUOTA_PROJECT must be rejected BEFORE sending anything
     let out = Command::new(gcloud_bin())
         .args(["projects", "list", "--format=json"])
@@ -47,7 +48,7 @@ fn test_crlf_header_injection_rejected_and_http_oversized_cl_no_oom() {
         .env("CLOUDSDK_AUTH_ACCESS_TOKEN", "ya29.test")
         .env(
             "CLOUDSDK_API_ENDPOINT_OVERRIDES_CLOUDRESOURCEMANAGER",
-            &base,
+            &base_slash,
         )
         .env(
             "CLOUDSDK_BILLING_QUOTA_PROJECT",
@@ -68,7 +69,7 @@ fn test_crlf_header_injection_rejected_and_http_oversized_cl_no_oom() {
         .env("CLOUDSDK_AUTH_ACCESS_TOKEN", "ya29.test")
         .env(
             "CLOUDSDK_API_ENDPOINT_OVERRIDES_CLOUDRESOURCEMANAGER",
-            &base,
+            &base_slash,
         )
         .output()
         .unwrap();
@@ -229,6 +230,7 @@ fn test_storage_rm_safety_and_secrets_out_file_and_logging_freshness_no_panic() 
         body
     );
     let (sm_base, _sm_cap, _smh) = spawn_capture_http_server(vec![resp]);
+    let sm_base_slash = format!("{sm_base}/");
     let secret_out = tmp.path().join("mysecret.bin");
     let out3 = Command::new(gcloud_bin())
         .args([
@@ -242,7 +244,10 @@ fn test_storage_rm_safety_and_secrets_out_file_and_logging_freshness_no_panic() 
         ])
         .env("CLOUDSDK_CONFIG", tmp.path())
         .env("CLOUDSDK_AUTH_ACCESS_TOKEN", "ya29.test")
-        .env("CLOUDSDK_API_ENDPOINT_OVERRIDES_SECRETMANAGER", &sm_base)
+        .env(
+            "CLOUDSDK_API_ENDPOINT_OVERRIDES_SECRETMANAGER",
+            &sm_base_slash,
+        )
         .output()
         .unwrap();
     assert_eq!(

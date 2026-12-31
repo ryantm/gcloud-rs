@@ -80,10 +80,8 @@ fn parse_token_lifetime_and_scopes(
     let lifetime_secs: Option<u64> = if let Some(lt) = args.flag("lifetime") {
         let parsed_secs = gcloud_core::parse_duration_seconds(lt.trim(), "s")
             .ok()
-            .filter(|s| {
-                s.is_finite() && *s >= 0.0 && (*s - s.trunc()).abs() < 1e-9 && *s <= 43_200.0
-            })
-            .map(|s| s.round() as u64);
+            .filter(|s| s.is_finite() && *s >= 0.0 && *s <= 43_200.0)
+            .map(|s| s.trunc() as u64);
         match parsed_secs {
             Some(secs) => {
                 // Upstream `print_access_token.py`: `if args.lifetime` is falsy for `0s`,
@@ -213,23 +211,29 @@ fn cmd_activate_sa(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Command
         });
     }
     if has_pw_file || has_prompt_pw {
+        // Upstream `activate_service_account.py`: read & parse `--key-file` FIRST, and raise
+        // `InvalidArgumentException` (exit code 1) when a password flag is passed with a `.json` key.
+        let key_content =
+            std::fs::read_to_string(key_file).map_err(|e| GcloudError::CommandError {
+                command: ctx.command_dot_path.clone(),
+                message: format!("Could not read json file {key_file}: {e}"),
+            })?;
         let is_json = Path::new(key_file)
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("json"))
-            || std::fs::read_to_string(key_file)
-                .ok()
-                .is_some_and(|s| s.trim_start().starts_with('{'));
+            || key_content.trim_start().starts_with('{');
         if is_json {
             let flag = if has_pw_file {
                 "--password-file"
             } else {
                 "--prompt-for-password"
             };
-            return Err(GcloudError::InvalidArgument {
+            return Err(GcloudError::CommandError {
                 command: ctx.command_dot_path.clone(),
-                flag: flag.into(),
-                message: "Cannot specify a password with a .json key file.".into(),
+                message: format!(
+                    "Invalid value for [{flag}]: A .json service account key does not require a password."
+                ),
             });
         }
     }
@@ -429,8 +433,8 @@ fn cmd_adc_revoke(ctx: &RuntimeContext) -> Result<CommandOutput> {
             ),
         });
     }
-    // Upstream `auth/application_default/revoke.py`: requires `--quiet` / `disable_prompts`
-    // or interactive TTY confirmation before revoking and deleting the ADC file.
+    // Upstream `auth/application_default/revoke.py`: read from stdin before checking TTY so piped
+    // `echo y | ...` / `echo n | ...` work identically to Python `console_io.PromptContinue`.
     if !ctx.flags.quiet && !ctx.config.get_bool("core", "disable_prompts", &ctx.flags) {
         use std::io::{IsTerminal, Write};
         let _ = writeln!(
@@ -438,16 +442,16 @@ fn cmd_adc_revoke(ctx: &RuntimeContext) -> Result<CommandOutput> {
             "You are about to revoke the credentials stored in: [{}]",
             adc_path.display()
         );
-        if !std::io::stdin().is_terminal() {
+        let _ = write!(std::io::stderr(), "\nDo you want to continue (Y/n)?  ");
+        let _ = std::io::stderr().flush();
+        let mut answer = String::new();
+        let n = std::io::stdin().read_line(&mut answer).unwrap_or(0);
+        if n == 0 && !std::io::stdin().is_terminal() {
             return Err(GcloudError::CommandError {
                 command: ctx.command_dot_path.clone(),
                 message: "This prompt could not be answered because you are not in an interactive session. You can re-run the command with the --quiet flag to accept default answers for all prompts.".into(),
             });
         }
-        let _ = write!(std::io::stderr(), "\nDo you want to continue (Y/n)?  ");
-        let _ = std::io::stderr().flush();
-        let mut answer = String::new();
-        let n = std::io::stdin().read_line(&mut answer).unwrap_or(0);
         let low = answer.trim().to_ascii_lowercase();
         if n == 0 || (!low.is_empty() && !matches!(low.as_str(), "y" | "yes")) {
             return Err(GcloudError::CommandError {

@@ -119,11 +119,15 @@ impl HttpClient {
         let log_http = ctx
             .config
             .get_validated_bool("core", "log_http", &ctx.flags, false)?;
-        let log_http_redact_token =
-            parse_strict_bool_prop(ctx, "core", "log_http_redact_token", true)?;
+        // Upstream `http.py` only reads `core/log_http_redact_token` when `core/log_http` is true.
+        let log_http_redact_token = if log_http {
+            parse_strict_bool_prop(ctx, "core", "log_http_redact_token", true)?
+        } else {
+            true
+        };
         let dry_run = std::env::var("CLOUDSDK_CORE_DRY_RUN").as_deref() == Ok("1");
         let timeout_secs = match ctx.config.get_property("core", "http_timeout", &ctx.flags) {
-            Some(raw) if !raw.trim().is_empty() => {
+            Some(raw) => {
                 let parsed = raw
                     .trim()
                     .parse::<i64>()
@@ -147,7 +151,7 @@ impl HttpClient {
                     (parsed as f64).clamp(1.0, 86_400.0 * 365.0)
                 }
             }
-            _ => 300.0,
+            None => 300.0,
         };
         Ok(Self {
             tls_config: Arc::new(tls_config),
@@ -1100,6 +1104,8 @@ fn is_sensitive_header(name: &str) -> bool {
         || name.eq_ignore_ascii_case("x-goog-encryption-key")
         || name.eq_ignore_ascii_case("x-goog-copy-source-encryption-key")
         || name.eq_ignore_ascii_case("x-goog-iam-authorization-token")
+        || name.eq_ignore_ascii_case("x-aws-ec2-metadata-token")
+        || name.eq_ignore_ascii_case("x-amz-security-token")
         || name.eq_ignore_ascii_case("cookie")
         || name.eq_ignore_ascii_case("set-cookie")
 }
@@ -1119,6 +1125,8 @@ fn is_sensitive_body_key(key: &str) -> bool {
             | "private_key"
             | "privatekey"
             | "secretdata"
+            | "secretaccesskey"
+            | "secret_access_key"
             | "plaintext"
             | "signedjwt"
             | "signedblob"
@@ -1143,9 +1151,12 @@ fn is_sensitive_body_key(key: &str) -> bool {
 fn is_token_uri(uri: &str) -> bool {
     let low = uri.to_ascii_lowercase();
     low.contains("/oauth2/v4/token")
+        || low.contains("/oauth2/v3/token")
         || low.contains("/o/oauth2/token")
         || low.contains("/v1/token")
         || low.contains("oauth2.googleapis.com/token")
+        || (low.contains("oauth2.") && low.contains("/token"))
+        || low.contains("/latest/api/token")
         || low.contains(":generateaccesstoken")
         || low.contains(":generateidtoken")
         || low.contains("/computemetadata/v1/instance/service-accounts/")
@@ -1365,7 +1376,7 @@ fn redact_form_secrets(body: &str) -> String {
                     || is_sensitive_body_key(&decoded_k)
                     || matches!(
                         decoded_k.to_ascii_lowercase().as_str(),
-                        "key" | "signature" | "x-goog-signature" | "x-goog-credential"
+                        "code" | "key" | "signature" | "x-goog-signature" | "x-goog-credential"
                     )
                 {
                     out.push_str(k);
@@ -1724,16 +1735,14 @@ fn build_tls_config(
     disable_ssl_validation: bool,
 ) -> Result<ClientConfig> {
     // Upstream validates `core/custom_ca_certs_file` (ExistingAbsoluteFilepathValidator)
-    // before considering `auth/disable_ssl_validation`.
-    if let Some(ca_path) = custom_ca_file
-        && !ca_path.is_empty()
-    {
+    // before considering `auth/disable_ssl_validation`. Empty string `""` is invalid too!
+    if let Some(ca_path) = custom_ca_file {
         if !Path::new(ca_path).is_absolute() {
             return Err(GcloudError::Message(format!(
                 "Invalid value [{ca_path}] for property [core/custom_ca_certs_file]: The provided path must be absolute."
             )));
         }
-        if !Path::new(ca_path).exists() {
+        if !Path::new(ca_path).is_file() {
             return Err(GcloudError::Message(format!(
                 "Custom CA certificates file not found: {ca_path}"
             )));
@@ -1809,15 +1818,10 @@ fn resolve_gcloud_proxy_config(ctx: &RuntimeContext) -> Result<Option<ProxyConfi
         .get_property("proxy", "address", &ctx.flags)
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    let proxy_port_raw = ctx
-        .config
-        .get_property("proxy", "port", &ctx.flags)
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let proxy_type_raw = ctx
-        .config
-        .get_property("proxy", "type", &ctx.flags)
-        .filter(|s| !s.is_empty());
+    // Do NOT silently swallow empty string `""` for `proxy/port` or `proxy/type`:
+    // upstream validates `Some("")` and raises InvalidValueError.
+    let proxy_port_raw = ctx.config.get_property("proxy", "port", &ctx.flags);
+    let proxy_type_raw = ctx.config.get_property("proxy", "type", &ctx.flags);
 
     // Upstream `proxy_config.py:37-60`: validate individual proxy properties BEFORE
     // checking all-or-none completeness!

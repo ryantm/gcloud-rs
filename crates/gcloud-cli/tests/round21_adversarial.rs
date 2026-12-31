@@ -199,7 +199,7 @@ fn round21_slice1_core_auth_http() {
     let bad_ext = cfg.join("bad_ext.json");
     std::fs::write(
         &bad_ext,
-        r#"{"type":"external_account","audience":"//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/p/providers/pr","subject_token_type":"urn:ietf:params:oauth:token-type:jwt","credential_source":{"file":"/tmp/a","url":"http://127.0.0.1/t"}}"#,
+        r#"{"type":"external_account","audience":"//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/p/providers/pr","subject_token_type":"urn:ietf:params:oauth:token-type:jwt","token_url":"https://sts.googleapis.com/v1/token","credential_source":{"file":"/tmp/a","url":"http://127.0.0.1/t"}}"#,
     )
     .unwrap();
     let out = Command::new(gcloud_bin())

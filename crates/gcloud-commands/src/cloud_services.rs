@@ -1075,7 +1075,12 @@ pub fn dispatch_secrets(
                 .flag("location")
                 .filter(|l| !l.is_empty() && *l != "global");
             let (base_url, rel_path) = if let Some(loc) = loc_opt {
-                crate::validate_resource_id(loc, "location")?;
+                crate::validate_region_label(&ctx.command_dot_path, "--location", loc).map_err(
+                    |e| GcloudError::CommandError {
+                        command: ctx.command_dot_path.clone(),
+                        message: e.to_string(),
+                    },
+                )?;
                 (
                     format!("https://secretmanager.{loc}.rep.googleapis.com/"),
                     format!("v1/projects/{project}/locations/{loc}/secrets"),
@@ -1095,11 +1100,14 @@ pub fn dispatch_secrets(
                 "secrets",
                 "pageToken",
             )?;
-            Ok(Some(format_list_output(
-                ctx,
-                items,
-                "table(name.basename():label=NAME, createTime.date():label=CREATED, replication.userManaged.yesno(yes=user-managed, no=automatic):label=REPLICATION_POLICY, replication.userManaged.replicas.location.list(undefined='-'):label=LOCATIONS)",
-            )))
+            // Upstream `surface/secrets/list.py`: regional listing shows 2 columns (NAME, CREATED);
+            // global listing uses `user_managed` (underscore, not hyphen).
+            let table_fmt = if loc_opt.is_some() {
+                "table(name.basename():label=NAME, createTime.date():label=CREATED)"
+            } else {
+                "table(name.basename():label=NAME, createTime.date():label=CREATED, replication.userManaged.yesno(yes=user_managed, no=automatic):label=REPLICATION_POLICY, replication.userManaged.replicas.location.list(undefined='-'):label=LOCATIONS)"
+            };
+            Ok(Some(format_list_output(ctx, items, table_fmt)))
         }
         ["describe"] => {
             let name = req_pos(ctx, args, "SECRET")?;
@@ -1144,7 +1152,12 @@ pub fn dispatch_secrets(
         }
         ["versions", "access"] => {
             let ver = req_pos(ctx, args, "VERSION")?;
-            let loc_flag = args.flag("location");
+            let loc_flag = args
+                .flag("location")
+                .filter(|l| !l.is_empty() && *l != "global");
+            if let Some(loc) = loc_flag {
+                crate::validate_region_label(&ctx.command_dot_path, "--location", loc)?;
+            }
             let mut regional_loc: Option<String> = loc_flag.map(|s| s.to_string());
             let path = if ver.starts_with("projects/") {
                 let parts: Vec<&str> = ver.split('/').collect();
@@ -1164,10 +1177,14 @@ pub fn dispatch_secrets(
                     && parts[6] == "versions"
                 {
                     gcloud_http::validate_path_segment(parts[1], "project")?;
-                    crate::validate_resource_id(parts[3], "location")?;
+                    if parts[3] != "global" {
+                        crate::validate_region_label(&ctx.command_dot_path, "location", parts[3])?;
+                        regional_loc = Some(parts[3].to_string());
+                    } else {
+                        regional_loc = None;
+                    }
                     crate::validate_resource_id(parts[5], "secret")?;
                     crate::validate_resource_id(parts[7], "VERSION")?;
-                    regional_loc = Some(parts[3].to_string());
                     format!("v1/{ver}:access")
                 } else {
                     return Err(GcloudError::InvalidArgument {
@@ -1199,9 +1216,17 @@ pub fn dispatch_secrets(
                         && parts[4] == "secrets"
                     {
                         gcloud_http::validate_path_segment(parts[1], "project")?;
-                        crate::validate_resource_id(parts[3], "location")?;
+                        if parts[3] != "global" {
+                            crate::validate_region_label(
+                                &ctx.command_dot_path,
+                                "location",
+                                parts[3],
+                            )?;
+                            regional_loc = Some(parts[3].to_string());
+                        } else {
+                            regional_loc = None;
+                        }
                         crate::validate_resource_id(parts[5], "--secret")?;
-                        regional_loc = Some(parts[3].to_string());
                         secret.to_string()
                     } else {
                         return Err(GcloudError::InvalidArgument {
@@ -1217,7 +1242,6 @@ pub fn dispatch_secrets(
                     gcloud_http::validate_path_segment(&project, "project")?;
                     crate::validate_resource_id(secret, "--secret")?;
                     if let Some(ref loc) = regional_loc {
-                        crate::validate_resource_id(loc, "--location")?;
                         format!("projects/{project}/locations/{loc}/secrets/{secret}")
                     } else {
                         format!("projects/{project}/secrets/{secret}")
@@ -2002,8 +2026,14 @@ pub fn dispatch_builds(
             if args.bool_flag("ongoing") {
                 q.push(("filter", "status=\"WORKING\" OR status=\"QUEUED\""));
             }
+            // Upstream `gcloud builds list` sets default `--limit=50` on the command parser
+            // so BOTH pagination stops at 50 AND DisplayOptions limits after --filter/--sort-by.
+            let mut builds_ctx = ctx.clone();
+            if builds_ctx.flags.limit.is_none() {
+                builds_ctx.flags.limit = Some(50);
+            }
             let mut items = api_list_paginated(
-                ctx,
+                &builds_ctx,
                 "cloudbuild",
                 BUILD_V1,
                 &format!("v1/projects/{project}/locations/{region}/builds"),
@@ -2011,15 +2041,7 @@ pub fn dispatch_builds(
                 "builds",
                 "pageToken",
             )?;
-            // Upstream `gcloud builds list` sets default `--limit=50`.
-            if ctx.flags.limit.is_none()
-                && ctx.flags.filter.is_none()
-                && ctx.flags.sort_by.is_empty()
-                && items.len() > 50
-            {
-                items.truncate(50);
-            }
-            if crate::uses_default_table_format(ctx) {
+            if crate::uses_default_table_format(&builds_ctx) {
                 for item in &mut items {
                     let dur_str = match (
                         item.get("startTime")
@@ -2351,7 +2373,9 @@ fn parse_secret_resource_path_with_loc(
             && parts[4] == "secrets"
         {
             gcloud_http::validate_path_segment(parts[1], "project")?;
-            crate::validate_resource_id(parts[3], "location")?;
+            if parts[3] != "global" {
+                crate::validate_region_label(&ctx.command_dot_path, "location", parts[3])?;
+            }
             crate::validate_resource_id(parts[5], "SECRET")?;
             let loc = parts[3].to_string();
             return Ok((
@@ -2379,7 +2403,7 @@ fn parse_secret_resource_path_with_loc(
     gcloud_http::validate_path_segment(&project, "project")?;
     crate::validate_resource_id(name, "SECRET")?;
     if let Some(loc) = loc_flag.filter(|l| !l.is_empty() && *l != "global") {
-        crate::validate_resource_id(loc, "location")?;
+        crate::validate_region_label(&ctx.command_dot_path, "--location", loc)?;
         Ok((
             format!("projects/{project}/locations/{loc}/secrets/{name}"),
             Some(loc.to_string()),

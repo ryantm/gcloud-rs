@@ -1604,7 +1604,7 @@ fn storage_cat(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutp
                 enc_bucket,
                 pattern,
             } => {
-                let wild_idx = pattern.find(['*', '?']).unwrap_or(pattern.len());
+                let wild_idx = pattern.find(['*', '?', '[']).unwrap_or(pattern.len());
                 let pre = &pattern[..wild_idx];
                 let recursive = pattern.contains("**") || pattern[wild_idx..].contains('/');
                 let mut q = vec![("alt", "json"), ("projection", "noAcl")];
@@ -1648,7 +1648,7 @@ fn storage_cat(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutp
     let display_url = args.bool_flag("display-url");
     let http = HttpClient::from_context(ctx)?;
     let token = AuthManager::get_access_token(ctx, &http)?;
-    let base = ctx.resolve_api_base_url("storage", STORAGE_V1);
+    let base = ctx.try_resolve_api_base_url("storage", STORAGE_V1)?;
     let mut out_bytes: Vec<u8> = Vec::new();
     let mut stderr = String::new();
     for (raw, rel_path, generation) in targets {

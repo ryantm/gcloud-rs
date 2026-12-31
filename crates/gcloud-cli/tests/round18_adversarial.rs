@@ -271,11 +271,15 @@ fn round18_scheduler_jobs_list_requires_location() {
     let cfg = temp_dir("sched_loc");
     let (base, _cap, handle) =
         spawn_capture_server(vec![(200, vec![], r#"{"locations":[]}"#.to_string())]);
+    let base_slash = format!("{base}/");
     let out = Command::new(gcloud_bin())
         .args(["scheduler", "jobs", "list", "--project=test-proj"])
         .env("CLOUDSDK_CONFIG", &cfg)
         .env("CLOUDSDK_AUTH_ACCESS_TOKEN", "tok")
-        .env("CLOUDSDK_API_ENDPOINT_OVERRIDES_CLOUDSCHEDULER", &base)
+        .env(
+            "CLOUDSDK_API_ENDPOINT_OVERRIDES_CLOUDSCHEDULER",
+            &base_slash,
+        )
         .output()
         .unwrap();
     let _ = handle.join();
@@ -360,7 +364,7 @@ fn round18_bq_show_job_empty_ls_schema_and_query_jobs_insert() {
         .unwrap();
     h2.join().unwrap();
     assert_eq!(empty_ls.status.code(), Some(0));
-    assert_eq!(String::from_utf8_lossy(&empty_ls.stdout), "");
+    assert_eq!(String::from_utf8_lossy(&empty_ls.stdout), "[]\n");
 
     // 3. bq show --schema on table without schema exits 1 with message
     let (base3, _cap3, h3) = spawn_capture_server(vec![(

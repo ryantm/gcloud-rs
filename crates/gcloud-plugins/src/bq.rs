@@ -127,6 +127,11 @@ pub fn run_bq(args: &[String]) -> i32 {
         } else if a == "--version" && sub_args.is_empty() {
             println!("This is BigQuery CLI 2.1.42");
             return 0;
+        } else if !seen_sub && matches!(a.as_str(), "--help" | "-h" | "--helpshort") {
+            println!(
+                "Python script for interacting with BigQuery.\n\nUSAGE: bq [--global_flags] <command> [--command_flags] [args]\n\nCommands: ls, show, mk, rm, cp, update, head, query, load, extract, cancel, wait, version, help"
+            );
+            return 0;
         } else if !seen_sub && a.starts_with('-') && a != "-" && a != "--" {
             let clean = a.trim_start_matches('-').split('=').next().unwrap_or(a);
             eprintln!("FATAL Flags parsing error: Unknown command line flag '{clean}'");
@@ -798,25 +803,29 @@ fn format_bq_list_output(
         .as_deref()
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty());
+    match explicit_fmt.as_deref() {
+        Some("none") => return String::new(),
+        Some("json") => {
+            let sorted: Vec<Value> = items.iter().map(gcloud_format::sort_json_keys).collect();
+            return format!(
+                "{}\n",
+                serde_json::to_string(&sorted).unwrap_or_else(|_| "[]".into())
+            );
+        }
+        Some("prettyjson") => {
+            let sorted: Vec<Value> = items.iter().map(gcloud_format::sort_json_keys).collect();
+            return format!(
+                "{}\n",
+                serde_json::to_string_pretty(&sorted).unwrap_or_else(|_| "[]".into())
+            );
+        }
+        _ => {}
+    }
     if items.is_empty() {
         return String::new();
     }
     match explicit_fmt.as_deref() {
-        Some("none") => String::new(),
-        Some("json") => {
-            let sorted: Vec<Value> = items.iter().map(gcloud_format::sort_json_keys).collect();
-            format!(
-                "{}\n",
-                serde_json::to_string(&sorted).unwrap_or_else(|_| "[]".into())
-            )
-        }
-        Some("prettyjson") => {
-            let sorted: Vec<Value> = items.iter().map(gcloud_format::sort_json_keys).collect();
-            format!(
-                "{}\n",
-                serde_json::to_string_pretty(&sorted).unwrap_or_else(|_| "[]".into())
-            )
-        }
+        Some("none" | "json" | "prettyjson") => unreachable!(),
         Some("csv") => {
             let opts = bq_display_options(ctx, "csv", csv_cols, "csv");
             format_list(items, &opts)
@@ -1820,22 +1829,74 @@ fn execute_bq(
                 return Ok(format!("{rendered}\n"));
             }
             if want_view || want_mat_view {
-                let query_ptr = if want_mat_view {
-                    "/materializedView/query"
-                } else {
-                    "/view/query"
-                };
-                let query_str = val
-                    .pointer(query_ptr)
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
+                let explicit_fmt = ctx
+                    .flags
+                    .format
+                    .as_deref()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty());
+                if matches!(
+                    explicit_fmt.as_deref(),
+                    Some("none" | "json" | "prettyjson")
+                ) {
+                    return Ok(format_bq_show_output(ctx, &val));
+                }
                 let id_s = val.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                let heading = if want_mat_view {
-                    format!("Materialized View {id_s}")
+                let heading = format!("Table {id_s}");
+                let is_pretty = explicit_fmt.as_deref() == Some("pretty");
+                let cols: Vec<(&str, String)> = if want_mat_view {
+                    let mv = val.get("materializedView");
+                    let query_s = mv
+                        .and_then(|m| m.get("query"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let enable_refresh = mv
+                        .and_then(|m| m.get("enableRefresh"))
+                        .map(|v| match v {
+                            Value::Bool(b) => if *b { "True" } else { "False" }.to_string(),
+                            Value::String(s) => s.clone(),
+                            other => other.to_string(),
+                        })
+                        .unwrap_or_default();
+                    let refresh_interval = mv
+                        .and_then(|m| m.get("refreshIntervalMs"))
+                        .map(|v| match v {
+                            Value::String(s) => s.clone(),
+                            other => other.to_string(),
+                        })
+                        .unwrap_or_default();
+                    let last_refresh = mv
+                        .and_then(|m| m.get("lastRefreshTime"))
+                        .map(bq_format_epoch_ms)
+                        .unwrap_or_default();
+                    vec![
+                        ("Query", query_s),
+                        ("Enable Refresh", enable_refresh),
+                        ("Refresh Interval Ms", refresh_interval),
+                        ("Last Refresh Time", last_refresh),
+                    ]
                 } else {
-                    format!("View {id_s}")
+                    let query_s = val
+                        .pointer("/view/query")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    vec![("Query", query_s)]
                 };
-                let tbl = render_bq_sparse_table(&["Query"], &[vec![query_str.to_string()]]);
+                let tbl = if is_pretty {
+                    let cn: Vec<String> = cols.iter().map(|(h, _)| (*h).to_string()).collect();
+                    let ct = vec!["STRING".to_string(); cn.len()];
+                    let mut m = serde_json::Map::new();
+                    for (h, v) in &cols {
+                        m.insert((*h).to_string(), Value::String(v.clone()));
+                    }
+                    render_bq_pretty_table(&cn, &ct, &[Value::Object(m)])
+                } else {
+                    let hdrs: Vec<&str> = cols.iter().map(|(h, _)| *h).collect();
+                    let vals: Vec<String> = cols.iter().map(|(_, v)| v.clone()).collect();
+                    render_bq_sparse_table(&hdrs, &[vals])
+                };
                 return Ok(format!("{heading}\n\n{tbl}\n"));
             }
             Ok(format_bq_show_output(ctx, &val))
@@ -2750,23 +2811,14 @@ fn execute_bq(
 }
 
 fn format_bq_timestamp_cell(s: &str) -> String {
+    // Upstream `bigquery_client.py`: `datetime.datetime.utcfromtimestamp(int(float(val))).strftime('%Y-%m-%d %H:%M:%S')`
+    // truncates sub-second fractional digits rather than printing `.5`.
     if let Ok(epoch_f) = s.trim().parse::<f64>()
         && epoch_f.is_finite()
     {
-        let mut secs = epoch_f.floor() as i64;
-        let mut micros = ((epoch_f - epoch_f.floor()) * 1e6).round() as u32;
-        if micros >= 1_000_000 {
-            secs = secs.saturating_add(1);
-            micros = 0;
-        }
-        if let Some(dt) = chrono::DateTime::from_timestamp(secs, micros * 1000) {
-            if micros == 0 {
-                return dt.format("%Y-%m-%d %H:%M:%S").to_string();
-            } else {
-                let frac = format!("{micros:06}");
-                let trimmed = frac.trim_end_matches('0');
-                return format!("{}.{}", dt.format("%Y-%m-%d %H:%M:%S"), trimmed);
-            }
+        let secs = epoch_f.trunc() as i64;
+        if let Some(dt) = chrono::DateTime::from_timestamp(secs, 0) {
+            return dt.format("%Y-%m-%d %H:%M:%S").to_string();
         }
     }
     s.to_string()
@@ -2924,6 +2976,15 @@ fn decode_bq_cell(v: &Value, field_schema: Option<&Value>) -> Value {
             obj.insert(key.to_string(), decode_bq_cell(cv, sf));
         }
         return Value::Object(obj);
+    }
+
+    if ftype.eq_ignore_ascii_case("TIMESTAMP") {
+        if let Some(s) = v.as_str() {
+            return Value::String(format_bq_timestamp_cell(s));
+        }
+        if let Some(n) = v.as_f64() {
+            return Value::String(format_bq_timestamp_cell(&n.to_string()));
+        }
     }
 
     v.clone()

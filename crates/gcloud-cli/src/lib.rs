@@ -363,7 +363,8 @@ fn validate_global_flags(
             message: msg,
         });
     }
-    if let Some(ref flt) = global.filter
+    if check_format
+        && let Some(ref flt) = global.filter
         && !spec_has_flag("filter")
         && let Err(msg) = gcloud_format::filter::validate_filter(flt)
     {
@@ -718,6 +719,7 @@ fn execute_parsed(
                 )?;
                 validate_declarative_flags(
                     &effective_dot,
+                    &token_refs[..split],
                     track,
                     entry.kind,
                     spec,
@@ -839,17 +841,23 @@ fn execute_parsed(
         {
             let mut bad = meta.unknown_short_flags.clone();
             for k in cmd_args.flags.keys() {
-                bad.push(format!("--{k}"));
+                let is_valid_group_flag = (1..=token_refs.len())
+                    .any(|idx| is_group_level_flag(&token_refs[..idx].join(" "), k));
+                if !is_valid_group_flag {
+                    bad.push(format!("--{k}"));
+                }
             }
             if meta.saw_double_dash && cmd_args.positionals.is_empty() {
                 bad.push("--".to_string());
             } else {
                 bad.extend(cmd_args.positionals.iter().cloned());
             }
-            return Err(GcloudError::UnrecognizedArguments {
-                command: dot_path,
-                args: bad.join(" "),
-            });
+            if !bad.is_empty() {
+                return Err(GcloudError::UnrecognizedArguments {
+                    command: dot_path,
+                    args: bad.join(" "),
+                });
+            }
         }
         validate_global_flags(
             &dot_path,
@@ -1389,6 +1397,7 @@ fn validate_native_arity(
 
 fn validate_declarative_flags(
     dot_path: &str,
+    cmd_tokens: &[&str],
     track: ReleaseTrack,
     kind: gcloud_registry::CommandKind,
     spec: &gcloud_registry::DeclarativeCommandSpec,
@@ -1404,6 +1413,18 @@ fn validate_declarative_flags(
         return Ok(());
     }
     let mut allowed: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    // Allow ancestor `GROUP_LEVEL_FLAGS` inherited from parent command groups (e.g. `run revisions --platform`).
+    for k in 1..cmd_tokens.len() {
+        let prefix = cmd_tokens[..k].join(" ");
+        if let Some((_, gflags)) = GROUP_LEVEL_FLAGS.iter().find(|(g, _)| *g == prefix) {
+            for &gf in *gflags {
+                allowed.insert(gf.to_string());
+                if gf == "async" {
+                    allowed.insert("no-async".to_string());
+                }
+            }
+        }
+    }
     let res_spec = spec
         .track_resource_inlines
         .get(&track)
@@ -1434,7 +1455,7 @@ fn validate_declarative_flags(
             }
             allowed.insert(a.attribute_name.replace('_', "-"));
         }
-    } else {
+    } else if !spec.tree_flags_validated {
         let eff_coll = spec
             .track_collections
             .get(&track)
@@ -1837,11 +1858,13 @@ fn lookup_non_storage_short_flag(
             Some(("regexp", false))
         }
         ("dns", 'z') => Some(("zone", false)),
-        ("container", 'z') => Some(("zone", false)),
+        ("container", 'z') if accepts_flag("zone") => Some(("zone", false)),
         ("container", 'm') if accepts_flag("machine-type") => Some(("machine-type", false)),
         ("container", 'u') if accepts_flag("username") => Some(("username", false)),
         ("sql", 'i') if accepts_flag("instance") => Some(("instance", false)),
-        ("sql", 'd') if accepts_flag("database") => Some(("database", false)),
+        ("sql", 'd') if second == Some("connect") || accepts_flag("database") => {
+            Some(("database", false))
+        }
         ("sql", 'u') if second == Some("connect") || accepts_flag("user") => Some(("user", false)),
         ("sql", 'p') if second == Some("instances") && third == Some("patch") => {
             Some(("pricing-plan", false))
@@ -1850,10 +1873,13 @@ fn lookup_non_storage_short_flag(
             Some(("table", false))
         }
         ("sql", 't') if accepts_flag("tier") => Some(("tier", false)),
-        ("app", 's') if accepts_flag("service") => Some(("service", false)),
+        ("app", 's') if second == Some("logs") || accepts_flag("service") => {
+            Some(("service", false))
+        }
         ("app", 'v')
             if second == Some("deploy")
                 || second == Some("browse")
+                || second == Some("logs")
                 || second == Some("open-console")
                 || second == Some("instances")
                 || (second == Some("services") && third == Some("browse"))
@@ -1927,6 +1953,7 @@ fn prescan_cmd_tokens(args: &[String]) -> Vec<String> {
                                 | "authority-selector"
                                 | "authorization-token-file"
                         ) || is_known_value_flag(rest)
+                            || is_group_level_value_flag(&out, rest)
                     }
                 };
                 if takes_val {
@@ -2368,7 +2395,10 @@ fn parse_argv(
                         v
                     } else if is_bool {
                         "true".to_string()
-                    } else if decl_is_bool == Some(false) || is_known_value_flag(name) {
+                    } else if decl_is_bool == Some(false)
+                        || is_known_value_flag(name)
+                        || is_group_level_value_flag(&cmd_tokens, name)
+                    {
                         if i + 1 < args.len() && is_flag_value_token(&args[i + 1]) {
                             i += 1;
                             args[i].clone()
@@ -2992,11 +3022,20 @@ const GROUP_LEVEL_FLAGS: &[(&str, &[&str])] = &[
 ];
 
 fn is_group_level_flag(prefix: &str, flag_name: &str) -> bool {
-    let norm = flag_name.strip_prefix("no-").unwrap_or(flag_name);
+    // Only boolean group-level flags (`--async`) accept a `--no-` negation; value flags never do.
     GROUP_LEVEL_FLAGS
         .iter()
         .find(|(g, _)| *g == prefix)
-        .is_some_and(|(_, flags)| flags.contains(&flag_name) || flags.contains(&norm))
+        .is_some_and(|(_, flags)| {
+            flags.contains(&flag_name) || (flag_name == "no-async" && flags.contains(&"async"))
+        })
+}
+
+fn is_group_level_value_flag(cmd_prefix: &[String], flag_name: &str) -> bool {
+    if flag_name == "async" || flag_name == "no-async" {
+        return false;
+    }
+    (1..=cmd_prefix.len()).any(|k| is_group_level_flag(&cmd_prefix[..k].join(" "), flag_name))
 }
 
 fn reject_misplaced_flags(

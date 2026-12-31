@@ -333,7 +333,7 @@ fn r20_auth_activate_sa_rejects_password_flags_on_json() {
         ],
         &[],
     );
-    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(out.status.code(), Some(1));
 }
 
 #[test]

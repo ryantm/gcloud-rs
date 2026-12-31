@@ -164,9 +164,26 @@ pub fn validate_filter(expr: &str) -> Result<(), String> {
             };
             if let Some(start) = in_list_start {
                 let mut j = start;
+                let mut depth = 1usize;
                 let mut prev_ended_comma = false;
                 let mut any_word = false;
-                while j < raw_tokens.len() && raw_tokens[j] != Token::RParen {
+                while j < raw_tokens.len() && depth > 0 {
+                    if raw_tokens[j] == Token::LParen {
+                        depth += 1;
+                        prev_ended_comma = false;
+                        j += 1;
+                        continue;
+                    }
+                    if raw_tokens[j] == Token::RParen {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                        any_word = true;
+                        prev_ended_comma = false;
+                        j += 1;
+                        continue;
+                    }
                     if let Token::Word(w) = &raw_tokens[j] {
                         let trimmed_w = w.trim();
                         // Split outside quotes on `,` preserving empty slots
@@ -566,19 +583,34 @@ fn merge_spaced_operators(tokens: Vec<Token>) -> Vec<Token> {
         };
         if let Some((prefix, start)) = in_list {
             let mut j = start;
+            let mut depth = 1usize;
             let mut vals = Vec::new();
             let mut closed_cleanly = false;
             while j < tokens.len() {
-                if tokens[j] == Token::RParen {
-                    closed_cleanly = true;
+                if tokens[j] == Token::LParen {
+                    depth += 1;
                     j += 1;
-                    break;
+                    continue;
+                }
+                if tokens[j] == Token::RParen {
+                    depth -= 1;
+                    j += 1;
+                    if depth == 0 {
+                        closed_cleanly = true;
+                        break;
+                    }
+                    continue;
                 }
                 if let Token::Word(w) = &tokens[j] {
-                    for part in crate::projection::split_top_level(w, ',') {
-                        let p = part.trim();
-                        if !p.is_empty() && !matches!(p, "AND" | "OR" | "NOT") {
-                            vals.push(p.to_string());
+                    // Upstream `resource_filter.py`: nested `(...)` inside an IN-list produces a
+                    // nested sublist (`['foo', ['default']]`), which never matches a scalar field;
+                    // only collect top-level (`depth == 1`) elements as scalar candidates.
+                    if depth == 1 {
+                        for part in crate::projection::split_top_level(w, ',') {
+                            let p = part.trim();
+                            if !p.is_empty() && !matches!(p, "AND" | "OR" | "NOT") {
+                                vals.push(p.to_string());
+                            }
                         }
                     }
                     j += 1;

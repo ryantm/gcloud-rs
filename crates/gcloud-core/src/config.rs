@@ -1471,7 +1471,7 @@ impl ConfigStore {
                 }
             }
         }
-        if out.is_empty() && self.active_config_name == "default" {
+        if self.active_config_name == "default" && !out.iter().any(|c| c.name == "default") {
             out.push(ConfigurationInfo {
                 name: "default".to_string(),
                 is_active: true,
@@ -1839,6 +1839,87 @@ impl RuntimeContext {
             .filter(|s| !s.is_empty())
     }
 
+    /// Validated endpoint override lookup matching upstream `properties.VALUES.api_endpoint_overrides.<api>.Get(validate=True)`.
+    pub fn validated_api_endpoint_override(&self, api_name: &str) -> Result<Option<String>> {
+        let alias = match api_name {
+            "sqladmin" => Some("sql"),
+            "storagetransfer" => Some("transfer"),
+            _ => None,
+        };
+        let lookup = if let Some(a) = alias
+            && let Some(raw) = self
+                .config
+                .get_property("api_endpoint_overrides", a, &self.flags)
+        {
+            Some((a, raw))
+        } else {
+            self.config
+                .get_property("api_endpoint_overrides", api_name, &self.flags)
+                .map(|raw| (api_name, raw))
+        };
+        let Some((prop_name, raw)) = lookup else {
+            return Ok(None);
+        };
+        if raw.is_empty() {
+            return Ok(None);
+        }
+        if let Err(GcloudError::CommandError { command, message }) =
+            self.config.validate_property_value(
+                "api_endpoint_overrides",
+                prop_name,
+                &raw,
+                &self.command_dot_path,
+            )
+        {
+            let full_msg = if message.starts_with("Invalid value for property") {
+                message
+            } else {
+                format!(
+                    "Invalid value for property [api_endpoint_overrides/{prop_name}]: {message}"
+                )
+            };
+            return Err(GcloudError::CommandError {
+                command,
+                message: full_msg,
+            });
+        }
+        Ok(Some(raw))
+    }
+
+    pub fn try_resolve_api_base_url(&self, api_name: &str, default_base: &str) -> Result<String> {
+        if let Some(ov) = self.validated_api_endpoint_override(api_name)? {
+            return Ok(if ov.ends_with('/') {
+                ov
+            } else {
+                format!("{ov}/")
+            });
+        }
+        Ok(self.resolve_api_base_url_without_override(default_base))
+    }
+
+    fn resolve_api_base_url_without_override(&self, default_base: &str) -> String {
+        let universe = self.universe_domain();
+        let url = if universe != "googleapis.com" {
+            if let Some((scheme, rest)) = default_base.split_once("://") {
+                let (authority, tail) = rest
+                    .find('/')
+                    .map(|i| (&rest[..i], &rest[i..]))
+                    .unwrap_or((rest, ""));
+                let new_auth = authority.replace("googleapis.com", &universe);
+                format!("{scheme}://{new_auth}{tail}")
+            } else {
+                default_base.replace("googleapis.com", &universe)
+            }
+        } else {
+            default_base.to_string()
+        };
+        if url.ends_with('/') {
+            url
+        } else {
+            format!("{url}/")
+        }
+    }
+
     pub fn resolve_api_base_url(&self, api_name: &str, default_base: &str) -> String {
         if let Some(ov) = self.api_endpoint_override(api_name) {
             if ov.ends_with('/') {
@@ -1847,26 +1928,7 @@ impl RuntimeContext {
                 format!("{ov}/")
             }
         } else {
-            let universe = self.universe_domain();
-            let url = if universe != "googleapis.com" {
-                if let Some((scheme, rest)) = default_base.split_once("://") {
-                    let (authority, tail) = rest
-                        .find('/')
-                        .map(|i| (&rest[..i], &rest[i..]))
-                        .unwrap_or((rest, ""));
-                    let new_auth = authority.replace("googleapis.com", &universe);
-                    format!("{scheme}://{new_auth}{tail}")
-                } else {
-                    default_base.replace("googleapis.com", &universe)
-                }
-            } else {
-                default_base.to_string()
-            };
-            if url.ends_with('/') {
-                url
-            } else {
-                format!("{url}/")
-            }
+            self.resolve_api_base_url_without_override(default_base)
         }
     }
 
@@ -2361,184 +2423,29 @@ pub fn parse_duration_seconds(raw: &str, default_suffix: &str) -> std::result::R
         return Err(format!("Invalid duration [{raw}]."));
     }
     let upper = body.to_ascii_uppercase();
-    // Upstream `iso_duration.Duration.Parse` accepts `P...` and shorthand starting with `T...` (e.g. `T10S`).
-    let iso_entry: Option<(&str, bool)> = if let Some(iso) = upper.strip_prefix('P') {
-        Some((iso, false))
-    } else if let Some(iso) = upper.strip_prefix('T') {
-        Some((iso, true))
+    // Unified parser matching upstream `iso_duration.py:250-319` (`Duration.Parse`):
+    // - Optional leading `P` puts `M` into calendar-month mode until `T` or a time unit or second `M`.
+    // - Without leading `P`, `M` is minutes (time mode), yet an embedded `T` separator (`1dT2h`, `1mT30s`, `T10S`) is still valid.
+    // - Empty body with `P`, `PT`, or `T` parses as 0.0 seconds.
+    let (has_p, iso) = if let Some(rest) = upper.strip_prefix('P') {
+        (true, rest)
     } else {
-        None
+        (false, upper.as_str())
     };
-    if let Some((iso, initial_t)) = iso_entry {
-        if iso.is_empty() || (!initial_t && iso == "T") {
-            return Err(format!("Invalid ISO-8601 duration [{raw}]."));
-        }
-        if !initial_t && iso == "0" {
-            return Ok(0.0);
-        }
-        let mut total_years = 0.0f64;
-        let mut total_months = 0.0f64;
-        let mut total_days = 0.0f64;
-        let mut total_hours = 0.0f64;
-        let mut total_minutes = 0.0f64;
-        let mut total_seconds_part = 0.0f64;
-        let mut any_calendar = false;
-        let mut t_separator = initial_t;
-        let mut t_implied = false;
-        let mut chars = iso.chars().peekable();
-        let mut any_unit = false;
-        let mut saw_subsecond = false;
-        while let Some(&c) = chars.peek() {
-            if c == 'T' {
-                if t_separator {
-                    return Err(format!("Invalid ISO-8601 duration [{raw}]."));
-                }
-                t_separator = true;
-                chars.next();
-                continue;
-            }
-            if saw_subsecond {
-                return Err(format!("Sub-second unit must be last in duration [{raw}]."));
-            }
-            let mut num_buf = String::new();
-            while let Some(&ch) = chars.peek() {
-                if ch.is_ascii_digit() || ch == '.' || ch == ',' {
-                    num_buf.push(if ch == ',' { '.' } else { ch });
-                    chars.next();
-                } else {
-                    break;
-                }
-            }
-            let mut unit_buf = String::new();
-            while let Some(&ch) = chars.peek() {
-                if ch.is_ascii_alphabetic() {
-                    if ch == 'T' && unit_buf.is_empty() {
-                        break;
-                    }
-                    unit_buf.push(ch);
-                    chars.next();
-                    if unit_buf.len() == 1 && !matches!(ch, 'M' | 'U' | 'N') {
-                        break;
-                    }
-                    if unit_buf.len() == 1 && chars.peek() != Some(&'S') {
-                        break;
-                    }
-                    if unit_buf.len() == 2 {
-                        break;
-                    }
-                } else {
-                    break;
-                }
-            }
-            if num_buf.is_empty() {
-                let bad = if unit_buf.is_empty() {
-                    chars.next().map(|x| x.to_string()).unwrap_or_default()
-                } else {
-                    unit_buf
-                };
-                return Err(format!(
-                    "Duration unit '{bad}' must be preceded by a number."
-                ));
-            }
-            if unit_buf.is_empty() {
-                return Err(format!("Invalid ISO-8601 duration [{raw}]."));
-            }
-            let val: f64 = num_buf
-                .parse()
-                .map_err(|_| format!("Invalid number '{num_buf}' in duration [{raw}]."))?;
-            // Match upstream `iso_duration.py:Duration.Parse` + `_Normalize`:
-            // separate explicit `t_separator` from `t_implied` so `P1MT10S`, `P1Y2MT3H`, `P1HT30M`
-            // all succeed while still treating a second `M` without `T` (`P1M2M`) as minutes.
-            let in_time = t_separator || t_implied;
-            let mut years = 0.0f64;
-            let mut months = 0.0f64;
-            let mut days = 0.0f64;
-            let mut hours = 0.0f64;
-            let mut minutes = 0.0f64;
-            let mut seconds = 0.0f64;
-            let mut calendar = false;
-            match (in_time, unit_buf.as_str()) {
-                (_, "Y") => {
-                    years += val;
-                    calendar = true;
-                }
-                (false, "M") => {
-                    months += val;
-                    calendar = true;
-                    t_implied = true;
-                }
-                (_, "W") => {
-                    days += val * 7.0;
-                    calendar = true;
-                }
-                (_, "D") => {
-                    days += val;
-                    calendar = true;
-                }
-                (_, "H") => {
-                    t_implied = true;
-                    hours += val;
-                }
-                (true, "M") => {
-                    minutes += val;
-                }
-                (_, "S") => {
-                    t_implied = true;
-                    seconds += val;
-                }
-                (_, "MS") => {
-                    t_implied = true;
-                    saw_subsecond = true;
-                    seconds += val / 1_000.0;
-                }
-                (_, "US") => {
-                    t_implied = true;
-                    saw_subsecond = true;
-                    seconds += val / 1_000_000.0;
-                }
-                (_, "NS") => {
-                    t_implied = true;
-                    saw_subsecond = true;
-                    seconds += val / 1_000_000_000.0;
-                }
-                _ => {
-                    return Err(format!("Unknown duration unit '{unit_buf}' in [{raw}]."));
-                }
-            }
-            total_years += years;
-            total_months += months;
-            total_days += days;
-            total_hours += hours;
-            total_minutes += minutes;
-            total_seconds_part += seconds;
-            any_calendar |= calendar;
-            any_unit = true;
-        }
-        if !any_unit {
-            return Err(format!("Invalid ISO-8601 duration [{raw}]."));
-        }
-        return Ok(sign
-            * normalize_iso_duration_seconds(
-                total_years,
-                total_months,
-                total_days,
-                total_hours,
-                total_minutes,
-                total_seconds_part,
-                any_calendar,
-            ));
+    if has_p && iso == "0" {
+        return Ok(0.0);
     }
-
-    // Shorthand like `2m`, `1h30m`, `500ms`, `1.5s`, `1,5s`, `1y` (no spaces between components;
-    // sub-second units `ms`/`us`/`ns` only valid as final component).
-    let mut sh_years = 0.0f64;
-    let mut sh_days = 0.0f64;
-    let mut sh_hours = 0.0f64;
-    let mut sh_minutes = 0.0f64;
-    let mut sh_seconds = 0.0f64;
-    let mut sh_calendar = false;
-    let mut chars = body.chars().peekable();
-    let mut any = false;
+    let mut total_years = 0.0f64;
+    let mut total_months = 0.0f64;
+    let mut total_days = 0.0f64;
+    let mut total_hours = 0.0f64;
+    let mut total_minutes = 0.0f64;
+    let mut total_seconds_part = 0.0f64;
+    let mut any_calendar = false;
+    let mut t_separator = false;
+    let mut t_implied = !has_p;
+    let mut chars = iso.chars().peekable();
+    let mut any_unit = false;
     let mut saw_subsecond = false;
     while let Some(&c) = chars.peek() {
         if c.is_ascii_whitespace() {
@@ -2546,6 +2453,14 @@ pub fn parse_duration_seconds(raw: &str, default_suffix: &str) -> std::result::R
                 "Duration unit '{}' must be preceded by a number.",
                 chars.collect::<String>()
             ));
+        }
+        if c == 'T' {
+            if t_separator {
+                return Err(format!("Invalid ISO-8601 duration [{raw}]."));
+            }
+            t_separator = true;
+            chars.next();
+            continue;
         }
         if saw_subsecond {
             return Err(format!("Sub-second unit must be last in duration [{raw}]."));
@@ -2562,8 +2477,20 @@ pub fn parse_duration_seconds(raw: &str, default_suffix: &str) -> std::result::R
         let mut unit_buf = String::new();
         while let Some(&ch) = chars.peek() {
             if ch.is_ascii_alphabetic() {
+                if ch == 'T' && unit_buf.is_empty() {
+                    break;
+                }
                 unit_buf.push(ch);
                 chars.next();
+                if unit_buf.len() == 1 && !matches!(ch, 'M' | 'U' | 'N') {
+                    break;
+                }
+                if unit_buf.len() == 1 && chars.peek() != Some(&'S') {
+                    break;
+                }
+                if unit_buf.len() == 2 {
+                    break;
+                }
             } else {
                 break;
             }
@@ -2578,59 +2505,75 @@ pub fn parse_duration_seconds(raw: &str, default_suffix: &str) -> std::result::R
                 "Duration unit '{bad}' must be preceded by a number."
             ));
         }
-        let val: f64 = num_buf
-            .parse()
-            .map_err(|_| format!("Invalid number '{num_buf}' in duration [{raw}]."))?;
         if unit_buf.is_empty() {
             return Err("Duration must end with time part character.".into());
         }
-        let unit_low = unit_buf.to_ascii_lowercase();
-        match unit_low.as_str() {
-            "ns" => {
+        let val: f64 = num_buf
+            .parse()
+            .map_err(|_| format!("Invalid number '{num_buf}' in duration [{raw}]."))?;
+        let in_time = t_separator || t_implied;
+        match (in_time, unit_buf.as_str()) {
+            (_, "Y") => {
+                total_years += val;
+                any_calendar = true;
+            }
+            (false, "M") => {
+                total_months += val;
+                any_calendar = true;
+                t_implied = true;
+            }
+            (_, "W") => {
+                total_days += val * 7.0;
+                any_calendar = true;
+            }
+            (_, "D") => {
+                total_days += val;
+                any_calendar = true;
+            }
+            (_, "H") => {
+                t_implied = true;
+                total_hours += val;
+            }
+            (true, "M") => {
+                total_minutes += val;
+            }
+            (_, "S") => {
+                t_implied = true;
+                total_seconds_part += val;
+            }
+            (_, "MS") => {
+                t_implied = true;
                 saw_subsecond = true;
-                sh_seconds += val / 1_000_000_000.0;
+                total_seconds_part += val / 1_000.0;
             }
-            "us" => {
+            (_, "US") => {
+                t_implied = true;
                 saw_subsecond = true;
-                sh_seconds += val / 1_000_000.0;
+                total_seconds_part += val / 1_000_000.0;
             }
-            "ms" => {
+            (_, "NS") => {
+                t_implied = true;
                 saw_subsecond = true;
-                sh_seconds += val / 1_000.0;
-            }
-            "s" => sh_seconds += val,
-            "m" => sh_minutes += val,
-            "h" => sh_hours += val,
-            "d" => {
-                sh_days += val;
-                sh_calendar = true;
-            }
-            "w" => {
-                sh_days += val * 7.0;
-                sh_calendar = true;
-            }
-            "y" => {
-                sh_years += val;
-                sh_calendar = true;
+                total_seconds_part += val / 1_000_000_000.0;
             }
             _ => {
                 return Err(format!("Unknown duration unit '{unit_buf}' in [{raw}]."));
             }
         }
-        any = true;
+        any_unit = true;
     }
-    if !any {
+    if !any_unit && !has_p && !t_separator {
         return Err(format!("Invalid duration [{raw}]."));
     }
     Ok(sign
         * normalize_iso_duration_seconds(
-            sh_years,
-            0.0,
-            sh_days,
-            sh_hours,
-            sh_minutes,
-            sh_seconds,
-            sh_calendar,
+            total_years,
+            total_months,
+            total_days,
+            total_hours,
+            total_minutes,
+            total_seconds_part,
+            any_calendar,
         ))
 }
 

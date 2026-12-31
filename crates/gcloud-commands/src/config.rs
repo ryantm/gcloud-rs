@@ -688,13 +688,34 @@ fn cmd_configs_delete(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comm
             .can_delete_configuration(name)
             .map_err(|e| wrap_config_err(ctx, e))?;
     }
-    let mut stderr = String::new();
-    if ctx.user_output_enabled() {
-        stderr.push_str("The following configurations will be deleted:\n");
+    if !ctx.flags.quiet && !ctx.config.get_bool("core", "disable_prompts", &ctx.flags) {
+        use std::io::{IsTerminal, Write};
+        let _ = writeln!(
+            std::io::stderr(),
+            "The following configurations will be deleted:"
+        );
         for name in &unique_names {
-            stderr.push_str(&format!(" - {name}\n"));
+            let _ = writeln!(std::io::stderr(), " - {name}");
+        }
+        let _ = write!(std::io::stderr(), "\nDo you want to continue (Y/n)?  ");
+        let _ = std::io::stderr().flush();
+        let mut answer = String::new();
+        let n = std::io::stdin().read_line(&mut answer).unwrap_or(0);
+        if n == 0 && !std::io::stdin().is_terminal() {
+            return Err(GcloudError::CommandError {
+                command: ctx.command_dot_path.clone(),
+                message: "This prompt could not be answered because you are not in an interactive session. You can re-run the command with the --quiet flag to accept default answers for all prompts.".into(),
+            });
+        }
+        let low = answer.trim().to_ascii_lowercase();
+        if n == 0 || (!low.is_empty() && !matches!(low.as_str(), "y" | "yes")) {
+            return Err(GcloudError::CommandError {
+                command: ctx.command_dot_path.clone(),
+                message: "Aborted by user.".into(),
+            });
         }
     }
+    let mut stderr = String::new();
     for name in &unique_names {
         ctx.config
             .delete_configuration(name)

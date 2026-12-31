@@ -438,7 +438,7 @@ pub fn api_get_with_headers(
     validate_api_path(&ctx.command_dot_path, path)?;
     let http = HttpClient::from_context(ctx)?;
     let token = AuthManager::get_access_token(ctx, &http)?;
-    let base = ctx.resolve_api_base_url(api_name, default_base);
+    let base = ctx.try_resolve_api_base_url(api_name, default_base)?;
     let qs = build_query_string(query);
     let joined = join_api_url(&base, path);
     let url = if qs.is_empty() {
@@ -640,17 +640,31 @@ fn api_list_paginated_inner(
     validate_api_path(&ctx.command_dot_path, path)?;
     let http = HttpClient::from_context(ctx)?;
     let token = AuthManager::get_access_token(ctx, &http)?;
-    let base = ctx.resolve_api_base_url(api_name, default_base);
+    let base = ctx.try_resolve_api_base_url(api_name, default_base)?;
     const MAX_LIST_PAGES: usize = 10_000;
     let mut all_items = Vec::new();
     let mut page_token: Option<String> = None;
     let mut seen_tokens: std::collections::HashSet<String> = std::collections::HashSet::new();
 
-    let ps_override = (!ignore_limit && api_name != "cloudresourcemanager")
+    // Endpoints that do NOT accept `pageSize`/`maxResults` query params:
+    // - `run` (Knative v1)
+    // - `sql`/`sqladmin` `/databases`
+    // - `cloudresourcemanager` (handles its own `pageSize` in `base_query`)
+    let skip_ps_inject = ignore_limit
+        || matches!(api_name, "cloudresourcemanager" | "run")
+        || (matches!(api_name, "sql" | "sqladmin") && path.contains("/databases"));
+    let ps_override = (!skip_ps_inject)
         .then_some(ctx.flags.page_size)
         .flatten()
-        .map(|n| n.to_string());
-    let ps_param_name = if matches!(api_name, "sqladmin" | "storage" | "compute" | "dns") {
+        .map(|n| {
+            let capped = match api_name {
+                "compute" => n.min(500),
+                "sql" | "sqladmin" => n.min(1000),
+                _ => n,
+            };
+            capped.to_string()
+        });
+    let ps_param_name = if matches!(api_name, "sql" | "sqladmin" | "storage" | "compute" | "dns") {
         "maxResults"
     } else {
         "pageSize"
@@ -792,7 +806,7 @@ pub fn api_mutate_with_headers(
     validate_api_path(&ctx.command_dot_path, path)?;
     let http = HttpClient::from_context(ctx)?;
     let token = AuthManager::get_access_token(ctx, &http)?;
-    let base = ctx.resolve_api_base_url(api_name, default_base);
+    let base = ctx.try_resolve_api_base_url(api_name, default_base)?;
     let qs = build_query_string(query);
     let joined = join_api_url(&base, path);
     let url = if qs.is_empty() {

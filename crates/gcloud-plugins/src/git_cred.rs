@@ -67,9 +67,10 @@ pub fn run_git_credential(args: &[String]) -> i32 {
             eprintln!("ERROR: (gcloud.auth.git-helper) Invalid input line [{line}].");
             return 1;
         };
-        let k = k.trim();
+        // Upstream `git_helper.py:_ParseInput` preserves leading/trailing whitespace on key names
+        // (only strips `\r\n` from the line), so `"  protocol=https"` is NOT `"protocol"`.
         let v = v.trim();
-        if k.is_empty() {
+        if k.trim().is_empty() {
             eprintln!("ERROR: (gcloud.auth.git-helper) Invalid input line [{line}].");
             return 1;
         }
@@ -91,14 +92,14 @@ pub fn run_git_credential(args: &[String]) -> i32 {
         eprintln!("ERROR: (gcloud.auth.git-helper) Required key [host] missing.");
         return 1;
     };
-    // Upstream `git_helper.py`: match `host` verbatim (never parse via URL which strips `:port`
-    // and normalizes case, preventing port-smuggling or host confusion).
-    if raw_host.chars().any(|c| {
-        matches!(c, '@' | '/' | '\\' | '?' | '#' | ':')
-            || c.is_whitespace()
-            || c.is_ascii_uppercase()
-            || c.is_control()
-    }) {
+    // Reject obviously malformed host characters (userinfo, path, query, fragment, whitespace, controls)
+    // before domain matching. Note: check exact `core/credentialed_hosted_repo_domains` BEFORE
+    // rejecting uppercase or `:port` so custom hosted domains like `MyGit.Corp:8443` work while
+    // built-in Google domains remain strictly lowercase with no `:port`.
+    if raw_host
+        .chars()
+        .any(|c| matches!(c, '@' | '/' | '\\' | '?' | '#') || c.is_whitespace() || c.is_control())
+    {
         if !ignore_unknown {
             eprintln!("ERROR: (gcloud.auth.git-helper) Unknown host [{raw_host}].");
             return 1;
@@ -123,14 +124,15 @@ pub fn run_git_credential(args: &[String]) -> i32 {
             .strip_suffix(suffix)
             .is_some_and(|pre| !pre.is_empty() && !pre.starts_with('.') && !pre.ends_with('.'))
     };
+    let is_builtin_google_host = !raw_host.chars().any(|c| c == ':' || c.is_ascii_uppercase())
+        && (raw_host == "source.developers.google.com"
+            || raw_host == "googlesource.com"
+            || has_valid_sub(".googlesource.com")
+            || has_valid_sub(".sourcemanager.dev")
+            || has_valid_sub(".blueoryx.dev")
+            || has_valid_sub(".developerconnect.dev"));
     // Exact upstream `git_helper.py` credentialed domains (note: `source.cloud.google.com` is NOT allowed!).
-    let is_google_git_host = raw_host == "source.developers.google.com"
-        || raw_host == "googlesource.com"
-        || has_valid_sub(".googlesource.com")
-        || has_valid_sub(".sourcemanager.dev")
-        || has_valid_sub(".blueoryx.dev")
-        || has_valid_sub(".developerconnect.dev")
-        || matches_extra_domain;
+    let is_google_git_host = matches_extra_domain || is_builtin_google_host;
     if !is_google_git_host {
         if !ignore_unknown {
             eprintln!("ERROR: (gcloud.auth.git-helper) Unknown host [{raw_host}].");

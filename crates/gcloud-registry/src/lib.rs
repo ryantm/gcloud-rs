@@ -322,6 +322,8 @@ pub struct ArgDictSpecField {
     pub api_field: String,
     pub param_type: String,
     pub required: bool,
+    #[serde(default)]
+    pub choices: BTreeMap<String, String>,
 }
 
 fn default_true() -> bool {

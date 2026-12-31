@@ -1,0 +1,117 @@
+suite = "round22_adversarial_parity"
+
+[[cases]]
+name = "r22_help_ignores_invalid_filter"
+args = ["help", "--filter=invalid(("]
+
+[[cases]]
+name = "r22_components_no_sdk_root_override_rejected"
+args = ["components", "list", "--no-sdk-root-override"]
+
+[[cases]]
+name = "r22_components_sdk_root_override_consumes_subcmd_name"
+args = ["components", "--sdk-root-override", "list"]
+
+[[cases]]
+name = "r22_run_services_bare_group_accepts_platform"
+args = ["run", "services", "--platform=managed"]
+
+[[cases]]
+name = "r22_container_images_list_rejects_short_z"
+args = ["container", "images", "list", "-z", "foo"]
+seed_project = "demo-proj"
+check_stderr = false
+
+[[cases]]
+name = "r22_dataproc_jobs_describe_rejects_phantom_jobId"
+args = ["dataproc", "jobs", "describe", "myjob", "--region=us-central1", "--jobId=foo"]
+seed_project = "demo-proj"
+check_stderr = false
+
+[[cases]]
+name = "r22_agent_registry_skills_update_rejects_removed_skill_flag"
+args = ["alpha", "agent-registry", "skills", "update", "myskill", "--location=us-central1", "--skill=foo"]
+seed_project = "demo-proj"
+check_stderr = false
+
+[[cases]]
+name = "r22_format_transitive_alias_composed"
+args = ["config", "configurations", "list", "--format=table(name:alias=a) table(a:alias=b) value(b)"]
+
+[[cases]]
+name = "r22_format_key_only_colon_modifier"
+args = ["config", "configurations", "list", "--format=:(name:sort=1:reverse)"]
+
+[[cases]]
+name = "r22_filter_nested_parens_in_list_top_match"
+args = ["config", "configurations", "list", "--filter=name=(default, (foo))", "--format=value(name)"]
+
+[[cases]]
+name = "r22_filter_nested_parens_in_list_sublist_no_match"
+args = ["config", "configurations", "list", "--filter=name=(foo, (default))", "--format=value(name)"]
+
+[[cases]]
+name = "r22_format_duration_calendar_half_unit_rounding"
+args = ["config", "configurations", "list", "--format=value(name.sub('default','P1Y8M').duration(parts=1))"]
+
+[[cases]]
+name = "r22_format_encode_base64_null"
+args = ["config", "configurations", "list", "--format=value(missing_field.encode(base64, undefined=MISS))"]
+
+[[cases]]
+name = "r22_format_sort_lexicographic"
+args = ["config", "configurations", "list", "--format=value(name.sub('default','10,2').split(',').sort().list(separator=';'))"]
+
+[[cases]]
+name = "r22_format_color_null"
+args = ["config", "configurations", "list", "--format=value(missing_field.color())"]
+
+[[cases]]
+name = "r22_format_unknown_spec_code_rc1"
+args = ["config", "configurations", "list", "--format=value(name.format('{0:z}'))"]
+check_stderr = false
+
+[[cases]]
+name = "r22_info_env_proxy_unset_five_nulls"
+args = ["info", "--format=json(env_proxy)"]
+
+[[cases]]
+name = "r22_info_env_proxy_https_maps_to_http"
+args = ["info", "--format=json(env_proxy)"]
+extra_env = { HTTPS_PROXY = "https://proxy.example:8443" }
+
+[[cases]]
+name = "r22_emulators_spanner_env_init_requires_env_yaml"
+args = ["emulators", "spanner", "env-init"]
+check_stderr = false
+
+[[cases]]
+name = "r22_emulators_bigtable_env_init_requires_env_yaml"
+args = ["beta", "emulators", "bigtable", "env-init"]
+check_stderr = false
+
+[[cases]]
+name = "r22_secrets_list_location_injection_rejected"
+args = ["secrets", "list", "--location=x@evil.com"]
+seed_project = "demo-proj"
+check_stderr = false
+
+[[cases]]
+name = "r22_api_endpoint_override_missing_trailing_slash_rc1"
+args = ["compute", "zones", "list"]
+seed_project = "demo-proj"
+use_token_file = true
+extra_env = { CLOUDSDK_API_ENDPOINT_OVERRIDES_COMPUTE = "http://127.0.0.1:9999" }
+check_stderr = false
+
+[[cases]]
+name = "r22_compute_zones_list_page_size_capped_at_500"
+args = ["compute", "zones", "list", "--page-size=999", "--format=json"]
+seed_project = "demo-proj"
+use_token_file = true
+
+[[cases]]
+name = "r22_secrets_list_global_table_user_managed"
+args = ["secrets", "list"]
+seed_project = "demo-proj"
+use_token_file = true

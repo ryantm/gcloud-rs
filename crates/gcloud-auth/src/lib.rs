@@ -502,8 +502,10 @@ impl AuthManager {
             let parts = Self::parse_impersonation_chain(&target_sa_chain)?;
             let final_sa = *parts.last().expect("non-empty impersonation chain");
             Self::warn_impersonation_once(ctx, final_sa);
-            let base = ctx
-                .resolve_api_base_url("iamcredentials", "https://iamcredentials.googleapis.com/");
+            let base = ctx.try_resolve_api_base_url(
+                "iamcredentials",
+                "https://iamcredentials.googleapis.com/",
+            )?;
             let encoded_sa = gcloud_http::encode_path_segment(final_sa);
             let url = format!(
                 "{}v1/projects/-/serviceAccounts/{}:generateAccessToken?alt=json",
@@ -630,10 +632,10 @@ impl AuthManager {
                 .swap_token_refresher(Some(std::sync::Arc::new(Self::force_refresh_access_token)));
             let id_res = (|| -> Result<String> {
                 let (base_token, _) = Self::get_base_access_token_with_expiry(ctx, http)?;
-                let base = ctx.resolve_api_base_url(
+                let base = ctx.try_resolve_api_base_url(
                     "iamcredentials",
                     "https://iamcredentials.googleapis.com/",
-                );
+                )?;
                 let encoded_sa = gcloud_http::encode_path_segment(final_sa);
                 let url = format!(
                     "{}v1/projects/-/serviceAccounts/{}:generateIdToken?alt=json",
@@ -1037,18 +1039,34 @@ impl AuthManager {
 
         if let Some(account) = ctx.account() {
             if let Some(cred_json) = Self::read_stored_credential(ctx, &account)? {
-                if let Some((cached, exp)) = Self::read_cached_token_with_expiry(ctx, &account)? {
+                // Upstream `core/credentials/creds.py:210-235`: evaluate
+                // `auth/service_account_use_self_signed_jwt` BEFORE returning a cached
+                // OAuth2 token from `access_tokens.db` so invalid values error immediately
+                // and enabling SSJ mints a self-signed JWT instead of reusing an OAuth2 token.
+                let use_ssj = if let Ok(v) = serde_json::from_str::<Value>(&cred_json)
+                    && v.get("type").and_then(|t| t.as_str()) == Some("service_account")
+                    && let Ok(sa) = serde_json::from_value::<ServiceAccountKey>(v)
+                {
+                    Self::should_use_self_signed_jwt(ctx, &sa)?
+                } else {
+                    false
+                };
+                if !use_ssj
+                    && let Some((cached, exp)) = Self::read_cached_token_with_expiry(ctx, &account)?
+                {
                     return Ok((cached, exp));
                 }
                 let (token, expiry, id_token) =
                     Self::exchange_credential_json_full(ctx, http, &cred_json)?;
-                let _ = Self::write_cached_token_with_id_token(
-                    ctx,
-                    &account,
-                    &token,
-                    expiry,
-                    id_token.as_deref(),
-                );
+                if !use_ssj {
+                    let _ = Self::write_cached_token_with_id_token(
+                        ctx,
+                        &account,
+                        &token,
+                        expiry,
+                        id_token.as_deref(),
+                    );
+                }
                 return Ok((token, Some(expiry)));
             }
             // Support GCE VM service account when active account is on GCE metadata server
@@ -1755,26 +1773,25 @@ impl AuthManager {
             );
         }
         // Upstream `surface/auth/activate_service_account.py:131-135` + `store.py:1385-1395`:
-        // Validate default-universe service account credentials via token refresh BEFORE
-        // persisting into `credentials.db` or updating `core/account` (skip when self-signed JWT
-        // or non-default universe applies).
-        let use_ssj = Self::should_use_self_signed_jwt(ctx, &key)?;
-        let validated_token: Option<(String, DateTime<Utc>)> = if effective_universe
-            == "googleapis.com"
-            && configured_universe == "googleapis.com"
-            && !use_ssj
-        {
-            let http = HttpClient::from_context(ctx)?;
-            let (tok, exp) = Self::exchange_service_account_with_scope(
-                ctx,
-                &http,
-                &key,
-                &CLOUDSDK_SCOPES.join(" "),
-            )?;
-            Some((tok, exp))
-        } else {
-            None
-        };
+        // `HandleUniverseDomainConflict` resolves the active universe to `effective_universe`
+        // BEFORE validating the service account via token refresh, and NEVER persists
+        // `credentials.db` or `core/account` if validation fails.
+        let use_ssj =
+            Self::should_use_self_signed_jwt_for_universe(ctx, &key, &effective_universe)?;
+        let validated_token: Option<(String, DateTime<Utc>)> =
+            if effective_universe == "googleapis.com" && !use_ssj {
+                let http = HttpClient::from_context(ctx)?;
+                let (tok, exp) = Self::exchange_service_account_with_scope_for_universe(
+                    ctx,
+                    &http,
+                    &key,
+                    &CLOUDSDK_SCOPES.join(" "),
+                    &effective_universe,
+                )?;
+                Some((tok, exp))
+            } else {
+                None
+            };
         let db_path = Self::credentials_db_path(ctx);
         let db_key = Self::format_db_account_id_for_universe(account, &effective_universe);
         let conn = Self::init_credentials_db(&db_path)?;
@@ -2237,11 +2254,14 @@ impl AuthManager {
     }
 
     fn extract_subject_token_from_raw(raw: &str, format_obj: Option<&Value>) -> Result<String> {
+        // Upstream `google/auth/identity_pool.py:472-479`: `format.type` is case-sensitive
+        // (`"text"` or `"json"`), and empty string `""` falls back to `"text"` (`or "text"`).
         let fmt_type = format_obj
             .and_then(|f| f.get("type"))
             .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
             .unwrap_or("text");
-        if fmt_type.eq_ignore_ascii_case("json") {
+        if fmt_type == "json" {
             let field = format_obj
                 .and_then(|f| f.get("subject_token_field_name"))
                 .and_then(|v| v.as_str())
@@ -2271,7 +2291,7 @@ impl AuthManager {
                 )));
             }
             Ok(tok)
-        } else if fmt_type.eq_ignore_ascii_case("text") {
+        } else if fmt_type == "text" {
             let tok = raw.trim().to_string();
             if tok.is_empty() {
                 return Err(GcloudError::AuthError(
@@ -2305,18 +2325,14 @@ impl AuthManager {
             .ok_or_else(|| {
                 GcloudError::AuthError("external_account missing subject_token_type".into())
             })?;
-        let eff_universe = val
-            .get("universe_domain")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| ctx.universe_domain());
-        let default_token_url = format!("https://sts.{eff_universe}/v1/token");
+        // Upstream `external_account.py:128, 729-747`: `token_url` is required (never fabricated
+        // from `core/universe_domain`, which would leak default-universe subject tokens to a
+        // non-default universe STS endpoint).
         let token_url = val
             .get("token_url")
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
-            .unwrap_or(default_token_url.as_str());
+            .ok_or_else(|| GcloudError::AuthError("external_account missing token_url".into()))?;
         validate_token_endpoint_url(token_url)?;
 
         let cred_src = val.get("credential_source").ok_or_else(|| {
@@ -2324,15 +2340,21 @@ impl AuthManager {
         })?;
         let format_obj = cred_src.get("format");
 
-        // Upstream `identity_pool.py` / `aws.py` / `pluggable.py`: reject ambiguous credential_source
-        // specifying more than one source key among file, url, environment_id, executable.
-        let src_count = ["file", "url", "environment_id", "executable"]
-            .iter()
-            .filter(|&&k| cred_src.get(k).is_some_and(|v| !v.is_null()))
-            .count();
-        if src_count > 1 {
+        // Upstream `identity_pool.py` / `aws.py` / `pluggable.py`:
+        // `file`, `url`, and `certificate` are mutually exclusive in `identity_pool`, and
+        // `executable` is mutually exclusive with everything; however AWS (`environment_id: "aws1"`)
+        // legitimately specifies BOTH `environment_id` and `url` (IMDS metadata URL).
+        let has_file = cred_src.get("file").is_some_and(|v| !v.is_null());
+        let has_url = cred_src.get("url").is_some_and(|v| !v.is_null());
+        let has_env = cred_src.get("environment_id").is_some_and(|v| !v.is_null());
+        let has_exec = cred_src.get("executable").is_some_and(|v| !v.is_null());
+        let has_cert = cred_src.get("certificate").is_some_and(|v| !v.is_null());
+        let ambiguous = (has_file && (has_url || has_env || has_exec || has_cert))
+            || (has_exec && (has_file || has_url || has_env || has_cert))
+            || (has_cert && (has_file || has_url || has_env || has_exec));
+        if ambiguous {
             return Err(GcloudError::AuthError(
-                "Ambiguous credential_source: only one of 'file', 'url', 'environment_id', or 'executable' may be specified.".into(),
+                "Ambiguous credential_source: mutually exclusive credential_source fields were specified.".into(),
             ));
         }
 
@@ -3010,8 +3032,10 @@ impl AuthManager {
                 sa,
                 "https://www.googleapis.com/auth/iam",
             )?;
-            let base = ctx
-                .resolve_api_base_url("iamcredentials", "https://iamcredentials.googleapis.com/");
+            let base = ctx.try_resolve_api_base_url(
+                "iamcredentials",
+                "https://iamcredentials.googleapis.com/",
+            )?;
             let encoded_sa = gcloud_http::encode_path_segment(&sa.client_email);
             let url = format!(
                 "{}v1/projects/-/serviceAccounts/{}:generateIdToken?alt=json",
@@ -3106,6 +3130,15 @@ impl AuthManager {
 
     /// Upstream `core/credentials/creds.py:210-235` (`UseSelfSignedJwt`).
     fn should_use_self_signed_jwt(ctx: &RuntimeContext, sa: &ServiceAccountKey) -> Result<bool> {
+        let active_univ = ctx.universe_domain();
+        Self::should_use_self_signed_jwt_for_universe(ctx, sa, &active_univ)
+    }
+
+    fn should_use_self_signed_jwt_for_universe(
+        ctx: &RuntimeContext,
+        sa: &ServiceAccountKey,
+        active_universe: &str,
+    ) -> Result<bool> {
         let sa_univ = sa
             .universe_domain
             .as_deref()
@@ -3123,7 +3156,7 @@ impl AuthManager {
         )? {
             return Ok(true);
         }
-        if ctx.universe_domain() != "googleapis.com" {
+        if active_universe != "googleapis.com" {
             return Ok(true);
         }
         Ok(false)
@@ -3135,9 +3168,20 @@ impl AuthManager {
         sa: &ServiceAccountKey,
         scope: &str,
     ) -> Result<(String, DateTime<Utc>)> {
+        let active_univ = ctx.universe_domain();
+        Self::exchange_service_account_with_scope_for_universe(ctx, http, sa, scope, &active_univ)
+    }
+
+    fn exchange_service_account_with_scope_for_universe(
+        ctx: &RuntimeContext,
+        http: &HttpClient,
+        sa: &ServiceAccountKey,
+        scope: &str,
+        active_universe: &str,
+    ) -> Result<(String, DateTime<Utc>)> {
         let now = Utc::now().timestamp();
         let exp = now + 3600;
-        let use_ssj = Self::should_use_self_signed_jwt(ctx, sa)?;
+        let use_ssj = Self::should_use_self_signed_jwt_for_universe(ctx, sa, active_universe)?;
 
         let mut header_map = serde_json::Map::new();
         header_map.insert("alg".into(), serde_json::json!("RS256"));

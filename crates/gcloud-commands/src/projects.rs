@@ -369,7 +369,7 @@ fn projects_create(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Command
         .and_then(|n| n.as_str())
         .unwrap_or("")
         .to_string();
-    let crm_base = ctx.resolve_api_base_url("cloudresourcemanager", CRM_V1);
+    let crm_base = ctx.try_resolve_api_base_url("cloudresourcemanager", CRM_V1)?;
     let op_uri = format!(
         "{}/v1/{}",
         crm_base.trim_end_matches('/'),
@@ -1172,7 +1172,7 @@ fn orgs_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
         }
     }
     if ctx.flags.uri {
-        let base = ctx.resolve_api_base_url("cloudresourcemanager", CRM_V1);
+        let base = ctx.try_resolve_api_base_url("cloudresourcemanager", CRM_V1)?;
         let base_trim = base.trim_end_matches('/');
         for item in &mut items {
             if let Some(name) = item
@@ -1291,7 +1291,7 @@ fn folders_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
         "pageToken",
     )?;
     if ctx.flags.uri {
-        let base = ctx.resolve_api_base_url("cloudresourcemanager", CRM_V1);
+        let base = ctx.try_resolve_api_base_url("cloudresourcemanager", CRM_V1)?;
         let base_trim = base.trim_end_matches('/');
         for item in &mut items {
             if let Some(name) = item

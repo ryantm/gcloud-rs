@@ -90,7 +90,14 @@ fn test_core_config_ephemeral_flag_dangling_symlink_and_batch_delete() {
 
     // Duplicate targets in delete are deduplicated
     let (rc, _, err) = run_cli(
-        &["config", "configurations", "delete", "staging", "staging"],
+        &[
+            "config",
+            "configurations",
+            "delete",
+            "staging",
+            "staging",
+            "-q",
+        ],
         cfg_dir,
     );
     assert_eq!(rc, 0, "duplicate delete targets should succeed: {err}");

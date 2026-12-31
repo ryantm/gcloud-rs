@@ -777,7 +777,7 @@ pub fn dispatch_ai(
     };
     let project = ctx.require_project()?;
     gcloud_http::validate_path_segment(&project, "project")?;
-    let resolved_endpoint = ctx.resolve_api_base_url("aiplatform", &regional_base);
+    let resolved_endpoint = ctx.try_resolve_api_base_url("aiplatform", &regional_base)?;
     let endpoint_stderr = if ctx.user_output_enabled() {
         format!("Using endpoint [{resolved_endpoint}]\n")
     } else {

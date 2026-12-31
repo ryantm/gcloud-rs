@@ -70,7 +70,7 @@ pub fn dispatch_emulators(
                 .map(PathBuf::from)
                 .unwrap_or_else(|| ctx.config.config_dir.join("emulators").join(svc));
             let env_yaml_path = data_dir.join("env.yaml");
-            let uses_env_yaml = matches!(*svc, "pubsub" | "datastore");
+            let uses_env_yaml = matches!(*svc, "pubsub" | "datastore" | "spanner" | "bigtable");
             let env_yaml_map: Option<serde_json::Map<String, Value>> = env_yaml_path
                 .is_file()
                 .then(|| fs::read_to_string(&env_yaml_path).ok())
@@ -147,7 +147,7 @@ pub fn dispatch_emulators(
                 .map(PathBuf::from)
                 .unwrap_or_else(|| ctx.config.config_dir.join("emulators").join(svc));
             let env_yaml_path = data_dir.join("env.yaml");
-            let uses_env_yaml = matches!(*svc, "pubsub" | "datastore");
+            let uses_env_yaml = matches!(*svc, "pubsub" | "datastore" | "spanner" | "bigtable");
             let env_yaml_map: Option<serde_json::Map<String, Value>> = env_yaml_path
                 .is_file()
                 .then(|| fs::read_to_string(&env_yaml_path).ok())
@@ -316,10 +316,17 @@ fn components_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Command
             } else {
                 "Not Installed"
             };
+            let builtin_ver = match c.id {
+                "bq" => "2.1.42",
+                "core" => "2026.11.13",
+                "gcloud-crc32c" => "1.0.0",
+                "gsutil" => "5.38",
+                _ => ctx.sdk_version.as_str(),
+            };
             let resolved_ver = snapshot_versions
                 .get(c.id)
                 .map(|s| s.as_str())
-                .unwrap_or(ctx.sdk_version.as_str());
+                .unwrap_or(builtin_ver);
             let current_ver: Value = if installed {
                 json!(resolved_ver)
             } else {

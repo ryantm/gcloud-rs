@@ -1158,7 +1158,7 @@ fn firewalls_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandO
     let mut out = format_compute_list(ctx, args, re.as_ref(), items, &opts);
     if is_default_table && ctx.user_output_enabled() {
         if out.stdout.is_empty() {
-            out.stderr.clear();
+            out.stderr = out.stderr.replace("Listed 0 items.\n", "");
         }
         out.stderr.push_str(
             "\nTo show all fields of the firewall, please show in JSON format: --format=json\nTo show all fields in table format, please see the examples in --help.\n",

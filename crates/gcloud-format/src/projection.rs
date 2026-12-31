@@ -145,6 +145,7 @@ pub enum Transform {
         calendar: bool,
         unit: f64,
         undefined: String,
+        invalid: bool,
     },
     Float {
         precision: usize,
@@ -820,7 +821,7 @@ fn parse_transform(s: &str) -> Option<Transform> {
                 } else if let Some(v) = kv.strip_prefix("unit=") {
                     if let Ok(u) = unquote(v).parse::<f64>()
                         && u.is_finite()
-                        && u > 0.0
+                        && u >= 0.0
                     {
                         unit = u;
                     }
@@ -832,7 +833,7 @@ fn parse_transform(s: &str) -> Option<Transform> {
                         1 => {
                             if let Ok(u) = unquote(kv).parse::<f64>()
                                 && u.is_finite()
-                                && u > 0.0
+                                && u >= 0.0
                             {
                                 unit = u;
                             }
@@ -1141,6 +1142,7 @@ fn parse_transform(s: &str) -> Option<Transform> {
             let mut calendar = true;
             let mut unit = 1.0f64;
             let mut undefined = String::new();
+            let mut invalid = false;
             let mut pos_idx = 0usize;
             for kv in split_top_level(args_str, ',') {
                 let kv = kv.trim();
@@ -1160,10 +1162,14 @@ fn parse_transform(s: &str) -> Option<Transform> {
                 } else if let Some(v) = kv.strip_prefix("parts=") {
                     if let Ok(p) = unquote(v).parse::<usize>() {
                         parts = p;
+                    } else {
+                        invalid = true;
                     }
                 } else if let Some(v) = kv.strip_prefix("precision=") {
                     if let Ok(p) = unquote(v).parse::<usize>() {
                         precision = p.min(9);
+                    } else {
+                        invalid = true;
                     }
                 } else if let Some(v) = kv.strip_prefix("calendar=") {
                     let low = unquote(v).to_ascii_lowercase();
@@ -1195,11 +1201,15 @@ fn parse_transform(s: &str) -> Option<Transform> {
                         2 => {
                             if let Ok(p) = unquote(kv).parse::<usize>() {
                                 parts = p;
+                            } else {
+                                invalid = true;
                             }
                         }
                         3 => {
                             if let Ok(p) = unquote(kv).parse::<usize>() {
                                 precision = p.min(9);
+                            } else {
+                                invalid = true;
                             }
                         }
                         4 => {
@@ -1228,6 +1238,7 @@ fn parse_transform(s: &str) -> Option<Transform> {
                 calendar,
                 unit,
                 undefined,
+                invalid,
             })
         }
         "float" => {
@@ -1634,11 +1645,7 @@ fn is_python_falsy_val(val: &Value) -> bool {
 }
 
 fn format_py_value_with_spec(val: &Value, fmt_spec: &str) -> String {
-    let raw_str = if val.is_null() {
-        "None".to_string()
-    } else {
-        scalar_to_string(val)
-    };
+    let raw_str = crate::py_str_value(val);
     if fmt_spec.is_empty() {
         return raw_str;
     }
@@ -1943,7 +1950,13 @@ fn format_py_value_with_spec(val: &Value, fmt_spec: &str) -> String {
                 raw_str
             }
         }
-        _ => raw_str,
+        Some(other_code) => {
+            record_transform_error(
+                false,
+                format!("Unknown format code '{other_code}' for object of type '{py_type_name}'"),
+            );
+            raw_str
+        }
     };
 
     let rlen = rendered.chars().count();
@@ -2045,6 +2058,8 @@ fn apply_format_transform(root: &Value, fmt: &str, args: &[String], depth: usize
     let mut out = String::new();
     let mut chars = fmt.chars().peekable();
     let mut auto_idx = 0usize;
+    let mut used_auto = false;
+    let mut used_manual = false;
     while let Some(ch) = chars.next() {
         if ch == '{' {
             if chars.peek() == Some(&'{') {
@@ -2053,11 +2068,20 @@ fn apply_format_transform(root: &Value, fmt: &str, args: &[String], depth: usize
                 continue;
             }
             let mut spec = String::new();
+            let mut closed = false;
             for nc in chars.by_ref() {
                 if nc == '}' {
+                    closed = true;
                     break;
                 }
                 spec.push(nc);
+            }
+            if !closed {
+                record_transform_error(
+                    false,
+                    "Single '{' encountered in format string".to_string(),
+                );
+                return Value::String(out);
             }
             let (idx_and_conv, fmt_spec) = match spec.split_once(':') {
                 Some((a, b)) => (a.trim(), b),
@@ -2068,32 +2092,73 @@ fn apply_format_transform(root: &Value, fmt: &str, args: &[String], depth: usize
                 None => (idx_and_conv, None),
             };
             let idx = if idx_part.is_empty() {
+                if used_manual {
+                    record_transform_error(
+                        false,
+                        "cannot switch from manual field specification to automatic field numbering"
+                            .to_string(),
+                    );
+                    return Value::String(out);
+                }
+                used_auto = true;
                 let i = auto_idx;
                 auto_idx += 1;
                 Some(i)
             } else {
+                if used_auto {
+                    record_transform_error(
+                        false,
+                        "cannot switch from automatic field numbering to manual field specification"
+                            .to_string(),
+                    );
+                    return Value::String(out);
+                }
+                used_manual = true;
                 idx_part.parse::<usize>().ok()
             };
-            if let Some(i) = idx
-                && let Some(v) = vals.get(i)
-            {
-                let converted_val;
-                let target_v = match conv {
-                    Some("r") | Some("a") => {
-                        converted_val = Value::String(crate::py_repr_value(v));
-                        &converted_val
-                    }
-                    Some("s") => {
-                        converted_val = Value::String(scalar_to_string(v));
-                        &converted_val
-                    }
-                    _ => v,
-                };
-                out.push_str(&format_py_value_with_spec(target_v, fmt_spec));
+            let Some(i) = idx else {
+                record_transform_error(false, format!("Invalid format field [{idx_part}]"));
+                return Value::String(out);
+            };
+            let Some(v) = vals.get(i) else {
+                record_transform_error(
+                    false,
+                    format!("Replacement index {i} out of range for positional args tuple"),
+                );
+                return Value::String(out);
+            };
+            let converted_val;
+            let target_v = match conv {
+                Some("r") => {
+                    converted_val = Value::String(crate::py_repr_value(v));
+                    &converted_val
+                }
+                Some("a") => {
+                    converted_val = Value::String(crate::py_ascii_value(v));
+                    &converted_val
+                }
+                Some("s") => {
+                    converted_val = Value::String(crate::py_str_value(v));
+                    &converted_val
+                }
+                Some(bad) => {
+                    record_transform_error(false, format!("Unknown conversion specifier {bad}"));
+                    return Value::String(out);
+                }
+                None => v,
+            };
+            out.push_str(&format_py_value_with_spec(target_v, fmt_spec));
+        } else if ch == '}' {
+            if chars.peek() == Some(&'}') {
+                chars.next();
+                out.push('}');
+            } else {
+                record_transform_error(
+                    false,
+                    "Single '}' encountered in format string".to_string(),
+                );
+                return Value::String(out);
             }
-        } else if ch == '}' && chars.peek() == Some(&'}') {
-            chars.next();
-            out.push('}');
         } else {
             out.push(ch);
         }
@@ -2145,15 +2210,17 @@ fn apply_transform(val: Value, t: &Transform, depth: usize) -> Value {
                     s.to_string()
                 }
             };
+            if is_python_falsy_val(&val) {
+                return Value::String(undefined.clone());
+            }
             match val {
-                Value::Null => Value::String(undefined.clone()),
                 Value::Array(arr) => Value::Array(
                     arr.into_iter()
                         .map(|el| {
-                            let s = scalar_to_string(&el);
-                            if s.is_empty() {
-                                Value::String(undefined.clone())
+                            if is_python_falsy_val(&el) {
+                                Value::String(String::new())
                             } else {
+                                let s = scalar_to_string(&el);
                                 Value::String(extract_base(&s))
                             }
                         })
@@ -2170,7 +2237,10 @@ fn apply_transform(val: Value, t: &Transform, depth: usize) -> Value {
             }
         }
         Transform::Segment { index, undefined } => {
-            let s = scalar_to_string(&val);
+            if is_python_falsy_val(&val) {
+                return Value::String(undefined.clone());
+            }
+            let s = url_unquote_simple(&scalar_to_string(&val));
             if s.is_empty() {
                 return Value::String(undefined.clone());
             }
@@ -2186,22 +2256,25 @@ fn apply_transform(val: Value, t: &Transform, depth: usize) -> Value {
                 parts.get(*index as usize).copied()
             };
             match resolved {
-                Some(seg) if !seg.is_empty() => Value::String(url_unquote_simple(seg)),
+                Some(seg) if !seg.is_empty() => Value::String(seg.to_string()),
                 _ => Value::String(undefined.clone()),
             }
         }
         Transform::Scope(prefixes) => {
-            let s = scalar_to_string(&val);
+            if is_python_falsy_val(&val) {
+                return Value::String(String::new());
+            }
+            let s = url_unquote_simple(&scalar_to_string(&val));
             for p in prefixes {
                 let needle = format!("/{p}/");
                 if let Some(pos) = s.rfind(&needle) {
-                    return Value::String(url_unquote_simple(&s[pos + needle.len()..]));
+                    return Value::String(s[pos + needle.len()..].to_string());
                 }
             }
             if s.starts_with("https://") {
-                Value::String(url_unquote_simple(s.rsplit('/').next().unwrap_or(&s)))
+                Value::String(s.rsplit('/').next().unwrap_or(&s).to_string())
             } else {
-                Value::String(url_unquote_simple(&s))
+                Value::String(s)
             }
         }
         Transform::YesNo { yes, no } => {
@@ -2230,13 +2303,7 @@ fn apply_transform(val: Value, t: &Transform, depth: usize) -> Value {
             Value::Null => Value::String(undefined.clone()),
             Value::Array(arr) => Value::String(
                 arr.iter()
-                    .map(|v| {
-                        if v.is_null() {
-                            "None".to_string()
-                        } else {
-                            scalar_to_string(v)
-                        }
-                    })
+                    .map(crate::py_str_value)
                     .collect::<Vec<_>>()
                     .join(separator),
             ),
@@ -2244,11 +2311,7 @@ fn apply_transform(val: Value, t: &Transform, depth: usize) -> Value {
                 let parts: Vec<String> = map
                     .iter()
                     .map(|(k, v)| {
-                        let vs = if v.is_null() {
-                            "None".to_string()
-                        } else {
-                            scalar_to_string(v)
-                        };
+                        let vs = crate::py_str_value(v);
                         match show.as_deref() {
                             Some("keys") => k.clone(),
                             Some("values") => vs,
@@ -2517,7 +2580,7 @@ fn apply_transform(val: Value, t: &Transform, depth: usize) -> Value {
                 } else {
                     Value::String(
                         arr.iter()
-                            .map(scalar_to_string)
+                            .map(crate::py_str_value)
                             .collect::<Vec<_>>()
                             .join(sep),
                     )
@@ -2551,19 +2614,22 @@ fn apply_transform(val: Value, t: &Transform, depth: usize) -> Value {
             match val {
                 Value::Array(mut arr) => {
                     arr.sort_by(|a, b| {
-                        let sa = match attr {
-                            Some(k) => lookup_single(a, k)
-                                .map(|v| scalar_to_string(&v))
-                                .unwrap_or_default(),
-                            None => scalar_to_string(a),
+                        let va = match attr {
+                            Some(k) => lookup_single(a, k).unwrap_or(Value::Null),
+                            None => a.clone(),
                         };
-                        let sb = match attr {
-                            Some(k) => lookup_single(b, k)
-                                .map(|v| scalar_to_string(&v))
-                                .unwrap_or_default(),
-                            None => scalar_to_string(b),
+                        let vb = match attr {
+                            Some(k) => lookup_single(b, k).unwrap_or(Value::Null),
+                            None => b.clone(),
                         };
-                        crate::compare_gcloud_sort_values(&sa, &sb)
+                        match (&va, &vb) {
+                            (Value::Number(na), Value::Number(nb)) => na
+                                .as_f64()
+                                .unwrap_or(0.0)
+                                .total_cmp(&nb.as_f64().unwrap_or(0.0)),
+                            (Value::Bool(ba), Value::Bool(bb)) => ba.cmp(bb),
+                            _ => scalar_to_string(&va).cmp(&scalar_to_string(&vb)),
+                        }
                     });
                     Value::Array(arr)
                 }
@@ -2674,30 +2740,54 @@ fn apply_transform(val: Value, t: &Transform, depth: usize) -> Value {
             calendar,
             unit,
             undefined,
+            invalid,
         } => {
+            if *invalid {
+                return Value::String(undefined.clone());
+            }
             if start.is_some() {
                 if !val.is_object() {
                     return Value::String(undefined.clone());
                 }
-                let resolve_ts = |attr: &Option<String>| -> std::result::Result<chrono::DateTime<chrono::Utc>, ()> {
-                    match attr {
-                        None => Ok(chrono::Utc::now()),
-                        Some(a) => match lookup_single(&val, a) {
-                            None | Some(Value::Null) => Ok(chrono::Utc::now()),
-                            Some(v) => {
-                                let s = scalar_to_string(&v);
-                                if s.trim().is_empty() {
+                let resolve_ts =
+                    |attr: &Option<String>,
+                     allow_default_now: bool|
+                     -> std::result::Result<chrono::DateTime<chrono::Utc>, ()> {
+                        match attr {
+                            None => {
+                                if allow_default_now {
                                     Ok(chrono::Utc::now())
                                 } else {
-                                    chrono::DateTime::parse_from_rfc3339(s.trim())
-                                        .map(|dt| dt.with_timezone(&chrono::Utc))
-                                        .map_err(|_| ())
+                                    Err(())
                                 }
                             }
-                        },
-                    }
-                };
-                let (Ok(start_dt), Ok(end_dt)) = (resolve_ts(start), resolve_ts(end)) else {
+                            Some(a) => match lookup_single(&val, a) {
+                                None | Some(Value::Null) => {
+                                    if allow_default_now {
+                                        Ok(chrono::Utc::now())
+                                    } else {
+                                        Err(())
+                                    }
+                                }
+                                Some(v) => {
+                                    let s = scalar_to_string(&v);
+                                    if s.trim().is_empty() {
+                                        if allow_default_now {
+                                            Ok(chrono::Utc::now())
+                                        } else {
+                                            Err(())
+                                        }
+                                    } else {
+                                        chrono::DateTime::parse_from_rfc3339(s.trim())
+                                            .map(|dt| dt.with_timezone(&chrono::Utc))
+                                            .map_err(|_| ())
+                                    }
+                                }
+                            },
+                        }
+                    };
+                let (Ok(start_dt), Ok(end_dt)) = (resolve_ts(start, false), resolve_ts(end, true))
+                else {
                     return Value::String(undefined.clone());
                 };
                 let diff = end_dt.signed_duration_since(start_dt);
@@ -2707,7 +2797,10 @@ fn apply_transform(val: Value, t: &Transform, depth: usize) -> Value {
                         .unwrap_or_else(|| undefined.clone()),
                 );
             }
-            let s = scalar_to_string(&val);
+            let s = match &val {
+                Value::Bool(b) => if *b { "1" } else { "0" }.to_string(),
+                _ => scalar_to_string(&val),
+            };
             if let Some(formatted) = format_iso_duration(&s, *parts, *precision, *calendar, *unit) {
                 return Value::String(formatted);
             }
@@ -2824,10 +2917,11 @@ fn apply_transform(val: Value, t: &Transform, depth: usize) -> Value {
             encoding,
             undefined,
         } => {
-            if val.is_null() {
-                return Value::String(undefined.clone());
-            }
-            let s = scalar_to_string(&val);
+            let s = if val.is_null() {
+                String::new()
+            } else {
+                scalar_to_string(&val)
+            };
             if encoding.eq_ignore_ascii_case("base64") {
                 Value::String(base64::engine::general_purpose::STANDARD.encode(s.as_bytes()))
             } else if encoding.eq_ignore_ascii_case("utf8")
@@ -2967,11 +3061,7 @@ fn apply_transform(val: Value, t: &Transform, depth: usize) -> Value {
                     out.push(' ');
                 }
                 if keys.is_empty() {
-                    let s = if item.is_null() {
-                        "None".to_string()
-                    } else {
-                        scalar_to_string(item)
-                    };
+                    let s = crate::py_str_value(item);
                     out.push('[');
                     out.push_str(&s);
                     out.push(']');
@@ -2986,7 +3076,7 @@ fn apply_transform(val: Value, t: &Transform, depth: usize) -> Value {
                         if let Some(v) = lookup_single(item, k)
                             && !v.is_null()
                         {
-                            out.push_str(&scalar_to_string(&v));
+                            out.push_str(&crate::py_str_value(&v));
                         }
                     }
                     out.push(']');
@@ -3092,7 +3182,14 @@ fn apply_transform(val: Value, t: &Transform, depth: usize) -> Value {
         }
         Transform::Collection { undefined } => Value::String(undefined.clone()),
         Transform::Synthesize(schemas) => apply_synthesize_transform(&val, schemas),
-        Transform::Color | Transform::Always | Transform::If(_) => val,
+        Transform::Color => {
+            if val.is_null() {
+                Value::String("None".to_string())
+            } else {
+                val
+            }
+        }
+        Transform::Always | Transform::If(_) => val,
         Transform::Error(msg) => {
             let eff = msg.clone().unwrap_or_else(|| scalar_to_string(&val));
             record_transform_error(false, eff);
@@ -3827,7 +3924,10 @@ fn url_unquote_simple(s: &str) -> String {
 
 /// Resolve an IANA timezone name (e.g. `America/New_York`) at a given Unix timestamp
 /// by parsing the standard TZif file under `$TZDIR`, `/etc/zoneinfo`, or `/usr/share/zoneinfo`.
-fn resolve_iana_tz_offset(tz_name: &str, unix_secs: i64) -> Option<chrono::FixedOffset> {
+fn resolve_iana_tz_offset_and_abbr(
+    tz_name: &str,
+    unix_secs: i64,
+) -> Option<(chrono::FixedOffset, Option<String>)> {
     if tz_name.is_empty() || tz_name.contains("..") || tz_name.starts_with('/') {
         return None;
     }
@@ -3842,10 +3942,13 @@ fn resolve_iana_tz_offset(tz_name: &str, unix_secs: i64) -> Option<chrono::Fixed
     let data = dirs
         .into_iter()
         .find_map(|d| std::fs::read(d.join(tz_name)).ok())?;
-    parse_tzif_offset(&data, unix_secs)
+    parse_tzif_offset_and_abbr(&data, unix_secs)
 }
 
-fn parse_tzif_offset(data: &[u8], unix_secs: i64) -> Option<chrono::FixedOffset> {
+fn parse_tzif_offset_and_abbr(
+    data: &[u8],
+    unix_secs: i64,
+) -> Option<(chrono::FixedOffset, Option<String>)> {
     if data.len() < 44 || &data[0..4] != b"TZif" {
         return None;
     }
@@ -3883,12 +3986,14 @@ fn parse_tzif_offset(data: &[u8], unix_secs: i64) -> Option<chrono::FixedOffset>
 
     let timecnt = read_u32(hdr_off + 32)?;
     let typecnt = read_u32(hdr_off + 36)?;
+    let charcnt = read_u32(hdr_off + 40)?;
     let body = hdr_off + 44;
     let t_size = if is_64 { 8 } else { 4 };
     let times_end = body + timecnt * t_size;
     let indices_end = times_end + timecnt;
     let ttinfos_start = indices_end;
-    if ttinfos_start + typecnt * 6 > data.len() || typecnt == 0 {
+    let abbrs_start = ttinfos_start + typecnt * 6;
+    if abbrs_start + charcnt > data.len() || typecnt == 0 {
         return None;
     }
 
@@ -3918,7 +4023,16 @@ fn parse_tzif_offset(data: &[u8], unix_secs: i64) -> Option<chrono::FixedOffset>
         chosen_type = 0;
     }
     let utoff = read_i32(ttinfos_start + chosen_type * 6)?;
-    chrono::FixedOffset::east_opt(utoff)
+    let abbr_idx = *data.get(ttinfos_start + chosen_type * 6 + 5)? as usize;
+    let abbr = if abbr_idx < charcnt {
+        let slice = &data[abbrs_start + abbr_idx..abbrs_start + charcnt];
+        let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+        let s = String::from_utf8_lossy(&slice[..end]).into_owned();
+        if s.is_empty() { None } else { Some(s) }
+    } else {
+        None
+    };
+    Some((chrono::FixedOffset::east_opt(utoff)?, abbr))
 }
 
 fn format_date_value(
@@ -3969,12 +4083,19 @@ fn format_date_value(
     } else {
         None
     };
-    let s = owned_dict_str.unwrap_or_else(|| scalar_to_string(val));
+    let s = owned_dict_str.unwrap_or_else(|| match val {
+        Value::Bool(b) => if *b { "1" } else { "0" }.to_string(),
+        _ => scalar_to_string(val),
+    });
     if s.is_empty() {
         return Value::String(undefined.to_string());
     }
+    let mut parsed_tz_abbr: Option<String> = None;
     let (parsed_dt, is_numeric): (Option<chrono::DateTime<chrono::FixedOffset>>, bool) =
         if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&s) {
+            if dt.offset().local_minus_utc() == 0 && (s.ends_with('Z') || s.ends_with('z')) {
+                parsed_tz_abbr = Some("UTC".to_string());
+            }
             (Some(dt), false)
         } else if let Some(ndt) = [
             "%Y-%m-%dT%H:%M:%S%.f",
@@ -3998,14 +4119,22 @@ fn format_date_value(
                         || z.eq_ignore_ascii_case("Z")
                         || z.eq_ignore_ascii_case("GMT") =>
                 {
+                    parsed_tz_abbr = Some(if z.eq_ignore_ascii_case("GMT") {
+                        "GMT".to_string()
+                    } else {
+                        "UTC".to_string()
+                    });
                     Some(ndt.and_utc().fixed_offset())
                 }
                 Some(z) if z.starts_with('+') || z.starts_with('-') => parse_tz_offset(z)
                     .and_then(|off| off.from_local_datetime(&ndt).earliest())
                     .or_else(|| Some(ndt.and_utc().fixed_offset())),
                 Some(z) if !z.is_empty() && !z.eq_ignore_ascii_case("LOCAL") => {
-                    resolve_iana_tz_offset(z, ndt.and_utc().timestamp())
-                        .and_then(|off| off.from_local_datetime(&ndt).earliest())
+                    resolve_iana_tz_offset_and_abbr(z, ndt.and_utc().timestamp())
+                        .and_then(|(off, abbr)| {
+                            parsed_tz_abbr = abbr;
+                            off.from_local_datetime(&ndt).earliest()
+                        })
                         .or_else(|| {
                             chrono::Local
                                 .from_local_datetime(&ndt)
@@ -4022,6 +4151,10 @@ fn format_date_value(
             };
             (dt, false)
         } else if let Some(raw_num) = s.trim().parse::<f64>().ok().filter(|x| x.is_finite()) {
+            if unit == 0.0 {
+                record_transform_error(false, "float division by zero".to_string());
+                return Value::String(undefined.to_string());
+            }
             let epoch_f = if unit > 0.0 { raw_num / unit } else { raw_num };
             let mut secs = epoch_f.floor() as i64;
             let mut nanos = ((epoch_f - epoch_f.floor()) * 1e9).round() as u32;
@@ -4043,22 +4176,36 @@ fn format_date_value(
         } else {
             tz
         };
+        let mut tz_abbr = parsed_tz_abbr;
         let dt_fixed = match effective_tz.map(str::trim) {
             Some(z)
                 if z.eq_ignore_ascii_case("UTC")
                     || z.eq_ignore_ascii_case("Z")
                     || z.eq_ignore_ascii_case("GMT") =>
             {
+                tz_abbr = Some(if z.eq_ignore_ascii_case("GMT") {
+                    "GMT".to_string()
+                } else {
+                    "UTC".to_string()
+                });
                 dt.with_timezone(&chrono::FixedOffset::east_opt(0).unwrap())
             }
             Some(z) if z.eq_ignore_ascii_case("LOCAL") => {
-                dt.with_timezone(&chrono::Local).fixed_offset()
+                let loc = dt.with_timezone(&chrono::Local);
+                tz_abbr = Some(loc.format("%Z").to_string());
+                loc.fixed_offset()
             }
-            Some(z) if z.starts_with('+') || z.starts_with('-') => parse_tz_offset(z)
-                .map(|off| dt.with_timezone(&off))
-                .unwrap_or(dt),
-            Some(z) if !z.is_empty() => resolve_iana_tz_offset(z, dt.timestamp())
-                .map(|off| dt.with_timezone(&off))
+            Some(z) if z.starts_with('+') || z.starts_with('-') => {
+                tz_abbr = None;
+                parse_tz_offset(z)
+                    .map(|off| dt.with_timezone(&off))
+                    .unwrap_or(dt)
+            }
+            Some(z) if !z.is_empty() => resolve_iana_tz_offset_and_abbr(z, dt.timestamp())
+                .map(|(off, abbr)| {
+                    tz_abbr = abbr;
+                    dt.with_timezone(&off)
+                })
                 .unwrap_or(dt),
             _ => dt,
         };
@@ -4073,7 +4220,11 @@ fn format_date_value(
         } else {
             let offset_secs = dt_fixed.offset().local_minus_utc();
             let ez_repl = if offset_secs == 0 { "Z" } else { "%:z" };
-            raw_fmt.replace("%Ez", ez_repl).replace("%Oz", "%:z")
+            let mut f = raw_fmt.replace("%Ez", ez_repl).replace("%Oz", "%:z");
+            if let Some(ref abbr) = tz_abbr {
+                f = f.replace("%Z", &abbr.replace('%', "%%"));
+            }
+            f
         };
         let mut formatted = String::new();
         if std::fmt::Write::write_fmt(
@@ -4270,21 +4421,121 @@ fn format_iso_duration(
         let rounded_time = (total_secs * scale).round() / scale;
         let whole_t = rounded_time.floor() as u64;
         let frac_t = rounded_time - (whole_t as f64);
-        let days = iso_direct_days + (whole_t / 86_400);
+        let mut yrs = iso_direct_years;
+        let mut mos = iso_direct_months;
+        let mut days = iso_direct_days + (whole_t / 86_400);
         let rem_d = whole_t % 86_400;
-        let hours = rem_d / 3600;
+        let mut hours = rem_d / 3600;
         let rem_h = rem_d % 3600;
-        let mins = rem_h / 60;
-        let secs = rem_h % 60;
-        if iso_direct_years == 0
-            && iso_direct_months == 0
-            && days == 0
-            && hours == 0
-            && mins == 0
-            && secs == 0
-            && frac_t <= 1e-9
+        let mut mins = rem_h / 60;
+        let mut secs = rem_h % 60;
+        let mut frac = frac_t;
+        if yrs == 0 && mos == 0 && days == 0 && hours == 0 && mins == 0 && secs == 0 && frac <= 1e-9
         {
             return Some("P0".to_string());
+        }
+        // Perform half-unit rounding when truncating to `max_parts` (matching `iso_duration.py:Format`).
+        if max_parts > 0 {
+            let counts: [bool; 6] = [
+                yrs > 0,
+                mos > 0,
+                days > 0,
+                hours > 0,
+                mins > 0,
+                secs > 0 || frac > 1e-9,
+            ];
+            let mut seen = 0usize;
+            let mut last_kept: Option<usize> = None;
+            for (idx, &present) in counts.iter().enumerate() {
+                if present {
+                    seen += 1;
+                    if seen == max_parts {
+                        last_kept = Some(idx);
+                        break;
+                    }
+                }
+            }
+            if let Some(last_idx) = last_kept {
+                let tail_secs = |from: usize| -> f64 {
+                    let mut s = 0.0;
+                    if from <= 1 {
+                        s += (mos as f64) * 30.43685 * 86_400.0;
+                    }
+                    if from <= 2 {
+                        s += (days as f64) * 86_400.0;
+                    }
+                    if from <= 3 {
+                        s += (hours as f64) * 3600.0;
+                    }
+                    if from <= 4 {
+                        s += (mins as f64) * 60.0;
+                    }
+                    if from <= 5 {
+                        s += (secs as f64) + frac;
+                    }
+                    s
+                };
+                match last_idx {
+                    0 => {
+                        if tail_secs(1) >= 0.5 * 365.2422 * 86_400.0 {
+                            yrs += 1;
+                        }
+                        mos = 0;
+                        days = 0;
+                        hours = 0;
+                        mins = 0;
+                        secs = 0;
+                        frac = 0.0;
+                    }
+                    1 => {
+                        if tail_secs(2) >= 0.5 * 30.43685 * 86_400.0 {
+                            mos += 1;
+                            if mos >= 12 {
+                                yrs += mos / 12;
+                                mos %= 12;
+                            }
+                        }
+                        days = 0;
+                        hours = 0;
+                        mins = 0;
+                        secs = 0;
+                        frac = 0.0;
+                    }
+                    2 => {
+                        if tail_secs(3) >= 43_200.0 {
+                            days += 1;
+                        }
+                        hours = 0;
+                        mins = 0;
+                        secs = 0;
+                        frac = 0.0;
+                    }
+                    3 => {
+                        if tail_secs(4) >= 1800.0 {
+                            hours += 1;
+                            if hours >= 24 {
+                                days += hours / 24;
+                                hours %= 24;
+                            }
+                        }
+                        mins = 0;
+                        secs = 0;
+                        frac = 0.0;
+                    }
+                    4 => {
+                        if tail_secs(5) >= 30.0 {
+                            mins += 1;
+                            if mins >= 60 {
+                                hours += mins / 60;
+                                mins %= 60;
+                            }
+                        }
+                        secs = 0;
+                        frac = 0.0;
+                    }
+                    _ => {}
+                }
+            }
         }
         let mut out = String::new();
         if neg {
@@ -4296,12 +4547,12 @@ fn format_iso_duration(
         } else {
             max_parts
         };
-        if iso_direct_years > 0 && remaining_parts > 0 {
-            out.push_str(&format!("{iso_direct_years}Y"));
+        if yrs > 0 && remaining_parts > 0 {
+            out.push_str(&format!("{yrs}Y"));
             remaining_parts -= 1;
         }
-        if iso_direct_months > 0 && remaining_parts > 0 {
-            out.push_str(&format!("{iso_direct_months}M"));
+        if mos > 0 && remaining_parts > 0 {
+            out.push_str(&format!("{mos}M"));
             remaining_parts -= 1;
         }
         if days > 0 && remaining_parts > 0 {
@@ -4318,8 +4569,8 @@ fn format_iso_duration(
             remaining_parts -= 1;
         }
         if remaining_parts > 0 {
-            if precision > 0 && frac_t > 1e-9 {
-                let s_val = (secs as f64) + frac_t;
+            if precision > 0 && frac > 1e-9 {
+                let s_val = (secs as f64) + frac;
                 let formatted = format!("{s_val:.precision$}");
                 let trimmed = formatted.trim_end_matches('0').trim_end_matches('.');
                 time_str.push_str(&format!("{trimmed}S"));
