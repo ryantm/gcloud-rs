@@ -1036,7 +1036,7 @@ fn handle_compute(
     st: &mut MockGcpState,
     method: &str,
     path: &str,
-    _query: &BTreeMap<String, String>,
+    query: &BTreeMap<String, String>,
     _body: &[u8],
 ) -> MockHttpResponse {
     let segs: Vec<&str> = path.trim_start_matches('/').split('/').collect();
@@ -1121,7 +1121,36 @@ fn handle_compute(
             }
             MockHttpResponse::not_found("Instance not found")
         }
-        ("GET", ["zones"]) => MockHttpResponse::json(200, &json!({"items": st.zones})),
+        ("GET", ["zones"]) => {
+            let items: Vec<Value> = if let Some(flt) = query.get("filter") {
+                if let Some(rest) = flt.strip_prefix("name eq ") {
+                    let pat = rest.trim().trim_matches('"');
+                    let inner = pat
+                        .strip_prefix(".*(")
+                        .and_then(|s| s.strip_suffix(").*"))
+                        .unwrap_or(pat);
+                    let clean = inner.trim_start_matches('^').trim_end_matches('$');
+                    st.zones
+                        .iter()
+                        .filter(|z| {
+                            z.get("name").and_then(|v| v.as_str()).is_some_and(|n| {
+                                if let Some(pref) = clean.strip_suffix(".*") {
+                                    n.starts_with(pref)
+                                } else {
+                                    n == clean
+                                }
+                            })
+                        })
+                        .cloned()
+                        .collect()
+                } else {
+                    st.zones.clone()
+                }
+            } else {
+                st.zones.clone()
+            };
+            MockHttpResponse::json(200, &json!({"items": items}))
+        }
         ("GET", ["zones", name]) => match st.zones.iter().find(|z| z["name"] == *name) {
             Some(v) => MockHttpResponse::json(200, v),
             None => MockHttpResponse::not_found("Zone not found"),

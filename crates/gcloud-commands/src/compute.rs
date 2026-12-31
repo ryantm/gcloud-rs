@@ -212,6 +212,11 @@ fn apply_compute_list_filters(
         });
     }
     if let Some(re) = re {
+        if ctx.user_output_enabled() {
+            stderr.push_str(
+                "WARNING: Flag `--regexp` is deprecated. Use `--filter=\"name~'REGEXP'\"` instead.\n",
+            );
+        }
         items.retain(|item| {
             item.get("name")
                 .and_then(|v| v.as_str())
@@ -269,18 +274,27 @@ fn format_compute_list(
 
 fn compute_list_page(
     ctx: &RuntimeContext,
+    args: &ParsedCmdArgs,
     fetch_all: bool,
     path: &str,
     hdrs: Option<&IndexMap<String, String>>,
 ) -> Result<Vec<Value>> {
     let max_results = ctx.flags.page_size.unwrap_or(500).min(500).to_string();
+    let filter_param = args
+        .flag("regexp")
+        .map(|pat| format!("name eq \".*(^{pat}$).*\""));
+    let mut q: Vec<(&str, &str)> = vec![("alt", "json")];
+    if let Some(ref f) = filter_param {
+        q.push(("filter", f.as_str()));
+    }
+    q.push(("maxResults", max_results.as_str()));
     if fetch_all {
         crate::api_list_paginated_with_headers_all(
             ctx,
             "compute",
             COMPUTE_V1,
             path,
-            &[("alt", "json"), ("maxResults", max_results.as_str())],
+            &q,
             "items",
             "pageToken",
             hdrs,
@@ -291,7 +305,7 @@ fn compute_list_page(
             "compute",
             COMPUTE_V1,
             path,
-            &[("alt", "json"), ("maxResults", max_results.as_str())],
+            &q,
             "items",
             "pageToken",
             hdrs,
@@ -312,6 +326,7 @@ fn instances_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandO
             crate::validate_resource_id(&z, "zone")?;
             let part = compute_list_page(
                 ctx,
+                args,
                 fetch_all,
                 &format!("compute/{ver}/projects/{project}/zones/{z}/instances"),
                 hdrs.as_ref(),
@@ -689,6 +704,7 @@ fn zones_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
     let (ver, hdrs) = compute_version_and_headers(ctx);
     let items = compute_list_page(
         ctx,
+        args,
         fetch_all,
         &format!("compute/{ver}/projects/{project}/zones"),
         hdrs.as_ref(),
@@ -708,6 +724,7 @@ fn regions_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
     let (ver, hdrs) = compute_version_and_headers(ctx);
     let mut items = compute_list_page(
         ctx,
+        args,
         fetch_all,
         &format!("compute/{ver}/projects/{project}/regions"),
         hdrs.as_ref(),
@@ -751,6 +768,7 @@ fn routers_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
             crate::validate_resource_id(&r, "region")?;
             out.extend(compute_list_page(
                 ctx,
+                args,
                 fetch_all,
                 &format!("compute/{ver}/projects/{project}/regions/{r}/routers"),
                 hdrs.as_ref(),
@@ -865,6 +883,7 @@ fn disks_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
             crate::validate_resource_id(&z, "zone")?;
             out.extend(compute_list_page(
                 ctx,
+                args,
                 fetch_all,
                 &format!("compute/{ver}/projects/{project}/zones/{z}/disks"),
                 hdrs.as_ref(),
@@ -877,6 +896,7 @@ fn disks_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
             crate::validate_resource_id(&r, "region")?;
             out.extend(compute_list_page(
                 ctx,
+                args,
                 fetch_all,
                 &format!("compute/{ver}/projects/{project}/regions/{r}/disks"),
                 hdrs.as_ref(),
@@ -907,6 +927,7 @@ fn networks_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOu
     let (ver, hdrs) = compute_version_and_headers(ctx);
     let mut items = compute_list_page(
         ctx,
+        args,
         fetch_all,
         &format!("compute/{ver}/projects/{project}/global/networks"),
         hdrs.as_ref(),
@@ -1016,6 +1037,7 @@ fn subnets_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
             let path = format!("compute/{ver}/projects/{project}/regions/{r}/subnetworks");
             out.extend(compute_list_page(
                 ctx,
+                args,
                 has_client_filter,
                 &path,
                 hdrs.as_ref(),
@@ -1086,11 +1108,12 @@ fn firewalls_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandO
     let (ver, hdrs) = compute_version_and_headers(ctx);
     let mut items = compute_list_page(
         ctx,
+        args,
         fetch_all,
         &format!("compute/{ver}/projects/{project}/global/firewalls"),
         hdrs.as_ref(),
     )?;
-    let is_default_table = ctx.flags.format.is_none();
+    let is_default_table = crate::uses_default_table_format(ctx);
     if is_default_table {
         for item in &mut items {
             let allow_s = format_firewall_rule_list(item.get("allowed").and_then(|v| v.as_array()));
@@ -1134,6 +1157,7 @@ fn addresses_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandO
     let mut items = if args.bool_flag("global") {
         compute_list_page(
             ctx,
+            args,
             fetch_all,
             &format!("compute/{ver}/projects/{project}/global/addresses"),
             hdrs.as_ref(),
@@ -1144,6 +1168,7 @@ fn addresses_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandO
             crate::validate_resource_id(&r, "region")?;
             out.extend(compute_list_page(
                 ctx,
+                args,
                 fetch_all,
                 &format!("compute/{ver}/projects/{project}/regions/{r}/addresses"),
                 hdrs.as_ref(),
@@ -1159,7 +1184,7 @@ fn addresses_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandO
             hdrs.as_ref(),
         )?
     };
-    if ctx.flags.format.is_none() {
+    if crate::uses_default_table_format(ctx) {
         for item in &mut items {
             let addr = item.get("address").and_then(|v| v.as_str()).unwrap_or("");
             let formatted = if let Some(pl) = item.get("prefixLength").and_then(|v| v.as_i64()) {
@@ -1192,6 +1217,7 @@ fn machine_types_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comm
             crate::validate_resource_id(&z, "zone")?;
             out.extend(compute_list_page(
                 ctx,
+                args,
                 fetch_all,
                 &format!("compute/{ver}/projects/{project}/zones/{z}/machineTypes"),
                 hdrs.as_ref(),
@@ -1250,6 +1276,7 @@ fn operations_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Command
     let mut items = if args.bool_flag("global") {
         compute_list_page(
             ctx,
+            args,
             fetch_all,
             &format!("compute/{ver}/projects/{project}/global/operations"),
             hdrs.as_ref(),
@@ -1260,6 +1287,7 @@ fn operations_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Command
             crate::validate_resource_id(&z, "zone")?;
             out.extend(compute_list_page(
                 ctx,
+                args,
                 fetch_all,
                 &format!("compute/{ver}/projects/{project}/zones/{z}/operations"),
                 hdrs.as_ref(),
@@ -1272,6 +1300,7 @@ fn operations_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Command
             crate::validate_resource_id(&r, "region")?;
             out.extend(compute_list_page(
                 ctx,
+                args,
                 fetch_all,
                 &format!("compute/{ver}/projects/{project}/regions/{r}/operations"),
                 hdrs.as_ref(),
@@ -1287,7 +1316,7 @@ fn operations_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Command
             hdrs.as_ref(),
         )?
     };
-    if ctx.flags.format.is_none() {
+    if crate::uses_default_table_format(ctx) {
         for item in &mut items {
             // Upstream `TransformOperationHttpStatus`: `httpErrorStatusCode` if non-zero,
             // else `200` when `status == "DONE"`, else `""`.

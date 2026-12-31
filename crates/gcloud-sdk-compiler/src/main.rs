@@ -1814,6 +1814,8 @@ fn extract_declarative(
             "remove-iam-policy-binding" => Some("REMOVE_IAM_POLICY_BINDING".to_string()),
             "delete" => Some("DELETE".to_string()),
             "wait" => Some("WAIT".to_string()),
+            "import" => Some("IMPORT".to_string()),
+            "export" => Some("EXPORT".to_string()),
             _ => None,
         });
     let method = lookup_req_track_or_top(req, tracks, "method")
@@ -1822,9 +1824,9 @@ fn extract_declarative(
         .or_else(|| {
             command_type.as_deref().and_then(|ct| match ct {
                 "CREATE" => Some("create".to_string()),
-                "UPDATE" => Some("patch".to_string()),
+                "UPDATE" | "IMPORT" => Some("patch".to_string()),
                 "LIST" => Some("list".to_string()),
-                "DESCRIBE" => Some("get".to_string()),
+                "DESCRIBE" | "EXPORT" => Some("get".to_string()),
                 "DELETE" => Some("delete".to_string()),
                 "GET_IAM_POLICY" | "ADD_IAM_POLICY_BINDING" | "REMOVE_IAM_POLICY_BINDING" => {
                     Some("getIamPolicy".to_string())
@@ -1928,8 +1930,20 @@ fn extract_declarative(
         }
     };
 
+    let mut excluded_flags: Vec<String> = Vec::new();
+    let mut arg_dict_specs: BTreeMap<String, Vec<ArgDictSpecField>> = BTreeMap::new();
     if let Some(args) = map.get("arguments").and_then(|v| v.as_mapping()) {
         has_additional_arguments_hook = args.get("additional_arguments_hook").is_some();
+        if let Some(ex_seq) = args.get("exclude").and_then(|v| v.as_sequence()) {
+            for ex in ex_seq {
+                if let Some(s) = ex.as_str() {
+                    let norm = s.trim_start_matches('-').replace('_', "-");
+                    if !excluded_flags.contains(&norm) {
+                        excluded_flags.push(norm);
+                    }
+                }
+            }
+        }
         if let Some(res) = args.get("resource").and_then(|v| v.as_mapping()) {
             if let Some(pos) = res.get("is_positional").and_then(|v| v.as_bool()) {
                 resource_is_positional = pos;
@@ -2026,6 +2040,7 @@ fn extract_declarative(
                 &mut params,
                 &mut aux_params,
                 &mut groups,
+                &mut arg_dict_specs,
             );
             for ap in aux_params {
                 if !params.iter().any(|p| p.arg_name == ap.arg_name) {
@@ -2241,9 +2256,9 @@ fn extract_declarative(
                     required_when_active: Vec::new(),
                 });
             }
-        } else if ct == "IMPORT" || cmd_leaf == "import" {
+        } else if ct == "IMPORT" {
             push_implicit(&mut params, "source", "", false, "str", false, Vec::new());
-        } else if ct == "EXPORT" || cmd_leaf == "export" {
+        } else if ct == "EXPORT" {
             push_implicit(
                 &mut params,
                 "destination",
@@ -2256,30 +2271,71 @@ fn extract_declarative(
         }
     }
 
-    let output_format = map
-        .get("output")
-        .and_then(|v| v.as_mapping())
+    let output_map = map.get("output").and_then(|v| v.as_mapping());
+    let output_format = output_map
         .and_then(|m| m.get("format"))
         .and_then(|v| v.as_str())
         .map(|s| s.trim().to_string());
+    let output_flatten: Vec<String> = output_map
+        .and_then(|m| m.get("flatten"))
+        .and_then(|v| v.as_sequence())
+        .map(|seq| {
+            seq.iter()
+                .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
 
-    let response_id_field = map
-        .get("response")
-        .and_then(|v| v.as_mapping())
+    let input_map = map.get("input").and_then(|v| v.as_mapping());
+    let default_continue = input_map
+        .and_then(|m| m.get("default_continue"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let confirmation_prompt = input_map
+        .and_then(|m| m.get("confirmation_prompt"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .or_else(|| {
+            if command_type.as_deref() == Some("DELETE") {
+                Some("You are about to delete {resource} [{__name__}]".to_string())
+            } else {
+                None
+            }
+        });
+
+    let response_map = map.get("response").and_then(|v| v.as_mapping());
+    let response_id_field = response_map
         .and_then(|m| m.get("id_field"))
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
-    let response_result_attribute = map
-        .get("response")
-        .and_then(|v| v.as_mapping())
+    let response_result_attribute = response_map
         .and_then(|m| m.get("result_attribute"))
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
-
-    // R18-S2-3: Honor YAML `request.regional_endpoint_compatibility: SUPPORTED|REQUIRED`
-    if let Some(compat) = lookup_req_track_or_top(req, tracks, "regional_endpoint_compatibility")
+    let response_error_map = response_map
+        .and_then(|m| m.get("error"))
+        .and_then(|v| v.as_mapping());
+    let response_error_field = response_error_map
+        .and_then(|m| m.get("field"))
         .and_then(|v| v.as_str())
-        && matches!(compat, "SUPPORTED" | "REQUIRED")
+        .map(|s| s.to_string());
+    let response_error_code_field = response_error_map
+        .and_then(|m| m.get("code"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let response_error_message_field = response_error_map
+        .and_then(|m| m.get("message"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+
+    // R18-S2-3 & R19-S2-14: Honor YAML `request.regional_endpoint_compatibility: SUPPORTED|REQUIRED|NOT_SUPPORTED`
+    let regional_endpoint_compatibility =
+        lookup_req_track_or_top(req, tracks, "regional_endpoint_compatibility")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+    if let Some(ref compat) = regional_endpoint_compatibility
+        && matches!(compat.as_str(), "SUPPORTED" | "REQUIRED")
         && !params.iter().any(|p| p.arg_name == "endpoint-mode")
     {
         let mut ep_choices = BTreeMap::new();
@@ -2422,6 +2478,10 @@ fn extract_declarative(
         .and_then(|m| lookup_req_track_or_top(m, tracks, "extract_resource_result"))
         .and_then(|v| v.as_bool())
         .unwrap_or(default_extract_result);
+    let async_result_attribute = async_map
+        .and_then(|m| lookup_req_track_or_top(m, tracks, "result_attribute"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
     let async_collection = async_map
         .and_then(|m| lookup_req_track_or_top(m, tracks, "collection"))
         .and_then(|v| {
@@ -2529,6 +2589,18 @@ fn extract_declarative(
         resource_method_params,
         set_iam_policy_has_update_mask: false,
         body_name_mode,
+        excluded_flags,
+        confirmation_prompt,
+        default_continue,
+        output_flatten,
+        async_result_attribute,
+        response_error_field,
+        response_error_code_field,
+        response_error_message_field,
+        regional_endpoint_compatibility,
+        repeated_message_paths: Vec::new(),
+        arg_dict_specs,
+        tree_flags_validated: false,
     })
 }
 
@@ -2582,6 +2654,7 @@ fn collect_params(
     out: &mut Vec<DeclarativeParam>,
     aux_params: &mut Vec<DeclarativeParam>,
     groups: &mut Vec<ArgumentGroupConstraint>,
+    arg_dict_specs: &mut BTreeMap<String, Vec<ArgDictSpecField>>,
 ) {
     if depth > 32 {
         return;
@@ -2604,6 +2677,7 @@ fn collect_params(
                     out,
                     aux_params,
                     groups,
+                    arg_dict_specs,
                 );
             } else {
                 collect_params(
@@ -2618,6 +2692,7 @@ fn collect_params(
                     out,
                     aux_params,
                     groups,
+                    arg_dict_specs,
                 );
             }
             continue;
@@ -2641,6 +2716,7 @@ fn collect_params(
                             out,
                             aux_params,
                             groups,
+                            arg_dict_specs,
                         );
                         continue;
                     }
@@ -2788,6 +2864,7 @@ fn collect_params(
                         out,
                         aux_params,
                         groups,
+                        arg_dict_specs,
                     );
                     let mut branch_flags: Vec<String> = Vec::new();
                     for p in &out[child_start..] {
@@ -2956,16 +3033,58 @@ fn collect_params(
                                     == Some("value")
                             })
                     });
+            let arg_dict_map = pmap
+                .get("type")
+                .and_then(|v| v.as_mapping())
+                .and_then(|m| m.get("arg_dict"))
+                .and_then(|v| v.as_mapping());
+            let arg_dict_flatten = arg_dict_map
+                .and_then(|m| m.get("flatten"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let structured_spec_fields: Vec<ArgDictSpecField> = arg_dict_map
+                .and_then(|m| m.get("spec"))
+                .and_then(|v| v.as_sequence())
+                .map(|seq| {
+                    seq.iter()
+                        .filter_map(|entry| {
+                            let em = entry.as_mapping()?;
+                            let af = em.get("api_field").and_then(|v| v.as_str())?;
+                            let an = em
+                                .get("arg_name")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or(af)
+                                .to_string();
+                            let pt = em
+                                .get("type")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("str")
+                                .to_string();
+                            let req = em
+                                .get("required")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false);
+                            Some(ArgDictSpecField {
+                                arg_name: an,
+                                api_field: af.to_string(),
+                                param_type: pt,
+                                required: req,
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let is_structured_arg_dict = !spec_is_kv_map
+                && !structured_spec_fields.is_empty()
+                && (!arg_dict_flatten
+                    || structured_spec_fields
+                        .iter()
+                        .any(|f| f.arg_name != f.api_field || f.api_field != "key"));
             let type_is_dict = raw_type.eq_ignore_ascii_case("arg_dict")
                 || raw_type.contains("ArgDict")
                 || api_field.ends_with(".additionalProperties")
                 || spec_is_kv_map
-                || (pmap.get("type").and_then(|v| v.as_mapping()).is_some()
-                    && pmap
-                        .get("type")
-                        .and_then(|v| v.as_mapping())
-                        .and_then(|m| m.get("arg_dict"))
-                        .is_some());
+                || arg_dict_map.is_some();
             let type_is_list = raw_type.eq_ignore_ascii_case("arg_list")
                 || raw_type.contains("ArgList")
                 || (pmap.get("type").and_then(|v| v.as_mapping()).is_some()
@@ -2974,14 +3093,17 @@ fn collect_params(
                         .and_then(|v| v.as_mapping())
                         .and_then(|m| m.get("arg_list"))
                         .is_some());
-            let append = action == "append";
-            let repeated = !type_is_dict
-                && (pmap
-                    .get("repeated")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false)
-                    || append
-                    || type_is_list);
+            let explicit_repeated = pmap.get("repeated").and_then(|v| v.as_bool());
+            let append =
+                action == "append" || (is_structured_arg_dict && explicit_repeated == Some(true));
+            let repeated = if is_structured_arg_dict {
+                explicit_repeated.unwrap_or(!arg_dict_flatten) || append
+            } else {
+                !type_is_dict && (explicit_repeated.unwrap_or(false) || append || type_is_list)
+            };
+            if is_structured_arg_dict {
+                arg_dict_specs.insert(arg_name.to_string(), structured_spec_fields);
+            }
             let default_yaml = pmap.get("default");
             let param_type = if matches!(action, "store_true" | "store_false" | "store_true_false")
             {
@@ -3792,31 +3914,33 @@ fn parse_static_completion_cli_tree(
             let under_regional = regional_ep_groups
                 .iter()
                 .any(|g| cmd_path == g || cmd_path.starts_with(&format!("{g} ")));
-            if under_regional
-                && let Some(ref mut spec) = entry.declarative
-                && !spec.params.iter().any(|p| p.arg_name == "endpoint-mode")
-            {
-                let mut ep_choices = BTreeMap::new();
-                for c in ["global", "regional", "regional-preferred"] {
-                    ep_choices.insert(c.to_string(), c.to_string());
+            if under_regional && let Some(ref mut spec) = entry.declarative {
+                if spec.regional_endpoint_compatibility.is_none() {
+                    spec.regional_endpoint_compatibility = Some("SUPPORTED".to_string());
                 }
-                spec.params.push(DeclarativeParam {
-                    arg_name: "endpoint-mode".to_string(),
-                    api_field: String::new(),
-                    help_text: "Endpoint mode for regional endpoints.".to_string(),
-                    required: false,
-                    repeated: false,
-                    param_type: "str".to_string(),
-                    is_positional: false,
-                    default_value: None,
-                    choices: ep_choices,
-                    append: false,
-                    release_tracks: Vec::new(),
-                    hidden: false,
-                    secondary_collection: None,
-                    secondary_resource_method_param: None,
-                    processor: None,
-                });
+                if !spec.params.iter().any(|p| p.arg_name == "endpoint-mode") {
+                    let mut ep_choices = BTreeMap::new();
+                    for c in ["global", "regional", "regional-preferred"] {
+                        ep_choices.insert(c.to_string(), c.to_string());
+                    }
+                    spec.params.push(DeclarativeParam {
+                        arg_name: "endpoint-mode".to_string(),
+                        api_field: String::new(),
+                        help_text: "Endpoint mode for regional endpoints.".to_string(),
+                        required: false,
+                        repeated: false,
+                        param_type: "str".to_string(),
+                        is_positional: false,
+                        default_value: None,
+                        choices: ep_choices,
+                        append: false,
+                        release_tracks: Vec::new(),
+                        hidden: false,
+                        secondary_collection: None,
+                        secondary_resource_method_param: None,
+                        processor: None,
+                    });
+                }
             }
         }
     }
@@ -4112,6 +4236,66 @@ fn parse_static_completion_cli_tree(
         let Some(ref mut decl) = entry.declarative else {
             continue;
         };
+        if entry.kind == CommandKind::SynthesizedPython {
+            // R19-S2-4: Backfill exact upstream CLI flags from STATIC_COMPLETION_CLI_TREE onto
+            // SynthesizedPython commands so bogus flags fail with exit 2 instead of being ignored!
+            let mut any_tree = false;
+            let mut tree_allowed_by_name: BTreeMap<String, (bool, Vec<ReleaseTrack>)> =
+                BTreeMap::new();
+            for &t in &entry.release_tracks {
+                if let Some(fvec) = tree_flags.get(&(cmd_path.clone(), t)) {
+                    any_tree = true;
+                    for (fname, is_bool) in fvec {
+                        let ent = tree_allowed_by_name
+                            .entry(fname.clone())
+                            .or_insert((*is_bool, Vec::new()));
+                        if !ent.1.contains(&t) {
+                            ent.1.push(t);
+                        }
+                    }
+                }
+            }
+            if any_tree {
+                // Keep synthesized params only if they exist in the completion tree (or are positional),
+                // and add all completion-tree flags with exact bool/value arity and per-track visibility.
+                decl.params.retain(|p| {
+                    p.is_positional
+                        || tree_allowed_by_name.contains_key(&p.arg_name.replace('_', "-"))
+                });
+                for (fname, (is_bool, tracks_for_flag)) in tree_allowed_by_name {
+                    if let Some(existing) = decl
+                        .params
+                        .iter_mut()
+                        .find(|p| !p.is_positional && p.arg_name.replace('_', "-") == fname)
+                    {
+                        existing.release_tracks = tracks_for_flag;
+                        if is_bool {
+                            existing.param_type = "bool".to_string();
+                        }
+                    } else {
+                        decl.params.push(DeclarativeParam {
+                            arg_name: fname.clone(),
+                            api_field: to_camel_case(&fname),
+                            required: false,
+                            repeated: false,
+                            append: false,
+                            param_type: if is_bool { "bool" } else { "str" }.to_string(),
+                            default_value: None,
+                            help_text: String::new(),
+                            choices: BTreeMap::new(),
+                            is_positional: false,
+                            hidden: false,
+                            secondary_collection: None,
+                            secondary_resource_method_param: None,
+                            processor: None,
+                            release_tracks: tracks_for_flag,
+                        });
+                    }
+                }
+                decl.tree_flags_validated = true;
+            }
+            continue;
+        }
         let backfill_all = decl.has_additional_arguments_hook;
         if decl.declarative_tracks.is_empty() && !backfill_all {
             continue;
@@ -4595,6 +4779,18 @@ fn synthesize_python_command(
             resource_method_params: BTreeMap::new(),
             set_iam_policy_has_update_mask: false,
             body_name_mode: None,
+            excluded_flags: Vec::new(),
+            confirmation_prompt: None,
+            default_continue: true,
+            output_flatten: Vec::new(),
+            async_result_attribute: None,
+            response_error_field: None,
+            response_error_code_field: None,
+            response_error_message_field: None,
+            regional_endpoint_compatibility: None,
+            repeated_message_paths: Vec::new(),
+            arg_dict_specs: BTreeMap::new(),
+            tree_flags_validated: false,
         }
     });
 
@@ -4970,6 +5166,69 @@ fn infer_implicit_param_types(
             {
                 spec.set_iam_policy_has_update_mask = true;
             }
+        }
+        // R19-S2-6: Mark paginated `command_type: GENERIC` commands as `is_list = true`
+        // when their API method supports `pageToken` and `!disable_paging_flags`.
+        if !spec.disable_paging_flags
+            && !spec.is_list
+            && spec.command_type.as_deref() == Some("GENERIC")
+            && let Some(ref ver) = default_ver
+            && let Some(api) = reg.apis.get(&format!("{resolved_api_name}/{ver}"))
+            && let Some(method) = api.methods.get(&method_id)
+            && method.query_params.iter().any(|q| q == "pageToken")
+        {
+            spec.is_list = true;
+        }
+        // R19-S2-13: Record intermediate repeated `MessageField` prefixes (e.g. `requests`,
+        // `requests.features`) for both `params` and `static_fields` so `insert_dotted_json`
+        // wraps them in JSON arrays `[{}]` instead of plain objects `{}`.
+        let mut repeated_msg_set: BTreeSet<String> = BTreeSet::new();
+        if let Some(ref ver) = default_ver
+            && let Some(api) = reg.apis.get(&format!("{resolved_api_name}/{ver}"))
+            && let Some(method) = api.methods.get(&method_id)
+            && let Some(req_type) = method.request_type_name.as_deref()
+            && let Some(api_msgs) = msg_types.get(&(resolved_api_name.to_string(), ver.clone()))
+        {
+            let mut all_dotted: Vec<String> = spec
+                .params
+                .iter()
+                .filter(|p| !p.api_field.is_empty() && !p.api_field.starts_with("__"))
+                .map(|p| p.api_field.clone())
+                .collect();
+            for sf_key in spec.static_fields.keys() {
+                all_dotted.push(sf_key.clone());
+            }
+            for dotted in all_dotted {
+                let segs: Vec<&str> = dotted.split('.').collect();
+                if segs.len() < 2 {
+                    continue;
+                }
+                let mut cur_msg = req_type;
+                let mut prefix = String::new();
+                for &seg in &segs[..segs.len() - 1] {
+                    if !prefix.is_empty() {
+                        prefix.push('.');
+                    }
+                    prefix.push_str(seg);
+                    let Some(fields) = api_msgs.get(cur_msg) else {
+                        break;
+                    };
+                    let Some(fi) = fields.get(seg) else {
+                        break;
+                    };
+                    if let MsgFieldKind::Message(ref next_msg) = fi.kind {
+                        if fi.repeated {
+                            repeated_msg_set.insert(prefix.clone());
+                        }
+                        cur_msg = next_msg.as_str();
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        if !repeated_msg_set.is_empty() {
+            spec.repeated_message_paths = repeated_msg_set.into_iter().collect();
         }
         for param in &mut spec.params {
             let param_ver = param

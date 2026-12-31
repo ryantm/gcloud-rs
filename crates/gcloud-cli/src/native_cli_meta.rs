@@ -363,13 +363,22 @@ pub static NATIVE_CMD_META: &[NativeCmdMeta] = &[
         path: "auth print-access-token",
         max_positionals: Some(1),
         list_flags: 0,
-        flags: &[NativeFlagSpec {
-            name: "lifetime",
-            tracks: 7,
-            is_bool: false,
-            negatable: false,
-            choices: &[],
-        }],
+        flags: &[
+            NativeFlagSpec {
+                name: "lifetime",
+                tracks: 7,
+                is_bool: false,
+                negatable: false,
+                choices: &[],
+            },
+            NativeFlagSpec {
+                name: "scopes",
+                tracks: 7,
+                is_bool: false,
+                negatable: false,
+                choices: &[],
+            },
+        ],
     },
     NativeCmdMeta {
         path: "auth print-identity-token",

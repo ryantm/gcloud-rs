@@ -353,10 +353,10 @@ fn components_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Command
 
 fn components_install(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
     if args.positionals.is_empty() {
-        return Err(GcloudError::InvalidArgument {
+        return Err(GcloudError::MissingRequiredArg {
             command: ctx.command_dot_path.clone(),
-            flag: "COMPONENT_IDS".into(),
-            message: "Must specify at least one component ID.".into(),
+            arg: "COMPONENT-IDS [COMPONENT-IDS ...]".into(),
+            usage: "Usage: gcloud components install COMPONENT-IDS [COMPONENT-IDS ...] [optional flags]\n  optional flags may be  --help\n\nFor detailed information on this command and its flags, run:\n  gcloud components install --help".into(),
         });
     }
     let mut extras = load_installed_extras(ctx);
@@ -393,10 +393,10 @@ fn components_install(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comm
 
 fn components_remove(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
     if args.positionals.is_empty() {
-        return Err(GcloudError::InvalidArgument {
+        return Err(GcloudError::MissingRequiredArg {
             command: ctx.command_dot_path.clone(),
-            flag: "COMPONENT_IDS".into(),
-            message: "Must specify at least one component ID.".into(),
+            arg: "COMPONENT_ID [COMPONENT_ID ...]".into(),
+            usage: "Usage: gcloud components remove COMPONENT_ID [COMPONENT_ID ...] [optional flags]\n  optional flags may be  --help\n\nFor detailed information on this command and its flags, run:\n  gcloud components remove --help".into(),
         });
     }
     let mut extras = load_installed_extras(ctx);

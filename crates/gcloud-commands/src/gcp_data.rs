@@ -442,7 +442,6 @@ pub fn dispatch_firestore(
             Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         ["databases", "describe"] => {
-            let project = ctx.require_project()?;
             let db_raw = args
                 .flag("database")
                 .or_else(|| args.positionals.first().map(|s| s.as_str()))
@@ -462,6 +461,7 @@ pub fn dispatch_firestore(
                 crate::validate_resource_id(parts[3], "database")?;
                 format!("v1/projects/{}/databases/{}", parts[1], parts[3])
             } else {
+                let project = ctx.require_project()?;
                 gcloud_http::validate_path_segment(&project, "project")?;
                 crate::validate_resource_id(db_raw, "database")?;
                 format!("v1/projects/{project}/databases/{db_raw}")
@@ -690,7 +690,7 @@ pub fn dispatch_dataproc(
                 "jobs",
                 "pageToken",
             )?;
-            if ctx.flags.format.is_none() {
+            if crate::uses_default_table_format(ctx) {
                 for item in &mut items {
                     let jtype = [
                         ("hadoopJob", "hadoop"),
@@ -774,19 +774,35 @@ pub fn dispatch_dataflow(
                 format!("v1b3/projects/{project}/jobs:aggregated")
             };
             let page_size = ctx.flags.page_size.unwrap_or(20).to_string();
-            let mut items = api_list_paginated(
-                ctx,
-                "dataflow",
-                DATAFLOW_V1B3,
-                &path,
-                &[
-                    ("alt", "json"),
-                    ("filter", status_filter),
-                    ("pageSize", page_size.as_str()),
-                ],
-                "jobs",
-                "pageToken",
-            )?;
+            let mut items = if created_after.is_some() || created_before.is_some() {
+                crate::api_list_paginated_all(
+                    ctx,
+                    "dataflow",
+                    DATAFLOW_V1B3,
+                    &path,
+                    &[
+                        ("alt", "json"),
+                        ("filter", status_filter),
+                        ("pageSize", page_size.as_str()),
+                    ],
+                    "jobs",
+                    "pageToken",
+                )?
+            } else {
+                api_list_paginated(
+                    ctx,
+                    "dataflow",
+                    DATAFLOW_V1B3,
+                    &path,
+                    &[
+                        ("alt", "json"),
+                        ("filter", status_filter),
+                        ("pageSize", page_size.as_str()),
+                    ],
+                    "jobs",
+                    "pageToken",
+                )?
+            };
             if created_after.is_some() || created_before.is_some() {
                 items.retain(|item| {
                     let Some(ts) = item
@@ -810,7 +826,7 @@ pub fn dispatch_dataflow(
                     true
                 });
             }
-            if ctx.flags.format.is_none() {
+            if crate::uses_default_table_format(ctx) {
                 for item in &mut items {
                     let jtype = match item.get("type").and_then(|v| v.as_str()) {
                         Some("JOB_TYPE_BATCH") => "Batch".to_string(),
@@ -992,7 +1008,7 @@ pub fn dispatch_scheduler(
                 "jobs",
                 "pageToken",
             )?;
-            if ctx.flags.format.is_none() {
+            if crate::uses_default_table_format(ctx) {
                 for item in &mut items {
                     let sched = item.get("schedule").and_then(|v| v.as_str()).unwrap_or("");
                     let tz = item.get("timeZone").and_then(|v| v.as_str()).unwrap_or("");

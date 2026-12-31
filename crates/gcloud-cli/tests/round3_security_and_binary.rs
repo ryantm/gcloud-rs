@@ -270,6 +270,7 @@ fn test_auth_explicit_account_fails_closed_and_enforces_db_perms() {
             sa_key.to_str().unwrap(),
         ])
         .env("CLOUDSDK_CONFIG", tmp.path())
+        .env("CLOUDSDK_AUTH_SERVICE_ACCOUNT_USE_SELF_SIGNED_JWT", "true")
         .output()
         .unwrap();
     assert_eq!(

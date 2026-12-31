@@ -354,6 +354,7 @@ pub fn execute_declarative(
             .or_insert_with(|| "-".to_string());
     }
 
+    let _rep_guard = RepeatedMsgPathsGuard::enter(&spec.repeated_message_paths);
     if let Some(rs) = &res_spec {
         for (idx, attr) in rs.attributes.iter().enumerate() {
             let flag_name = attr.attribute_name.replace('_', "-");
@@ -382,8 +383,20 @@ pub fn execute_declarative(
                 attr.default_value.clone()
             });
             if let Some(v) = val {
-                path_vars.insert(attr.parameter_name.clone(), v.clone());
-                path_vars.insert(attr.attribute_name.clone(), v);
+                // R19-S2-10: Parse full self-link URIs or relative resource names on ALL resource
+                // flags (both positional and non-positional like `--location=projects/p/locations/l`).
+                let norm_v = strip_self_link_prefix(&v).unwrap_or_else(|| v.clone());
+                if norm_v.contains('/')
+                    && (norm_v.starts_with("projects/")
+                        || norm_v.starts_with("organizations/")
+                        || norm_v.starts_with("folders/")
+                        || norm_v.starts_with("billingAccounts/"))
+                {
+                    extract_full_resource_segments(&norm_v, &mut path_vars);
+                } else {
+                    path_vars.insert(attr.parameter_name.clone(), v.clone());
+                    path_vars.insert(attr.attribute_name.clone(), v);
+                }
             }
         }
     }
@@ -952,22 +965,42 @@ pub fn execute_declarative(
                     .is_some_and(|c| p.starts_with(&format!("{c}/")) && p.matches('/').count() >= 2)
         });
     if first_pos_is_full_resource && let Some(ref full_name) = normalized_first_pos {
-        let segs: Vec<&str> = full_name.split('/').collect();
-        let mut j = 0;
-        while j + 1 < segs.len() {
-            let coll_seg = segs[j];
-            let id_seg = segs[j + 1];
-            path_vars.insert(format!("{coll_seg}Id"), id_seg.to_string());
-            if let Some(singular) = coll_seg.strip_suffix('s') {
-                path_vars.insert(singular.to_string(), id_seg.to_string());
-                path_vars.insert(format!("{singular}Id"), id_seg.to_string());
-            }
-            j += 2;
+        extract_full_resource_segments(full_name, &mut path_vars);
+    }
+
+    // R19-S2-14: Enforce `regional/endpoint_mode` & `--endpoint-mode` against
+    // `spec.regional_endpoint_compatibility` BEFORE auth/network I/O.
+    let cli_ep_mode = args.flag("endpoint-mode").map(|s| s.to_string());
+    let prop_ep_mode = ctx
+        .config
+        .get_property("regional", "endpoint_mode", &ctx.flags)
+        .filter(|s| !s.is_empty());
+    let eff_ep_mode = cli_ep_mode.as_deref().or(prop_ep_mode.as_deref());
+    let rep_compat = spec.regional_endpoint_compatibility.as_deref();
+    if let Some(mode) = eff_ep_mode {
+        if mode == "regional" && !matches!(rep_compat, Some("SUPPORTED" | "REQUIRED")) {
+            let src_desc = if cli_ep_mode.is_some() {
+                "The --endpoint-mode flag"
+            } else {
+                "The regional/endpoint_mode property"
+            };
+            return Err(GcloudError::CommandError {
+                command: ctx.command_dot_path.clone(),
+                message: format!(
+                    "{src_desc} is currently set to [regional], but this command does not support regional endpoints."
+                ),
+            });
+        }
+        if mode == "global" && rep_compat == Some("REQUIRED") {
+            return Err(GcloudError::CommandError {
+                command: ctx.command_dot_path.clone(),
+                message: "This command requires regional endpoints and does not support [global] endpoint mode.".into(),
+            });
         }
     }
 
     // Validate regional labels BEFORE auth / network I/O
-    let default_base = if api_name == "aiplatform" {
+    let mut default_base = if api_name == "aiplatform" {
         if let Some(loc) = path_vars
             .get("locationsId")
             .or_else(|| path_vars.get("location"))
@@ -1005,6 +1038,22 @@ pub fn execute_declarative(
     } else {
         api.base_url.clone()
     };
+    if matches!(eff_ep_mode, Some("regional" | "regional-preferred"))
+        && matches!(rep_compat, Some("SUPPORTED" | "REQUIRED"))
+        && let Some(loc) = path_vars
+            .get("locationsId")
+            .or_else(|| path_vars.get("location"))
+            .or_else(|| path_vars.get("regionsId"))
+            .or_else(|| path_vars.get("region"))
+            .filter(|l| !l.is_empty() && *l != "global" && *l != "-")
+        && let Some(rest) = default_base.strip_prefix("https://")
+        && let Some((host, tail)) = rest.split_once('/')
+        && let Some(svc) = host.strip_suffix(".googleapis.com")
+        && !svc.contains('.')
+    {
+        validate_region_label(&ctx.command_dot_path, "--location", loc)?;
+        default_base = format!("https://{svc}.{loc}.rep.googleapis.com/{tail}");
+    }
 
     let resolve_path = |pvars: &BTreeMap<String, String>| -> Result<String> {
         if first_pos_is_full_resource
@@ -1432,10 +1481,12 @@ pub fn execute_declarative(
                 _ => false,
             };
             if neg_wins {
+                let mapped = map_choice_value(param, "false");
+                let eff_ty = effective_param_type(param, &mapped);
                 apply_param(
                     &param.api_field,
-                    "false",
-                    "bool",
+                    &mapped,
+                    eff_ty,
                     method,
                     &mut query_pairs,
                     &mut body_root,
@@ -1464,6 +1515,58 @@ pub fn execute_declarative(
                 }
             } else if !method.path_params.iter().any(|p| p == &param.api_field) {
                 insert_dotted_json(&mut body_root, &param.api_field, pre.clone());
+            }
+            continue;
+        }
+        if let Some(spec_fields) = spec.arg_dict_specs.get(&param.arg_name) {
+            let target_field = param
+                .api_field
+                .strip_suffix(".additionalProperties")
+                .unwrap_or(&param.api_field);
+            let src_vals: Vec<&String> = if param.repeated || param.append {
+                pos_vals.iter().collect()
+            } else {
+                pos_vals.last().into_iter().collect()
+            };
+            let mut built_objs: Vec<Value> = Vec::new();
+            for raw in src_vals {
+                let mut obj = Value::Object(Map::new());
+                for entry in split_gcloud_list_value(raw) {
+                    if let Some((k, v)) = entry.split_once('=') {
+                        let key_t = k.trim();
+                        let val_t = v.trim();
+                        if let Some(sf) = spec_fields
+                            .iter()
+                            .find(|f| f.arg_name == key_t || f.api_field == key_t)
+                        {
+                            insert_dotted_json_raw(
+                                &mut obj,
+                                &sf.api_field,
+                                parse_typed_value(val_t, &sf.param_type),
+                                &[],
+                            );
+                        } else {
+                            insert_dotted_json_raw(
+                                &mut obj,
+                                key_t,
+                                Value::String(val_t.to_string()),
+                                &[],
+                            );
+                        }
+                    }
+                }
+                built_objs.push(obj);
+            }
+            if !target_field.is_empty() {
+                let out_val = if param.repeated || param.append {
+                    Value::Array(built_objs)
+                } else {
+                    built_objs
+                        .into_iter()
+                        .last()
+                        .unwrap_or_else(|| Value::Object(Map::new()))
+                };
+                insert_dotted_json(&mut body_root, target_field, out_val);
             }
             continue;
         }
@@ -1996,6 +2099,40 @@ pub fn execute_declarative(
         }
     }
 
+    // R19-S2-9: Declarative `IMPORT` reads YAML/JSON from `--source` (or stdin) into `body_root`.
+    if spec.command_type.as_deref() == Some("IMPORT") {
+        let raw_import = if let Some(src_path) = args.flag("source").filter(|s| *s != "-") {
+            std::fs::read_to_string(src_path).map_err(|e| GcloudError::CommandError {
+                command: ctx.command_dot_path.clone(),
+                message: format!("Unable to read source file [{src_path}]: {e}"),
+            })?
+        } else {
+            use std::io::Read;
+            let mut buf = String::new();
+            std::io::stdin()
+                .read_to_string(&mut buf)
+                .map_err(|e| GcloudError::CommandError {
+                    command: ctx.command_dot_path.clone(),
+                    message: format!("Unable to read source from stdin: {e}"),
+                })?;
+            buf
+        };
+        let parsed_import: Value = serde_json::from_str(&raw_import)
+            .or_else(|_| serde_yaml_ng::from_str(&raw_import))
+            .map_err(|e| GcloudError::CommandError {
+                command: ctx.command_dot_path.clone(),
+                message: format!("Failed to parse import source: {e}"),
+            })?;
+        if let Value::Object(map) = parsed_import {
+            if let Some(rf) = method.request_field.as_deref().filter(|f| !f.is_empty()) {
+                body_root = Value::Object(Map::new());
+                insert_dotted_json(&mut body_root, rf, Value::Object(map));
+            } else {
+                body_root = Value::Object(map);
+            }
+        }
+    }
+
     let body_to_send = if matches!(method.http_method.as_str(), "POST" | "PUT" | "PATCH") {
         // Unwrap request_field if body_root contains it, preserving any sibling top-level keys
         if let Some(rf) = &method.request_field {
@@ -2029,19 +2166,71 @@ pub fn execute_declarative(
         None
     };
 
+    // R19-S2-8: Interactive confirmation prompt (`input.confirmation_prompt` & `DELETE` default)
+    // checked BEFORE auth/network when `!ctx.flags.quiet && !disable_prompts`.
+    if let Some(ref prompt_tpl) = spec.confirmation_prompt
+        && !ctx.flags.quiet
+        && !ctx.config.get_bool("core", "disable_prompts", &ctx.flags)
+    {
+        let mut rendered = prompt_tpl.clone();
+        let res_name = args
+            .positionals
+            .first()
+            .cloned()
+            .or_else(|| path_vars.values().last().cloned())
+            .unwrap_or_default();
+        rendered = rendered.replace("{__name__}", &res_name);
+        rendered = rendered.replace("{resource}", "resource");
+        for (k, v) in &path_vars {
+            rendered = rendered.replace(&format!("{{{k}}}"), v);
+        }
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), "{rendered}");
+        let suffix = if spec.default_continue {
+            "(Y/n)"
+        } else {
+            "(y/N)"
+        };
+        let _ = write!(std::io::stderr(), "\nDo you want to continue {suffix}?  ");
+        let _ = std::io::stderr().flush();
+        let mut answer = String::new();
+        if std::io::stdin().read_line(&mut answer).is_ok() {
+            let low = answer.trim().to_ascii_lowercase();
+            let aborted = if low.is_empty() {
+                !spec.default_continue
+            } else {
+                matches!(low.as_str(), "n" | "no")
+            };
+            if aborted {
+                return Err(GcloudError::CommandError {
+                    command: ctx.command_dot_path.clone(),
+                    message: "Aborted by user.".into(),
+                });
+            }
+        }
+    }
+
     let has_server_filter_param = active_params.iter().any(|p| p.arg_name == "filter");
+    let default_fmt = spec.output_format.clone().unwrap_or_else(|| {
+        if spec.command_type.as_deref() == Some("DELETE") {
+            "none".to_string()
+        } else {
+            "yaml".to_string()
+        }
+    });
     let disp = DisplayOptions {
         format: ctx.flags.format.clone(),
-        default_format: spec
-            .output_format
-            .clone()
-            .unwrap_or_else(|| "yaml".to_string()),
+        default_format: default_fmt,
         filter: if has_server_filter_param {
             None
         } else {
             ctx.flags.filter.clone()
         },
-        flatten: ctx.flags.flatten.clone(),
+        flatten: if !ctx.flags.flatten.is_empty() {
+            ctx.flags.flatten.clone()
+        } else {
+            spec.output_flatten.clone()
+        },
         sort_by: ctx.flags.sort_by.clone(),
         limit: ctx.flags.limit,
         page_size: ctx.flags.page_size,
@@ -2142,10 +2331,8 @@ pub fn execute_declarative(
         let get_rel = substitute_path_template(ctx, get_tpl, &path_vars, args, res_spec.as_ref())?;
         let set_tpl = set_m.flat_path.as_deref().unwrap_or(&set_m.relative_path);
         let set_rel = substitute_path_template(ctx, set_tpl, &path_vars, args, res_spec.as_ref())?;
-        let supports_cond = active_params.iter().any(|p| p.arg_name == "condition");
-        let eff_policy_ver = spec
-            .iam_policy_version
-            .or(if supports_cond { Some(3) } else { None });
+        // R19-S2-18: Only pass `options.requestedPolicyVersion` when YAML explicitly specifies `iam.policy_version`.
+        let eff_policy_ver = spec.iam_policy_version;
         let raw_ver_path = spec
             .iam_get_policy_version_path
             .as_deref()
@@ -2457,6 +2644,31 @@ pub fn execute_declarative(
             return Err(format_api_error(&ctx.command_dot_path, &resp));
         }
         let mut json = resp.json()?;
+        // R19-S2-17: Inspect `response.error` embedded error payload on HTTP 200 responses.
+        if let Some(ref err_field) = spec.response_error_field
+            && let Some(err_val) = lookup_dotted_json(&json, err_field)
+            && !err_val.is_null()
+            && !err_val.as_object().is_some_and(|m| m.is_empty())
+        {
+            let code_key = spec.response_error_code_field.as_deref().unwrap_or("code");
+            let msg_key = spec
+                .response_error_message_field
+                .as_deref()
+                .unwrap_or("message");
+            let code = lookup_dotted_json(err_val, code_key)
+                .map(|v| match v {
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                })
+                .unwrap_or_default();
+            let msg = lookup_dotted_json(err_val, msg_key)
+                .and_then(|v| v.as_str())
+                .unwrap_or("Unknown error");
+            return Err(GcloudError::CommandError {
+                command: ctx.command_dot_path.clone(),
+                message: format!("Code: [{code}] Message: [{msg}]"),
+            });
+        }
         // Poll Long-Running Operation (`async_collection`) until `done: true` or `status: "DONE"`
         // (Compute/SQL operations) unless `--async` was set.
         let effective_async_coll = spec
@@ -2505,7 +2717,11 @@ pub fn execute_declarative(
                         message: msg,
                     });
                 }
-                if spec.async_extract_resource_result {
+                if let Some(ref attr) = spec.async_result_attribute
+                    && let Some(sub) = lookup_dotted_json(&json, attr).cloned()
+                {
+                    json = sub;
+                } else if spec.async_extract_resource_result {
                     if let Some(res_obj) = json.get("response").cloned() {
                         json = res_obj;
                     } else if let Some(fetched) = fetch_primary_resource_after_lro(
@@ -2569,7 +2785,11 @@ pub fn execute_declarative(
                                 message: msg,
                             });
                         }
-                        if spec.async_extract_resource_result {
+                        if let Some(ref attr) = spec.async_result_attribute
+                            && let Some(sub) = lookup_dotted_json(&pjson, attr).cloned()
+                        {
+                            json = sub;
+                        } else if spec.async_extract_resource_result {
                             if let Some(res_obj) = pjson.get("response").cloned() {
                                 json = res_obj;
                             } else if let Some(fetched) = fetch_primary_resource_after_lro(
@@ -2611,7 +2831,28 @@ pub fn execute_declarative(
         {
             json = sub;
         }
-        Ok(format_single(&json, &disp))
+        // R19-S2-8: Emit stderr notice on async `DELETE` requests
+        if spec.command_type.as_deref() == Some("DELETE")
+            && args.bool_flag("async")
+            && ctx.user_output_enabled()
+        {
+            let res_name = args.positionals.first().map(|s| s.as_str()).unwrap_or("");
+            if !res_name.is_empty() {
+                eprintln!("Delete request issued for: [{res_name}]");
+            }
+        }
+        let rendered = format_single(&json, &disp);
+        // R19-S2-9: Declarative `EXPORT` writes YAML to `--destination` when specified.
+        if spec.command_type.as_deref() == Some("EXPORT")
+            && let Some(dest_path) = args.flag("destination").filter(|s| *s != "-")
+        {
+            std::fs::write(dest_path, &rendered).map_err(|e| GcloudError::CommandError {
+                command: ctx.command_dot_path.clone(),
+                message: format!("Unable to write destination file [{dest_path}]: {e}"),
+            })?;
+            return Ok(String::new());
+        }
+        Ok(rendered)
     }
 }
 
@@ -3252,18 +3493,99 @@ fn parse_typed_value(s: &str, param_type: &str) -> Value {
     }
 }
 
+std::thread_local! {
+    static ACTIVE_REPEATED_MSG_PATHS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+struct RepeatedMsgPathsGuard(Vec<String>);
+
+impl RepeatedMsgPathsGuard {
+    fn enter(paths: &[String]) -> Self {
+        let prev = ACTIVE_REPEATED_MSG_PATHS
+            .with(|cell| std::mem::replace(&mut *cell.borrow_mut(), paths.to_vec()));
+        Self(prev)
+    }
+}
+
+impl Drop for RepeatedMsgPathsGuard {
+    fn drop(&mut self) {
+        ACTIVE_REPEATED_MSG_PATHS.with(|cell| {
+            *cell.borrow_mut() = std::mem::take(&mut self.0);
+        });
+    }
+}
+
+fn extract_full_resource_segments(full_name: &str, path_vars: &mut BTreeMap<String, String>) {
+    let segs: Vec<&str> = full_name.split('/').collect();
+    let mut j = 0;
+    while j + 1 < segs.len() {
+        let coll_seg = segs[j];
+        let id_seg = segs[j + 1];
+        path_vars.insert(format!("{coll_seg}Id"), id_seg.to_string());
+        if let Some(stem) = coll_seg.strip_suffix("ies") {
+            let singular = format!("{stem}y");
+            path_vars.insert(singular.clone(), id_seg.to_string());
+            path_vars.insert(format!("{singular}Id"), id_seg.to_string());
+        } else if let Some(stem) = coll_seg.strip_suffix("es")
+            && (stem.ends_with("ss")
+                || stem.ends_with("sh")
+                || stem.ends_with("ch")
+                || stem.ends_with('x'))
+        {
+            path_vars.insert(stem.to_string(), id_seg.to_string());
+            path_vars.insert(format!("{stem}Id"), id_seg.to_string());
+        } else if let Some(singular) = coll_seg.strip_suffix('s') {
+            path_vars.insert(singular.to_string(), id_seg.to_string());
+            path_vars.insert(format!("{singular}Id"), id_seg.to_string());
+        }
+        j += 2;
+    }
+}
+
 fn insert_dotted_json(root: &mut Value, dotted: &str, val: Value) {
+    ACTIVE_REPEATED_MSG_PATHS.with(|cell| {
+        let rep = cell.borrow();
+        insert_dotted_json_raw(root, dotted, val, &rep);
+    });
+}
+
+fn insert_dotted_json_raw(root: &mut Value, dotted: &str, val: Value, repeated_paths: &[String]) {
     let parts: Vec<&str> = dotted.split('.').collect();
     let mut cur = root;
+    let mut prefix = String::new();
     for &p in &parts[..parts.len() - 1] {
+        if !prefix.is_empty() {
+            prefix.push('.');
+        }
+        prefix.push_str(p);
         if !cur.is_object() {
             *cur = Value::Object(Map::new());
         }
-        cur = cur
-            .as_object_mut()
-            .unwrap()
-            .entry(p.to_string())
-            .or_insert_with(|| Value::Object(Map::new()));
+        let is_rep = repeated_paths.iter().any(|rp| rp == &prefix);
+        if is_rep {
+            let entry = cur
+                .as_object_mut()
+                .unwrap()
+                .entry(p.to_string())
+                .or_insert_with(|| Value::Array(vec![Value::Object(Map::new())]));
+            if !entry.is_array() {
+                *entry = Value::Array(vec![Value::Object(Map::new())]);
+            }
+            let arr = entry.as_array_mut().unwrap();
+            if arr.is_empty() {
+                arr.push(Value::Object(Map::new()));
+            }
+            cur = &mut arr[0];
+        } else {
+            cur = cur
+                .as_object_mut()
+                .unwrap()
+                .entry(p.to_string())
+                .or_insert_with(|| Value::Object(Map::new()));
+        }
+    }
+    if !cur.is_object() {
+        *cur = Value::Object(Map::new());
     }
     if let Some(map) = cur.as_object_mut() {
         map.insert(parts[parts.len() - 1].to_string(), val);

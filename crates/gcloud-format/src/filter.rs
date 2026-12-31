@@ -1265,10 +1265,22 @@ fn compare_ord(val: &Value, rhs: &str, op: &str) -> bool {
             None
         }
     };
+    let eval_op = |ord: std::cmp::Ordering| match op {
+        "<" => ord == std::cmp::Ordering::Less,
+        "<=" => ord != std::cmp::Ordering::Greater,
+        ">" => ord == std::cmp::Ordering::Greater,
+        ">=" => ord != std::cmp::Ordering::Less,
+        _ => false,
+    };
     let ord = match val {
         Value::Bool(b) => {
             let a: i128 = if *b { 1 } else { 0 };
-            if let Some(bv) = parse_bool_i128(rhs).or_else(|| rhs.parse::<i128>().ok()) {
+            if let Some(bv) = parse_bool_i128(rhs) {
+                if eval_op(a.cmp(&bv)) {
+                    return true;
+                }
+                return eval_op(value_to_string(val).as_str().cmp(rhs));
+            } else if let Ok(bv) = rhs.parse::<i128>() {
                 a.cmp(&bv)
             } else if let Ok(bf) = rhs.parse::<f64>() {
                 match (a as f64).partial_cmp(&bf) {
@@ -1281,10 +1293,12 @@ fn compare_ord(val: &Value, rhs: &str, op: &str) -> bool {
         }
         _ => {
             let s = value_to_string(val);
-            if let (Ok(a), Some(b)) = (
-                s.parse::<i128>(),
-                rhs.parse::<i128>().ok().or_else(|| parse_bool_i128(rhs)),
-            ) {
+            if let (Ok(a), Some(bv)) = (s.parse::<i128>(), parse_bool_i128(rhs)) {
+                if eval_op(a.cmp(&bv)) {
+                    return true;
+                }
+                return eval_op(s.as_str().cmp(rhs));
+            } else if let (Ok(a), Ok(b)) = (s.parse::<i128>(), rhs.parse::<i128>()) {
                 a.cmp(&b)
             } else if let (Ok(a), Ok(b)) = (s.parse::<u128>(), rhs.parse::<u128>()) {
                 a.cmp(&b)
@@ -1303,13 +1317,7 @@ fn compare_ord(val: &Value, rhs: &str, op: &str) -> bool {
             }
         }
     };
-    match op {
-        "<" => ord == std::cmp::Ordering::Less,
-        "<=" => ord != std::cmp::Ordering::Greater,
-        ">" => ord == std::cmp::Ordering::Greater,
-        ">=" => ord != std::cmp::Ordering::Less,
-        _ => false,
-    }
+    eval_op(ord)
 }
 
 pub fn value_to_string(v: &Value) -> String {

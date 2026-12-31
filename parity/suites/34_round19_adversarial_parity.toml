@@ -1,0 +1,107 @@
+suite = "round19_adversarial_parity"
+
+[[cases]]
+name = "r19_format_disable_attr_empty"
+args = ["config", "configurations", "list", "--format=table[disable](name)"]
+
+[[cases]]
+name = "r19_format_get_no_transforms_default"
+args = ["config", "configurations", "list", "--format=get(name.upper())"]
+
+[[cases]]
+name = "r19_format_get_explicit_transforms"
+args = ["config", "configurations", "list", "--format=get[transforms](name.upper())"]
+
+[[cases]]
+name = "r19_format_yaml_version_directive_multi_doc"
+setup_cmds = [["config", "configurations", "create", "second", "--no-activate"]]
+args = ["config", "configurations", "list", "--format=yaml[version=1.2](name)"]
+
+[[cases]]
+name = "r19_format_flattened_all_missing"
+setup_cmds = [["config", "configurations", "create", "second", "--no-activate"]]
+args = ["config", "configurations", "list", "--format=flattened(nonexistent_field)"]
+
+[[cases]]
+name = "r19_format_list_no_always_display_title"
+args = ["config", "configurations", "list", "--filter=name=does_not_exist", "--format=list[title=HDR,always-display-title,no-always-display-title](name)"]
+
+[[cases]]
+name = "r19_format_screen_reader_table"
+args = ["config", "configurations", "list", "--format=table[box,title=Configs](name,is_active)"]
+extra_env = { CLOUDSDK_ACCESSIBILITY_SCREEN_READER = "true" }
+
+[[cases]]
+name = "r19_format_screen_reader_no_heading"
+args = ["config", "configurations", "list", "--format=table[no-heading](name,is_active)"]
+extra_env = { CLOUDSDK_ACCESSIBILITY_SCREEN_READER = "true" }
+
+[[cases]]
+name = "r19_format_invalid_key_attr_exit1"
+args = ["config", "configurations", "list", "--format=table(name:bogus=1)"]
+check_stderr = false
+
+[[cases]]
+name = "r19_config_get_bare_slash"
+args = ["config", "get", "/"]
+
+[[cases]]
+name = "r19_config_configurations_create_missing_arg"
+args = ["config", "configurations", "create"]
+
+[[cases]]
+name = "r19_config_configurations_activate_missing_arg"
+args = ["config", "configurations", "activate"]
+
+[[cases]]
+name = "r19_config_configurations_describe_missing_arg"
+args = ["config", "configurations", "describe"]
+
+[[cases]]
+name = "r19_config_configurations_rename_missing_both"
+args = ["config", "configurations", "rename"]
+
+[[cases]]
+name = "r19_auth_activate_sa_missing_key_file"
+args = ["auth", "activate-service-account"]
+
+[[cases]]
+name = "r19_auth_describe_missing_account_name"
+args = ["auth", "describe"]
+
+[[cases]]
+name = "r19_auth_print_access_token_empty_scopes"
+args = ["auth", "print-access-token", "--scopes="]
+check_stderr = false
+
+[[cases]]
+name = "r19_components_install_missing_arg"
+args = ["components", "install"]
+
+[[cases]]
+name = "r19_components_remove_missing_arg"
+args = ["components", "remove"]
+
+[[cases]]
+name = "r19_storage_ls_recursive_no_versions"
+args = ["storage", "ls", "-r", "gs://demo-bucket/"]
+seed_project = "demo-project"
+use_token_file = true
+
+[[cases]]
+name = "r19_compute_zones_list_short_regexp"
+args = ["compute", "zones", "list", "-r", "^us-central1-a$", "--format=value(name)"]
+seed_project = "demo-project"
+use_token_file = true
+
+[[cases]]
+name = "r19_run_services_list_ignores_run_region_prop"
+args = ["run", "services", "list", "--format=json"]
+seed_project = "demo-project"
+use_token_file = true
+extra_env = { CLOUDSDK_RUN_REGION = "us-central1" }
+
+[[cases]]
+name = "r19_beta_projects_list_help"
+args = ["beta", "projects", "list", "--help"]
+check_stdout = false

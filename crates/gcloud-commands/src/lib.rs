@@ -130,6 +130,20 @@ pub fn make_display_options(ctx: &RuntimeContext, default_format: &str) -> Displ
     }
 }
 
+/// Returns true when the effective display format inherits the command's default table
+/// projection (no `--format`, `default[...]`, or modifier-only merge like `[no-heading]` / `:(...)`).
+pub fn uses_default_table_format(ctx: &RuntimeContext) -> bool {
+    match ctx.flags.format.as_deref().map(str::trim) {
+        None | Some("") | Some("default") => true,
+        Some(f) => {
+            f.starts_with('[')
+                || f.starts_with(':')
+                || f.starts_with("default[")
+                || f.starts_with("default:")
+        }
+    }
+}
+
 /// Format a list command result using pre-built `DisplayOptions` and emit
 /// `Listed 0 items.\n` on stderr when the default table output is empty and
 /// user output is enabled (matches Python `base.ListCommand`).

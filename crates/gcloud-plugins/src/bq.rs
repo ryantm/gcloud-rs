@@ -1158,28 +1158,48 @@ fn check_bq_job_errors(val: &Value) -> gcloud_core::Result<()> {
     Ok(())
 }
 
-fn parse_bq_schema_arg(raw: &str) -> Vec<serde_json::Value> {
+fn parse_bq_schema_arg(raw: &str) -> gcloud_core::Result<Vec<serde_json::Value>> {
     if let Ok(content) = std::fs::read_to_string(raw)
         && let Ok(serde_json::Value::Array(arr)) =
             serde_json::from_str::<serde_json::Value>(&content)
     {
-        return arr;
+        return Ok(arr);
     }
     if raw.trim_start().starts_with('[')
         && let Ok(serde_json::Value::Array(arr)) = serde_json::from_str::<serde_json::Value>(raw)
     {
-        return arr;
+        return Ok(arr);
     }
-    raw.split(',')
-        .filter_map(|col| {
-            let col = col.trim();
-            if col.is_empty() {
-                return None;
-            }
-            let (name, ty) = col.split_once(':').unwrap_or((col, "STRING"));
-            Some(json!({"name": name.trim(), "type": ty.trim().to_ascii_uppercase()}))
-        })
-        .collect()
+    let mut fields = Vec::new();
+    for col in raw.split(',') {
+        let col = col.trim();
+        if col.is_empty() {
+            continue;
+        }
+        if col.matches(':').count() > 1 {
+            return Err(gcloud_core::GcloudError::InvalidArgument {
+                command: "bq.mk".into(),
+                flag: "--schema".into(),
+                message: format!("Invalid schema entry '{col}': expected name[:type]."),
+            });
+        }
+        let (name_raw, ty_raw) = col.split_once(':').unwrap_or((col, "STRING"));
+        let name = name_raw.trim();
+        if name.is_empty() {
+            return Err(gcloud_core::GcloudError::InvalidArgument {
+                command: "bq.mk".into(),
+                flag: "--schema".into(),
+                message: format!("Invalid schema entry '{col}': field name must not be empty."),
+            });
+        }
+        let ty = if ty_raw.trim().is_empty() {
+            "STRING".to_string()
+        } else {
+            ty_raw.trim().to_ascii_uppercase()
+        };
+        fields.push(json!({"name": name, "type": ty}));
+    }
+    Ok(fields)
 }
 
 fn execute_bq(
@@ -1237,12 +1257,37 @@ fn execute_bq(
                 )));
             }
             let filter_val = bq_flag_val(args, &["--filter"], &ls_value_flags);
+            let min_creation_time =
+                bq_flag_val(args, &["--min_creation_time"], &ls_value_flags);
+            let max_creation_time =
+                bq_flag_val(args, &["--max_creation_time"], &ls_value_flags);
             let list_jobs =
                 bq_bool_flag(args, &["-j", "--jobs"], &ls_value_flags)?.unwrap_or(false);
             let list_all =
                 bq_bool_flag(args, &["-a", "--all"], &ls_value_flags)?.unwrap_or(false);
             let list_projects =
                 bq_bool_flag(args, &["-p", "--projects"], &ls_value_flags)?.unwrap_or(false);
+            let list_models =
+                bq_bool_flag(args, &["--models"], &ls_value_flags)?.unwrap_or(false);
+            let list_routines =
+                bq_bool_flag(args, &["--routines"], &ls_value_flags)?.unwrap_or(false);
+            for unsupported in [
+                "--transfers",
+                "--connections",
+                "--reservation",
+                "--capacity_commitment",
+                "--reservation_assignment",
+            ] {
+                if bq_bool_flag(args, &[unsupported], &ls_value_flags)?.unwrap_or(false) {
+                    return Err(gcloud_core::GcloudError::InvalidArgument {
+                        command: "bq.ls".into(),
+                        flag: unsupported.into(),
+                        message: format!(
+                            "Unsupported BigQuery list resource flag '{unsupported}' in bq ls."
+                        ),
+                    });
+                }
+            }
             let http = HttpClient::from_context(ctx)?;
             let tok = AuthManager::get_access_token(ctx, &http)?;
             let base = resolve_bq_base(ctx, api_override);
@@ -1356,6 +1401,12 @@ fn execute_bq(
                     if list_all {
                         q.push(("allUsers", "true"));
                     }
+                    if let Some(mct) = min_creation_time {
+                        q.push(("minCreationTime", mct));
+                    }
+                    if let Some(mct) = max_creation_time {
+                        q.push(("maxCreationTime", mct));
+                    }
                     if let Some(ref pt) = page_token {
                         q.push(("pageToken", pt.as_str()));
                     }
@@ -1440,6 +1491,13 @@ fn execute_bq(
 
             if let Some(ds) = target_ds {
                 let enc_ds = encode_bq_seg(ds, "bq.ls", "DATASET")?;
+                let (endpoint_seg, array_key) = if list_models {
+                    ("models", "models")
+                } else if list_routines {
+                    ("routines", "routines")
+                } else {
+                    ("tables", "tables")
+                };
                 let mut items = Vec::new();
                 let mut page_token: Option<String> = None;
                 let mut seen_tokens: std::collections::HashSet<String> =
@@ -1453,13 +1511,15 @@ fn execute_bq(
                         q.push(("pageToken", pt.as_str()));
                     }
                     let qs = build_query_string(&q);
-                    let url = format!("{base}bigquery/v2/projects/{enc_proj}/datasets/{enc_ds}/tables?{qs}");
+                    let url = format!(
+                        "{base}bigquery/v2/projects/{enc_proj}/datasets/{enc_ds}/{endpoint_seg}?{qs}"
+                    );
                     let resp = http.api_request(ctx, "GET", &url, Some(&tok), None, None)?;
                     if !resp.is_success() {
                         return Err(format_api_error("bq.ls", &resp));
                     }
                     let val = resp.json()?;
-                    if let Some(arr) = val.get("tables").and_then(|v| v.as_array()) {
+                    if let Some(arr) = val.get(array_key).and_then(|v| v.as_array()) {
                         items.extend(arr.iter().cloned());
                     }
                     if let Some(mr) = max_results.and_then(|s| s.parse::<usize>().ok())
@@ -1474,6 +1534,60 @@ fn execute_bq(
                         }
                         _ => break,
                     }
+                }
+                if list_models {
+                    return Ok(format_bq_list_output(
+                        ctx,
+                        items,
+                        &["modelId", "Model Type", "Labels", "Creation Time"],
+                        |it| {
+                            vec![
+                                it.pointer("/modelReference/modelId")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string(),
+                                it.get("modelType")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string(),
+                                bq_format_labels(it.get("labels")),
+                                it.get("creationTime")
+                                    .map(bq_format_epoch_ms)
+                                    .unwrap_or_default(),
+                            ]
+                        },
+                        "modelReference.modelId:label=modelId,modelType:label='Model Type'",
+                    ));
+                }
+                if list_routines {
+                    return Ok(format_bq_list_output(
+                        ctx,
+                        items,
+                        &["Id", "Routine Type", "Language", "Creation Time", "Last Modified Time"],
+                        |it| {
+                            vec![
+                                it.pointer("/routineReference/routineId")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string(),
+                                it.get("routineType")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string(),
+                                it.get("language")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string(),
+                                it.get("creationTime")
+                                    .map(bq_format_epoch_ms)
+                                    .unwrap_or_default(),
+                                it.get("lastModifiedTime")
+                                    .map(bq_format_epoch_ms)
+                                    .unwrap_or_default(),
+                            ]
+                        },
+                        "routineReference.routineId:label=Id,routineType:label='Routine Type'",
+                    ));
                 }
                 Ok(format_bq_list_output(
                     ctx,
@@ -1579,6 +1693,27 @@ fn execute_bq(
             validate_bq_subcmd_flags(args, &show_value_flags, &show_bool_flags, &['j'])?;
             let is_job =
                 bq_bool_flag(args, &["-j", "--job"], &show_value_flags)?.unwrap_or(false);
+            let is_model =
+                bq_bool_flag(args, &["--model"], &show_value_flags)?.unwrap_or(false);
+            let is_routine =
+                bq_bool_flag(args, &["--routine"], &show_value_flags)?.unwrap_or(false);
+            for unsupported in [
+                "--connection",
+                "--reservation",
+                "--capacity_commitment",
+                "--transfer_config",
+                "--transfer_run",
+            ] {
+                if bq_bool_flag(args, &[unsupported], &show_value_flags)?.unwrap_or(false) {
+                    return Err(gcloud_core::GcloudError::InvalidArgument {
+                        command: "bq.show".into(),
+                        flag: unsupported.into(),
+                        message: format!(
+                            "Unsupported BigQuery show resource flag '{unsupported}' in bq show."
+                        ),
+                    });
+                }
+            }
             let pos = bq_positionals(args, &show_value_flags);
             let target = pos.first().copied().filter(|s| !s.is_empty()).ok_or_else(|| {
                 gcloud_core::GcloudError::InvalidArgument {
@@ -1613,7 +1748,14 @@ fn execute_bq(
             } else if let Some((ds, tbl)) = clean.split_once('.') {
                 let enc_ds = encode_bq_seg(ds, "bq.show", "DATASET")?;
                 let enc_tbl = encode_bq_seg(tbl, "bq.show", "TABLE")?;
-                format!("{base}bigquery/v2/projects/{enc_proj}/datasets/{enc_ds}/tables/{enc_tbl}?alt=json")
+                let seg = if is_model {
+                    "models"
+                } else if is_routine {
+                    "routines"
+                } else {
+                    "tables"
+                };
+                format!("{base}bigquery/v2/projects/{enc_proj}/datasets/{enc_ds}/{seg}/{enc_tbl}?alt=json")
             } else {
                 let enc_ds = encode_bq_seg(clean, "bq.show", "DATASET")?;
                 format!(
@@ -1784,7 +1926,16 @@ fn execute_bq(
             })?;
             let use_legacy_sql =
                 bq_bool_flag(args, &["--use_legacy_sql"], &mk_value_flags)?.unwrap_or(false);
-            let proj = ctx.require_project()?;
+            let mk_force =
+                bq_bool_flag(args, &["-f", "--force"], &mk_value_flags)?.unwrap_or(false);
+            let require_partition_filter =
+                bq_bool_flag(args, &["--require_partition_filter"], &mk_value_flags)?
+                    .unwrap_or(false);
+            let proj = if raw.contains(':') {
+                String::new()
+            } else {
+                ctx.require_project()?
+            };
             let loc = bq_flag_val(args, &["--location"], &mk_value_flags);
             let desc = bq_flag_val(args, &["--description"], &mk_value_flags);
             let exp = bq_flag_val(args, &["--default_table_expiration"], &mk_value_flags);
@@ -1842,7 +1993,7 @@ fn execute_bq(
                     body.insert("description".into(), json!(d));
                 }
                 if let Some(sc) = schema_arg {
-                    let fields = parse_bq_schema_arg(sc);
+                    let fields = parse_bq_schema_arg(sc)?;
                     if !fields.is_empty() {
                         body.insert("schema".into(), json!({"fields": fields}));
                     }
@@ -1861,16 +2012,21 @@ fn execute_bq(
                             message: format!("Invalid expiration seconds: '{e}'."),
                         }
                     })?;
-                    let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
-                    let exp_ms = secs
-                        .checked_mul(1000)
-                        .and_then(|ms| now_ms.checked_add(ms))
-                        .ok_or_else(|| gcloud_core::GcloudError::InvalidArgument {
-                            command: "bq.mk".into(),
-                            flag: "--expiration".into(),
-                            message: format!("Expiration seconds overflow: '{e}'."),
-                        })?;
-                    body.insert("expirationTime".into(), json!(exp_ms.to_string()));
+                    if secs > 0 {
+                        let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+                        let exp_ms = secs
+                            .checked_mul(1000)
+                            .and_then(|ms| now_ms.checked_add(ms))
+                            .ok_or_else(|| gcloud_core::GcloudError::InvalidArgument {
+                                command: "bq.mk".into(),
+                                flag: "--expiration".into(),
+                                message: format!("Expiration seconds overflow: '{e}'."),
+                            })?;
+                        body.insert("expirationTime".into(), json!(exp_ms.to_string()));
+                    }
+                }
+                if require_partition_filter {
+                    body.insert("requirePartitionFilter".into(), json!(true));
                 }
                 if tp_type.is_some() || tp_field.is_some() || tp_exp.is_some() {
                     let mut tp = serde_json::Map::new();
@@ -1924,6 +2080,9 @@ fn execute_bq(
                     Some(&serde_json::Value::Object(body)),
                     None,
                 )?;
+                if mk_force && resp.status == 409 {
+                    return Ok(String::new());
+                }
                 if !resp.is_success() {
                     return Err(format_api_error("bq.mk", &resp));
                 }
@@ -1993,6 +2152,9 @@ fn execute_bq(
                     Some(&serde_json::Value::Object(body)),
                     None,
                 )?;
+                if mk_force && resp.status == 409 {
+                    return Ok(String::new());
+                }
                 if !resp.is_success() {
                     return Err(format_api_error("bq.mk", &resp));
                 }
@@ -2014,6 +2176,8 @@ fn execute_bq(
             validate_bq_subcmd_flags(args, &rm_value_flags, &rm_bool_flags, &['r', 'f', 't', 'd'])?;
             let recursive = bq_bool_flag(args, &["-r", "--recursive"], &rm_value_flags)?
                 .unwrap_or(false);
+            let rm_force =
+                bq_bool_flag(args, &["-f", "--force"], &rm_value_flags)?.unwrap_or(false);
             let want_table =
                 bq_bool_flag(args, &["-t", "--table"], &rm_value_flags)?.unwrap_or(false);
             let want_dataset =
@@ -2029,7 +2193,11 @@ fn execute_bq(
                     "Must specify a dataset or table to remove.".into(),
                 ));
             }
-            let proj = ctx.require_project()?;
+            let proj = if pos.iter().all(|r| r.contains(':')) {
+                String::new()
+            } else {
+                ctx.require_project()?
+            };
             let http = HttpClient::from_context(ctx)?;
             let tok = AuthManager::get_access_token(ctx, &http)?;
             let base = resolve_bq_base(ctx, api_override);
@@ -2085,6 +2253,9 @@ fn execute_bq(
                     format!("{base}bigquery/v2/projects/{enc_proj}/datasets/{enc_ds}?{qs}")
                 };
                 let resp = http.api_request(ctx, "DELETE", &url, Some(&tok), None, None)?;
+                if rm_force && resp.status == 404 {
+                    continue;
+                }
                 if !resp.is_success() {
                     return Err(format_api_error("bq.rm", &resp));
                 }

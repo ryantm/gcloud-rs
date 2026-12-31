@@ -1015,17 +1015,36 @@ fn execute_gsutil(
         "cp" => {
             // Upstream CP_SUB_ARGS = 'a:AcDeIL:MNnpPrRs:tUvz:Zj:J'
             let cp_val_flags = ["-a", "-L", "-s", "-z", "-j"];
+            let mut cp_recursive = false;
+            let mut cp_no_clobber = false;
+            let mut cp_storage_class: Option<String> = None;
+            let mut cp_predefined_acl: Option<String> = None;
+            let mut pos: Vec<&str> = Vec::new();
             let mut ci = 1;
+            let mut after_dd = false;
             while ci < args.len() {
                 let a = args[ci].as_str();
-                if a == "--" {
-                    break;
+                if !after_dd && a == "--" {
+                    after_dd = true;
+                    ci += 1;
+                    continue;
+                }
+                if after_dd || !a.starts_with('-') || a == "-" {
+                    pos.push(a);
+                    ci += 1;
+                    continue;
                 }
                 if cp_val_flags.contains(&a) {
                     if ci + 1 >= args.len() {
                         return Err(gcloud_core::GcloudError::Message(format!(
                             "CommandException: Option '{a}' requires an argument."
                         )));
+                    }
+                    let val = args[ci + 1].clone();
+                    match a {
+                        "-s" => cp_storage_class = Some(val),
+                        "-a" => cp_predefined_acl = Some(val),
+                        _ => {}
                     }
                     ci += 2;
                     continue;
@@ -1035,27 +1054,34 @@ fn execute_gsutil(
                         "CommandException: Incorrect option(s) specified: '{a}' for cp command."
                     )));
                 }
-                if a.starts_with('-') && a.len() > 1 {
-                    let chars: Vec<char> = a[1..].chars().collect();
-                    for (k, ch) in chars.iter().enumerate() {
-                        if matches!(ch, 'a' | 'L' | 's' | 'z' | 'j') {
-                            if k + 1 < chars.len() {
-                                // Attached option value (e.g. `-sNEARLINE`)
-                                break;
-                            }
+                let chars: Vec<char> = a[1..].chars().collect();
+                for (k, ch) in chars.iter().enumerate() {
+                    if matches!(ch, 'a' | 'L' | 's' | 'z' | 'j') {
+                        let val = if k + 1 < chars.len() {
+                            // Attached option value (e.g. `-sNEARLINE` or `-rsNEARLINE`)
+                            chars[k + 1..].iter().collect::<String>()
+                        } else {
                             if ci + 1 >= args.len() {
                                 return Err(gcloud_core::GcloudError::Message(format!(
                                     "CommandException: Option '-{ch}' requires an argument."
                                 )));
                             }
                             ci += 1;
-                            break;
+                            args[ci].clone()
+                        };
+                        match ch {
+                            's' => cp_storage_class = Some(val),
+                            'a' => cp_predefined_acl = Some(val),
+                            _ => {}
                         }
-                        if !matches!(
-                            ch,
-                            'A' | 'c' | 'D' | 'e' | 'I' | 'M' | 'N' | 'n' | 'p' | 'P' | 'r'
-                                | 'R' | 't' | 'U' | 'v' | 'Z' | 'J'
-                        ) {
+                        break;
+                    }
+                    match ch {
+                        'r' | 'R' => cp_recursive = true,
+                        'n' => cp_no_clobber = true,
+                        'A' | 'c' | 'D' | 'e' | 'I' | 'M' | 'N' | 'p' | 'P' | 't' | 'U' | 'v'
+                        | 'Z' | 'J' => {}
+                        _ => {
                             return Err(gcloud_core::GcloudError::Message(format!(
                                 "CommandException: Incorrect option(s) specified: '-{ch}' for cp command."
                             )));
@@ -1064,7 +1090,6 @@ fn execute_gsutil(
                 }
                 ci += 1;
             }
-            let pos = collect_positionals_skipping_flags(args, &cp_val_flags);
             if pos.len() < 2 {
                 return Err(gcloud_core::GcloudError::Message(
                     "Usage: gsutil cp <src>... <dst>".into(),
@@ -1086,7 +1111,89 @@ fn execute_gsutil(
             let base = resolve_storage_base(ctx);
             let mut stdout_bytes: Vec<u8> = Vec::new();
             for &src in sources {
-                if src.starts_with("gs://") && !dst.starts_with("gs://") {
+                if src.starts_with("gs://") && dst.starts_with("gs://") {
+                    let (sb, sobj) = strip_gs_preserve_slash(src);
+                    let enc_sb = encode_gs_bucket(sb)?;
+                    let so_raw = sobj.ok_or_else(|| {
+                        gcloud_core::GcloudError::Message(
+                            "Source URL must include object name".into(),
+                        )
+                    })?;
+                    let (so, src_gen) = split_obj_gen(so_raw);
+                    let enc_so = encode_gs_object(so)?;
+                    let (db, dobj_opt) = strip_gs_preserve_slash(dst);
+                    let enc_db = encode_gs_bucket(db)?;
+                    let dst_obj_name = match dobj_opt {
+                        Some(o) if !o.ends_with('/') && sources.len() == 1 => o.to_string(),
+                        Some(o) => {
+                            let fname = so.rsplit('/').next().unwrap_or("object");
+                            if o.ends_with('/') {
+                                format!("{o}{fname}")
+                            } else {
+                                format!("{o}/{fname}")
+                            }
+                        }
+                        None => so.rsplit('/').next().unwrap_or("object").to_string(),
+                    };
+                    let enc_do = encode_gs_object(&dst_obj_name)?;
+                    let mut rewrite_token: Option<String> = None;
+                    let mut body_obj = serde_json::Map::new();
+                    if let Some(ref sc) = cp_storage_class {
+                        body_obj.insert("storageClass".into(), json!(sc));
+                    }
+                    let req_json = if body_obj.is_empty() {
+                        None
+                    } else {
+                        Some(serde_json::Value::Object(body_obj))
+                    };
+                    for _step in 0..10_000usize {
+                        let mut q: Vec<(&str, &str)> = vec![("alt", "json")];
+                        if let Some(g) = src_gen {
+                            q.push(("sourceGeneration", g));
+                        }
+                        if cp_no_clobber {
+                            q.push(("ifGenerationMatch", "0"));
+                        }
+                        if let Some(ref acl) = cp_predefined_acl {
+                            q.push(("destinationPredefinedAcl", acl.as_str()));
+                        }
+                        if let Some(ref rt) = rewrite_token {
+                            q.push(("rewriteToken", rt.as_str()));
+                        }
+                        let qs = build_query_string(&q);
+                        let url = format!(
+                            "{}?{qs}",
+                            join_gcs_url(
+                                &base,
+                                &format!(
+                                    "storage/v1/b/{enc_sb}/o/{enc_so}/rewriteTo/b/{enc_db}/o/{enc_do}"
+                                )
+                            )
+                        );
+                        let resp = http.api_request(
+                            ctx,
+                            "POST",
+                            &url,
+                            Some(&tok),
+                            req_json.as_ref(),
+                            None,
+                        )?;
+                        if cp_no_clobber && resp.status == 412 {
+                            break;
+                        }
+                        if !resp.is_success() {
+                            return Err(format_api_error("gsutil.cp", &resp));
+                        }
+                        let val = resp.json()?;
+                        if val.get("done").and_then(|v| v.as_bool()).unwrap_or(true) {
+                            break;
+                        }
+                        match val.get("rewriteToken").and_then(|v| v.as_str()) {
+                            Some(rt) if !rt.is_empty() => rewrite_token = Some(rt.to_string()),
+                            _ => break,
+                        }
+                    }
+                } else if src.starts_with("gs://") && !dst.starts_with("gs://") {
                     let (b, obj) = strip_gs_preserve_slash(src);
                     let enc_b = encode_gs_bucket(b)?;
                     let o_raw = obj.ok_or_else(|| {
@@ -1119,175 +1226,274 @@ fn execute_gsutil(
                         } else {
                             dst_path.to_path_buf()
                         };
+                        if cp_no_clobber && target_path.exists() {
+                            continue;
+                        }
                         std::fs::write(target_path, &resp.body)?;
                     }
                 } else if !src.starts_with("gs://") && dst.starts_with("gs://") {
-                    let data = if src == "-" {
-                        use std::io::Read;
-                        let mut buf = Vec::new();
-                        std::io::stdin().read_to_end(&mut buf)?;
-                        buf
-                    } else {
-                        std::fs::read(src)?
-                    };
                     let (b, obj_opt) = strip_gs_preserve_slash(dst);
                     let enc_b = encode_gs_bucket(b)?;
-                    let obj_name = match obj_opt {
-                        Some(o) if !o.ends_with('/') && sources.len() == 1 => o.to_string(),
-                        Some(o) => {
-                            let fname = if src == "-" {
-                                "stdin"
-                            } else {
-                                std::path::Path::new(src)
+                    let mut upload_pairs: Vec<(Option<std::path::PathBuf>, String)> = Vec::new();
+                    if src == "-" {
+                        let obj_name = match obj_opt {
+                            Some(o) if !o.ends_with('/') && sources.len() == 1 => o.to_string(),
+                            Some(o) => {
+                                if o.ends_with('/') {
+                                    format!("{o}stdin")
+                                } else {
+                                    format!("{o}/stdin")
+                                }
+                            }
+                            None => {
+                                return Err(gcloud_core::GcloudError::Message(
+                                    "Destination object name required when copying from stdin (-)"
+                                        .into(),
+                                ));
+                            }
+                        };
+                        upload_pairs.push((None, obj_name));
+                    } else {
+                        let src_path = std::path::Path::new(src);
+                        if src_path.is_dir() {
+                            if !cp_recursive {
+                                return Err(gcloud_core::GcloudError::Message(format!(
+                                    "Omitting directory \"file://{src}\". (Did you mean to copy with -r?)"
+                                )));
+                            }
+                            fn collect_dir_files(
+                                root: &std::path::Path,
+                                cur: &std::path::Path,
+                                out: &mut Vec<(std::path::PathBuf, String)>,
+                            ) -> std::io::Result<()> {
+                                let mut entries: Vec<_> =
+                                    std::fs::read_dir(cur)?.filter_map(|e| e.ok()).collect();
+                                entries.sort_by_key(|e| e.file_name());
+                                for ent in entries {
+                                    let p = ent.path();
+                                    if p.is_dir() {
+                                        collect_dir_files(root, &p, out)?;
+                                    } else if p.is_file() {
+                                        let rel = p
+                                            .strip_prefix(root)
+                                            .unwrap_or(&p)
+                                            .to_string_lossy()
+                                            .replace('\\', "/");
+                                        out.push((p, rel));
+                                    }
+                                }
+                                Ok(())
+                            }
+                            let dir_name = src_path
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("");
+                            let mut files = Vec::new();
+                            collect_dir_files(src_path, src_path, &mut files)?;
+                            let dst_base = obj_opt
+                                .map(|o| o.trim_end_matches('/').to_string())
+                                .filter(|o| !o.is_empty());
+                            for (fp, rel) in files {
+                                let obj_name = match (&dst_base, dir_name.is_empty()) {
+                                    (Some(db), false) => format!("{db}/{dir_name}/{rel}"),
+                                    (Some(db), true) => format!("{db}/{rel}"),
+                                    (None, false) => format!("{dir_name}/{rel}"),
+                                    (None, true) => rel,
+                                };
+                                upload_pairs.push((Some(fp), obj_name));
+                            }
+                        } else {
+                            let obj_name = match obj_opt {
+                                Some(o) if !o.ends_with('/') && sources.len() == 1 => o.to_string(),
+                                Some(o) => {
+                                    let fname = src_path
+                                        .file_name()
+                                        .and_then(|s| s.to_str())
+                                        .unwrap_or("object");
+                                    if o.ends_with('/') {
+                                        format!("{o}{fname}")
+                                    } else {
+                                        format!("{o}/{fname}")
+                                    }
+                                }
+                                None => src_path
                                     .file_name()
                                     .and_then(|s| s.to_str())
                                     .unwrap_or("object")
+                                    .to_string(),
                             };
-                            if o.ends_with('/') {
-                                format!("{o}{fname}")
-                            } else {
-                                format!("{o}/{fname}")
-                            }
-                        }
-                        None => {
-                            if src == "-" {
-                                return Err(gcloud_core::GcloudError::Message(
-                                    "Destination object name required when copying from stdin (-)".into(),
-                                ));
-                            }
-                            std::path::Path::new(src)
-                                .file_name()
-                                .and_then(|s| s.to_str())
-                                .unwrap_or("object")
-                                .to_string()
-                        }
-                    };
-                    let ct = global_headers
-                        .iter()
-                        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
-                        .map(|(_, v)| v.clone())
-                        .unwrap_or_else(|| "application/octet-stream".into());
-                    let mut meta_obj = serde_json::Map::new();
-                    let mut custom_meta = serde_json::Map::new();
-                    let mut has_obj_metadata = false;
-                    let mut passthrough_headers: Vec<(String, String)> = Vec::new();
-                    for (k, v) in global_headers {
-                        if k.eq_ignore_ascii_case("transfer-encoding")
-                            || k.eq_ignore_ascii_case("content-length")
-                            || k.eq_ignore_ascii_case("host")
-                        {
-                            return Err(gcloud_core::GcloudError::Message(format!(
-                                "CommandException: Disallowed HTTP framing header '{k}' in -h."
-                            )));
-                        }
-                        if k.eq_ignore_ascii_case("content-type") {
-                            continue;
-                        }
-                        let kl = k.to_ascii_lowercase();
-                        if kl == "cache-control" {
-                            meta_obj.insert("cacheControl".into(), json!(v));
-                            has_obj_metadata = true;
-                        } else if kl == "content-disposition" {
-                            meta_obj.insert("contentDisposition".into(), json!(v));
-                            has_obj_metadata = true;
-                        } else if kl == "content-encoding" {
-                            meta_obj.insert("contentEncoding".into(), json!(v));
-                            has_obj_metadata = true;
-                        } else if kl == "content-language" {
-                            meta_obj.insert("contentLanguage".into(), json!(v));
-                            has_obj_metadata = true;
-                        } else if let Some(mk) = kl.strip_prefix("x-goog-meta-") {
-                            let orig_mk = &k[k.len() - mk.len()..];
-                            custom_meta.insert(orig_mk.to_string(), json!(v));
-                            has_obj_metadata = true;
-                        } else {
-                            passthrough_headers.push((k.clone(), v.clone()));
+                            upload_pairs.push((Some(src_path.to_path_buf()), obj_name));
                         }
                     }
-                    let mut headers: IndexMap<String, String> = IndexMap::new();
-                    headers.insert("user-agent".into(), ctx.build_user_agent());
-                    let (url, req_body) = if has_obj_metadata {
-                        meta_obj.insert("name".into(), json!(obj_name));
-                        meta_obj.insert("contentType".into(), json!(ct));
-                        if !custom_meta.is_empty() {
-                            meta_obj.insert("metadata".into(), serde_json::Value::Object(custom_meta));
+
+                    for (file_path_opt, obj_name) in upload_pairs {
+                        let data = match file_path_opt {
+                            None => {
+                                use std::io::Read;
+                                let mut buf = Vec::new();
+                                std::io::stdin().read_to_end(&mut buf)?;
+                                buf
+                            }
+                            Some(fp) => std::fs::read(&fp)?,
+                        };
+                        let ct = global_headers
+                            .iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                            .map(|(_, v)| v.clone())
+                            .unwrap_or_else(|| "application/octet-stream".into());
+                        let mut meta_obj = serde_json::Map::new();
+                        let mut custom_meta = serde_json::Map::new();
+                        let mut has_obj_metadata = cp_storage_class.is_some();
+                        if let Some(ref sc) = cp_storage_class {
+                            meta_obj.insert("storageClass".into(), json!(sc));
                         }
-                        let meta_bytes = serde_json::to_vec(&serde_json::Value::Object(meta_obj))
-                            .unwrap_or_default();
-                        let mut boundary = format!(
-                            "gcloudrs_multipart_{}_{}",
-                            std::process::id(),
-                            std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .map(|d| d.as_nanos())
-                                .unwrap_or(0)
-                        );
-                        while meta_bytes
-                            .windows(boundary.len())
-                            .any(|w| w == boundary.as_bytes())
-                            || data
+                        let mut passthrough_headers: Vec<(String, String)> = Vec::new();
+                        for (k, v) in global_headers {
+                            if k.eq_ignore_ascii_case("transfer-encoding")
+                                || k.eq_ignore_ascii_case("content-length")
+                                || k.eq_ignore_ascii_case("host")
+                            {
+                                return Err(gcloud_core::GcloudError::Message(format!(
+                                    "CommandException: Disallowed HTTP framing header '{k}' in -h."
+                                )));
+                            }
+                            if k.eq_ignore_ascii_case("content-type") {
+                                continue;
+                            }
+                            let kl = k.to_ascii_lowercase();
+                            if kl == "cache-control" {
+                                meta_obj.insert("cacheControl".into(), json!(v));
+                                has_obj_metadata = true;
+                            } else if kl == "content-disposition" {
+                                meta_obj.insert("contentDisposition".into(), json!(v));
+                                has_obj_metadata = true;
+                            } else if kl == "content-encoding" {
+                                meta_obj.insert("contentEncoding".into(), json!(v));
+                                has_obj_metadata = true;
+                            } else if kl == "content-language" {
+                                meta_obj.insert("contentLanguage".into(), json!(v));
+                                has_obj_metadata = true;
+                            } else if let Some(mk) = kl.strip_prefix("x-goog-meta-") {
+                                let orig_mk = &k[k.len() - mk.len()..];
+                                custom_meta.insert(orig_mk.to_string(), json!(v));
+                                has_obj_metadata = true;
+                            } else {
+                                passthrough_headers.push((k.clone(), v.clone()));
+                            }
+                        }
+                        let mut headers: IndexMap<String, String> = IndexMap::new();
+                        headers.insert("user-agent".into(), ctx.build_user_agent());
+                        let (url, req_body) = if has_obj_metadata {
+                            meta_obj.insert("name".into(), json!(obj_name));
+                            meta_obj.insert("contentType".into(), json!(ct));
+                            if !custom_meta.is_empty() {
+                                meta_obj.insert(
+                                    "metadata".into(),
+                                    serde_json::Value::Object(custom_meta),
+                                );
+                            }
+                            let meta_bytes =
+                                serde_json::to_vec(&serde_json::Value::Object(meta_obj))
+                                    .unwrap_or_default();
+                            let mut boundary = format!(
+                                "gcloudrs_multipart_{}_{}",
+                                std::process::id(),
+                                std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map(|d| d.as_nanos())
+                                    .unwrap_or(0)
+                            );
+                            while meta_bytes
                                 .windows(boundary.len())
                                 .any(|w| w == boundary.as_bytes())
-                        {
-                            boundary.push('x');
+                                || data
+                                    .windows(boundary.len())
+                                    .any(|w| w == boundary.as_bytes())
+                            {
+                                boundary.push('x');
+                            }
+                            let mut mp = Vec::with_capacity(meta_bytes.len() + data.len() + 256);
+                            mp.extend_from_slice(
+                                format!(
+                                    "--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n"
+                                )
+                                .as_bytes(),
+                            );
+                            mp.extend_from_slice(&meta_bytes);
+                            mp.extend_from_slice(
+                                format!("\r\n--{boundary}\r\nContent-Type: {ct}\r\n\r\n")
+                                    .as_bytes(),
+                            );
+                            mp.extend_from_slice(&data);
+                            mp.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+                            headers.insert(
+                                "content-type".into(),
+                                format!("multipart/related; boundary={boundary}"),
+                            );
+                            let mut q = vec![("uploadType", "multipart")];
+                            if cp_no_clobber {
+                                q.push(("ifGenerationMatch", "0"));
+                            }
+                            if let Some(ref acl) = cp_predefined_acl {
+                                q.push(("predefinedAcl", acl.as_str()));
+                            }
+                            let qs = build_query_string(&q);
+                            (
+                                format!(
+                                    "{}?{qs}",
+                                    join_gcs_url(&base, &format!("upload/storage/v1/b/{enc_b}/o"))
+                                ),
+                                mp,
+                            )
+                        } else {
+                            headers.insert("content-type".into(), ct);
+                            let mut q =
+                                vec![("name", obj_name.as_str()), ("uploadType", "media")];
+                            if cp_no_clobber {
+                                q.push(("ifGenerationMatch", "0"));
+                            }
+                            if let Some(ref acl) = cp_predefined_acl {
+                                q.push(("predefinedAcl", acl.as_str()));
+                            }
+                            let qs = build_query_string(&q);
+                            (
+                                format!(
+                                    "{}?{qs}",
+                                    join_gcs_url(&base, &format!("upload/storage/v1/b/{enc_b}/o"))
+                                ),
+                                data,
+                            )
+                        };
+                        headers.insert("content-length".into(), req_body.len().to_string());
+                        for (k, v) in passthrough_headers {
+                            headers.retain(|ek, _| !ek.eq_ignore_ascii_case(&k));
+                            headers.insert(k, v);
                         }
-                        let mut mp = Vec::with_capacity(meta_bytes.len() + data.len() + 256);
-                        mp.extend_from_slice(format!("--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n").as_bytes());
-                        mp.extend_from_slice(&meta_bytes);
-                        mp.extend_from_slice(format!("\r\n--{boundary}\r\nContent-Type: {ct}\r\n\r\n").as_bytes());
-                        mp.extend_from_slice(&data);
-                        mp.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
-                        headers.insert(
-                            "content-type".into(),
-                            format!("multipart/related; boundary={boundary}"),
-                        );
-                        let qs = build_query_string(&[("uploadType", "multipart")]);
-                        (
-                            format!(
-                                "{}?{qs}",
-                                join_gcs_url(&base, &format!("upload/storage/v1/b/{enc_b}/o"))
-                            ),
-                            mp,
-                        )
-                    } else {
-                        headers.insert("content-type".into(), ct);
-                        let qs = build_query_string(&[
-                            ("name", obj_name.as_str()),
-                            ("uploadType", "media"),
-                        ]);
-                        (
-                            format!(
-                                "{}?{qs}",
-                                join_gcs_url(&base, &format!("upload/storage/v1/b/{enc_b}/o"))
-                            ),
-                            data,
-                        )
-                    };
-                    headers.insert("content-length".into(), req_body.len().to_string());
-                    for (k, v) in passthrough_headers {
-                        headers.retain(|ek, _| !ek.eq_ignore_ascii_case(&k));
-                        headers.insert(k, v);
-                    }
-                    if let Some(qp) = ctx.flags.billing_project.as_deref() {
-                        headers.retain(|ek, _| !ek.eq_ignore_ascii_case("x-goog-user-project"));
-                        headers.insert("X-Goog-User-Project".into(), qp.to_string());
-                    }
-                    if !tok.is_empty() {
-                        headers.retain(|ek, _| !ek.eq_ignore_ascii_case("authorization"));
-                        headers.insert("authorization".into(), format!("Bearer {tok}"));
-                    }
-                    let resp = http.execute(&HttpRequest {
-                        method: "POST".into(),
-                        url,
-                        headers,
-                        body: req_body,
-                    })?;
-                    if !resp.is_success() {
-                        return Err(format_api_error("gsutil.cp", &resp));
+                        if let Some(qp) = ctx.flags.billing_project.as_deref() {
+                            headers.retain(|ek, _| !ek.eq_ignore_ascii_case("x-goog-user-project"));
+                            headers.insert("X-Goog-User-Project".into(), qp.to_string());
+                        }
+                        if !tok.is_empty() {
+                            headers.retain(|ek, _| !ek.eq_ignore_ascii_case("authorization"));
+                            headers.insert("authorization".into(), format!("Bearer {tok}"));
+                        }
+                        let resp = http.execute(&HttpRequest {
+                            method: "POST".into(),
+                            url,
+                            headers,
+                            body: req_body,
+                        })?;
+                        if cp_no_clobber && resp.status == 412 {
+                            continue;
+                        }
+                        if !resp.is_success() {
+                            return Err(format_api_error("gsutil.cp", &resp));
+                        }
                     }
                 } else {
                     return Err(gcloud_core::GcloudError::Message(
-                        "gsutil cp currently supports local <-> gs:// transfers".into(),
+                        "gsutil cp currently supports local <-> gs:// and gs:// -> gs:// transfers"
+                            .into(),
                     ));
                 }
             }
@@ -2014,7 +2220,7 @@ fn execute_gsutil(
                             first_err = Some(err);
                         }
                     } else {
-                        out.push_str(&format!("Removing gs://{b}/...\n"));
+                        out.push_str(&format!("Removing gs://{b}/{o}...\n"));
                     }
                 }
             }

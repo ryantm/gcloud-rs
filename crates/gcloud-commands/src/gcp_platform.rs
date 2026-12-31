@@ -267,7 +267,7 @@ pub fn dispatch_eventarc(
                 "triggers",
                 "pageToken",
             )?;
-            if ctx.flags.format.is_none() {
+            if crate::uses_default_table_format(ctx) {
                 for item in &mut items {
                     let ev_type = item
                         .get("eventFilters")
@@ -438,18 +438,25 @@ pub fn dispatch_memcache(
             }
             let project = ctx.require_project()?;
             gcloud_http::validate_path_segment(&project, "project")?;
+            let api_ver = if ctx.command_dot_path.starts_with("gcloud.alpha.")
+                || ctx.command_dot_path.starts_with("gcloud.beta.")
+            {
+                "v1beta2"
+            } else {
+                "v1"
+            };
             let items = api_list_paginated(
                 ctx,
                 "memcache",
                 MEMCACHE_V1,
-                &format!("v1/projects/{project}/locations/{region}/instances"),
+                &format!("{api_ver}/projects/{project}/locations/{region}/instances"),
                 &[("alt", "json")],
                 "instances",
                 "pageToken",
             )?;
             let opts = make_display_options(
                 ctx,
-                "table(name.basename():label=NAME, provider:label=PROVIDER, state:label=STATE, pubsubTopic:label=PUBSUB_TOPIC)",
+                "table(name.basename():label=INSTANCE_NAME:sort=2, name.segment(3):label=REGION, authorizedNetwork.basename():label=NETWORK, nodeCount:label=NODE_COUNT, nodeConfig.cpuCount:label=NODE_CPU, nodeConfig.memorySizeMb:label=NODE_MB, memcacheVersion:label=MEMCACHED_VERSION, state:label=STATUS, createTime.date(), updateTime.date())",
             );
             Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
@@ -631,15 +638,27 @@ pub fn dispatch_app(
                 let allocs = svc_obj
                     .pointer("/split/allocations")
                     .and_then(|v| v.as_object());
-                let vers = api_list_paginated(
-                    ctx,
-                    "appengine",
-                    APPENGINE_V1,
-                    &format!("v1/apps/{project}/services/{sid}/versions"),
-                    &[("alt", "json"), ("pageSize", "100")],
-                    "versions",
-                    "pageToken",
-                )?;
+                let vers = if hide_no_traffic {
+                    crate::api_list_paginated_all(
+                        ctx,
+                        "appengine",
+                        APPENGINE_V1,
+                        &format!("v1/apps/{project}/services/{sid}/versions"),
+                        &[("alt", "json"), ("pageSize", "100")],
+                        "versions",
+                        "pageToken",
+                    )?
+                } else {
+                    api_list_paginated(
+                        ctx,
+                        "appengine",
+                        APPENGINE_V1,
+                        &format!("v1/apps/{project}/services/{sid}/versions"),
+                        &[("alt", "json"), ("pageSize", "100")],
+                        "versions",
+                        "pageToken",
+                    )?
+                };
                 for v in vers {
                     let vid = v.get("id").and_then(|x| x.as_str()).unwrap_or("");
                     let split = allocs
@@ -669,7 +688,7 @@ pub fn dispatch_app(
                         "last_deployed_time": deployed,
                         "version": v,
                     });
-                    if ctx.flags.format.is_none()
+                    if crate::uses_default_table_format(ctx)
                         && let Some(obj) = entry.as_object_mut()
                     {
                         obj.insert(
@@ -911,28 +930,41 @@ For detailed information on this command and its flags, run:
                         .unwrap_or("");
                     // Upstream `surface/org_policies/list.py:115`: strictly top-level `policy.etag`.
                     let etag = p.get("etag").cloned();
-                    let mut bool_policy = "-";
-                    let mut list_policy = "-";
-                    for spec_key in ["spec", "dryRunSpec"] {
+                    // Upstream `surface/org_policies/list.py`: distinguish live `spec` vs `dryRunSpec`.
+                    let has_spec_policy = |spec_key: &str| -> (bool, bool) {
+                        let mut has_bool = false;
+                        let mut has_list = false;
                         if let Some(rules_arr) = p
                             .get(spec_key)
                             .and_then(|s| s.get("rules"))
                             .and_then(|r| r.as_array())
                         {
                             for rule in rules_arr {
-                                // Upstream `HasBooleanPolicy`: presence of `enforce` (even `false`) marks SET
                                 if rule.get("enforce").is_some_and(|v| !v.is_null()) {
-                                    bool_policy = "SET";
+                                    has_bool = true;
                                 }
-                                if rule.get("values").is_some()
-                                    || rule.get("allowAll").and_then(|v| v.as_bool()) == Some(true)
-                                    || rule.get("denyAll").and_then(|v| v.as_bool()) == Some(true)
+                                if rule.get("values").is_some_and(|v| !v.is_null())
+                                    || rule.get("allowAll").is_some_and(|v| !v.is_null())
+                                    || rule.get("denyAll").is_some_and(|v| !v.is_null())
                                 {
-                                    list_policy = "SET";
+                                    has_list = true;
                                 }
                             }
                         }
-                    }
+                        (has_bool, has_list)
+                    };
+                    let (live_bool, live_list) = has_spec_policy("spec");
+                    let (dry_bool, dry_list) = has_spec_policy("dryRunSpec");
+                    let status_str = |live: bool, dry: bool| -> &'static str {
+                        match (live, dry) {
+                            (true, true) => "LIVE_AND_DRY_RUN_SET",
+                            (true, false) => "SET",
+                            (false, true) => "DRY_RUN_SET",
+                            (false, false) => "-",
+                        }
+                    };
+                    let bool_policy = status_str(live_bool, dry_bool);
+                    let list_policy = status_str(live_list, dry_list);
                     let mut obj = serde_json::Map::new();
                     obj.insert("booleanPolicy".into(), serde_json::json!(bool_policy));
                     obj.insert("constraint".into(), serde_json::json!(cname));

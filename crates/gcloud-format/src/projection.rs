@@ -108,8 +108,8 @@ pub enum Transform {
     Color,
     Always,
     If(String),
-    Error(String),
-    Fatal(String),
+    Error(Option<String>),
+    Fatal(Option<String>),
     Enum {
         undefined: String,
     },
@@ -474,7 +474,7 @@ fn parse_single_column(raw: &str) -> ColumnSpec {
         } else if let Some(w) = attr.strip_prefix("width=") {
             width = unquote(w).parse::<usize>().ok().filter(|&n| n > 0);
         } else if attr == "wrap" {
-            wrap = Some(0); // wrap to column width / auto
+            wrap = Some(10); // Upstream default minimum wrap width = 10
         } else if let Some(w) = attr.strip_prefix("wrap=") {
             wrap = unquote(w).parse::<usize>().ok();
         }
@@ -1453,25 +1453,25 @@ fn parse_transform(s: &str) -> Option<Transform> {
         "always" => Some(Transform::Always),
         "if" => Some(Transform::If(unquote(args_str.trim()).to_string())),
         "error" => {
-            let mut msg = String::new();
+            let mut msg: Option<String> = None;
             for kv in split_top_level(args_str, ',') {
                 let kv = kv.trim();
                 if let Some(v) = kv.strip_prefix("message=") {
-                    msg = unquote(v).to_string();
-                } else if !kv.is_empty() && msg.is_empty() && !kv.contains('=') {
-                    msg = unquote(kv).to_string();
+                    msg = Some(unquote(v).to_string());
+                } else if !kv.is_empty() && msg.is_none() && !kv.contains('=') {
+                    msg = Some(unquote(kv).to_string());
                 }
             }
             Some(Transform::Error(msg))
         }
         "fatal" => {
-            let mut msg = String::new();
+            let mut msg: Option<String> = None;
             for kv in split_top_level(args_str, ',') {
                 let kv = kv.trim();
                 if let Some(v) = kv.strip_prefix("message=") {
-                    msg = unquote(v).to_string();
-                } else if !kv.is_empty() && msg.is_empty() && !kv.contains('=') {
-                    msg = unquote(kv).to_string();
+                    msg = Some(unquote(v).to_string());
+                } else if !kv.is_empty() && msg.is_none() && !kv.contains('=') {
+                    msg = Some(unquote(kv).to_string());
                 }
             }
             Some(Transform::Fatal(msg))
@@ -1833,7 +1833,13 @@ fn format_py_value_with_spec(val: &Value, fmt_spec: &str) -> String {
             }
         }
         Some('s') | None => {
-            if let Some(p) = precision {
+            if ty.is_none()
+                && !fmt_spec.is_empty()
+                && let Value::Bool(b) = val
+            {
+                is_numeric_rendered = true;
+                if *b { "1".to_string() } else { "0".to_string() }
+            } else if let Some(p) = precision {
                 raw_str.chars().take(p).collect()
             } else {
                 raw_str
@@ -2015,29 +2021,40 @@ pub fn eval_column(res: &Value, col: &ColumnSpec) -> String {
 
 fn apply_transform(val: Value, t: &Transform, depth: usize) -> Value {
     match t {
-        Transform::Basename { undefined } => match val {
-            Value::Null => Value::String(undefined.clone()),
-            Value::Array(arr) => Value::Array(
-                arr.into_iter()
-                    .map(|el| {
-                        let s = scalar_to_string(&el);
-                        if s.is_empty() {
-                            Value::String(undefined.clone())
-                        } else {
-                            Value::String(s.rsplit(['/', '\\']).next().unwrap_or(&s).to_string())
-                        }
-                    })
-                    .collect(),
-            ),
-            other => {
-                let s = scalar_to_string(&other);
-                if s.is_empty() {
-                    Value::String(undefined.clone())
+        Transform::Basename { undefined } => {
+            let extract_base = |s: &str| -> String {
+                if let Some(pos) = s.rfind('/') {
+                    s[pos + 1..].to_string()
+                } else if let Some(pos) = s.rfind('\\') {
+                    s[pos + 1..].to_string()
                 } else {
-                    Value::String(s.rsplit(['/', '\\']).next().unwrap_or(&s).to_string())
+                    s.to_string()
+                }
+            };
+            match val {
+                Value::Null => Value::String(undefined.clone()),
+                Value::Array(arr) => Value::Array(
+                    arr.into_iter()
+                        .map(|el| {
+                            let s = scalar_to_string(&el);
+                            if s.is_empty() {
+                                Value::String(undefined.clone())
+                            } else {
+                                Value::String(extract_base(&s))
+                            }
+                        })
+                        .collect(),
+                ),
+                other => {
+                    let s = scalar_to_string(&other);
+                    if s.is_empty() {
+                        Value::String(undefined.clone())
+                    } else {
+                        Value::String(extract_base(&s))
+                    }
                 }
             }
-        },
+        }
         Transform::Segment { index, undefined } => {
             let s = scalar_to_string(&val);
             if s.is_empty() {
@@ -2216,7 +2233,7 @@ fn apply_transform(val: Value, t: &Transform, depth: usize) -> Value {
                     return v;
                 }
             }
-            Value::Null
+            Value::String(String::new())
         }
         Transform::Slice {
             start,
@@ -2536,7 +2553,7 @@ fn apply_transform(val: Value, t: &Transform, depth: usize) -> Value {
             unit,
             undefined,
         } => {
-            if start.is_some() || end.is_some() {
+            if start.is_some() {
                 if !val.is_object() {
                     return Value::String(undefined.clone());
                 }
@@ -2945,11 +2962,13 @@ fn apply_transform(val: Value, t: &Transform, depth: usize) -> Value {
         Transform::Synthesize(schemas) => apply_synthesize_transform(&val, schemas),
         Transform::Color | Transform::Always | Transform::If(_) => val,
         Transform::Error(msg) => {
-            record_transform_error(false, msg.clone());
+            let eff = msg.clone().unwrap_or_else(|| scalar_to_string(&val));
+            record_transform_error(false, eff);
             Value::Null
         }
         Transform::Fatal(msg) => {
-            record_transform_error(true, msg.clone());
+            let eff = msg.clone().unwrap_or_else(|| scalar_to_string(&val));
+            record_transform_error(true, eff);
             Value::Null
         }
         Transform::Enum { undefined } => Value::String(undefined.clone()),
@@ -3361,7 +3380,7 @@ pub fn split_top_level(input: &str, delim: char) -> Vec<String> {
     out
 }
 
-fn unquote(s: &str) -> &str {
+pub(crate) fn unquote(s: &str) -> &str {
     let s = s.trim();
     if (s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2)
         || (s.starts_with('"') && s.ends_with('"') && s.len() >= 2)

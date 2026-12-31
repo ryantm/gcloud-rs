@@ -201,7 +201,7 @@ fn validate_global_flags(
         nm.list_flags != 0
     } else if let Some(s) = spec {
         if let Some(ct) = s.command_type.as_deref() {
-            ct == "LIST"
+            ct == "LIST" || (ct == "GENERIC" && s.is_list)
         } else {
             s.is_list
                 || cmd_leaf.is_some_and(|leaf| {
@@ -221,44 +221,50 @@ fn validate_global_flags(
                 )
         })
     };
+    let is_excluded = |f: &str| spec.is_some_and(|s| s.excluded_flags.iter().any(|e| e == f));
     let is_get_iam_policy = spec
         .and_then(|s| s.command_type.as_deref())
         .is_some_and(|ct| ct == "GET_IAM_POLICY");
-    let allows_limit = if is_help_cmd {
-        true
-    } else if let Some(nm) = native_meta {
-        (nm.list_flags & native_cli_meta::LF_LIMIT) != 0
-    } else {
-        is_list_like || is_get_iam_policy
-    };
-    let allows_page_size = if is_help_cmd {
-        true
-    } else if let Some(nm) = native_meta {
-        (nm.list_flags & native_cli_meta::LF_PAGE_SIZE) != 0
-    } else {
-        is_list_like || is_get_iam_policy
-    };
-    let allows_uri = if let Some(nm) = native_meta {
-        (nm.list_flags & native_cli_meta::LF_URI) != 0
-    } else if let Some(s) = spec {
-        is_list_like && s.response_id_field.is_some()
-    } else {
-        is_list_like
-    };
-    let allows_filter = if is_help_cmd {
-        true
-    } else if let Some(nm) = native_meta {
-        (nm.list_flags & native_cli_meta::LF_FILTER) != 0
-    } else {
-        is_list_like || is_get_iam_policy
-    };
-    let allows_sort_by = if is_help_cmd {
-        true
-    } else if let Some(nm) = native_meta {
-        (nm.list_flags & native_cli_meta::LF_SORT_BY) != 0
-    } else {
-        is_list_like || is_get_iam_policy
-    };
+    let allows_limit = !is_excluded("limit")
+        && if is_help_cmd {
+            true
+        } else if let Some(nm) = native_meta {
+            (nm.list_flags & native_cli_meta::LF_LIMIT) != 0
+        } else {
+            is_list_like || is_get_iam_policy
+        };
+    let allows_page_size = !is_excluded("page-size")
+        && if is_help_cmd {
+            true
+        } else if let Some(nm) = native_meta {
+            (nm.list_flags & native_cli_meta::LF_PAGE_SIZE) != 0
+        } else {
+            is_list_like || is_get_iam_policy
+        };
+    let allows_uri = !is_excluded("uri")
+        && if let Some(nm) = native_meta {
+            (nm.list_flags & native_cli_meta::LF_URI) != 0
+        } else if let Some(s) = spec {
+            is_list_like && s.response_id_field.is_some()
+        } else {
+            is_list_like
+        };
+    let allows_filter = !is_excluded("filter")
+        && if is_help_cmd {
+            true
+        } else if let Some(nm) = native_meta {
+            (nm.list_flags & native_cli_meta::LF_FILTER) != 0
+        } else {
+            is_list_like || is_get_iam_policy
+        };
+    let allows_sort_by = !is_excluded("sort-by")
+        && if is_help_cmd {
+            true
+        } else if let Some(nm) = native_meta {
+            (nm.list_flags & native_cli_meta::LF_SORT_BY) != 0
+        } else {
+            is_list_like || is_get_iam_policy
+        };
     for raw_lim in &meta.raw_limits {
         let custom_limit = spec_has_flag("limit");
         if !allows_limit && !custom_limit {
@@ -615,6 +621,11 @@ fn execute_parsed(
             meta.saw_double_dash,
         )?;
         let _ = gcloud_format::take_transform_error();
+        gcloud_format::set_screen_reader(ctx.config.get_bool(
+            "accessibility",
+            "screen_reader",
+            &ctx.flags,
+        ));
         gcloud_format::set_active_flag_symbols(build_flag_symbols(&global_flags, &full_args));
         match dispatch_native(&ctx, &token_refs[..native_len], &full_args) {
             Ok(Some(out)) => {
@@ -719,6 +730,11 @@ fn execute_parsed(
                     }
                 }
                 let _ = gcloud_format::take_transform_error();
+                gcloud_format::set_screen_reader(ctx.config.get_bool(
+                    "accessibility",
+                    "screen_reader",
+                    &ctx.flags,
+                ));
                 gcloud_format::set_active_flag_symbols(build_flag_symbols(
                     &global_flags,
                     &full_args,
@@ -1365,10 +1381,9 @@ fn validate_declarative_flags(
     if args.flags.is_empty() {
         return Ok(());
     }
-    // SynthesizedPython commands were auto-generated from Discovery methods and may not
-    // carry the full upstream Python CLI flag surface in `spec.params`. Do not falsely
-    // reject valid Python flags on synthesized commands.
-    if kind != gcloud_registry::CommandKind::DeclarativeYaml {
+    // Validate flags for DeclarativeYaml AND SynthesizedPython commands whose exact CLI flag
+    // surface was backfilled from STATIC_COMPLETION_CLI_TREE (`spec.tree_flags_validated`).
+    if kind != gcloud_registry::CommandKind::DeclarativeYaml && !spec.tree_flags_validated {
         return Ok(());
     }
     let mut allowed: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
@@ -1432,6 +1447,9 @@ fn validate_declarative_flags(
     // in `arguments.params` (e.g. `network-connectivity transports create --region`) are kept.
     for rf in &spec.removed_flags {
         allowed.remove(rf.as_str());
+    }
+    for ef in &spec.excluded_flags {
+        allowed.remove(ef.as_str());
     }
 
     if spec.command_type.as_deref() != Some("WAIT")
@@ -1773,7 +1791,11 @@ fn prescan_cmd_tokens(args: &[String]) -> Vec<String> {
         }
         if tok.starts_with('-') && tok.len() >= 2 {
             let takes_short_val = !tok.contains('=')
-                && ((tok == "-r" && out.len() >= 2 && out[0] == "storage" && out[1] == "cat")
+                && ((tok == "-r"
+                    && out.len() >= 2
+                    && out[0] == "compute"
+                    && out.last().map(|s| s.as_str()) == Some("list"))
+                    || (tok == "-r" && out.len() >= 2 && out[0] == "storage" && out[1] == "cat")
                     || (matches!(tok.as_str(), "-l" | "-c" | "-s" | "-k")
                         && out.len() >= 3
                         && out[0] == "storage"
@@ -1950,51 +1972,52 @@ fn parse_argv(
             };
 
             // Global value flags
+            let err_cmd_dot = || resolve_command_dot_path(track, &cmd_tokens, &prescanned);
             match name {
                 "project" => {
-                    let v = take_flag_val(name, inline_val, args, &mut i)?;
+                    let v = take_flag_val(&err_cmd_dot(), name, inline_val, args, &mut i)?;
                     global.project = Some(v);
                     i += 1;
                     continue;
                 }
                 "account" => {
-                    let v = take_flag_val(name, inline_val, args, &mut i)?;
+                    let v = take_flag_val(&err_cmd_dot(), name, inline_val, args, &mut i)?;
                     global.account = Some(v);
                     i += 1;
                     continue;
                 }
                 "access-token-file" => {
-                    let v = take_flag_val(name, inline_val, args, &mut i)?;
+                    let v = take_flag_val(&err_cmd_dot(), name, inline_val, args, &mut i)?;
                     global.access_token_file = Some(v);
                     i += 1;
                     continue;
                 }
                 "billing-project" => {
-                    let v = take_flag_val(name, inline_val, args, &mut i)?;
+                    let v = take_flag_val(&err_cmd_dot(), name, inline_val, args, &mut i)?;
                     global.billing_project = Some(v);
                     i += 1;
                     continue;
                 }
                 "configuration" => {
-                    let v = take_flag_val(name, inline_val, args, &mut i)?;
+                    let v = take_flag_val(&err_cmd_dot(), name, inline_val, args, &mut i)?;
                     global.configuration = Some(v);
                     i += 1;
                     continue;
                 }
                 "impersonate-service-account" => {
-                    let v = take_flag_val(name, inline_val, args, &mut i)?;
+                    let v = take_flag_val(&err_cmd_dot(), name, inline_val, args, &mut i)?;
                     global.impersonate_service_account = Some(v);
                     i += 1;
                     continue;
                 }
                 "format" => {
-                    let v = take_flag_val(name, inline_val, args, &mut i)?;
+                    let v = take_flag_val(&err_cmd_dot(), name, inline_val, args, &mut i)?;
                     global.format = Some(v);
                     i += 1;
                     continue;
                 }
                 "filter" => {
-                    let v = take_flag_val(name, inline_val, args, &mut i)?;
+                    let v = take_flag_val(&err_cmd_dot(), name, inline_val, args, &mut i)?;
                     meta.cmd_flag_positions
                         .push((cmd_tokens.len(), "filter".to_string()));
                     global.filter = Some(v);
@@ -2002,7 +2025,7 @@ fn parse_argv(
                     continue;
                 }
                 "flatten" => {
-                    let v = take_flag_val(name, inline_val, args, &mut i)?;
+                    let v = take_flag_val(&err_cmd_dot(), name, inline_val, args, &mut i)?;
                     for part in split_gcloud_list(&v) {
                         global.flatten.push(part);
                     }
@@ -2010,7 +2033,7 @@ fn parse_argv(
                     continue;
                 }
                 "sort-by" => {
-                    let v = take_flag_val(name, inline_val, args, &mut i)?;
+                    let v = take_flag_val(&err_cmd_dot(), name, inline_val, args, &mut i)?;
                     meta.cmd_flag_positions
                         .push((cmd_tokens.len(), "sort-by".to_string()));
                     meta.raw_sort_by = Some(v.clone());
@@ -2019,7 +2042,7 @@ fn parse_argv(
                     continue;
                 }
                 "limit" => {
-                    let v = take_flag_val(name, inline_val, args, &mut i)?;
+                    let v = take_flag_val(&err_cmd_dot(), name, inline_val, args, &mut i)?;
                     meta.cmd_flag_positions
                         .push((cmd_tokens.len(), "limit".to_string()));
                     meta.raw_limits.push(v.clone());
@@ -2028,7 +2051,7 @@ fn parse_argv(
                     continue;
                 }
                 "page-size" => {
-                    let v = take_flag_val(name, inline_val, args, &mut i)?;
+                    let v = take_flag_val(&err_cmd_dot(), name, inline_val, args, &mut i)?;
                     meta.cmd_flag_positions
                         .push((cmd_tokens.len(), "page-size".to_string()));
                     meta.raw_page_sizes.push(v.clone());
@@ -2037,44 +2060,44 @@ fn parse_argv(
                     continue;
                 }
                 "verbosity" => {
-                    let v = take_flag_val(name, inline_val, args, &mut i)?;
+                    let v = take_flag_val(&err_cmd_dot(), name, inline_val, args, &mut i)?;
                     meta.raw_verbosities.push(v.clone());
                     global.verbosity = Some(v);
                     i += 1;
                     continue;
                 }
                 "trace-token" => {
-                    let v = take_flag_val(name, inline_val, args, &mut i)?;
+                    let v = take_flag_val(&err_cmd_dot(), name, inline_val, args, &mut i)?;
                     global.trace_token = Some(v);
                     i += 1;
                     continue;
                 }
                 "universe-domain" => {
-                    let v = take_flag_val(name, inline_val, args, &mut i)?;
+                    let v = take_flag_val(&err_cmd_dot(), name, inline_val, args, &mut i)?;
                     global.universe_domain = Some(v);
                     i += 1;
                     continue;
                 }
                 "http-timeout" => {
-                    let v = take_flag_val(name, inline_val, args, &mut i)?;
+                    let v = take_flag_val(&err_cmd_dot(), name, inline_val, args, &mut i)?;
                     global.http_timeout = Some(v);
                     i += 1;
                     continue;
                 }
                 "credential-file-override" => {
-                    let v = take_flag_val(name, inline_val, args, &mut i)?;
+                    let v = take_flag_val(&err_cmd_dot(), name, inline_val, args, &mut i)?;
                     global.credential_file_override = Some(v);
                     i += 1;
                     continue;
                 }
                 "authority-selector" => {
-                    let v = take_flag_val(name, inline_val, args, &mut i)?;
+                    let v = take_flag_val(&err_cmd_dot(), name, inline_val, args, &mut i)?;
                     global.authority_selector = Some(v);
                     i += 1;
                     continue;
                 }
                 "authorization-token-file" => {
-                    let v = take_flag_val(name, inline_val, args, &mut i)?;
+                    let v = take_flag_val(&err_cmd_dot(), name, inline_val, args, &mut i)?;
                     global.authorization_token_file = Some(v);
                     i += 1;
                     continue;
@@ -2085,35 +2108,35 @@ fn parse_argv(
                 | "user-output-enabled"
                 | "no-user-output-enabled"
                 | "no-uri"
-                | "help"
-                | "version" => {
+                | "help" => {
                     if let Some(v) = inline_val {
-                        let cmd_prefix = {
-                            let base = match track {
-                                ReleaseTrack::Ga => "gcloud",
-                                ReleaseTrack::Beta => "gcloud.beta",
-                                ReleaseTrack::Alpha => "gcloud.alpha",
-                                ReleaseTrack::Preview => "gcloud.preview",
-                            };
-                            let toks = if !cmd_tokens.is_empty() {
-                                &cmd_tokens
-                            } else {
-                                &prescanned
-                            };
-                            if toks.is_empty() {
-                                base.to_string()
-                            } else {
-                                format!("{base}.{}", toks.join("."))
-                            }
-                        };
                         return Err(GcloudError::InvalidArgument {
-                            command: cmd_prefix,
+                            command: err_cmd_dot(),
                             flag: format!("--{name}"),
                             message: format!("ignored explicit argument '{v}'"),
                         });
                     }
                     i += 1;
                     continue;
+                }
+                "version"
+                    if inline_val.is_some()
+                        && lookup_declarative_flag_is_bool(
+                            if cmd_tokens.is_empty() {
+                                &prescanned
+                            } else {
+                                &cmd_tokens
+                            },
+                            track,
+                            "version",
+                        ) != Some(false) =>
+                {
+                    let v = inline_val.unwrap();
+                    return Err(GcloudError::InvalidArgument {
+                        command: err_cmd_dot(),
+                        flag: "--version".into(),
+                        message: format!("ignored explicit argument '{v}'"),
+                    });
                 }
                 "uri"
                     if inline_val.is_some()
@@ -2128,26 +2151,8 @@ fn parse_argv(
                         ) != Some(false) =>
                 {
                     let v = inline_val.unwrap();
-                    let cmd_prefix = {
-                        let base = match track {
-                            ReleaseTrack::Ga => "gcloud",
-                            ReleaseTrack::Beta => "gcloud.beta",
-                            ReleaseTrack::Alpha => "gcloud.alpha",
-                            ReleaseTrack::Preview => "gcloud.preview",
-                        };
-                        let toks = if !cmd_tokens.is_empty() {
-                            &cmd_tokens
-                        } else {
-                            &prescanned
-                        };
-                        if toks.is_empty() {
-                            base.to_string()
-                        } else {
-                            format!("{base}.{}", toks.join("."))
-                        }
-                    };
                     return Err(GcloudError::InvalidArgument {
-                        command: cmd_prefix,
+                        command: err_cmd_dot(),
                         flag: "--uri".into(),
                         message: format!("ignored explicit argument '{v}'"),
                     });
@@ -2167,26 +2172,8 @@ fn parse_argv(
                     };
                     let val = if let Some(v) = inline_val {
                         if is_bool {
-                            let cmd_prefix = {
-                                let base = match track {
-                                    ReleaseTrack::Ga => "gcloud",
-                                    ReleaseTrack::Beta => "gcloud.beta",
-                                    ReleaseTrack::Alpha => "gcloud.alpha",
-                                    ReleaseTrack::Preview => "gcloud.preview",
-                                };
-                                let toks = if !cmd_tokens.is_empty() {
-                                    &cmd_tokens
-                                } else {
-                                    &prescanned
-                                };
-                                if toks.is_empty() {
-                                    base.to_string()
-                                } else {
-                                    format!("{base}.{}", toks.join("."))
-                                }
-                            };
                             return Err(GcloudError::InvalidArgument {
-                                command: cmd_prefix,
+                                command: err_cmd_dot(),
                                 flag: format!("--{name}"),
                                 message: format!("ignored explicit argument '{v}'"),
                             });
@@ -2200,7 +2187,7 @@ fn parse_argv(
                             args[i].clone()
                         } else {
                             return Err(GcloudError::InvalidArgument {
-                                command: "gcloud".into(),
+                                command: err_cmd_dot(),
                                 flag: format!("--{name}"),
                                 message: "expected one argument".into(),
                             });
@@ -2287,80 +2274,92 @@ fn parse_argv(
                 && effective_tokens[1] == "versions"
                 && effective_tokens[2] == "list";
             // Value-taking single-char short flags (`-x VAL` or `-x=VAL`)
-            let short_val_flag: Option<(&'static str, Option<&str>)> = if is_storage_cat {
-                if tok == "-r" {
-                    Some(("range", None))
+            let is_compute_list_with_regexp = effective_tokens.len() >= 2
+                && effective_tokens[0] == "compute"
+                && lookup_declarative_flag_is_bool(effective_tokens, track, "regexp")
+                    == Some(false);
+            let short_val_flag: Option<(&'static str, Option<&str>)> =
+                if is_compute_list_with_regexp && (tok == "-r" || tok.starts_with("-r=")) {
+                    if tok == "-r" {
+                        Some(("regexp", None))
+                    } else {
+                        tok.strip_prefix("-r=").map(|v| ("regexp", Some(v)))
+                    }
+                } else if is_storage_cat {
+                    if tok == "-r" {
+                        Some(("range", None))
+                    } else {
+                        tok.strip_prefix("-r=").map(|v| ("range", Some(v)))
+                    }
+                } else if is_storage_buckets_create {
+                    let (head, eq_val) = match tok.split_once('=') {
+                        Some((h, v)) => (h, Some(v)),
+                        None => (tok.as_str(), None),
+                    };
+                    match head {
+                        "-l" => Some(("location", eq_val)),
+                        "-c" | "-s" => Some(("default-storage-class", eq_val)),
+                        "-k" => Some(("default-encryption-key", eq_val)),
+                        _ => None,
+                    }
+                } else if is_storage_du {
+                    let (head, eq_val) = match tok.split_once('=') {
+                        Some((h, v)) => (h, Some(v)),
+                        None => (tok.as_str(), None),
+                    };
+                    match head {
+                        "-e" => Some(("exclude-name-pattern", eq_val)),
+                        "-X" => Some(("exclude-name-pattern-file", eq_val)),
+                        _ => None,
+                    }
+                } else if is_app_versions_list {
+                    let (head, eq_val) = match tok.split_once('=') {
+                        Some((h, v)) => (h, Some(v)),
+                        None => (tok.as_str(), None),
+                    };
+                    match head {
+                        "-s" => Some(("service", eq_val)),
+                        _ => None,
+                    }
+                } else if is_storage_rsync {
+                    let (head, eq_val) = match tok.split_once('=') {
+                        Some((h, v)) => (h, Some(v)),
+                        None => (tok.as_str(), None),
+                    };
+                    match head {
+                        "-x" => Some(("exclude", eq_val)),
+                        _ => None,
+                    }
+                } else if is_storage_objects_update {
+                    let (head, eq_val) = match tok.split_once('=') {
+                        Some((h, v)) => (h, Some(v)),
+                        None => (tok.as_str(), None),
+                    };
+                    match head {
+                        "-s" => Some(("storage-class", eq_val)),
+                        _ => None,
+                    }
+                } else if is_storage_cp_mv {
+                    let (head, eq_val) = match tok.split_once('=') {
+                        Some((h, v)) => (h, Some(v)),
+                        None => (tok.as_str(), None),
+                    };
+                    match head {
+                        "-s" => Some(("storage-class", eq_val)),
+                        "-a" => Some(("predefined-acl", eq_val)),
+                        "-j" => Some(("gzip-in-flight", eq_val)),
+                        "-z" => Some(("gzip-local", eq_val)),
+                        "-L" => Some(("manifest-path", eq_val)),
+                        _ => None,
+                    }
                 } else {
-                    tok.strip_prefix("-r=").map(|v| ("range", Some(v)))
-                }
-            } else if is_storage_buckets_create {
-                let (head, eq_val) = match tok.split_once('=') {
-                    Some((h, v)) => (h, Some(v)),
-                    None => (tok.as_str(), None),
+                    None
                 };
-                match head {
-                    "-l" => Some(("location", eq_val)),
-                    "-c" | "-s" => Some(("default-storage-class", eq_val)),
-                    "-k" => Some(("default-encryption-key", eq_val)),
-                    _ => None,
-                }
-            } else if is_storage_du {
-                let (head, eq_val) = match tok.split_once('=') {
-                    Some((h, v)) => (h, Some(v)),
-                    None => (tok.as_str(), None),
-                };
-                match head {
-                    "-e" => Some(("exclude-name-pattern", eq_val)),
-                    "-X" => Some(("exclude-name-pattern-file", eq_val)),
-                    _ => None,
-                }
-            } else if is_app_versions_list {
-                let (head, eq_val) = match tok.split_once('=') {
-                    Some((h, v)) => (h, Some(v)),
-                    None => (tok.as_str(), None),
-                };
-                match head {
-                    "-s" => Some(("service", eq_val)),
-                    _ => None,
-                }
-            } else if is_storage_rsync {
-                let (head, eq_val) = match tok.split_once('=') {
-                    Some((h, v)) => (h, Some(v)),
-                    None => (tok.as_str(), None),
-                };
-                match head {
-                    "-x" => Some(("exclude", eq_val)),
-                    _ => None,
-                }
-            } else if is_storage_objects_update {
-                let (head, eq_val) = match tok.split_once('=') {
-                    Some((h, v)) => (h, Some(v)),
-                    None => (tok.as_str(), None),
-                };
-                match head {
-                    "-s" => Some(("storage-class", eq_val)),
-                    _ => None,
-                }
-            } else if is_storage_cp_mv {
-                let (head, eq_val) = match tok.split_once('=') {
-                    Some((h, v)) => (h, Some(v)),
-                    None => (tok.as_str(), None),
-                };
-                match head {
-                    "-s" => Some(("storage-class", eq_val)),
-                    "-a" => Some(("predefined-acl", eq_val)),
-                    "-j" => Some(("gzip-in-flight", eq_val)),
-                    "-z" => Some(("gzip-local", eq_val)),
-                    "-L" => Some(("manifest-path", eq_val)),
-                    _ => None,
-                }
-            } else {
-                None
-            };
             if let Some((long_name, eq_val)) = short_val_flag {
+                let err_cmd = resolve_command_dot_path(track, &cmd_tokens, &prescanned);
                 let v = match eq_val {
                     Some(v) => v.to_string(),
-                    None => take_flag_val(long_name, None, args, &mut i)?,
+                    None => take_flag_val(&err_cmd, long_name, None, args, &mut i)?,
                 };
                 meta.cmd_flag_positions
                     .push((cmd_tokens.len(), tok.clone()));
@@ -2730,7 +2729,41 @@ fn lookup_declarative_flag_is_bool(
     None
 }
 
+fn resolve_command_dot_path(
+    track: ReleaseTrack,
+    cmd_tokens: &[String],
+    prescanned: &[String],
+) -> String {
+    let base = match track {
+        ReleaseTrack::Ga => "gcloud",
+        ReleaseTrack::Beta => "gcloud.beta",
+        ReleaseTrack::Alpha => "gcloud.alpha",
+        ReleaseTrack::Preview => "gcloud.preview",
+    };
+    let toks = if !cmd_tokens.is_empty() {
+        cmd_tokens
+    } else {
+        prescanned
+    };
+    if toks.is_empty() {
+        return base.to_string();
+    }
+    let reg = get_registry();
+    for len in (1..=toks.len()).rev() {
+        let candidate = toks[..len].join(" ");
+        let dot_cand = format!("gcloud.{}", toks[..len].join("."));
+        if reg.get_command(&candidate).is_some()
+            || reg.get_group(&candidate).is_some()
+            || native_cli_meta::lookup_native_meta_by_dot(&dot_cand).is_some()
+        {
+            return format!("{base}.{}", toks[..len].join("."));
+        }
+    }
+    format!("{base}.{}", toks.join("."))
+}
+
 fn take_flag_val(
+    command: &str,
     name: &str,
     inline: Option<String>,
     args: &[String],
@@ -2744,7 +2777,7 @@ fn take_flag_val(
         return Ok(args[*i].clone());
     }
     Err(GcloudError::InvalidArgument {
-        command: "gcloud".into(),
+        command: command.to_string(),
         flag: format!("--{name}"),
         message: "expected one argument".into(),
     })
@@ -3895,7 +3928,9 @@ fn render_help(cmd_tokens: &[String], track: ReleaseTrack) -> CommandOutput {
     if let Some(err_out) = validate_help_track(reg, cmd_tokens, &key, track) {
         return err_out;
     }
-    // Fast-path: return exact upstream help page from sharded zstd help archive (~0.3ms!)
+    // Fast-path: return exact upstream help page from sharded zstd help archive (~0.3ms!).
+    // For non-GA tracks (`beta`/`alpha`/`preview`) whose command also exists in the GA archive,
+    // reuse the clean GA help text rewritten for the track instead of dumping raw Python docstrings.
     let archive_key = match track {
         ReleaseTrack::Ga => Some(key.clone()),
         ReleaseTrack::Alpha if key.is_empty() => Some("alpha".to_string()),
@@ -3922,14 +3957,77 @@ fn render_help(cmd_tokens: &[String], track: ReleaseTrack) -> CommandOutput {
         format!("{prefix} {key}")
     };
 
+    if track != ReleaseTrack::Ga
+        && !key.is_empty()
+        && let Some(ga_page) = get_help_archive().get_page(&key)
+    {
+        let clean = strip_ansi_csi(&ga_page);
+        let ga_cmd = format!("gcloud {key}");
+        let track_tag = match track {
+            ReleaseTrack::Beta => "(BETA) ",
+            ReleaseTrack::Alpha => "(ALPHA) ",
+            ReleaseTrack::Preview => "(PREVIEW) ",
+            ReleaseTrack::Ga => "",
+        };
+        let mut rewritten = clean.replace(&ga_cmd, &full_cmd);
+        if let Some(desc_pos) = rewritten.find("\nDESCRIPTION\n    ") {
+            let insert_at = desc_pos + "\nDESCRIPTION\n    ".len();
+            if !rewritten[insert_at..].starts_with(track_tag) {
+                rewritten.insert_str(insert_at, track_tag);
+            }
+        }
+        return CommandOutput::ok(apply_console_bullets(rewritten));
+    }
+
     if let Some(entry) = reg.get_command(&key) {
-        let is_list = cmd_tokens.last().map(|s| s.as_str()) == Some("list");
+        let is_list = entry
+            .declarative
+            .as_ref()
+            .map(|s| s.is_list)
+            .unwrap_or_else(|| cmd_tokens.last().map(|s| s.as_str()) == Some("list"));
         let mut out = format!("NAME\n    {full_cmd}");
         if !entry.brief.is_empty() {
-            out.push_str(&format!(" - {}", entry.brief.to_lowercase()));
+            let clean_brief = entry
+                .brief
+                .replace("\\ *{command}*", &full_cmd)
+                .replace("{command}", &full_cmd)
+                .replace("{0}", "resources");
+            out.push_str(&format!(" - {clean_brief}"));
         }
         out.push_str("\n\nSYNOPSIS\n    ");
         out.push_str(&full_cmd);
+        if let Some(spec) = &entry.declarative
+            && let Some(rs) = spec
+                .track_resource_inlines
+                .get(&track)
+                .cloned()
+                .or_else(|| {
+                    spec.track_resource_refs
+                        .get(&track)
+                        .and_then(|r| reg.get_resource_spec(r))
+                })
+                .or_else(|| spec.resource_inline.clone())
+                .or_else(|| {
+                    spec.resource_ref
+                        .as_deref()
+                        .and_then(|r| reg.get_resource_spec(r))
+                })
+        {
+            for (idx, attr) in rs.attributes.iter().enumerate() {
+                let is_leaf = rs
+                    .leaf_attribute
+                    .as_deref()
+                    .map(|l| l == attr.attribute_name)
+                    .unwrap_or(idx + 1 == rs.attributes.len());
+                let fname = attr.attribute_name.replace('_', "-");
+                let up = attr.attribute_name.to_uppercase();
+                if is_leaf && spec.resource_is_positional {
+                    out.push_str(&format!(" {up}"));
+                } else if fname != "project" && !spec.removed_flags.contains(&fname) {
+                    out.push_str(&format!(" [--{fname}={up}]"));
+                }
+            }
+        }
         if is_list {
             out.push_str(
                 " [--filter=EXPRESSION] [--limit=LIMIT]\n        [--page-size=PAGE_SIZE] [--sort-by=[FIELD,...]] [--uri]\n        [GCLOUD_WIDE_FLAG ...]\n\n",

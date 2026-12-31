@@ -261,6 +261,48 @@ pub struct DeclarativeCommandSpec {
     /// `full` for `SetRunNameInBody` / AIP hooks).
     #[serde(default)]
     pub body_name_mode: Option<String>,
+    /// Flags excluded via YAML `arguments.exclude` (e.g. `page-size`, `filter`, `sort-by`, `limit`, `uri`).
+    #[serde(default)]
+    pub excluded_flags: Vec<String>,
+    /// Interactive confirmation prompt from `input.confirmation_prompt` (or default `DELETE` prompt).
+    #[serde(default)]
+    pub confirmation_prompt: Option<String>,
+    /// `input.default_continue` (default `true` for standard prompts).
+    #[serde(default = "default_true")]
+    pub default_continue: bool,
+    /// `output.flatten` default flatten keys for table/list output.
+    #[serde(default)]
+    pub output_flatten: Vec<String>,
+    /// `async.result_attribute` dotted path extracted from completed LRO JSON.
+    #[serde(default)]
+    pub async_result_attribute: Option<String>,
+    /// `response.error` embedded error inspection on HTTP 200 responses.
+    #[serde(default)]
+    pub response_error_field: Option<String>,
+    #[serde(default)]
+    pub response_error_code_field: Option<String>,
+    #[serde(default)]
+    pub response_error_message_field: Option<String>,
+    /// `SUPPORTED`, `REQUIRED`, or `NOT_SUPPORTED` for regional endpoint routing.
+    #[serde(default)]
+    pub regional_endpoint_compatibility: Option<String>,
+    /// Dotted prefixes of intermediate repeated `MessageField`s (e.g. `requests`, `requests.features`).
+    #[serde(default)]
+    pub repeated_message_paths: Vec<String>,
+    /// Structured `type: { arg_dict: { spec: [...] } }` field specs keyed by `param.arg_name`.
+    #[serde(default)]
+    pub arg_dict_specs: BTreeMap<String, Vec<ArgDictSpecField>>,
+    /// True when a `SynthesizedPython` command's flags were backfilled from `STATIC_COMPLETION_CLI_TREE`.
+    #[serde(default)]
+    pub tree_flags_validated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArgDictSpecField {
+    pub arg_name: String,
+    pub api_field: String,
+    pub param_type: String,
+    pub required: bool,
 }
 
 fn default_true() -> bool {

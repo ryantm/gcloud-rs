@@ -221,8 +221,8 @@ pub fn cmd_info(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
 
     let anon_word = |w: &str| -> String {
         let chars: Vec<char> = w.chars().collect();
-        if chars.len() <= 2 {
-            "..".to_string()
+        if chars.is_empty() {
+            String::new()
         } else {
             format!("{}..{}", chars[0], chars[chars.len() - 1])
         }
@@ -288,7 +288,14 @@ pub fn cmd_info(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
                         match (sec.as_str(), k.as_str()) {
                             ("core", "account") => anon_account(v),
                             ("core", "project") => anon_word(v),
-                            ("proxy", "password") | ("proxy", "username") => anon_word(v),
+                            ("proxy", "password") => {
+                                if v.is_empty() {
+                                    String::new()
+                                } else {
+                                    "PASSWORD".to_string()
+                                }
+                            }
+                            ("proxy", "username") => anon_word(v),
                             _ => scrub_str(v),
                         }
                     } else {

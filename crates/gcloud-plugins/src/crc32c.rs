@@ -121,7 +121,11 @@ pub fn run_cli(args: &[String]) -> i32 {
                     }
                 }
             }
-            "-o" if i + 1 < args.len() => {
+            "-o" | "-l" | "-d" if i + 1 >= args.len() => {
+                eprintln!("flag needs an argument: {tok}");
+                return 2;
+            }
+            "-o" => {
                 i += 1;
                 match parse_go_int64(&args[i]) {
                     Ok(v) => offset = v.max(0) as u64,
@@ -200,37 +204,77 @@ pub fn run_cli(args: &[String]) -> i32 {
         crc32c(&bytes[start..end])
     } else {
         let path = &positionals[0];
-        let mut f = match File::open(path) {
-            Ok(f) => f,
-            Err(e) => {
-                eprintln!("Failed to open {path}: {e}");
-                return 1;
-            }
-        };
-        if offset > 0 && f.seek(SeekFrom::Start(offset)).is_err() {
-            return 1;
-        }
         let mut crc = 0u32;
         let mut remaining = length;
         let mut buf = [0u8; 65536];
-        loop {
-            let max_read = remaining
-                .map(|r| (r as usize).min(buf.len()))
-                .unwrap_or(buf.len());
-            if max_read == 0 {
-                break;
-            }
-            match f.read(&mut buf[..max_read]) {
-                Ok(0) => break,
-                Ok(n) => {
-                    crc = crc32c_append(crc, &buf[..n]);
-                    if let Some(ref mut r) = remaining {
-                        *r = r.saturating_sub(n as u64);
+        if path == "-" {
+            let stdin = std::io::stdin();
+            let mut reader = stdin.lock();
+            if offset > 0 {
+                let mut to_skip = offset;
+                while to_skip > 0 {
+                    let chunk = (to_skip as usize).min(buf.len());
+                    match reader.read(&mut buf[..chunk]) {
+                        Ok(0) => break,
+                        Ok(n) => to_skip = to_skip.saturating_sub(n as u64),
+                        Err(e) => {
+                            eprintln!("Read error: {e}");
+                            return 1;
+                        }
                     }
                 }
+            }
+            loop {
+                let max_read = remaining
+                    .map(|r| (r as usize).min(buf.len()))
+                    .unwrap_or(buf.len());
+                if max_read == 0 {
+                    break;
+                }
+                match reader.read(&mut buf[..max_read]) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        crc = crc32c_append(crc, &buf[..n]);
+                        if let Some(ref mut r) = remaining {
+                            *r = r.saturating_sub(n as u64);
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("Read error: {e}");
+                        return 1;
+                    }
+                }
+            }
+        } else {
+            let mut f = match File::open(path) {
+                Ok(f) => f,
                 Err(e) => {
-                    eprintln!("Read error: {e}");
+                    eprintln!("Failed to open {path}: {e}");
                     return 1;
+                }
+            };
+            if offset > 0 && f.seek(SeekFrom::Start(offset)).is_err() {
+                return 1;
+            }
+            loop {
+                let max_read = remaining
+                    .map(|r| (r as usize).min(buf.len()))
+                    .unwrap_or(buf.len());
+                if max_read == 0 {
+                    break;
+                }
+                match f.read(&mut buf[..max_read]) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        crc = crc32c_append(crc, &buf[..n]);
+                        if let Some(ref mut r) = remaining {
+                            *r = r.saturating_sub(n as u64);
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("Read error: {e}");
+                        return 1;
+                    }
                 }
             }
         }

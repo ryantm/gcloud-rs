@@ -5,11 +5,59 @@ use indexmap::IndexMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 
+/// Parse a Go-style duration (e.g. `55m`, `1h30m`, `500ms`, `2s`, `0`) into a `Duration`.
+fn parse_go_duration(raw: &str) -> std::result::Result<std::time::Duration, String> {
+    let s = raw.trim();
+    if s == "0" {
+        return Ok(std::time::Duration::ZERO);
+    }
+    if s.is_empty() || s.starts_with('-') {
+        return Err(format!("invalid duration: {raw}"));
+    }
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    let mut total_ns: f64 = 0.0;
+    let mut any = false;
+    while i < bytes.len() {
+        let num_start = i;
+        while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+            i += 1;
+        }
+        if i == num_start {
+            return Err(format!("invalid duration: {raw}"));
+        }
+        let val: f64 = s[num_start..i]
+            .parse()
+            .map_err(|_| format!("invalid duration: {raw}"))?;
+        let unit_start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_digit() && bytes[i] != b'.' {
+            i += 1;
+        }
+        let unit = &s[unit_start..i];
+        let mult: f64 = match unit {
+            "ns" => 1.0,
+            "us" | "µs" | "μs" => 1_000.0,
+            "ms" => 1_000_000.0,
+            "s" => 1_000_000_000.0,
+            "m" => 60.0 * 1_000_000_000.0,
+            "h" => 3600.0 * 1_000_000_000.0,
+            _ => return Err(format!("unknown unit {unit:?} in duration {raw:?}")),
+        };
+        total_ns += val * mult;
+        any = true;
+    }
+    if !any || !total_ns.is_finite() || total_ns < 0.0 {
+        return Err(format!("invalid duration: {raw}"));
+    }
+    Ok(std::time::Duration::from_nanos(total_ns as u64))
+}
+
 /// Native Rust `cloud-run-proxy` authenticating local reverse proxy.
 pub fn run_cloud_run_proxy(args: &[String]) -> i32 {
     let mut host_url = String::new();
     let mut bind = "127.0.0.1:8080".to_string();
     let mut explicit_token: Option<String> = None;
+    let mut server_up_time: Option<std::time::Duration> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -34,6 +82,17 @@ pub fn run_cloud_run_proxy(args: &[String]) -> i32 {
             .or_else(|| a.strip_prefix("--token="))
         {
             explicit_token = Some(v.to_string());
+        } else if let Some(v) = a
+            .strip_prefix("-server-up-time=")
+            .or_else(|| a.strip_prefix("--server-up-time="))
+        {
+            match parse_go_duration(v) {
+                Ok(d) => server_up_time = Some(d),
+                Err(e) => {
+                    eprintln!("ERROR: invalid -server-up-time: {e}");
+                    return 2;
+                }
+            }
         } else {
             match a {
                 "-host" | "--host" if i + 1 < args.len() => {
@@ -52,13 +111,23 @@ pub fn run_cloud_run_proxy(args: &[String]) -> i32 {
                     i += 1;
                     explicit_token = Some(args[i].clone());
                 }
+                "-server-up-time" | "--server-up-time" if i + 1 < args.len() => {
+                    i += 1;
+                    match parse_go_duration(&args[i]) {
+                        Ok(d) => server_up_time = Some(d),
+                        Err(e) => {
+                            eprintln!("ERROR: invalid -server-up-time: {e}");
+                            return 2;
+                        }
+                    }
+                }
                 "--version" | "-version" => {
                     println!("cloud-run-proxy (gcloud-rs {})", env!("CARGO_PKG_VERSION"));
                     return 0;
                 }
                 "-h" | "-help" | "--help" => {
                     println!(
-                        "Usage: cloud-run-proxy -host <URL> [-bind 127.0.0.1:8080] [-token TOKEN]"
+                        "Usage: cloud-run-proxy -host <URL> [-bind 127.0.0.1:8080] [-token TOKEN] [-server-up-time DURATION]"
                     );
                     return 0;
                 }
@@ -105,9 +174,30 @@ pub fn run_cloud_run_proxy(args: &[String]) -> i32 {
     };
     eprintln!("Proxying to Cloud Run service [{host_url}] on http://{bind}");
 
+    let deadline = server_up_time.map(|d| std::time::Instant::now() + d);
+    if deadline.is_some() {
+        let _ = listener.set_nonblocking(true);
+    }
+
     const MAX_CONCURRENT_CONNS: usize = 128;
     let active_conns = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    for mut conn in listener.incoming().flatten() {
+    loop {
+        if let Some(dl) = deadline
+            && std::time::Instant::now() >= dl
+        {
+            break;
+        }
+        let mut conn = match listener.accept() {
+            Ok((c, _)) => {
+                let _ = c.set_nonblocking(false);
+                c
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                continue;
+            }
+            Err(_) => continue,
+        };
         let cur = active_conns.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         if cur >= MAX_CONCURRENT_CONNS {
             active_conns.fetch_sub(1, std::sync::atomic::Ordering::Release);

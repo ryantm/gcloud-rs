@@ -445,7 +445,8 @@ fn test_format_yaml_nested_seq_quoted_key_root_block_and_uri_empty_format() {
         "unset must apply once export is disabled: {out_unset}"
     );
 
-    // 7. Flattened projected omits missing keys while emitting explicit JSON null as None
+    // 7. Flattened projected emits `<sep>None` when all projected keys are missing on a record,
+    // and emits explicit JSON null as `<key><sep>None` (matching upstream FlattenedPrinter).
     let flat_out = format_list(
         vec![json!({"other": 1}), json!({"name": "ok"})],
         &DisplayOptions {
@@ -454,7 +455,7 @@ fn test_format_yaml_nested_seq_quoted_key_root_block_and_uri_empty_format() {
             ..Default::default()
         },
     );
-    assert_eq!(flat_out, "---\nname=ok\n");
+    assert_eq!(flat_out, "---\n=None\n---\nname=ok\n");
     let flat_null = format_list(
         vec![json!({"name": null}), json!({"name": "ok"})],
         &DisplayOptions {

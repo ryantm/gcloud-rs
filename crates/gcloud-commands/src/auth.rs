@@ -125,10 +125,10 @@ fn parse_token_lifetime_and_scopes(
                 .filter(|s| !s.is_empty())
                 .collect();
             if list.is_empty() {
-                return Err(GcloudError::CommandError {
+                return Err(GcloudError::InvalidArgument {
                     command: ctx.command_dot_path.clone(),
-                    message: "Invalid value for [--scopes]: Must specify at least one valid scope."
-                        .into(),
+                    flag: "--scopes".into(),
+                    message: "not enough args".into(),
                 });
             }
             Some(list)
@@ -193,10 +193,10 @@ fn cmd_adc_print_token(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Com
 fn cmd_activate_sa(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
     let key_file = args
         .flag("key-file")
-        .ok_or_else(|| GcloudError::InvalidArgument {
+        .ok_or_else(|| GcloudError::MissingRequiredArg {
             command: ctx.command_dot_path.clone(),
-            flag: "--key-file".into(),
-            message: "Must be specified.".into(),
+            arg: "--key-file".into(),
+            usage: "Usage: gcloud auth activate-service-account [ACCOUNT_NAME] --key-file=KEY_FILE [optional flags]\n  optional flags may be  --help | --password-file | --prompt-for-password\n\nFor detailed information on this command and its flags, run:\n  gcloud auth activate-service-account --help".into(),
         })?;
     let account_override = args
         .positionals
@@ -241,11 +241,52 @@ fn cmd_revoke(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
             message: "Invalid value for [accounts]: No credentials available to revoke.".into(),
         });
     }
+    let mut stderr = String::new();
+    for acc in &removed {
+        if acc.ends_with(".gserviceaccount.com") {
+            stderr.push_str(&format!(
+                "WARNING: [{acc}] appears to be a service account. Service account tokens cannot be revoked, but they will expire automatically. To prevent use of the service account token earlier than the expiration, delete or disable the parent service account. To explicitly delete the key associated with the service account use `gcloud iam service-accounts keys delete` instead`.\n"
+            ));
+        }
+    }
     let items: Vec<serde_json::Value> =
         removed.into_iter().map(serde_json::Value::String).collect();
     let opts = make_display_options(ctx, "list[title='Revoked credentials:']");
     let stdout = format_list(items, &opts);
-    Ok(CommandOutput::ok(stdout))
+    if ctx.user_output_enabled() {
+        let remaining = AuthManager::list_accounts(ctx).unwrap_or_default();
+        if !remaining.is_empty() {
+            let has_universe = remaining.iter().any(|a| {
+                a.universe_domain
+                    .as_deref()
+                    .is_some_and(|u| !u.is_empty() && u != "googleapis.com")
+            });
+            let rem_items: Vec<serde_json::Value> = remaining
+                .into_iter()
+                .map(|a| {
+                    let mut m = serde_json::Map::new();
+                    m.insert("account".into(), json!(a.account));
+                    m.insert("status".into(), json!(a.status));
+                    if let Some(u) = a.universe_domain {
+                        m.insert("universe_domain".into(), json!(u));
+                    }
+                    serde_json::Value::Object(m)
+                })
+                .collect();
+            let rem_fmt = if has_universe {
+                "table[title='Credentialed Accounts'](status.yesno(yes='*', no=''):label=ACTIVE, account:label=ACCOUNT, universe_domain:label=UNIVERSE_DOMAIN)"
+            } else {
+                "table[title='Credentialed Accounts'](status.yesno(yes='*', no=''):label=ACTIVE, account:label=ACCOUNT)"
+            };
+            let rem_opts = gcloud_format::DisplayOptions {
+                format: None,
+                default_format: rem_fmt.to_string(),
+                ..Default::default()
+            };
+            stderr.push_str(&format_list(rem_items, &rem_opts));
+        }
+    }
+    Ok(CommandOutput::with_stderr(stdout, stderr))
 }
 
 fn cmd_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
@@ -254,8 +295,8 @@ fn cmd_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
         .first()
         .ok_or_else(|| GcloudError::MissingRequiredArg {
             command: ctx.command_dot_path.clone(),
-            arg: "ACCOUNT".into(),
-            usage: "Usage: gcloud auth describe ACCOUNT [optional flags]\n  optional flags may be  --help\n\nFor detailed information on this command and its flags, run:\n  gcloud auth describe --help".into(),
+            arg: "ACCOUNT_NAME".into(),
+            usage: "Usage: gcloud auth describe ACCOUNT_NAME [optional flags]\n  optional flags may be  --help\n\nFor detailed information on this command and its flags, run:\n  gcloud auth describe --help".into(),
         })?;
     let val = AuthManager::describe_account_credentials(ctx, account)?;
     let opts = make_display_options(ctx, "yaml");

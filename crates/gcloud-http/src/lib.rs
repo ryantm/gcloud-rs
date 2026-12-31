@@ -89,10 +89,12 @@ impl HttpClient {
             .get_property("core", "custom_ca_certs_file", &ctx.flags);
         let disable_ssl_validation =
             ctx.config
-                .get_bool("auth", "disable_ssl_validation", &ctx.flags);
+                .get_validated_bool("auth", "disable_ssl_validation", &ctx.flags, false)?;
         let tls_config = build_tls_config(custom_ca.as_deref(), disable_ssl_validation)?;
         let gcloud_proxy = resolve_gcloud_proxy_config(ctx)?;
-        let log_http = ctx.config.get_bool("core", "log_http", &ctx.flags);
+        let log_http = ctx
+            .config
+            .get_validated_bool("core", "log_http", &ctx.flags, false)?;
         let log_http_redact_token =
             parse_strict_bool_prop(ctx, "core", "log_http_redact_token", true)?;
         let timeout_secs = match ctx.config.get_property("core", "http_timeout", &ctx.flags) {
@@ -562,9 +564,9 @@ impl HttpClient {
             }
         }
         let has_auth_token = access_token.is_some_and(|t| !t.is_empty());
-        let creds_disabled = ctx
-            .config
-            .get_bool("auth", "disable_credentials", &ctx.flags);
+        let creds_disabled =
+            ctx.config
+                .get_validated_bool("auth", "disable_credentials", &ctx.flags, false)?;
         if let Some(tok) = access_token
             && !tok.is_empty()
         {
@@ -586,7 +588,7 @@ impl HttpClient {
             // Upstream `creds.py:1678-1688` matches sentinel values case-sensitively so a real
             // lowercase project ID like `--billing-project=legacy` is sent verbatim.
             match effective_qp.as_str() {
-                "LEGACY" | "FORCE_LEGACY" => {
+                "LEGACY" => {
                     headers.retain(|k, _| !k.eq_ignore_ascii_case("x-goog-user-project"));
                 }
                 "CURRENT_PROJECT" => {
@@ -1780,16 +1782,22 @@ fn resolve_gcloud_proxy_config(ctx: &RuntimeContext) -> Result<Option<ProxyConfi
         )));
     }
     let parsed_port = if let Some(ref port_str) = proxy_port_raw {
-        let p = port_str
-            .parse::<u16>()
-            .ok()
-            .filter(|&p| p >= 1)
-            .ok_or_else(|| {
-                GcloudError::Message(format!(
-                    "The property [proxy/port] must have an integer value: [{port_str}]."
-                ))
-            })?;
-        Some(p)
+        let p_i64 = port_str.parse::<i64>().map_err(|_| {
+            GcloudError::Message(format!(
+                "The property [proxy/port] must have an integer value: [{port_str}]."
+            ))
+        })?;
+        // Upstream `proxy_config.py` + `http_proxy_types.py:IsProxyConfigured`:
+        // `proxy/port = 0` is falsy (treated as unset when checking proxy completeness).
+        if p_i64 == 0 {
+            None
+        } else if (1..=65535).contains(&p_i64) {
+            Some(p_i64 as u16)
+        } else {
+            return Err(GcloudError::Message(format!(
+                "The property [proxy/port] must have an integer value: [{port_str}]."
+            )));
+        }
     } else {
         None
     };
@@ -2566,8 +2574,17 @@ pub fn build_query_string(params: &[(&str, &str)]) -> String {
         .remove(b'_')
         .remove(b'~');
 
+    // Match upstream `apitools/base/py/base_api.py`: global system query parameters
+    // (`alt`, `fields`) precede method-specific parameters, with each group sorted alphabetically.
     let mut pairs: Vec<(&str, &str)> = params.to_vec();
-    pairs.sort_by(|a, b| a.0.cmp(b.0));
+    pairs.sort_by(|a, b| {
+        let rank = |k: &str| match k {
+            "alt" => 0u8,
+            "fields" => 1u8,
+            _ => 2u8,
+        };
+        rank(a.0).cmp(&rank(b.0)).then_with(|| a.0.cmp(b.0))
+    });
 
     pairs
         .into_iter()

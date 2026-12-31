@@ -479,8 +479,8 @@ fn storage_ls(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
     };
 
     let recursive = args.bool_flag("recursive");
-    // Upstream `gcloud storage rm -r` implies `--all-versions` so versioned objects & buckets delete cleanly
-    let all_versions = args.bool_flag("all-versions") || recursive;
+    // Upstream `gcloud storage ls -r` does NOT imply `--all-versions` (`versions=true`); only `--all-versions` does.
+    let all_versions = args.bool_flag("all-versions");
     let mut stdout = String::new();
     let mut json_entries: Vec<serde_json::Value> = Vec::new();
     let mut total_objects: u64 = 0;
@@ -507,14 +507,26 @@ fn storage_ls(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
             let mut out_items: Vec<serde_json::Value> = Vec::new();
             let mut out_prefixes = Vec::new();
             for _page in 0..MAX_LIST_PAGES {
-                let mut q = vec![
-                    ("alt", "json"),
-                    ("maxResults", "1000"),
-                    ("projection", projection),
-                ];
-                if !recursive && !has_multi_seg_wild {
-                    q.push(("delimiter", "/"));
+                let mut q = vec![("alt", "json")];
+                if !want_long && !want_full && !want_json && !want_etag {
+                    if all_versions {
+                        q.push((
+                            "fields",
+                            "prefixes,items/name,items/size,items/generation,items/metageneration,nextPageToken",
+                        ));
+                    } else {
+                        q.push((
+                            "fields",
+                            "prefixes,items/name,items/size,items/generation,nextPageToken",
+                        ));
+                    }
                 }
+                if !has_multi_seg_wild {
+                    q.push(("delimiter", "/"));
+                    q.push(("includeFoldersAsPrefixes", "True"));
+                }
+                q.push(("maxResults", "1000"));
+                q.push(("projection", projection));
                 if all_versions {
                     q.push(("versions", "true"));
                 }
@@ -556,8 +568,7 @@ fn storage_ls(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
                         }
                     }
                 }
-                if !recursive && let Some(prefixes) = val.get("prefixes").and_then(|v| v.as_array())
-                {
+                if let Some(prefixes) = val.get("prefixes").and_then(|v| v.as_array()) {
                     for p in prefixes {
                         if let Some(ps) = p.as_str() {
                             if let Some(pat) = filter_pat {
@@ -591,8 +602,28 @@ fn storage_ls(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
             Ok((out_items, out_prefixes))
         };
         let (mut items_out, mut prefixes_out) = list_prefix(api_prefix, prefix_opt)?;
-        if !recursive
-            && !is_wildcard
+        if recursive {
+            let mut pending: std::collections::VecDeque<String> = prefixes_out
+                .drain(..)
+                .filter_map(|p| {
+                    p.strip_prefix(&format!("gs://{bucket}/"))
+                        .map(|s| s.to_string())
+                })
+                .collect();
+            let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
+            while let Some(sub_pref) = pending.pop_front() {
+                if !visited.insert(sub_pref.clone()) {
+                    continue;
+                }
+                let (sub_items, sub_prefixes) = list_prefix(Some(&sub_pref), Some(&sub_pref))?;
+                items_out.extend(sub_items);
+                for sp in sub_prefixes {
+                    if let Some(rel) = sp.strip_prefix(&format!("gs://{bucket}/")) {
+                        pending.push_back(rel.to_string());
+                    }
+                }
+            }
+        } else if !is_wildcard
             && let Some(pat) = prefix_opt.filter(|p| !p.is_empty() && !p.ends_with('/'))
             && items_out.is_empty()
             && prefixes_out.len() == 1
@@ -605,6 +636,9 @@ fn storage_ls(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
         }
         if items_out.is_empty() && prefixes_out.is_empty() && prefix_opt.is_some() {
             unmatched = true;
+        }
+        if recursive && !want_json && prefix_opt.is_none() && items_out.is_empty() {
+            stdout.push_str(&format!("gs://{bucket}/:\n"));
         }
         for obj in items_out {
             let name = obj.get("name").and_then(|v| v.as_str()).unwrap_or("");

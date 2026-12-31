@@ -67,6 +67,12 @@ pub fn run_git_credential(args: &[String]) -> i32 {
             eprintln!("ERROR: (gcloud.auth.git-helper) Invalid input line [{line}].");
             return 1;
         };
+        let k = k.trim();
+        let v = v.trim();
+        if k.is_empty() {
+            eprintln!("ERROR: (gcloud.auth.git-helper) Invalid input line [{line}].");
+            return 1;
+        }
         match k {
             "protocol" => protocol = Some(v.to_string()),
             "host" => host = Some(v.to_string()),
@@ -110,11 +116,13 @@ pub fn run_git_credential(args: &[String]) -> i32 {
         .config
         .get_property("core", "credentialed_hosted_repo_domains", &ctx.flags)
         .unwrap_or_default();
+    // Upstream `git_helper.py`: exact host match for `core/credentialed_hosted_repo_domains`
+    // (never wildcard subdomains, preventing credential leakage to attacker subdomains).
     let matches_extra_domain = extra_domains
         .split(',')
         .map(|d| d.trim().to_ascii_lowercase())
         .filter(|d| !d.is_empty())
-        .any(|d| clean_host == d || clean_host.ends_with(&format!(".{d}")));
+        .any(|d| clean_host == d);
     // Exact upstream `git_helper.py` credentialed domains (note: `source.cloud.google.com` is NOT allowed!).
     let is_google_git_host = clean_host == "source.developers.google.com"
         || clean_host == "googlesource.com"

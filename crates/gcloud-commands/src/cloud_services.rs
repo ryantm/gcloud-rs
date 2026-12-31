@@ -30,10 +30,7 @@ pub fn dispatch_run(
         ["services", "list"] => {
             let project = ctx.require_project()?;
             gcloud_http::validate_path_segment(&project, "project")?;
-            let region = args
-                .flag("region")
-                .map(|s| s.to_string())
-                .or_else(|| ctx.config.get_property("run", "region", &ctx.flags));
+            let region = args.flag("region").map(|s| s.to_string());
             let (base, path, is_global) = match region.as_deref() {
                 Some(r) if !r.is_empty() && r != "-" => {
                     crate::validate_region_label(&ctx.command_dot_path, "--region", r)?;
@@ -58,7 +55,7 @@ pub fn dispatch_run(
                 "items",
                 "continue",
             )?;
-            if ctx.flags.format.is_none() {
+            if crate::uses_default_table_format(ctx) {
                 for item in &mut items {
                     let conds = item
                         .pointer("/status/conditions")
@@ -117,10 +114,7 @@ pub fn dispatch_run(
         ["jobs", "list"] => {
             let project = ctx.require_project()?;
             gcloud_http::validate_path_segment(&project, "project")?;
-            let region = args
-                .flag("region")
-                .map(|s| s.to_string())
-                .or_else(|| ctx.config.get_property("run", "region", &ctx.flags));
+            let region = args.flag("region").map(|s| s.to_string());
             let (base, path) = match region.as_deref() {
                 Some(r) if !r.is_empty() && r != "-" => {
                     crate::validate_region_label(&ctx.command_dot_path, "--region", r)?;
@@ -143,7 +137,7 @@ pub fn dispatch_run(
                 "items",
                 "continue",
             )?;
-            if ctx.flags.format.is_none() {
+            if crate::uses_default_table_format(ctx) {
                 let fmt_run_ts = |raw: &str| -> String {
                     chrono::DateTime::parse_from_rfc3339(raw)
                         .map(|dt| {
@@ -231,7 +225,7 @@ pub fn dispatch_container(
                 .and_then(|v| v.as_array())
                 .cloned()
                 .unwrap_or_default();
-            if ctx.flags.format.is_none() {
+            if crate::uses_default_table_format(ctx) {
                 for item in &mut items {
                     let machine_type = item
                         .pointer("/nodePools/0/config/machineType")
@@ -566,8 +560,12 @@ pub fn dispatch_pubsub(
         }
         ["topics", "describe"] => {
             let topic = req_pos(ctx, args, "TOPIC")?;
-            let project = ctx.require_project()?;
-            let full = full_resource(ctx, &format!("projects/{project}/topics"), topic)?;
+            let full = if topic.starts_with("projects/") {
+                full_resource(ctx, "projects/_/topics", topic)?
+            } else {
+                let project = ctx.require_project()?;
+                full_resource(ctx, &format!("projects/{project}/topics"), topic)?
+            };
             let val = api_get(
                 ctx,
                 "pubsub",
@@ -582,11 +580,94 @@ pub fn dispatch_pubsub(
             if args.positionals.is_empty() {
                 let _ = req_pos(ctx, args, "TOPIC")?;
             }
-            let project = ctx.require_project()?;
+            let parsed_labels = if let Some(raw_labels) = args.flag("labels") {
+                crate::parse_dict_flag(ctx, "--labels", raw_labels)?
+            } else {
+                Vec::new()
+            };
+            let parsed_retention = if let Some(dur) = args.flag("message-retention-duration") {
+                Some(parse_duration_to_proto_seconds_checked(
+                    ctx,
+                    "--message-retention-duration",
+                    dur,
+                )?)
+            } else {
+                None
+            };
+            let kms_key = args.flag("topic-encryption-key");
+            let schema_raw = args.flag("schema");
+            let msg_encoding = args.flag("message-encoding");
+            let allowed_regions: Vec<String> = args
+                .flag_values("message-storage-policy-allowed-regions")
+                .iter()
+                .flat_map(|v| v.split(','))
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let enforce_in_transit = args.bool_flag("message-storage-policy-enforce-in-transit");
+            let mut cached_proj: Option<String> = None;
+            let mut get_proj = || -> Result<String> {
+                if let Some(ref p) = cached_proj {
+                    return Ok(p.clone());
+                }
+                let p = ctx.require_project()?;
+                cached_proj = Some(p.clone());
+                Ok(p)
+            };
             let mut created = Vec::new();
             let mut stderr = String::new();
             for topic in &args.positionals {
-                let full = full_resource(ctx, &format!("projects/{project}/topics"), topic)?;
+                let full = if topic.starts_with("projects/") {
+                    full_resource(ctx, "projects/_/topics", topic)?
+                } else {
+                    let project = get_proj()?;
+                    full_resource(ctx, &format!("projects/{project}/topics"), topic)?
+                };
+                let mut body = serde_json::Map::new();
+                body.insert("name".into(), json!(full));
+                if !parsed_labels.is_empty() {
+                    let mut lmap = serde_json::Map::new();
+                    for (k, v) in &parsed_labels {
+                        lmap.insert(k.clone(), json!(v));
+                    }
+                    body.insert("labels".into(), serde_json::Value::Object(lmap));
+                }
+                if let Some(ref ret) = parsed_retention {
+                    body.insert("messageRetentionDuration".into(), json!(ret));
+                }
+                if let Some(kms) = kms_key {
+                    body.insert("kmsKeyName".into(), json!(kms));
+                }
+                if let Some(sch) = schema_raw {
+                    let full_schema = if sch.starts_with("projects/") {
+                        sch.to_string()
+                    } else {
+                        let sp = match args.flag("schema-project") {
+                            Some(p) => p.to_string(),
+                            None => get_proj()?,
+                        };
+                        format!("projects/{sp}/schemas/{sch}")
+                    };
+                    let mut ss = serde_json::Map::new();
+                    ss.insert("schema".into(), json!(full_schema));
+                    if let Some(enc) = msg_encoding {
+                        ss.insert("encoding".into(), json!(enc.to_ascii_uppercase()));
+                    }
+                    body.insert("schemaSettings".into(), serde_json::Value::Object(ss));
+                }
+                if !allowed_regions.is_empty() || enforce_in_transit {
+                    let mut msp = serde_json::Map::new();
+                    if !allowed_regions.is_empty() {
+                        msp.insert("allowedPersistenceRegions".into(), json!(allowed_regions));
+                    }
+                    if enforce_in_transit {
+                        msp.insert("enforceInTransit".into(), json!(true));
+                    }
+                    body.insert(
+                        "messageStoragePolicy".into(),
+                        serde_json::Value::Object(msp),
+                    );
+                }
                 let val = api_mutate(
                     ctx,
                     "PUT",
@@ -594,7 +675,7 @@ pub fn dispatch_pubsub(
                     PUBSUB_V1,
                     &format!("v1/{full}"),
                     &[("alt", "json")],
-                    Some(&json!({"name": full})),
+                    Some(&serde_json::Value::Object(body)),
                 )?;
                 if ctx.user_output_enabled() {
                     stderr.push_str(&format!("Created topic [{full}].\n"));
@@ -619,10 +700,22 @@ pub fn dispatch_pubsub(
             if args.positionals.is_empty() {
                 let _ = req_pos(ctx, args, "TOPIC")?;
             }
-            let project = ctx.require_project()?;
+            let mut cached_proj: Option<String> = None;
             let mut stderr = String::new();
             for topic in &args.positionals {
-                let full = full_resource(ctx, &format!("projects/{project}/topics"), topic)?;
+                let full = if topic.starts_with("projects/") {
+                    full_resource(ctx, "projects/_/topics", topic)?
+                } else {
+                    let project = match cached_proj {
+                        Some(ref p) => p.clone(),
+                        None => {
+                            let p = ctx.require_project()?;
+                            cached_proj = Some(p.clone());
+                            p
+                        }
+                    };
+                    full_resource(ctx, &format!("projects/{project}/topics"), topic)?
+                };
                 let _ = api_mutate(
                     ctx,
                     "DELETE",
@@ -652,8 +745,12 @@ pub fn dispatch_pubsub(
                     message: "You cannot send an empty message. You must specify either a MESSAGE, one or more ATTRIBUTE, or both.".into(),
                 });
             }
-            let project = ctx.require_project()?;
-            let full = full_resource(ctx, &format!("projects/{project}/topics"), topic)?;
+            let full = if topic.starts_with("projects/") {
+                full_resource(ctx, "projects/_/topics", topic)?
+            } else {
+                let project = ctx.require_project()?;
+                full_resource(ctx, &format!("projects/{project}/topics"), topic)?
+            };
             let mut msg_obj = serde_json::Map::new();
             msg_obj.insert("attributes".into(), serde_json::Value::Object(attrs));
             if let Some(msg) = args.flag("message") {
@@ -692,8 +789,12 @@ pub fn dispatch_pubsub(
         }
         ["subscriptions", "describe"] => {
             let sub_name = req_pos(ctx, args, "SUBSCRIPTION")?;
-            let project = ctx.require_project()?;
-            let full = full_resource(ctx, &format!("projects/{project}/subscriptions"), sub_name)?;
+            let full = if sub_name.starts_with("projects/") {
+                full_resource(ctx, "projects/_/subscriptions", sub_name)?
+            } else {
+                let project = ctx.require_project()?;
+                full_resource(ctx, &format!("projects/{project}/subscriptions"), sub_name)?
+            };
             let val = api_get(
                 ctx,
                 "pubsub",
@@ -755,14 +856,33 @@ pub fn dispatch_pubsub(
             } else {
                 Vec::new()
             };
-            let project = ctx.require_project()?;
-            let topic_proj = args.flag("topic-project").unwrap_or(&project);
-            let full_topic = full_resource(ctx, &format!("projects/{topic_proj}/topics"), topic)?;
+            let mut cached_proj: Option<String> = None;
+            let mut get_proj = || -> Result<String> {
+                if let Some(ref p) = cached_proj {
+                    return Ok(p.clone());
+                }
+                let p = ctx.require_project()?;
+                cached_proj = Some(p.clone());
+                Ok(p)
+            };
+            let full_topic = if topic.starts_with("projects/") {
+                full_resource(ctx, "projects/_/topics", topic)?
+            } else {
+                let topic_proj = match args.flag("topic-project") {
+                    Some(p) => p.to_string(),
+                    None => get_proj()?,
+                };
+                full_resource(ctx, &format!("projects/{topic_proj}/topics"), topic)?
+            };
             let mut created = Vec::new();
             let mut stderr = String::new();
             for sub_name in &args.positionals {
-                let full =
-                    full_resource(ctx, &format!("projects/{project}/subscriptions"), sub_name)?;
+                let full = if sub_name.starts_with("projects/") {
+                    full_resource(ctx, "projects/_/subscriptions", sub_name)?
+                } else {
+                    let project = get_proj()?;
+                    full_resource(ctx, &format!("projects/{project}/subscriptions"), sub_name)?
+                };
                 let mut body = serde_json::Map::new();
                 body.insert("name".into(), json!(full));
                 body.insert("topic".into(), json!(full_topic));
@@ -821,11 +941,22 @@ pub fn dispatch_pubsub(
             if args.positionals.is_empty() {
                 let _ = req_pos(ctx, args, "SUBSCRIPTION")?;
             }
-            let project = ctx.require_project()?;
+            let mut cached_proj: Option<String> = None;
             let mut stderr = String::new();
             for sub_name in &args.positionals {
-                let full =
-                    full_resource(ctx, &format!("projects/{project}/subscriptions"), sub_name)?;
+                let full = if sub_name.starts_with("projects/") {
+                    full_resource(ctx, "projects/_/subscriptions", sub_name)?
+                } else {
+                    let project = match cached_proj {
+                        Some(ref p) => p.clone(),
+                        None => {
+                            let p = ctx.require_project()?;
+                            cached_proj = Some(p.clone());
+                            p
+                        }
+                    };
+                    full_resource(ctx, &format!("projects/{project}/subscriptions"), sub_name)?
+                };
                 let _ = api_mutate(
                     ctx,
                     "DELETE",
@@ -862,8 +993,12 @@ pub fn dispatch_pubsub(
             } else {
                 None
             };
-            let project = ctx.require_project()?;
-            let full = full_resource(ctx, &format!("projects/{project}/subscriptions"), sub_name)?;
+            let full = if sub_name.starts_with("projects/") {
+                full_resource(ctx, "projects/_/subscriptions", sub_name)?
+            } else {
+                let project = ctx.require_project()?;
+                full_resource(ctx, &format!("projects/{project}/subscriptions"), sub_name)?
+            };
             let max_messages = match (ctx.flags.limit, parsed_mm) {
                 (Some(lim), Some(mm)) => lim.min(mm),
                 (Some(lim), None) => lim,
@@ -945,8 +1080,12 @@ pub fn dispatch_secrets(
         }
         ["describe"] => {
             let name = req_pos(ctx, args, "SECRET")?;
-            let project = ctx.require_project()?;
-            let secret_path = parse_secret_resource_path(ctx, &project, name)?;
+            let secret_path = if name.starts_with("projects/") {
+                parse_secret_resource_path(ctx, "", name)?
+            } else {
+                let project = ctx.require_project()?;
+                parse_secret_resource_path(ctx, &project, name)?
+            };
             let val = api_get(
                 ctx,
                 "secretmanager",
@@ -959,8 +1098,12 @@ pub fn dispatch_secrets(
         }
         ["versions", "list"] => {
             let secret = req_pos(ctx, args, "SECRET")?;
-            let project = ctx.require_project()?;
-            let secret_path = parse_secret_resource_path(ctx, &project, secret)?;
+            let secret_path = if secret.starts_with("projects/") {
+                parse_secret_resource_path(ctx, "", secret)?
+            } else {
+                let project = ctx.require_project()?;
+                parse_secret_resource_path(ctx, &project, secret)?
+            };
             let items = api_list_paginated(
                 ctx,
                 "secretmanager",
@@ -1509,7 +1652,7 @@ pub fn dispatch_sql(
                     Some(&extra_hdrs)
                 },
             )?;
-            if ctx.flags.format.is_none() {
+            if crate::uses_default_table_format(ctx) {
                 for item in &mut items {
                     let ips = item.get("ipAddresses").and_then(|v| v.as_array());
                     let find_ip = |ty: &str| -> String {
@@ -1723,7 +1866,7 @@ pub fn dispatch_artifacts(
                 "table(name.basename():label=REPOSITORY, format, mode, description, name.segment(3):label=LOCATION, labels, kmsKeyName.yesno(yes='Customer-managed key', no='Google-managed key'):label=ENCRYPTION, createTime.date():label=CREATE_TIME, updateTime:label=UPDATE_TIME, sizeBytes.size(zero='0', precision=3, units_out=M):label='SIZE (MB)')",
             );
             let mut stdout = format_list(items, &opts);
-            if ctx.flags.format.is_none() && !stdout.is_empty() {
+            if crate::uses_default_table_format(ctx) && !stdout.is_empty() {
                 let first_line_len = stdout.lines().next().map(|l| l.len()).unwrap_or(0);
                 let title = "ARTIFACT_REGISTRY";
                 let pad = first_line_len.saturating_sub(title.len()) / 2;
@@ -1789,7 +1932,7 @@ pub fn dispatch_builds(
                 "builds",
                 "pageToken",
             )?;
-            if ctx.flags.format.is_none() {
+            if crate::uses_default_table_format(ctx) {
                 for item in &mut items {
                     let dur_str = match (
                         item.get("startTime")
@@ -2002,7 +2145,7 @@ pub fn dispatch_functions(
                     }
                 }
             }
-            if ctx.flags.format.is_none() {
+            if crate::uses_default_table_format(ctx) {
                 for item in &mut items {
                     let trigger = if item.get("eventTrigger").is_some_and(|v| !v.is_null()) {
                         "Event Trigger"
@@ -2058,11 +2201,21 @@ pub fn dispatch_functions(
                 gcloud_http::validate_path_segment(&project, "project")?;
                 (project, loc, name_raw.to_string())
             };
+            let use_v1 = if args.has_flag("v2") || args.has_flag("no-v2") {
+                !args.bool_flag("v2")
+            } else if args.has_flag("gen2") || args.has_flag("no-gen2") {
+                !args.bool_flag("gen2")
+            } else if let Some(prop) = ctx.config.get_property("functions", "gen2", &ctx.flags) {
+                matches!(prop.to_ascii_lowercase().as_str(), "false" | "0" | "no")
+            } else {
+                false
+            };
+            let api_ver = if use_v1 { "v1" } else { "v2" };
             let val = api_get(
                 ctx,
                 "cloudfunctions",
                 FUNC_V2,
-                &format!("v2/projects/{project}/locations/{loc}/functions/{name}"),
+                &format!("{api_ver}/projects/{project}/locations/{loc}/functions/{name}"),
                 &[("alt", "json")],
             )?;
             let opts = make_display_options(ctx, "yaml");

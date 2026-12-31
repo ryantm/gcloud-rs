@@ -273,8 +273,13 @@ impl ConfigStore {
                     raw_line
                 )));
             }
-            if trimmed.starts_with('[') && trimmed.ends_with(']') {
-                let sec = trimmed[1..trimmed.len() - 1].trim();
+            if let Some(after_open) = trimmed.strip_prefix('[')
+                && let Some(close_idx) = after_open.find(']')
+            {
+                // Match Python `configparser.ConfigParser.SECTCRE = r"\[(?P<header>[^]]+)\]"`:
+                // preserves interior whitespace inside `[...]`, allows trailing comments/text after `]`,
+                // and keeps raw INI section names without `inframanager` canonicalization.
+                let sec = &after_open[..close_idx];
                 if sec.is_empty() {
                     return Err(GcloudError::Message(format!(
                         "PropertiesParseError: Source contains parsing errors: '{}' [line {line_no}]: {:?}",
@@ -285,15 +290,15 @@ impl ConfigStore {
                 if sec == "DEFAULT" {
                     current_section = Some("DEFAULT".to_string());
                 } else {
-                    let canon = crate::properties::canonical_section(sec).to_string();
-                    if !seen_sections.insert(canon.clone()) {
+                    let sec_owned = sec.to_string();
+                    if !seen_sections.insert(sec_owned.clone()) {
                         return Err(GcloudError::Message(format!(
                             "PropertiesParseError: While reading from '{}' [line {line_no}]: section '{sec}' already exists",
                             path.display()
                         )));
                     }
-                    raw_sections.entry(canon.clone()).or_default();
-                    current_section = Some(canon);
+                    raw_sections.entry(sec_owned.clone()).or_default();
+                    current_section = Some(sec_owned);
                 }
                 last_key = None;
                 continue;
@@ -821,14 +826,38 @@ impl ConfigStore {
     }
 
     pub fn get_bool(&self, section: &str, name: &str, flags: &GlobalFlags) -> bool {
+        // Match upstream `core/properties/parsers.py:_GetBoolProperty` — never `.trim()` whitespace!
         self.get_property(section, name, flags)
             .map(|v| {
                 matches!(
-                    v.trim().to_ascii_lowercase().as_str(),
+                    v.to_ascii_lowercase().as_str(),
                     "true" | "1" | "yes" | "y" | "on"
                 )
             })
             .unwrap_or(false)
+    }
+
+    /// Upstream `_Property.GetBool(validate=True)` — validates boolean values without trimming
+    /// whitespace and fails closed on invalid strings (e.g. `bogus`), returning `default_val`
+    /// when unset, empty, or `none`.
+    pub fn get_validated_bool(
+        &self,
+        section: &str,
+        name: &str,
+        flags: &GlobalFlags,
+        default_val: bool,
+    ) -> Result<bool> {
+        let Some(raw) = self.get_property(section, name, flags) else {
+            return Ok(default_val);
+        };
+        match raw.to_ascii_lowercase().as_str() {
+            "true" | "1" | "on" | "yes" | "y" => Ok(true),
+            "false" | "0" | "off" | "no" | "n" => Ok(false),
+            "" | "none" => Ok(default_val),
+            _ => Err(GcloudError::Message(format!(
+                "The [{section}/{name}] value [{raw}] is not valid. Possible values: [true, 1, on, yes, y, false, 0, off, no, n, '', none]."
+            ))),
+        }
     }
 
     fn validate_ini_kv(section: &str, name: &str, value: &str) -> Result<()> {
@@ -1247,7 +1276,6 @@ impl ConfigStore {
                     continue;
                 }
                 if let Some((sec, name)) = split_env_property(rest) {
-                    let sec = crate::properties::canonical_section(&sec).to_string();
                     if let Some(def) = self.registry.get(&sec, &name)
                         && !def.is_internal
                     {
@@ -2295,31 +2323,44 @@ pub fn parse_duration_seconds(raw: &str, default_suffix: &str) -> std::result::R
             let val: f64 = num_buf
                 .parse()
                 .map_err(|_| format!("Invalid number '{num_buf}' in duration [{raw}]."))?;
-            let mult = match (in_time, unit_buf.as_str()) {
-                (false, "Y") => 365.0 * 86400.0,
-                (false, "M") => 30.0 * 86400.0,
-                (false, "W") => 7.0 * 86400.0,
-                (false, "D") => 86400.0,
-                (_, "H") => 3600.0,
-                (true, "M") => 60.0,
-                (_, "S") => 1.0,
+            const DAYS_PER_YEAR: f64 = 365.2422;
+            const DAYS_PER_MONTH: f64 = DAYS_PER_YEAR / 12.0;
+            // Match upstream `iso_duration.py:308`: seeing H/M/S sets `t_implied = True`
+            // so `P1H30M` treats `30M` as 30 minutes rather than 30 months.
+            let delta = match (in_time, unit_buf.as_str()) {
+                (false, "Y") => val * DAYS_PER_YEAR * 86400.0,
+                (false, "M") => val * DAYS_PER_MONTH * 86400.0,
+                (false, "W") => val * 7.0 * 86400.0,
+                (false, "D") => val * 86400.0,
+                (_, "H") => {
+                    in_time = true;
+                    val * 3600.0
+                }
+                (true, "M") => val * 60.0,
+                (_, "S") => {
+                    in_time = true;
+                    val
+                }
                 (_, "MS") => {
+                    in_time = true;
                     saw_subsecond = true;
-                    1e-3
+                    val / 1_000.0
                 }
                 (_, "US") => {
+                    in_time = true;
                     saw_subsecond = true;
-                    1e-6
+                    val / 1_000_000.0
                 }
                 (_, "NS") => {
+                    in_time = true;
                     saw_subsecond = true;
-                    1e-9
+                    val / 1_000_000_000.0
                 }
                 _ => {
                     return Err(format!("Unknown duration unit '{unit_buf}' in [{raw}]."));
                 }
             };
-            total += val * mult;
+            total += delta;
             any_unit = true;
         }
         if !any_unit {
@@ -2334,9 +2375,9 @@ pub fn parse_duration_seconds(raw: &str, default_suffix: &str) -> std::result::R
         let val: f64 = body
             .parse()
             .map_err(|_| format!("Invalid duration [{raw}]."))?;
-        let mult = duration_unit_mult(default_suffix)
+        let scaled = scale_duration_unit(val, default_suffix)
             .ok_or_else(|| format!("Invalid default suffix [{default_suffix}]."))?;
-        return Ok(sign * val * mult);
+        return Ok(sign * scaled);
     }
 
     // Shorthand like `2m`, `1h30m`, `500ms`, `1.5s`, `1,5s` (no spaces between components;
@@ -2393,9 +2434,9 @@ pub fn parse_duration_seconds(raw: &str, default_suffix: &str) -> std::result::R
         if matches!(unit_low.as_str(), "ms" | "us" | "ns") {
             saw_subsecond = true;
         }
-        let mult = duration_unit_mult(&unit_low)
+        let delta = scale_duration_unit(val, &unit_low)
             .ok_or_else(|| format!("Unknown duration unit '{unit_buf}' in [{raw}]."))?;
-        total += val * mult;
+        total += delta;
         any = true;
     }
     if !any {
@@ -2406,17 +2447,18 @@ pub fn parse_duration_seconds(raw: &str, default_suffix: &str) -> std::result::R
     Ok(sign * rounded)
 }
 
-fn duration_unit_mult(unit: &str) -> Option<f64> {
+fn scale_duration_unit(val: f64, unit: &str) -> Option<f64> {
+    const DAYS_PER_YEAR: f64 = 365.2422;
     match unit.to_ascii_lowercase().as_str() {
-        "ns" => Some(1e-9),
-        "us" => Some(1e-6),
-        "ms" => Some(1e-3),
-        "s" => Some(1.0),
-        "m" => Some(60.0),
-        "h" => Some(3600.0),
-        "d" => Some(86400.0),
-        "w" => Some(7.0 * 86400.0),
-        "y" => Some(365.0 * 86400.0),
+        "ns" => Some(val / 1_000_000_000.0),
+        "us" => Some(val / 1_000_000.0),
+        "ms" => Some(val / 1_000.0),
+        "s" => Some(val),
+        "m" => Some(val * 60.0),
+        "h" => Some(val * 3600.0),
+        "d" => Some(val * 86400.0),
+        "w" => Some(val * 7.0 * 86400.0),
+        "y" => Some(val * DAYS_PER_YEAR * 86400.0),
         _ => None,
     }
 }

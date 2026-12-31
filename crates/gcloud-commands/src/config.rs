@@ -180,15 +180,9 @@ fn cmd_get(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> 
         }
     })?;
     if raw.ends_with('/') {
-        let sec_only = raw.trim_end_matches('/');
-        let msg = if sec_only.is_empty() {
-            "Invalid value for [property]: Must be in the form: [SECTION/]PROPERTY".to_string()
-        } else {
-            "Invalid value for [property]: You cannot call get on a SECTION/. Did you mean `gcloud config list SECTION`?".to_string()
-        };
         return Err(GcloudError::CommandError {
             command: ctx.command_dot_path.clone(),
-            message: msg,
+            message: "Invalid value for [property]: You cannot call get on a SECTION/. Did you mean `gcloud config list SECTION`?".to_string(),
         });
     }
     let (sec, prop) = PropertyRegistry::parse_property_name(raw);
@@ -385,7 +379,19 @@ fn cmd_set(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> 
     } else {
         String::new()
     };
-    Ok(CommandOutput::with_stderr(String::new(), stderr))
+    let stdout = if ctx
+        .flags
+        .format
+        .as_deref()
+        .map(|s| s.trim())
+        .is_some_and(|s| !s.is_empty())
+    {
+        let opts = make_display_options(ctx, "none");
+        gcloud_format::format_list(vec![], &opts)
+    } else {
+        String::new()
+    };
+    Ok(CommandOutput::with_stderr(stdout, stderr))
 }
 
 fn cmd_unset(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
@@ -431,7 +437,19 @@ fn cmd_unset(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput
     } else {
         String::new()
     };
-    Ok(CommandOutput::with_stderr(String::new(), stderr))
+    let stdout = if ctx
+        .flags
+        .format
+        .as_deref()
+        .map(|s| s.trim())
+        .is_some_and(|s| !s.is_empty())
+    {
+        let opts = make_display_options(ctx, "none");
+        gcloud_format::format_list(vec![], &opts)
+    } else {
+        String::new()
+    };
+    Ok(CommandOutput::with_stderr(stdout, stderr))
 }
 
 fn cmd_configs_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
@@ -502,10 +520,10 @@ fn cmd_configs_create(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comm
     let name = args
         .positionals
         .first()
-        .ok_or_else(|| GcloudError::InvalidArgument {
+        .ok_or_else(|| GcloudError::MissingRequiredArg {
             command: ctx.command_dot_path.clone(),
-            flag: "CONFIGURATION_NAME".into(),
-            message: "Must be specified.".into(),
+            arg: "CONFIGURATION_NAME".into(),
+            usage: "Usage: gcloud config configurations create CONFIGURATION_NAME [optional flags]\n  optional flags may be  --activate | --help\n\nFor detailed information on this command and its flags, run:\n  gcloud config configurations create --help".into(),
         })?;
     let activate = if args.has_flag("activate") || args.has_flag("no-activate") {
         args.bool_flag("activate")
@@ -545,10 +563,10 @@ fn cmd_configs_activate(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Co
     let name = args
         .positionals
         .first()
-        .ok_or_else(|| GcloudError::InvalidArgument {
+        .ok_or_else(|| GcloudError::MissingRequiredArg {
             command: ctx.command_dot_path.clone(),
-            flag: "CONFIGURATION_NAME".into(),
-            message: "Must be specified.".into(),
+            arg: "CONFIGURATION_NAME".into(),
+            usage: "Usage: gcloud config configurations activate CONFIGURATION_NAME [optional flags]\n  optional flags may be  --help\n\nFor detailed information on this command and its flags, run:\n  gcloud config configurations activate --help".into(),
         })?;
     ctx.config
         .activate_configuration(name)
@@ -580,10 +598,10 @@ fn cmd_configs_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Co
     let name = args
         .positionals
         .first()
-        .ok_or_else(|| GcloudError::InvalidArgument {
+        .ok_or_else(|| GcloudError::MissingRequiredArg {
             command: ctx.command_dot_path.clone(),
-            flag: "CONFIGURATION_NAME".into(),
-            message: "Must be specified.".into(),
+            arg: "CONFIGURATION_NAME".into(),
+            usage: "Usage: gcloud config configurations describe CONFIGURATION_NAME [optional flags]\n  optional flags may be  --all | --help\n\nFor detailed information on this command and its flags, run:\n  gcloud config configurations describe --help".into(),
         })?;
     let found = if name == "NONE" {
         gcloud_core::ConfigurationInfo {
@@ -685,21 +703,33 @@ fn cmd_configs_delete(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comm
 }
 
 fn cmd_configs_rename(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
-    let old_name = args
-        .positionals
-        .first()
-        .ok_or_else(|| GcloudError::InvalidArgument {
-            command: ctx.command_dot_path.clone(),
-            flag: "CONFIGURATION_NAME".into(),
-            message: "Must be specified.".into(),
-        })?;
-    let new_name = args
-        .flag("new-name")
-        .ok_or_else(|| GcloudError::InvalidArgument {
-            command: ctx.command_dot_path.clone(),
-            flag: "--new-name".into(),
-            message: "Must be specified.".into(),
-        })?;
+    let usage = "Usage: gcloud config configurations rename CONFIGURATION_NAME --new-name=NEW_NAME [optional flags]\n  optional flags may be  --help\n\nFor detailed information on this command and its flags, run:\n  gcloud config configurations rename --help";
+    match (args.positionals.first(), args.flag("new-name")) {
+        (None, None) => {
+            return Err(GcloudError::MissingRequiredArg {
+                command: ctx.command_dot_path.clone(),
+                arg: "CONFIGURATION_NAME --new-name".into(),
+                usage: usage.into(),
+            });
+        }
+        (None, Some(_)) => {
+            return Err(GcloudError::MissingRequiredArg {
+                command: ctx.command_dot_path.clone(),
+                arg: "CONFIGURATION_NAME".into(),
+                usage: usage.into(),
+            });
+        }
+        (Some(_), None) => {
+            return Err(GcloudError::MissingRequiredArg {
+                command: ctx.command_dot_path.clone(),
+                arg: "--new-name".into(),
+                usage: usage.into(),
+            });
+        }
+        _ => {}
+    }
+    let old_name = &args.positionals[0];
+    let new_name = args.flag("new-name").unwrap();
     ctx.config
         .rename_configuration(old_name, new_name)
         .map_err(|e| wrap_config_err(ctx, e))?;

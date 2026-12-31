@@ -3,6 +3,87 @@ pub mod projection;
 
 pub use projection::{set_active_flag_symbols, take_transform_error};
 
+use std::cell::Cell;
+
+thread_local! {
+    static SCREEN_READER_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// Set the effective `accessibility/screen_reader` mode for table formatting.
+pub fn set_screen_reader(enabled: bool) {
+    SCREEN_READER_OVERRIDE.with(|c| c.set(Some(enabled)));
+}
+
+fn is_screen_reader_enabled() -> bool {
+    SCREEN_READER_OVERRIDE.with(|c| {
+        c.get().unwrap_or_else(|| {
+            std::env::var("CLOUDSDK_ACCESSIBILITY_SCREEN_READER")
+                .map(|v| matches!(v.as_str(), "1" | "true" | "True" | "TRUE"))
+                .unwrap_or(false)
+        })
+    })
+}
+
+fn validate_key_attributes(raw_col: &str, trimmed_fmt: &str) -> Result<(), String> {
+    let parts = projection::split_top_level(raw_col, ':');
+    for raw_attr in parts.into_iter().skip(1) {
+        let attr = raw_attr.trim();
+        if attr.is_empty() {
+            return Err(format!("Empty key attribute in format [{trimmed_fmt}]."));
+        }
+        if let Some((k, v)) = attr.split_once('=') {
+            let k = k.trim();
+            let v_unq = projection::unquote(v.trim());
+            match k {
+                "alias" | "format" => {
+                    if v_unq.is_empty() {
+                        return Err(format!(
+                            "Non-empty value expected for key attribute [{k}] in format [{trimmed_fmt}]."
+                        ));
+                    }
+                }
+                "label" => {}
+                "align" => {
+                    if !matches!(v_unq, "left" | "center" | "right") {
+                        return Err(format!(
+                            "Invalid value [{v_unq}] for key attribute [align] in format [{trimmed_fmt}]."
+                        ));
+                    }
+                }
+                "sort" => {
+                    if v_unq.parse::<i64>().is_err() {
+                        return Err(format!(
+                            "Integer value expected for key attribute [sort] in format [{trimmed_fmt}]."
+                        ));
+                    }
+                }
+                "width" | "wrap" => {
+                    if v_unq.parse::<usize>().is_err() {
+                        return Err(format!(
+                            "Non-negative integer value expected for key attribute [{k}] in format [{trimmed_fmt}]."
+                        ));
+                    }
+                }
+                _ => {
+                    return Err(format!(
+                        "Unknown key attribute [{k}] in format [{trimmed_fmt}]."
+                    ));
+                }
+            }
+        } else {
+            match attr {
+                "optional" | "reverse" | "no-reverse" | "wrap" => {}
+                _ => {
+                    return Err(format!(
+                        "Unknown key attribute [{attr}] in format [{trimmed_fmt}]."
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 use serde_json::Value;
 
 #[derive(Debug, Clone, Default)]
@@ -167,6 +248,7 @@ fn validate_format_depth(fmt: &str, depth: usize) -> Result<(), String> {
         }
         if parsed_name != "multi" {
             for raw_col in &raw_cols {
+                validate_key_attributes(raw_col, trimmed)?;
                 let expr_part = projection::split_top_level(raw_col, ':')
                     .into_iter()
                     .next()
@@ -1032,6 +1114,18 @@ fn render_items_depth(
     }
 
     let (kind, attrs, inner, key_only, _) = parse_format_expr_with_key_only(fmt);
+    let is_disabled = attrs
+        .iter()
+        .rev()
+        .find_map(|a| match a.as_str() {
+            "disable" => Some(true),
+            "no-disable" => Some(false),
+            _ => None,
+        })
+        .unwrap_or(false);
+    if is_disabled {
+        return String::new();
+    }
     let no_transforms = attrs
         .iter()
         .rev()
@@ -1040,7 +1134,7 @@ fn render_items_depth(
             "transforms" => Some(false),
             _ => None,
         })
-        .unwrap_or(false);
+        .unwrap_or(kind == "get");
     let json_decode = attrs
         .iter()
         .rev()
@@ -1056,13 +1150,22 @@ fn render_items_depth(
     } else {
         None
     };
-    // Apply key-only `:sort=N:reverse` modifiers (`format:(key:sort=1:reverse)`)
+    // Apply key-only `:sort=N:reverse` modifiers (`table:(key:sort=1:reverse)`).
+    // Match upstream Calliope: key-only sort attributes only take effect on `table`
+    // formats and only for keys projected in the table.
     let mut eff_sort_by: Vec<String> = sort_by.to_vec();
-    if !key_only.is_empty() {
+    if kind == "table" && !key_only.is_empty() && !inner.is_empty() {
+        let projected_cols = projection::parse_columns(&inner);
         let mut ko_sorts: Vec<(usize, String, bool)> = projection::parse_columns(&key_only)
             .into_iter()
             .filter_map(|c| {
                 if c.key.is_empty() {
+                    return None;
+                }
+                let is_projected = projected_cols
+                    .iter()
+                    .any(|pc| pc.key == c.key || pc.alias.as_deref() == Some(c.key.as_str()));
+                if !is_projected {
                     return None;
                 }
                 if let Some(ord) = c.sort_order {
@@ -1176,7 +1279,14 @@ fn render_items_depth(
                 && !body.is_empty()
             {
                 if body.starts_with("---\n") {
-                    format!("%YAML {ver}\n{body}")
+                    let mut out = String::new();
+                    for (idx, line) in body.split_inclusive('\n').enumerate() {
+                        if line == "---\n" || (idx == 0 && line.starts_with("---")) {
+                            out.push_str(&format!("%YAML {ver}\n"));
+                        }
+                        out.push_str(line);
+                    }
+                    out
                 } else {
                     format!("%YAML {ver}\n---\n{body}")
                 }
@@ -1304,7 +1414,10 @@ fn shell_quote_config_value(s: &str) -> String {
     if !s.is_empty()
         && s.bytes().all(|b| {
             b.is_ascii_alphanumeric()
-                || matches!(b, b'_' | b'-' | b'.' | b'/' | b':' | b'@' | b'+' | b'%')
+                || matches!(
+                    b,
+                    b'_' | b'-' | b'.' | b'/' | b':' | b'@' | b'+' | b'%' | b',' | b'='
+                )
         })
     {
         s.to_string()
@@ -1313,16 +1426,12 @@ fn shell_quote_config_value(s: &str) -> String {
     }
 }
 
-fn sanitize_shell_var_name(name: &str) -> String {
-    name.chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect()
+fn format_config_env_name(section_prefix: &str, key: &str) -> String {
+    if section_prefix.is_empty() {
+        key.to_string()
+    } else {
+        format!("{}_{key}", section_prefix.replace('.', "_"))
+    }
 }
 
 fn render_config(items: &[Value], attrs: &[String]) -> String {
@@ -1363,7 +1472,7 @@ fn render_config(items: &[Value], attrs: &[String]) -> String {
             out.push_str(&format!("[{section_prefix}]\n"));
         }
         for (idx, elem) in arr.iter().enumerate() {
-            let env_name = sanitize_shell_var_name(&format!("{section_prefix}_I{idx}"));
+            let env_name = format_config_env_name(section_prefix, &format!("I{idx}"));
             match elem {
                 Value::Object(sub) => {
                     let next = if section_prefix.is_empty() {
@@ -1438,11 +1547,7 @@ fn render_config(items: &[Value], attrs: &[String]) -> String {
                         emit_config_array(arr, &next_prefix, is_export, is_unset, out);
                     }
                     Value::Null => {
-                        let env_name = if section_prefix.is_empty() {
-                            sanitize_shell_var_name(k)
-                        } else {
-                            sanitize_shell_var_name(&format!("{section_prefix}_{k}"))
-                        };
+                        let env_name = format_config_env_name(section_prefix, k);
                         if is_export {
                             out.push_str(&format!("{env_name} (unset)\n"));
                         } else {
@@ -1450,11 +1555,7 @@ fn render_config(items: &[Value], attrs: &[String]) -> String {
                         }
                     }
                     other => {
-                        let env_name = if section_prefix.is_empty() {
-                            sanitize_shell_var_name(k)
-                        } else {
-                            sanitize_shell_var_name(&format!("{section_prefix}_{k}"))
-                        };
+                        let env_name = format_config_env_name(section_prefix, k);
                         if is_export {
                             let val =
                                 shell_quote_config_value(&projection::scalar_to_string(other));
@@ -1482,11 +1583,7 @@ fn render_config(items: &[Value], attrs: &[String]) -> String {
             }
             for k in scalar_keys {
                 let v = &map[k];
-                let env_name = if section_prefix.is_empty() {
-                    sanitize_shell_var_name(k)
-                } else {
-                    sanitize_shell_var_name(&format!("{section_prefix}_{k}"))
-                };
+                let env_name = format_config_env_name(section_prefix, k);
                 match v {
                     Value::Null => {
                         if is_export {
@@ -2053,6 +2150,10 @@ fn render_flattened_projected(
         }
         triples.sort_by(|a, b| a.0.cmp(&b.0));
         if triples.is_empty() {
+            if is_list {
+                out.push_str("---\n");
+            }
+            out.push_str(&format!("{sep}None\n"));
             continue;
         }
         if is_list {
@@ -2623,11 +2724,35 @@ fn render_table(
 
     let mut out = String::new();
 
+    if is_screen_reader_enabled() {
+        if let Some(ref t) = title {
+            out.push_str(t);
+            out.push_str("\n\n");
+        }
+        for (row_pos, (orig_idx, row)) in rows.iter().enumerate() {
+            if row_pos > 0 {
+                out.push('\n');
+            }
+            for (i, cell) in row.iter().enumerate() {
+                if no_heading {
+                    out.push_str(cell);
+                    out.push('\n');
+                } else {
+                    out.push_str(&format!("{}: {}\n", cols[i].label, cell));
+                }
+            }
+            if !subformat_cols.is_empty() {
+                render_row_subformats(&items[*orig_idx], &mut out);
+            }
+        }
+        return out;
+    }
+
     if boxed {
         if let Some(ref t) = title {
             let sum_w: usize = widths.iter().sum();
             let tw = t.chars().count();
-            if sum_w < tw && !widths.is_empty() {
+            if sum_w < tw && !widths.is_empty() && !has_any_wrap {
                 let extra = tw.div_ceil(widths.len());
                 for w in &mut widths {
                     *w += extra;
@@ -2756,7 +2881,7 @@ fn render_table(
     if let Some(t) = title {
         let sum_w: usize = widths.iter().sum();
         let tw = t.chars().count();
-        if sum_w < tw && !widths.is_empty() {
+        if sum_w < tw && !widths.is_empty() && !has_any_wrap {
             let extra = tw.div_ceil(widths.len());
             for w in &mut widths {
                 *w += extra;
@@ -3086,8 +3211,6 @@ fn csv_escape(s: &str, sep: &str, delim: &str, term: &str) -> String {
         || (!delim.is_empty() && s.contains(delim))
         || (!term.is_empty() && s.contains(term))
         || s.contains('"')
-        || s.contains('\n')
-        || s.contains('\r')
         || s.chars().next().is_some_and(|c| c.is_whitespace())
         || s.chars().last().is_some_and(|c| c.is_whitespace());
     if needs_quote {
@@ -3107,7 +3230,15 @@ fn render_bullet_list(items: &[Value], attrs: &[String], inner: &str) -> String 
             .collect()
     };
     let title = extract_attr_value(attrs, "title");
-    let always_title = attrs.iter().any(|a| a.trim() == "always-display-title");
+    let always_title = attrs
+        .iter()
+        .rev()
+        .find_map(|a| match a.trim() {
+            "always-display-title" => Some(true),
+            "no-always-display-title" => Some(false),
+            _ => None,
+        })
+        .unwrap_or(false);
     let compact = attrs
         .iter()
         .rev()
@@ -3464,7 +3595,7 @@ pub fn sort_json_keys(val: &Value) -> Value {
 }
 
 fn escape_flattened_value(s: &str) -> String {
-    let needs_quote = s.contains(['\n', '\r', '\t', '\x0c'])
+    let needs_quote = s.contains('\n')
         || s.chars().next().is_some_and(|c| c.is_whitespace())
         || s.chars().last().is_some_and(|c| c.is_whitespace());
     if !needs_quote {
