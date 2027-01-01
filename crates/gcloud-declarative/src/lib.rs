@@ -69,6 +69,23 @@ pub fn execute_declarative(
     } else {
         gcloud_registry::ReleaseTrack::Ga
     };
+    // R28-S2-13: Honor YAML `deprecate:` metadata (`is_removed`, `warning`, `error`).
+    if spec.deprecate_is_removed {
+        let msg = spec
+            .deprecate_error
+            .clone()
+            .unwrap_or_else(|| "This command has been removed.".to_string());
+        return Err(GcloudError::CommandError {
+            command: ctx.command_dot_path.clone(),
+            message: msg,
+        });
+    }
+    if let Some(ref warn) = spec.deprecate_warning
+        && !warn.is_empty()
+        && ctx.user_output_enabled()
+    {
+        eprintln!("WARNING: {warn}");
+    }
     let mut effective_collection: &str = spec
         .track_collections
         .get(&active_track)
@@ -838,8 +855,10 @@ pub fn execute_declarative(
         // Validate dict / `arg_object_map` / `__update_map__` syntax (and GCP label key/value
         // constraints on `labels`/`update-labels`) BEFORE auth / network I/O.
         let is_arg_object_map = param.param_type == "arg_object_map";
+        let is_dict_allow_key_only = param.param_type == "dict_allow_key_only";
         let is_label_map_flag = matches!(param.arg_name.as_str(), "labels" | "update-labels");
         if (is_arg_object_map
+            || is_dict_allow_key_only
             || param.param_type == "dict"
             || param.api_field.starts_with("__update_map__")
             || param.api_field.ends_with(".additionalProperties")
@@ -853,7 +872,12 @@ pub fn execute_declarative(
                 let parsed_entries = if is_arg_object_map {
                     parse_arg_object_map_entries(&ctx.command_dot_path, &param.arg_name, raw)?
                 } else {
-                    validate_dict_arg_value(&ctx.command_dot_path, &param.arg_name, raw)?;
+                    validate_dict_arg_value_opts(
+                        &ctx.command_dot_path,
+                        &param.arg_name,
+                        raw,
+                        is_dict_allow_key_only,
+                    )?;
                     parse_dict_entries_raw(raw)
                 };
                 if is_label_map_flag {
@@ -958,7 +982,27 @@ pub fn execute_declarative(
                 }
             }
         }
-        if is_file_contents_param(&param.param_type) {
+        if param.param_type.contains("PemCertificatesFilesList") {
+            let delim = if param.param_type.contains("Semicolon") {
+                ';'
+            } else {
+                ','
+            };
+            let mut certs = Vec::new();
+            for raw in &all_vals {
+                for raw_path in raw.split(delim).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                    let bytes =
+                        read_file_or_stdin(raw_path).map_err(|e| GcloudError::InvalidArgument {
+                            command: ctx.command_dot_path.clone(),
+                            flag: flag_label.clone(),
+                            message: format!("Unable to read file [{raw_path}]: {e}"),
+                        })?;
+                    let pem = String::from_utf8_lossy(&bytes).trim().to_string();
+                    certs.push(serde_json::json!({ "pemCertificate": pem }));
+                }
+            }
+            precomputed_param_values.insert(param.arg_name.clone(), Value::Array(certs));
+        } else if is_file_contents_param(&param.param_type) {
             let is_binary = param.param_type.contains("binary=True")
                 || param.param_type.contains("binary=true");
             let is_yaml = param.param_type.contains("YAML") || param.param_type.contains("yaml");
@@ -2116,6 +2160,7 @@ pub fn execute_declarative(
             continue;
         }
         let is_dict_field = param.param_type == "dict"
+            || param.param_type == "dict_allow_key_only"
             || param.param_type == "arg_object_map"
             || param.api_field.ends_with(".additionalProperties")
             || matches!(param.arg_name.as_str(), "labels" | "update-labels");
@@ -2143,6 +2188,10 @@ pub fn execute_declarative(
                     for entry in split_gcloud_list_value(raw) {
                         if let Some((k, v)) = entry.split_once('=') {
                             map_obj.insert(k.trim().to_string(), Value::String(v.to_string()));
+                        } else if param.param_type == "dict_allow_key_only"
+                            && !entry.trim().is_empty()
+                        {
+                            map_obj.insert(entry.trim().to_string(), Value::String(String::new()));
                         }
                     }
                 }
@@ -3262,6 +3311,17 @@ pub fn execute_declarative(
                 return Err(format_api_error(&ctx.command_dot_path, &sresp));
             }
             let out_json = sresp.json()?;
+            if ctx.user_output_enabled() {
+                let kind = declarative_display_kind(res_spec.as_ref(), effective_collection);
+                let rname = declarative_display_name(args, &path_vars, &out_json);
+                if !rname.is_empty() {
+                    if kind.is_empty() {
+                        eprintln!("Updated IAM policy for [{rname}].");
+                    } else {
+                        eprintln!("Updated IAM policy for {kind} [{rname}].");
+                    }
+                }
+            }
             return Ok(format_single(&out_json, &disp));
         }
     }
@@ -3447,13 +3507,16 @@ pub fn execute_declarative(
                 message: format!("Code: [{code}] Message: [{msg}]"),
             });
         }
-        // Poll Long-Running Operation (`async_collection`) until `done: true` or `status: "DONE"`
-        // (Compute/SQL operations) unless `--async` was set.
+        // Poll Long-Running Operation (`async_collection` or `WAIT`) until `done: true` or
+        // `status: "DONE"` (Compute/SQL operations) unless `--async` was set.
         let effective_async_coll = spec
             .track_async_collections
             .get(&active_track)
             .or(spec.async_collection.as_ref());
-        if effective_async_coll.is_some() && !args.bool_flag("async") {
+        let is_wait_cmd = spec.command_type.as_deref() == Some("WAIT");
+        let sync_lro_polled =
+            (effective_async_coll.is_some() || is_wait_cmd) && !args.bool_flag("async");
+        if sync_lro_polled {
             let is_lro_done = |v: &Value| -> bool {
                 v.get("done").and_then(|d| d.as_bool()) == Some(true)
                     || v.get("status")
@@ -3488,6 +3551,20 @@ pub fn execute_declarative(
                         .filter(|s| !s.is_empty())
                 })
                 .map(|s| s.to_string());
+            if !is_wait_cmd && ctx.user_output_enabled() {
+                let rname = declarative_display_name(args, &path_vars, &json);
+                let action_verb = match spec.command_type.as_deref() {
+                    Some("CREATE") => "Create request issued",
+                    Some("DELETE") => "Delete request issued",
+                    Some("UPDATE") => "Update request issued",
+                    _ => "Request issued",
+                };
+                if !rname.is_empty() {
+                    eprintln!("{action_verb} for: [{rname}]");
+                } else {
+                    eprintln!("{action_verb}");
+                }
+            }
             if is_lro_done(&json) {
                 if let Some(msg) = extract_lro_err(&json) {
                     return Err(GcloudError::CommandError {
@@ -3520,11 +3597,25 @@ pub fn execute_declarative(
                     json = sub;
                 }
             } else if let Some(op_name) = raw_op_target {
+                // R28-S2-8: Honor YAML `async.method` (e.g. `wait` -> `POST .../wait`) and `async.api_version`.
+                let poll_method_name = spec.async_method.as_deref().unwrap_or("get");
+                let mut poll_http_method: String = if poll_method_name.eq_ignore_ascii_case("wait")
+                {
+                    "POST".to_string()
+                } else {
+                    "GET".to_string()
+                };
                 let poll_url = if op_name.starts_with("http://") || op_name.starts_with("https://")
                 {
                     let mut parsed =
                         validate_lro_poll_origin(&ctx.command_dot_path, &base, &op_name)?;
                     parsed.set_fragment(None);
+                    if poll_method_name.eq_ignore_ascii_case("wait")
+                        && !parsed.path().ends_with("/wait")
+                    {
+                        let new_path = format!("{}/wait", parsed.path().trim_end_matches('/'));
+                        parsed.set_path(&new_path);
+                    }
                     let has_alt = parsed.query_pairs().any(|(k, _)| k == "alt");
                     if !has_alt {
                         parsed.query_pairs_mut().append_pair("alt", "json");
@@ -3532,17 +3623,19 @@ pub fn execute_declarative(
                     parsed.to_string()
                 } else {
                     let trimmed_op = op_name.trim_start_matches('/');
-                    let coll_poll_url = if !trimmed_op.contains('/')
+                    let coll_poll = if !trimmed_op.contains('/')
                         && let Some(ac) = effective_async_coll
                         && let Some((ac_api_name, ac_rest)) = ac.split_once('.')
                     {
-                        let ac_api = if ac_api_name == api.name {
+                        let ac_api = if ac_api_name == api.name && spec.async_api_version.is_none()
+                        {
                             Some(api.clone())
                         } else {
-                            registry.get_api(ac_api_name, None)
+                            registry.get_api(ac_api_name, spec.async_api_version.as_deref())
                         };
                         ac_api.and_then(|target_api| {
-                            let m = find_method(&target_api, ac, ac_rest, "get")?;
+                            let m = find_method(&target_api, ac, ac_rest, poll_method_name)
+                                .or_else(|| find_method(&target_api, ac, ac_rest, "get"))?;
                             let tpl = m.flat_path.as_deref().unwrap_or(&m.relative_path);
                             let ac_base = resolve_api_base_preserving_path(
                                 ctx,
@@ -3560,24 +3653,33 @@ pub fn execute_declarative(
                             }
                             let rendered_path =
                                 substitute_path_template(ctx, tpl, &vars, args, None).ok()?;
-                            Some(format!(
-                                "{}?alt=json",
-                                join_declarative_url(&ac_base, &rendered_path)
+                            Some((
+                                m.http_method.clone(),
+                                format!(
+                                    "{}?alt=json",
+                                    join_declarative_url(&ac_base, &rendered_path)
+                                ),
                             ))
                         })
                     } else {
                         None
                     };
-                    if let Some(u) = coll_poll_url {
+                    if let Some((hm, u)) = coll_poll {
+                        poll_http_method = hm;
                         u
                     } else {
                         let safe_op = gcloud_http::encode_resource_path(trimmed_op)?;
                         let ver_prefix = format!("{}/", api.version);
-                        let poll_path = if safe_op.starts_with(&ver_prefix) {
+                        let mut poll_path = if safe_op.starts_with(&ver_prefix) {
                             safe_op
                         } else {
                             format!("{ver_prefix}{safe_op}")
                         };
+                        if poll_method_name.eq_ignore_ascii_case("wait")
+                            && !poll_path.ends_with("/wait")
+                        {
+                            poll_path.push_str("/wait");
+                        }
                         format!("{}?alt=json", join_declarative_url(&base, &poll_path))
                     }
                 };
@@ -3587,7 +3689,7 @@ pub fn execute_declarative(
                     std::thread::sleep(std::time::Duration::from_millis(wait_ms));
                     let presp = http.api_request(
                         ctx,
-                        "GET",
+                        &poll_http_method,
                         &poll_url,
                         Some(&token),
                         None,
@@ -3666,6 +3768,7 @@ pub fn execute_declarative(
             let action_verb = match spec.command_type.as_deref() {
                 Some("CREATE") => "Create request issued",
                 Some("DELETE") => "Delete request issued",
+                Some("UPDATE") => "Update request issued",
                 _ => "Request issued",
             };
             if !res_name.is_empty() {
@@ -3675,6 +3778,44 @@ pub fn execute_declarative(
             }
             if let Some(op_name) = json.get("name").and_then(|v| v.as_str()) {
                 eprintln!("Check operation [{op_name}] for status.");
+            }
+        } else if ctx.user_output_enabled() {
+            // R28-S2-14: Emit standard Calliope lifecycle notices on stderr for synchronous
+            // CREATE / DELETE / UPDATE / SET_IAM_POLICY commands.
+            let kind = declarative_display_kind(res_spec.as_ref(), effective_collection);
+            let rname = declarative_display_name(args, &path_vars, &json);
+            if !rname.is_empty() {
+                match spec.command_type.as_deref() {
+                    Some("CREATE") => {
+                        if kind.is_empty() {
+                            eprintln!("Created [{rname}].");
+                        } else {
+                            eprintln!("Created {kind} [{rname}].");
+                        }
+                    }
+                    Some("DELETE") => {
+                        if kind.is_empty() {
+                            eprintln!("Deleted [{rname}].");
+                        } else {
+                            eprintln!("Deleted {kind} [{rname}].");
+                        }
+                    }
+                    Some("UPDATE") => {
+                        if kind.is_empty() {
+                            eprintln!("Updated [{rname}].");
+                        } else {
+                            eprintln!("Updated {kind} [{rname}].");
+                        }
+                    }
+                    Some("SET_IAM_POLICY") => {
+                        if kind.is_empty() {
+                            eprintln!("Updated IAM policy for [{rname}].");
+                        } else {
+                            eprintln!("Updated IAM policy for {kind} [{rname}].");
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
         // R19-S2-9 + R26-S2-15: Declarative `EXPORT` always serializes strictly as YAML
@@ -4033,7 +4174,63 @@ fn encode_reserved_path(s: &str) -> Result<String> {
     gcloud_http::encode_resource_path(s)
 }
 
+fn declarative_display_kind(res_spec: Option<&ResourceSpec>, collection: &str) -> String {
+    if let Some(rs) = res_spec
+        && !rs.name.is_empty()
+    {
+        return rs.name.clone();
+    }
+    let leaf = collection.rsplit('.').next().unwrap_or("");
+    if leaf.is_empty() {
+        return String::new();
+    }
+    english_singularize_flag(leaf)
+}
+
+fn declarative_display_name(
+    args: &ParsedCmdArgs,
+    path_vars: &BTreeMap<String, String>,
+    json: &Value,
+) -> String {
+    if let Some(pos) = args.positionals.first().filter(|s| !s.is_empty()) {
+        return pos.rsplit('/').next().unwrap_or(pos).to_string();
+    }
+    if let Some(n) = json
+        .get("name")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        return n.rsplit('/').next().unwrap_or(n).to_string();
+    }
+    for (k, v) in path_vars.iter().rev() {
+        if !matches!(
+            k.as_str(),
+            "project"
+                | "projectsId"
+                | "location"
+                | "locationsId"
+                | "region"
+                | "regionsId"
+                | "zone"
+                | "zonesId"
+        ) && !v.is_empty()
+        {
+            return v.rsplit('/').next().unwrap_or(v).to_string();
+        }
+    }
+    String::new()
+}
+
 fn validate_dict_arg_value(command: &str, flag_name: &str, raw: &str) -> Result<()> {
+    validate_dict_arg_value_opts(command, flag_name, raw, false)
+}
+
+fn validate_dict_arg_value_opts(
+    command: &str,
+    flag_name: &str,
+    raw: &str,
+    allow_key_only: bool,
+) -> Result<()> {
     if raw.is_empty() {
         return Ok(());
     }
@@ -4050,6 +4247,7 @@ fn validate_dict_arg_value(command: &str, flag_name: &str, raw: &str) -> Result<
             });
         }
         match pair.split_once('=') {
+            None if allow_key_only => {}
             None => {
                 return Err(GcloudError::InvalidArgument {
                     command: command.to_string(),
@@ -4347,9 +4545,16 @@ fn parse_gcloud_arg_object(raw: &str, repeated: bool) -> std::result::Result<Val
         if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
             return Ok(v);
         }
-        // Try gcloud brace syntax `{k=v,...}` or `[{k=v},...]`
-        let parsed = parse_gcloud_obj_expr(trimmed)?;
-        return Ok(parsed);
+        // Try gcloud brace syntax `{k=v,...}` or `[{k=v},...]`, then YAML flow syntax `{k: v}`.
+        match parse_gcloud_obj_expr(trimmed) {
+            Ok(parsed) => return Ok(parsed),
+            Err(err) => {
+                if let Some(yaml_v) = try_parse_yaml_flow_object(trimmed) {
+                    return Ok(yaml_v);
+                }
+                return Err(err);
+            }
+        }
     }
     let (delim, body) = if let Some(rest) = trimmed.strip_prefix('^')
         && let Some(end) = rest.find('^')
@@ -4460,6 +4665,18 @@ fn split_top_level_str(s: &str, delim: &str) -> Vec<String> {
     out
 }
 
+fn try_parse_yaml_flow_object(s: &str) -> Option<Value> {
+    if !s.contains(':') {
+        return None;
+    }
+    let val = serde_yaml_ng::from_str::<Value>(s).ok()?;
+    if matches!(val, Value::Object(_) | Value::Array(_)) {
+        Some(val)
+    } else {
+        None
+    }
+}
+
 fn parse_gcloud_obj_expr(raw: &str) -> std::result::Result<Value, String> {
     let s = raw.trim();
     if s.is_empty() {
@@ -4481,6 +4698,9 @@ fn parse_gcloud_obj_expr(raw: &str) -> std::result::Result<Value, String> {
                     continue;
                 }
                 let Some(eq_idx) = find_top_level_char(p, '=') else {
+                    if let Some(yv) = try_parse_yaml_flow_object(s) {
+                        return Ok(yv);
+                    }
                     return Err(format!("Invalid object entry '{p}': expected key=value."));
                 };
                 let k = p[..eq_idx].trim();
@@ -4503,7 +4723,15 @@ fn parse_gcloud_obj_expr(raw: &str) -> std::result::Result<Value, String> {
             for part in split_top_level(inner, ',') {
                 let p = part.trim();
                 if !p.is_empty() {
-                    arr.push(parse_gcloud_obj_expr(p)?);
+                    match parse_gcloud_obj_expr(p) {
+                        Ok(v) => arr.push(v),
+                        Err(e) => {
+                            if let Some(yv) = try_parse_yaml_flow_object(s) {
+                                return Ok(yv);
+                            }
+                            return Err(e);
+                        }
+                    }
                 }
             }
         }

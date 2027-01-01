@@ -1030,7 +1030,7 @@ pub fn dispatch_composer(
     sub: &[&str],
     args: &ParsedCmdArgs,
 ) -> Result<Option<CommandOutput>> {
-    let api_ver = crate::api_version_for_track(ctx, "v1", "v1beta1", "v1beta1");
+    let api_ver = crate::api_version_for_track(ctx, "v1", "v1beta1", "v1alpha2");
     match sub {
         ["environments", "list"] => {
             let locs_raw = args

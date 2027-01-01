@@ -165,6 +165,11 @@ pub fn run_gsutil(args: &[String]) -> i32 {
     while i < args.len() {
         let a = &args[i];
         if !seen_sub && a.starts_with('-') && a != "--help" {
+            if a == "--" {
+                seen_sub = true;
+                i += 1;
+                continue;
+            }
             if a == "--version" {
                 sub_args.push("version".to_string());
                 seen_sub = true;
@@ -183,6 +188,10 @@ pub fn run_gsutil(args: &[String]) -> i32 {
                 match ch {
                     'q' => quiet = true,
                     'm' | 'd' | 'D' => {}
+                    '?' => {
+                        print!("{}", gsutil_help_text(None));
+                        return 0;
+                    }
                     'v' => {
                         sub_args.push("version".to_string());
                         seen_sub = true;
@@ -1421,10 +1430,13 @@ fn execute_gsutil(
             }
             Ok(out)
         }
-        "cp" => {
+        "cp" | "mv" => {
             // Upstream CP_SUB_ARGS = 'a:AcDeIL:MNnpPrRs:tUvz:Zj:J'
+            // `mv` shares the exact same parser & per-item copy-then-delete semantics (always
+            // implies `-r`, forbids moving a source bucket, and never deletes skipped `-n` items).
+            let is_mv = sub == "mv";
             let cp_val_flags = ["-a", "-L", "-s", "-z", "-j"];
-            let mut cp_recursive = false;
+            let mut cp_recursive = is_mv;
             let mut cp_no_clobber = false;
             let mut cp_storage_class: Option<String> = None;
             let mut cp_predefined_acl: Option<String> = None;
@@ -1460,7 +1472,7 @@ fn execute_gsutil(
                 }
                 if a.starts_with("--") {
                     return Err(gcloud_core::GcloudError::Message(format!(
-                        "CommandException: Incorrect option(s) specified: '{a}' for cp command."
+                        "CommandException: Incorrect option(s) specified: '{a}' for {sub} command."
                     )));
                 }
                 let chars: Vec<char> = a[1..].chars().collect();
@@ -1492,7 +1504,7 @@ fn execute_gsutil(
                         | 'Z' | 'J' => {}
                         _ => {
                             return Err(gcloud_core::GcloudError::Message(format!(
-                                "CommandException: Incorrect option(s) specified: '-{ch}' for cp command."
+                                "CommandException: Incorrect option(s) specified: '-{ch}' for {sub} command."
                             )));
                         }
                     }
@@ -1500,12 +1512,30 @@ fn execute_gsutil(
                 ci += 1;
             }
             if pos.len() < 2 {
-                return Err(gcloud_core::GcloudError::Message(
-                    "Usage: gsutil cp <src>... <dst>".into(),
-                ));
+                return Err(gcloud_core::GcloudError::Message(format!(
+                    "Usage: gsutil {sub} <src>... <dst>"
+                )));
             }
             let dst = *pos.last().unwrap();
             let sources = &pos[..pos.len() - 1];
+            if cp_storage_class.is_some() && !dst.starts_with("gs://") {
+                return Err(gcloud_core::GcloudError::Message(
+                    "CommandException: Cannot specify storage class for a non-cloud destination."
+                        .into(),
+                ));
+            }
+            if is_mv {
+                for &src in sources {
+                    if src.starts_with("gs://") {
+                        let (_, sobj) = strip_gs_preserve_slash(src);
+                        if sobj.is_none() {
+                            return Err(gcloud_core::GcloudError::Message(format!(
+                                "CommandException: Moving a bucket ({src}) is not supported."
+                            )));
+                        }
+                    }
+                }
+            }
             if sources.len() > 1
                 && !dst.starts_with("gs://")
                 && dst != "-"
@@ -1515,7 +1545,7 @@ fn execute_gsutil(
                     "CommandException: Destination URL must name a directory when copying multiple sources ({dst})."
                 )));
             }
-            // R25-S4-12: Pure local-to-local `gsutil cp` must work without requiring GCS auth.
+            // R25-S4-12: Pure local-to-local `gsutil cp`/`mv` must work without requiring GCS auth.
             let needs_gcs =
                 dst.starts_with("gs://") || sources.iter().any(|s| s.starts_with("gs://"));
             if !needs_gcs {
@@ -1556,6 +1586,7 @@ fn execute_gsutil(
                             src_path,
                             std::path::Path::new(dst),
                             cp_no_clobber,
+                            is_mv,
                         )?;
                     } else if dst == "-" {
                         let data = std::fs::read(src_path)?;
@@ -1573,6 +1604,7 @@ fn execute_gsutil(
                             dst_path.to_path_buf()
                         };
                         if cp_no_clobber && final_dst.exists() {
+                            // Never delete source when `-n` skipped the copy!
                             continue;
                         }
                         if let Some(parent) =
@@ -1580,7 +1612,16 @@ fn execute_gsutil(
                         {
                             std::fs::create_dir_all(parent)?;
                         }
-                        std::fs::copy(src_path, &final_dst)?;
+                        let same_file = matches!(
+                            (src_path.canonicalize(), final_dst.canonicalize()),
+                            (Ok(cs), Ok(cd)) if cs == cd
+                        );
+                        if !same_file {
+                            std::fs::copy(src_path, &final_dst)?;
+                            if is_mv {
+                                std::fs::remove_file(src_path)?;
+                            }
+                        }
                     }
                 }
                 return Ok(stdout_bytes);
@@ -1768,6 +1809,7 @@ fn execute_gsutil(
                         };
                         let enc_do = encode_gs_object(&dst_obj_name)?;
                         let mut rewrite_token: Option<String> = None;
+                        let mut skipped_no_clobber = false;
                         for _step in 0..10_000usize {
                             let mut q: Vec<(&str, &str)> = vec![("alt", "json")];
                             if let Some(ref g) = src_gen {
@@ -1801,10 +1843,11 @@ fn execute_gsutil(
                                 None,
                             )?;
                             if cp_no_clobber && resp.status == 412 {
+                                skipped_no_clobber = true;
                                 break;
                             }
                             if !resp.is_success() {
-                                return Err(format_api_error("gsutil.cp", &resp));
+                                return Err(format_api_error(&format!("gsutil.{sub}"), &resp));
                             }
                             let val = resp.json()?;
                             if val.get("done").and_then(|v| v.as_bool()).unwrap_or(true) {
@@ -1813,6 +1856,22 @@ fn execute_gsutil(
                             match val.get("rewriteToken").and_then(|v| v.as_str()) {
                                 Some(rt) if !rt.is_empty() => rewrite_token = Some(rt.to_string()),
                                 _ => break,
+                            }
+                        }
+                        if is_mv && !skipped_no_clobber && !(sb == db && so == dst_obj_name) {
+                            let mut dq = vec![("alt", "json")];
+                            if let Some(ref g) = src_gen {
+                                dq.push(("generation", g.as_str()));
+                            }
+                            let durl = format!(
+                                "{}?{}",
+                                join_gcs_url(&base, &format!("storage/v1/b/{enc_sb}/o/{enc_so}")),
+                                build_query_string(&dq)
+                            );
+                            let dresp =
+                                http.api_request(ctx, "DELETE", &durl, Some(&tok), None, None)?;
+                            if !dresp.is_success() {
+                                return Err(format_api_error("gsutil.mv", &dresp));
                             }
                         }
                     }
@@ -1891,6 +1950,22 @@ fn execute_gsutil(
                                 std::fs::create_dir_all(parent)?;
                             }
                             std::fs::write(target_path, &resp.body)?;
+                            if is_mv {
+                                let mut dq = vec![("alt", "json")];
+                                if let Some(ref g) = obj_gen {
+                                    dq.push(("generation", g.as_str()));
+                                }
+                                let durl = format!(
+                                    "{}?{}",
+                                    join_gcs_url(&base, &format!("storage/v1/b/{enc_b}/o/{enc}")),
+                                    build_query_string(&dq)
+                                );
+                                let dresp =
+                                    http.api_request(ctx, "DELETE", &durl, Some(&tok), None, None)?;
+                                if !dresp.is_success() {
+                                    return Err(format_api_error("gsutil.mv", &dresp));
+                                }
+                            }
                         }
                     }
                 } else if !src.starts_with("gs://") && dst.starts_with("gs://") {
@@ -2011,14 +2086,14 @@ fn execute_gsutil(
                                 _ => "application/octet-stream",
                             })
                             .unwrap_or("application/octet-stream");
-                        let data = match file_path_opt {
+                        let data = match file_path_opt.as_ref() {
                             None => {
                                 use std::io::Read;
                                 let mut buf = Vec::new();
                                 std::io::stdin().read_to_end(&mut buf)?;
                                 buf
                             }
-                            Some(fp) => std::fs::read(&fp)?,
+                            Some(fp) => std::fs::read(fp)?,
                         };
                         let ct = global_headers
                             .iter()
@@ -2170,7 +2245,10 @@ fn execute_gsutil(
                             continue;
                         }
                         if !resp.is_success() {
-                            return Err(format_api_error("gsutil.cp", &resp));
+                            return Err(format_api_error(&format!("gsutil.{sub}"), &resp));
+                        }
+                        if is_mv && let Some(ref fp) = file_path_opt {
+                            let _ = std::fs::remove_file(fp);
                         }
                     }
                 } else {
@@ -3361,77 +3439,25 @@ fn execute_gsutil(
             }
             Ok(out.into_bytes())
         }
-        "mv" => {
-            // Upstream `gslib/commands/mv.py:88,96`: `mv` always implies `-r` on both cp and rm.
-            let mut cp_args = vec!["cp".to_string(), "-r".to_string()];
-            let mut pos_srcs: Vec<String> = Vec::new();
-            for a in args.iter().skip(1) {
-                cp_args.push(a.clone());
-                if !a.starts_with('-') {
-                    pos_srcs.push(a.clone());
-                }
-            }
-            if pos_srcs.len() < 2 {
-                return Err(gcloud_core::GcloudError::Message(
-                    "Usage: gsutil mv <src>... <dst>".into(),
-                ));
-            }
-            let dst = pos_srcs.last().cloned().unwrap_or_default();
-            let cp_out = execute_gsutil(ctx, &cp_args, global_headers, _global_opts, quiet)?;
-            for src in &pos_srcs[..pos_srcs.len() - 1] {
-                if src == &dst {
-                    continue;
-                }
-                if src.starts_with("gs://") {
-                    let rm_args = vec!["rm".to_string(), "-r".to_string(), src.clone()];
-                    let _ = execute_gsutil(ctx, &rm_args, global_headers, _global_opts, quiet)?;
-                } else {
-                    let p = std::path::Path::new(src);
-                    let dst_p = std::path::Path::new(&dst);
-                    if let (Ok(cs), Ok(cd)) = (p.canonicalize(), dst_p.canonicalize())
-                        && cs == cd
-                    {
-                        continue;
-                    }
-                    if p.is_dir() {
-                        std::fs::remove_dir_all(p)?;
-                    } else if p.exists() {
-                        std::fs::remove_file(p)?;
-                    }
-                }
-            }
-            Ok(cp_out)
-        }
         "rsync" => {
+            // Upstream `rsync.py`: `supported_sub_args='a:cCdenpPriRuUx:y:j:J'`
             let mut recursive = false;
             let mut delete_extra = false;
             let mut dry_run = false;
+            let mut use_checksums = false;
             let mut exclude_re: Option<regex::Regex> = None;
             let mut pos: Vec<&str> = Vec::new();
             let mut ri = 1usize;
+            let mut after_dd = false;
             while ri < args.len() {
                 let a = args[ri].as_str();
-                if a == "-x" {
-                    if ri + 1 >= args.len() {
-                        return Err(gcloud_core::GcloudError::Message(
-                            "CommandException: Option -x requires an argument.".into(),
-                        ));
-                    }
-                    let pat = &args[ri + 1];
-                    exclude_re = Some(regex::Regex::new(pat).map_err(|e| {
-                        gcloud_core::GcloudError::Message(format!(
-                            "CommandException: Invalid exclude regex '{pat}': {e}"
-                        ))
-                    })?);
-                    ri += 2;
+                if !after_dd && a == "--" {
+                    after_dd = true;
+                    ri += 1;
                     continue;
                 }
-                if let Some(pat) = a.strip_prefix("-x") {
-                    exclude_re = Some(regex::Regex::new(pat).map_err(|e| {
-                        gcloud_core::GcloudError::Message(format!(
-                            "CommandException: Invalid exclude regex '{pat}': {e}"
-                        ))
-                    })?);
+                if after_dd || !a.starts_with('-') || a == "-" {
+                    pos.push(a);
                     ri += 1;
                     continue;
                 }
@@ -3440,29 +3466,48 @@ fn execute_gsutil(
                         "CommandException: Incorrect option(s) specified: '{a}'."
                     )));
                 }
-                if a.starts_with('-') && a.len() > 1 {
-                    for ch in a[1..].chars() {
-                        match ch {
-                            'r' | 'R' => recursive = true,
-                            'd' => delete_extra = true,
-                            'n' => dry_run = true,
-                            'c' | 'C' | 'e' | 'j' | 'p' | 'P' | 'u' | 'U' => {}
-                            other => {
+                let chars: Vec<char> = a[1..].chars().collect();
+                for (k, &ch) in chars.iter().enumerate() {
+                    if matches!(ch, 'a' | 'j' | 'x' | 'y') {
+                        let val = if k + 1 < chars.len() {
+                            chars[k + 1..].iter().collect::<String>()
+                        } else {
+                            if ri + 1 >= args.len() {
                                 return Err(gcloud_core::GcloudError::Message(format!(
-                                    "CommandException: Incorrect option(s) specified: '-{other}'."
+                                    "CommandException: Option -{ch} requires an argument."
                                 )));
                             }
+                            ri += 1;
+                            args[ri].clone()
+                        };
+                        if ch == 'x' {
+                            exclude_re = Some(regex::Regex::new(&val).map_err(|e| {
+                                gcloud_core::GcloudError::Message(format!(
+                                    "CommandException: Invalid exclude regex '{val}': {e}"
+                                ))
+                            })?);
+                        }
+                        break;
+                    }
+                    match ch {
+                        'r' | 'R' => recursive = true,
+                        'd' => delete_extra = true,
+                        'n' => dry_run = true,
+                        'c' => use_checksums = true,
+                        'C' | 'e' | 'i' | 'J' | 'p' | 'P' | 'u' | 'U' => {}
+                        other => {
+                            return Err(gcloud_core::GcloudError::Message(format!(
+                                "CommandException: Incorrect option(s) specified: '-{other}'."
+                            )));
                         }
                     }
-                    ri += 1;
-                    continue;
                 }
-                pos.push(a);
                 ri += 1;
             }
             if pos.len() != 2 {
                 return Err(gcloud_core::GcloudError::Message(
-                    "Usage: gsutil rsync [-r] [-d] [-n] [-x <regex>] <src_url> <dst_url>".into(),
+                    "Usage: gsutil rsync [-r] [-d] [-n] [-c] [-x <regex>] <src_url> <dst_url>"
+                        .into(),
                 ));
             }
             let (src_root, dst_root) = (pos[0], pos[1]);
@@ -3474,12 +3519,15 @@ fn execute_gsutil(
                     )));
                 }
             }
-            let mut src_files: std::collections::BTreeMap<String, (String, u64)> =
+            let mut src_files: std::collections::BTreeMap<String, (String, u64, Option<String>)> =
                 std::collections::BTreeMap::new();
-            let mut dst_files: std::collections::BTreeMap<String, (String, u64)> =
+            let mut dst_files: std::collections::BTreeMap<String, (String, u64, Option<String>)> =
                 std::collections::BTreeMap::new();
             let collect_side = |root: &str,
-                                out: &mut std::collections::BTreeMap<String, (String, u64)>|
+                                out: &mut std::collections::BTreeMap<
+                String,
+                (String, u64, Option<String>),
+            >|
              -> gcloud_core::Result<()> {
                 if root.starts_with("gs://") {
                     let (b, pfx_opt) = parse_gs_url("rsync", root)?;
@@ -3533,7 +3581,11 @@ fn execute_gsutil(
                                         .and_then(|s| s.as_str())
                                         .and_then(|s| s.parse::<u64>().ok())
                                         .unwrap_or(0);
-                                    out.insert(rel.to_string(), (format!("gs://{b}/{n}"), sz));
+                                    let crc = it
+                                        .get("crc32c")
+                                        .and_then(|v| v.as_str())
+                                        .map(|s| s.to_string());
+                                    out.insert(rel.to_string(), (format!("gs://{b}/{n}"), sz, crc));
                                 }
                             }
                         }
@@ -3549,7 +3601,7 @@ fn execute_gsutil(
                 } else {
                     let p = std::path::Path::new(root);
                     if p.exists() {
-                        collect_local_dir_files(p, p, recursive, out)?;
+                        collect_local_dir_files(p, p, recursive, use_checksums, out)?;
                     }
                 }
                 if let Some(ref re) = exclude_re {
@@ -3559,8 +3611,22 @@ fn execute_gsutil(
             };
             collect_side(src_root, &mut src_files)?;
             collect_side(dst_root, &mut dst_files)?;
-            for (rel, (src_u, src_sz)) in &src_files {
-                let needs_copy = dst_files.get(rel).is_none_or(|(_, dsz)| dsz != src_sz);
+            for (rel, (src_u, src_sz, src_crc)) in &src_files {
+                let needs_copy = match dst_files.get(rel) {
+                    None => true,
+                    Some((_, dsz, dst_crc)) => {
+                        if dsz != src_sz {
+                            true
+                        } else if use_checksums {
+                            match (src_crc.as_deref(), dst_crc.as_deref()) {
+                                (Some(sc), Some(dc)) => sc != dc,
+                                _ => true,
+                            }
+                        } else {
+                            false
+                        }
+                    }
+                };
                 if needs_copy {
                     let dst_u = if dst_root.starts_with("gs://") {
                         format!("{}/{}", dst_root.trim_end_matches('/'), rel)
@@ -3579,7 +3645,7 @@ fn execute_gsutil(
                 }
             }
             if delete_extra {
-                for (rel, (dst_u, _)) in &dst_files {
+                for (rel, (dst_u, _, _)) in &dst_files {
                     if !src_files.contains_key(rel) {
                         if dry_run {
                             eprintln!("Would remove {dst_u}");
@@ -3599,8 +3665,15 @@ fn execute_gsutil(
             let mut meta_headers: Vec<(String, String)> = Vec::new();
             let mut targets: Vec<&str> = Vec::new();
             let mut si = 1usize;
+            let mut after_dd = false;
             while si < args.len() {
-                if args[si] == "-h" {
+                let a = args[si].as_str();
+                if !after_dd && a == "--" {
+                    after_dd = true;
+                    si += 1;
+                    continue;
+                }
+                if !after_dd && a == "-h" {
                     if si + 1 >= args.len() {
                         return Err(gcloud_core::GcloudError::Message(
                             "CommandException: Option -h requires an argument.".into(),
@@ -3612,13 +3685,18 @@ fn execute_gsutil(
                     si += 2;
                     continue;
                 }
-                if args[si].starts_with('-') {
+                if !after_dd && let Some(attached) = a.strip_prefix("-h") {
+                    let (k, v) = attached.split_once(':').unwrap_or((attached, ""));
+                    meta_headers.push((k.trim().to_string(), v.trim().to_string()));
+                    si += 1;
+                    continue;
+                }
+                if !after_dd && a.starts_with('-') {
                     return Err(gcloud_core::GcloudError::Message(format!(
-                        "CommandException: Incorrect option(s) specified: '{}'.",
-                        args[si]
+                        "CommandException: Incorrect option(s) specified: '{a}'."
                     )));
                 }
-                targets.push(args[si].as_str());
+                targets.push(a);
                 si += 1;
             }
             if targets.is_empty() {
@@ -3786,7 +3864,12 @@ fn execute_gsutil(
                             return Err(format_api_error(&format!("gsutil.{sub}"), &resp));
                         }
                         let v = resp.json()?;
-                        if let Some(cfg) = v.get(field) {
+                        let cfg_present = v.get(field).filter(|cfg| {
+                            !cfg.is_null()
+                                && !cfg.as_array().is_some_and(|a| a.is_empty())
+                                && !cfg.as_object().is_some_and(|m| m.is_empty())
+                        });
+                        if let Some(cfg) = cfg_present {
                             out.push_str(&format!(
                                 "{}\n",
                                 serde_json::to_string_pretty(cfg).unwrap_or_default()
@@ -3927,8 +4010,13 @@ fn execute_gsutil(
                     let mut patch = serde_json::Map::new();
                     let mut bucket_raws: Vec<String> = Vec::new();
                     let mut li = 2usize;
+                    let mut after_dd = false;
                     while li < args.len() {
-                        if args[li] == "-l" {
+                        let a = args[li].as_str();
+                        if !after_dd && a == "--" {
+                            after_dd = true;
+                            li += 1;
+                        } else if !after_dd && a == "-l" {
                             if li + 1 >= args.len() {
                                 return Err(gcloud_core::GcloudError::Message(
                                     "CommandException: Option -l requires an argument.".into(),
@@ -3942,7 +4030,15 @@ fn execute_gsutil(
                             };
                             patch.insert(k.to_string(), json!(v));
                             li += 2;
-                        } else if args[li] == "-d" {
+                        } else if !after_dd && let Some(spec) = a.strip_prefix("-l") {
+                            let Some((k, v)) = spec.split_once(':') else {
+                                return Err(gcloud_core::GcloudError::Message(format!(
+                                    "CommandException: Found incorrectly formatted option for \"gsutil label ch\": \"{spec}\". To add a label, please use the form <key>:<value>."
+                                )));
+                            };
+                            patch.insert(k.to_string(), json!(v));
+                            li += 1;
+                        } else if !after_dd && a == "-d" {
                             if li + 1 >= args.len() {
                                 return Err(gcloud_core::GcloudError::Message(
                                     "CommandException: Option -d requires an argument.".into(),
@@ -3950,15 +4046,22 @@ fn execute_gsutil(
                             }
                             patch.insert(args[li + 1].clone(), Value::Null);
                             li += 2;
-                        } else if args[li].starts_with('-') {
+                        } else if !after_dd && let Some(k) = a.strip_prefix("-d") {
+                            patch.insert(k.to_string(), Value::Null);
+                            li += 1;
+                        } else if !after_dd && a.starts_with('-') {
                             return Err(gcloud_core::GcloudError::Message(format!(
-                                "CommandException: Incorrect option(s) specified: '{}'.",
-                                args[li]
+                                "CommandException: Incorrect option(s) specified: '{a}'."
                             )));
                         } else {
-                            bucket_raws.push(args[li].clone());
+                            bucket_raws.push(a.to_string());
                             li += 1;
                         }
+                    }
+                    if patch.is_empty() {
+                        return Err(gcloud_core::GcloudError::Message(
+                            "CommandException: Please specify at least one label change with the -l or -d flags.".into(),
+                        ));
                     }
                     let buckets = parse_gs_bucket_only_urls("label", &bucket_raws)?;
                     let http = HttpClient::from_context(ctx)?;
@@ -4054,7 +4157,17 @@ fn execute_gsutil(
                         if raw_member.eq_ignore_ascii_case("allAuthenticatedUsers") {
                             return Ok("allAuthenticatedUsers".to_string());
                         }
-                        let Some((mtype_raw, mid)) = raw_member.split_once(':') else {
+                        // Upstream `gslib/utils/iam_helper.py:30-33, 241-290`: support 2-token
+                        // `deleted:user:<id>`, `deleted:serviceAccount:<id>`, `deleted:group:<id>`
+                        // as well as `principal`, `principalSet`, `principalHierarchy`.
+                        let (deleted_pfx, rest_member) = if raw_member.len() >= 8
+                            && raw_member[..8].eq_ignore_ascii_case("deleted:")
+                        {
+                            (true, &raw_member[8..])
+                        } else {
+                            (false, raw_member)
+                        };
+                        let Some((mtype_raw, mid)) = rest_member.split_once(':') else {
                             return Err(gcloud_core::GcloudError::Message(format!(
                                 "CommandException: Incorrect member type for binding {full_spec}"
                             )));
@@ -4064,18 +4177,34 @@ fn execute_gsutil(
                                 "CommandException: Incorrect binding specification \"{full_spec}\"."
                             )));
                         }
-                        let canonical_type = match mtype_raw.to_ascii_lowercase().as_str() {
-                            "user" => "user",
-                            "group" => "group",
-                            "serviceaccount" => "serviceAccount",
-                            "domain" => "domain",
-                            "projectowner" => "projectOwner",
-                            "projecteditor" => "projectEditor",
-                            "projectviewer" => "projectViewer",
-                            _ => {
-                                return Err(gcloud_core::GcloudError::Message(format!(
-                                    "CommandException: Incorrect member type for binding {full_spec}"
-                                )));
+                        let canonical_type = if deleted_pfx {
+                            match mtype_raw.to_ascii_lowercase().as_str() {
+                                "user" => "deleted:user",
+                                "group" => "deleted:group",
+                                "serviceaccount" => "deleted:serviceAccount",
+                                _ => {
+                                    return Err(gcloud_core::GcloudError::Message(format!(
+                                        "CommandException: Incorrect member type for binding {full_spec}"
+                                    )));
+                                }
+                            }
+                        } else {
+                            match mtype_raw.to_ascii_lowercase().as_str() {
+                                "user" => "user",
+                                "group" => "group",
+                                "serviceaccount" => "serviceAccount",
+                                "domain" => "domain",
+                                "principal" => "principal",
+                                "principalset" => "principalSet",
+                                "principalhierarchy" => "principalHierarchy",
+                                "projectowner" => "projectOwner",
+                                "projecteditor" => "projectEditor",
+                                "projectviewer" => "projectViewer",
+                                _ => {
+                                    return Err(gcloud_core::GcloudError::Message(format!(
+                                        "CommandException: Incorrect member type for binding {full_spec}"
+                                    )));
+                                }
                             }
                         };
                         if is_grant
@@ -4103,31 +4232,58 @@ fn execute_gsutil(
                         {
                             return true;
                         }
-                        if let Some((pfx, rest)) = spec.split_once(':') {
-                            matches!(
-                                pfx.to_ascii_lowercase().as_str(),
-                                "user"
-                                    | "group"
-                                    | "serviceaccount"
-                                    | "domain"
-                                    | "projectowner"
-                                    | "projecteditor"
-                                    | "projectviewer"
-                            ) && !rest.is_empty()
-                                && !rest.contains(':')
+                        let (is_del, rest_spec) =
+                            if spec.len() >= 8 && spec[..8].eq_ignore_ascii_case("deleted:") {
+                                (true, &spec[8..])
+                            } else {
+                                (false, spec)
+                            };
+                        if let Some((pfx, rest)) = rest_spec.split_once(':') {
+                            let valid_type = if is_del {
+                                matches!(
+                                    pfx.to_ascii_lowercase().as_str(),
+                                    "user" | "group" | "serviceaccount"
+                                )
+                            } else {
+                                matches!(
+                                    pfx.to_ascii_lowercase().as_str(),
+                                    "user"
+                                        | "group"
+                                        | "serviceaccount"
+                                        | "domain"
+                                        | "principal"
+                                        | "principalset"
+                                        | "principalhierarchy"
+                                        | "projectowner"
+                                        | "projecteditor"
+                                        | "projectviewer"
+                                )
+                            };
+                            valid_type && !rest.is_empty() && !rest.contains(':')
                         } else {
                             false
                         }
                     };
+                    let mut after_dd = false;
                     while ii < args.len() {
                         let a = args[ii].as_str();
-                        if a == "-d" {
-                            if ii + 1 >= args.len() {
-                                return Err(gcloud_core::GcloudError::Message(
-                                    "CommandException: Option -d requires an argument.".into(),
-                                ));
-                            }
-                            let spec = args[ii + 1].as_str();
+                        if !after_dd && a == "--" {
+                            after_dd = true;
+                            ii += 1;
+                            continue;
+                        }
+                        if !after_dd && (a == "-d" || a.starts_with("-d")) {
+                            let spec: &str = if a == "-d" {
+                                if ii + 1 >= args.len() {
+                                    return Err(gcloud_core::GcloudError::Message(
+                                        "CommandException: Option -d requires an argument.".into(),
+                                    ));
+                                }
+                                ii += 1;
+                                args[ii].as_str()
+                            } else {
+                                &a[2..]
+                            };
                             if is_bare_member(spec) {
                                 let m = canonicalize_member(spec, false, spec)?;
                                 removes.push((m, None));
@@ -4144,10 +4300,10 @@ fn execute_gsutil(
                                     "CommandException: Incorrect binding specification \"{spec}\"."
                                 )));
                             }
-                            ii += 2;
-                        } else if matches!(a, "-f" | "-r" | "-R") {
                             ii += 1;
-                        } else if a.starts_with('-') {
+                        } else if !after_dd && matches!(a, "-f" | "-r" | "-R") {
+                            ii += 1;
+                        } else if !after_dd && a.starts_with('-') {
                             return Err(gcloud_core::GcloudError::Message(format!(
                                 "CommandException: Incorrect option(s) specified: '{a}'."
                             )));
@@ -4268,16 +4424,41 @@ fn execute_gsutil(
             }
         }
         "compose" => {
-            let pos = collect_positionals_skipping_flags(args, &[]);
+            let mut pos: Vec<&str> = Vec::new();
+            let mut after_dd = false;
+            for a in args.iter().skip(1) {
+                if !after_dd && a == "--" {
+                    after_dd = true;
+                    continue;
+                }
+                if !after_dd && a.starts_with('-') {
+                    return Err(gcloud_core::GcloudError::Message(format!(
+                        "CommandException: Incorrect option(s) specified: '{a}'."
+                    )));
+                }
+                pos.push(a.as_str());
+            }
             if pos.len() < 2 {
                 return Err(gcloud_core::GcloudError::Message(
                     "Usage: gsutil compose <src1> [<src2>...] <dst>".into(),
                 ));
             }
-            let (dst_b, dst_o_opt) = parse_gs_url("compose", pos[pos.len() - 1])?;
+            let dst_raw = pos[pos.len() - 1];
+            let (dst_b, dst_o_opt) = parse_gs_url("compose", dst_raw)?;
             let dst_o = dst_o_opt.ok_or_else(|| {
                 gcloud_core::GcloudError::Message("Destination must be an object URL.".into())
             })?;
+            if split_obj_gen(dst_o).1.is_some() {
+                return Err(gcloud_core::GcloudError::Message(format!(
+                    "CommandException: A version-specific URL ({dst_raw}) cannot be the destination for gsutil compose - abort."
+                )));
+            }
+            if pos.len() - 1 > 32 {
+                return Err(gcloud_core::GcloudError::Message(format!(
+                    "CommandException: \"compose\" called with too many component objects ({} > 32).",
+                    pos.len() - 1
+                )));
+            }
             let mut src_objs = Vec::new();
             for s in &pos[..pos.len() - 1] {
                 let (sb, so_opt) = parse_gs_url("compose", s)?;
@@ -4344,7 +4525,7 @@ fn gsutil_help_text(sub: Option<&str>) -> String {
         Some("version") => "NAME\n  version - Print version info about gsutil\n\nSYNOPSIS\n  gsutil version [-l]\n".into(),
         Some("help") => "NAME\n  help - Get help about commands and topics\n\nSYNOPSIS\n  gsutil help [command or topic]\n".into(),
         Some(other) => format!("No help available for \"{other}\"\n"),
-        None => "gsutil (gcloud-rs native Rust)\n\nCommands: ls, cat, cp, mv, rm, mb, rb, stat, du, hash, rsync, setmeta, versioning, lifecycle, label, iam, compose, cors, version, help\n".into(),
+        None => "Usage: gsutil [-D] [-DD] [-h header]... [-i service_account] [-m] [-o section:flag=value]... [-q] [-u user_project] [command [opts...] args...]\n\nAvailable commands:\n  ls, cat, cp, mv, rm, mb, rb, stat, du, hash, rsync, setmeta, versioning, lifecycle, label, iam, compose, cors, version, help\n".into(),
     }
 }
 
@@ -4374,20 +4555,29 @@ fn copy_local_dir_recursive(
     src: &std::path::Path,
     dst: &std::path::Path,
     no_clobber: bool,
+    delete_src: bool,
 ) -> gcloud_core::Result<()> {
     std::fs::create_dir_all(dst)?;
+    let mut skipped_any = false;
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
         let sp = entry.path();
         let dp = dst.join(entry.file_name());
         if sp.is_dir() {
-            copy_local_dir_recursive(&sp, &dp, no_clobber)?;
+            copy_local_dir_recursive(&sp, &dp, no_clobber, delete_src)?;
         } else {
             if no_clobber && dp.exists() {
+                skipped_any = true;
                 continue;
             }
             std::fs::copy(&sp, &dp)?;
+            if delete_src {
+                std::fs::remove_file(&sp)?;
+            }
         }
+    }
+    if delete_src && !skipped_any {
+        let _ = std::fs::remove_dir(src);
     }
     Ok(())
 }
@@ -4396,19 +4586,27 @@ fn collect_local_dir_files(
     base: &std::path::Path,
     cur: &std::path::Path,
     recursive: bool,
-    out: &mut std::collections::BTreeMap<String, (String, u64)>,
+    compute_crc: bool,
+    out: &mut std::collections::BTreeMap<String, (String, u64, Option<String>)>,
 ) -> gcloud_core::Result<()> {
     for entry in std::fs::read_dir(cur)? {
         let entry = entry?;
         let p = entry.path();
         if p.is_dir() {
             if recursive {
-                collect_local_dir_files(base, &p, recursive, out)?;
+                collect_local_dir_files(base, &p, recursive, compute_crc, out)?;
             }
         } else if let Ok(rel) = p.strip_prefix(base) {
             let rel_s = rel.to_string_lossy().replace('\\', "/");
             let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
-            out.insert(rel_s, (p.to_string_lossy().into_owned(), sz));
+            let crc = if compute_crc {
+                std::fs::read(&p)
+                    .ok()
+                    .map(|bytes| crc32c_base64(crc32c(&bytes)))
+            } else {
+                None
+            };
+            out.insert(rel_s, (p.to_string_lossy().into_owned(), sz, crc));
         }
     }
     Ok(())

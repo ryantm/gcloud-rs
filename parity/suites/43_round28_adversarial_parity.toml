@@ -1,0 +1,185 @@
+# Round 28 adversarial differential parity suite (Slices 1-4)
+suite = "round28_adversarial_parity"
+
+# --- Slice 1: Core/Auth/HTTP ---
+[[cases]]
+name = "r28_s1_invalid_check_gce_metadata_config_get_account"
+args = ["config", "get", "core/account"]
+extra_env = { CLOUDSDK_CORE_CHECK_GCE_METADATA = "bogus" }
+check_stderr = false
+
+[[cases]]
+name = "r28_s1_invalid_check_gce_metadata_config_get_project"
+args = ["config", "get", "core/project"]
+extra_env = { CLOUDSDK_CORE_CHECK_GCE_METADATA = "bogus" }
+check_stderr = false
+
+[[cases]]
+name = "r28_s1_invalid_check_gce_metadata_config_get_universe"
+args = ["config", "get", "core/universe_domain"]
+extra_env = { CLOUDSDK_CORE_CHECK_GCE_METADATA = "bogus" }
+check_stderr = false
+
+[[cases]]
+name = "r28_s1_empty_custom_ca_certs_dry_run_rejected"
+args = ["projects", "list"]
+extra_env = { CLOUDSDK_AUTH_ACCESS_TOKEN = "ya29.test", CLOUDSDK_CORE_CUSTOM_CA_CERTS_FILE = "", CLOUDSDK_CORE_DRY_RUN = "1" }
+check_stderr = false
+
+[[cases]]
+name = "r28_s1_relative_missing_ca_certs_order"
+args = ["projects", "list"]
+extra_env = { CLOUDSDK_AUTH_ACCESS_TOKEN = "ya29.test", CLOUDSDK_CORE_CUSTOM_CA_CERTS_FILE = "relative_missing.pem", CLOUDSDK_AUTH_DISABLE_SSL_VALIDATION = "true", CLOUDSDK_CORE_DRY_RUN = "1" }
+check_stderr = false
+
+# --- Slice 2: CLI/Declarative/Compiler ---
+[[cases]]
+name = "r28_s2_version_before_no_user_output_enabled"
+args = ["--version", "--no-user-output-enabled"]
+
+[[cases]]
+name = "r28_s2_no_user_output_enabled_before_version"
+args = ["--no-user-output-enabled", "--version"]
+
+[[cases]]
+name = "r28_s2_help_before_short_help_wins"
+args = ["config", "list", "--help", "-h"]
+
+[[cases]]
+name = "r28_s2_short_help_before_version_wins"
+args = ["-h", "-v"]
+
+[[cases]]
+name = "r28_s2_invalid_project_before_help_errors"
+args = ["--project=INVALID_UPPER", "config", "list", "--help"]
+check_stderr = false
+
+[[cases]]
+name = "r28_s2_invalid_project_after_help_succeeds"
+args = ["config", "list", "--help", "--project=INVALID_UPPER"]
+
+[[cases]]
+name = "r28_s2_short_flag_v_explicit_arg"
+args = ["-v=foo"]
+check_stderr = false
+
+[[cases]]
+name = "r28_s2_short_flag_h_explicit_arg"
+args = ["-h=foo"]
+check_stderr = false
+
+[[cases]]
+name = "r28_s2_short_flag_q_explicit_arg"
+args = ["-q=foo", "config", "list"]
+check_stderr = false
+
+[[cases]]
+name = "r28_s2_beta_short_v_unrecognized"
+args = ["beta", "-v"]
+
+[[cases]]
+name = "r28_s2_recaptcha_keys_create_short_help_collapsed"
+args = ["recaptcha", "keys", "create", "-h"]
+
+[[cases]]
+name = "r28_s2_alpha_beta_alternate_track_hint"
+args = ["alpha", "beta"]
+
+[[cases]]
+name = "r28_s2_beta_alpha_alternate_track_hint"
+args = ["beta", "alpha"]
+
+[[cases]]
+name = "r28_s2_topic_bogus_suggestions"
+args = ["topic", "bogus"]
+check_stderr = false
+
+# --- Slice 3: Format/Filter/Local ---
+[[cases]]
+name = "r28_s3_filter_spaced_neq_eq_rhs"
+args = ["config", "configurations", "list", "--filter=name !==alpha", "--format=value(name)"]
+
+[[cases]]
+name = "r28_s3_filter_spaced_lte_eq_rhs"
+args = ["config", "configurations", "list", "--filter=name <==alpha", "--format=value(name)"]
+
+[[cases]]
+name = "r28_s3_filter_double_dash_whitespace"
+args = ["config", "configurations", "list", "--filter=- -name=alpha", "--format=value(name)"]
+check_stderr = false
+
+[[cases]]
+name = "r28_s3_filter_not_double_dash_whitespace"
+args = ["config", "configurations", "list", "--filter=NOT - -name=alpha", "--format=value(name)"]
+check_stderr = false
+
+[[cases]]
+name = "r28_s3_filter_in_list_logical_keyword"
+args = ["config", "configurations", "list", "--filter=name:(default, OR)", "--format=value(name)"]
+
+[[cases]]
+name = "r28_s3_composed_format_trailing_default_uses_core_prop"
+args = ["config", "configurations", "list", "--format=table(name:alias=N) default"]
+extra_env = { CLOUDSDK_CORE_DEFAULT_FORMAT = "json" }
+
+[[cases]]
+name = "r28_s3_table_sort_zero_and_negative"
+args = ["config", "configurations", "list", "--format=table(name:sort=0,is_active:sort=-1:reverse)"]
+
+[[cases]]
+name = "r28_s3_composed_sort_does_not_leak_unprojected"
+args = ["config", "configurations", "list", "--format=table(name:sort=1:reverse) table(is_active)"]
+
+[[cases]]
+name = "r28_s3_table_title_newline_boxed"
+args = ["config", "configurations", "list", "--format=table[box,title=\"hello\\nworld\"](name,is_active)"]
+
+[[cases]]
+name = "r28_s3_table_title_newline_unboxed"
+args = ["config", "configurations", "list", "--format=table[title=\"hello\\nworld\"](name,is_active)"]
+
+[[cases]]
+name = "r28_s3_table_pad_non_int_rejected"
+args = ["config", "configurations", "list", "--format=table[pad=abc](name)"]
+check_stdout = false
+check_stderr = false
+
+[[cases]]
+name = "r28_s3_sub_zero_width_after_match"
+args = ["config", "configurations", "list", "--format=value(name.sub(\".*\", \"X\"))"]
+
+[[cases]]
+name = "r28_s3_config_list_root_slash"
+args = ["config", "list", "/"]
+
+[[cases]]
+name = "r28_s3_config_list_root_slash_all"
+args = ["config", "list", "/", "--all"]
+
+[[cases]]
+name = "r28_s3_config_virtualenv_describe_missing"
+args = ["config", "virtualenv", "describe"]
+check_stderr = false
+
+[[cases]]
+name = "r28_s3_auth_lifetime_without_impersonate_exact_msg"
+args = ["auth", "print-access-token", "--lifetime=600s"]
+
+[[cases]]
+name = "r28_s3_auth_lifetime_too_large_exact_msg"
+args = ["auth", "print-access-token", "--lifetime=99999s"]
+check_stderr = false
+
+[[cases]]
+name = "r28_s3_auth_adc_set_quota_project_missing_exact_msg"
+args = ["auth", "application-default", "set-quota-project", "myproj"]
+
+[[cases]]
+name = "r28_s3_auth_describe_unknown_exact_msg"
+args = ["auth", "describe", "unknown@example.com"]
+
+# --- Slice 4: Commands & Plugins ---
+[[cases]]
+name = "r28_s4_logging_sinks_list_org_project_mutex"
+args = ["logging", "sinks", "list", "--organization=123", "--project=p"]
+check_stderr = false

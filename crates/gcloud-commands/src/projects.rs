@@ -1027,6 +1027,15 @@ pub(crate) fn iam_set_policy_from_file(
                 ),
             });
         }
+    } else {
+        // Upstream `command_lib/iam/iam_util.py:780-786, 810-816`: prompt before overwriting
+        // an existing IAM policy when `etag` is omitted from the policy file.
+        crate::prompt_continue(
+            ctx,
+            "The specified policy does not contain an \"etag\" field identifying a specific version to replace. Changing a policy without an \"etag\" can overwrite concurrent policy changes.\n\nReplace existing policy",
+            true,
+            false,
+        )?;
     }
     normalize_policy_etag(&mut policy);
     let has_version = policy.get("version").is_some();

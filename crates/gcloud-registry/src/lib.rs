@@ -283,6 +283,19 @@ pub struct DeclarativeCommandSpec {
     /// `async.result_attribute` dotted path extracted from completed LRO JSON.
     #[serde(default)]
     pub async_result_attribute: Option<String>,
+    /// `async.method` polling method name (defaults to `"get"`; e.g. `"wait"` for Compute `POST .../wait`).
+    #[serde(default)]
+    pub async_method: Option<String>,
+    /// `async.api_version` override for LRO polling.
+    #[serde(default)]
+    pub async_api_version: Option<String>,
+    /// YAML `deprecate:` metadata (`is_removed`, `warning`, `error`).
+    #[serde(default)]
+    pub deprecate_is_removed: bool,
+    #[serde(default)]
+    pub deprecate_warning: Option<String>,
+    #[serde(default)]
+    pub deprecate_error: Option<String>,
     /// `response.error` embedded error inspection on HTTP 200 responses.
     #[serde(default)]
     pub response_error_field: Option<String>,

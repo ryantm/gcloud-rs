@@ -585,6 +585,7 @@ pub fn dispatch_app(
     sub: &[&str],
     args: &ParsedCmdArgs,
 ) -> Result<Option<CommandOutput>> {
+    let api_ver = crate::api_version_for_track(ctx, "v1", "v1beta", "v1alpha");
     match sub {
         ["describe"] => {
             let project = ctx.require_project()?;
@@ -593,7 +594,7 @@ pub fn dispatch_app(
                 ctx,
                 "appengine",
                 APPENGINE_V1,
-                &format!("v1/apps/{project}"),
+                &format!("{api_ver}/apps/{project}"),
                 &[("alt", "json")],
             )?;
             let opts = make_display_options(ctx, "yaml");
@@ -606,8 +607,8 @@ pub fn dispatch_app(
                 ctx,
                 "appengine",
                 APPENGINE_V1,
-                &format!("v1/apps/{project}/services"),
-                &[("alt", "json")],
+                &format!("{api_ver}/apps/{project}/services"),
+                &[("alt", "json"), ("pageSize", "100")],
                 "services",
                 "pageToken",
             )?;
@@ -618,8 +619,8 @@ pub fn dispatch_app(
                         ctx,
                         "appengine",
                         APPENGINE_V1,
-                        &format!("v1/apps/{project}/services/{sid}/versions"),
-                        &[("alt", "json")],
+                        &format!("{api_ver}/apps/{project}/services/{sid}/versions"),
+                        &[("alt", "json"), ("pageSize", "100")],
                         "versions",
                         "pageToken",
                     )
@@ -652,7 +653,7 @@ pub fn dispatch_app(
                         ctx,
                         "appengine",
                         APPENGINE_V1,
-                        &format!("v1/apps/{project}/services/{svc}"),
+                        &format!("{api_ver}/apps/{project}/services/{svc}"),
                         &[("alt", "json")],
                     )
                     .unwrap_or_else(|_| serde_json::json!({"id": svc}));
@@ -662,7 +663,7 @@ pub fn dispatch_app(
                         ctx,
                         "appengine",
                         APPENGINE_V1,
-                        &format!("v1/apps/{project}/services"),
+                        &format!("{api_ver}/apps/{project}/services"),
                         &[("alt", "json"), ("pageSize", "100")],
                         "services",
                         "pageToken",
@@ -685,7 +686,7 @@ pub fn dispatch_app(
                         ctx,
                         "appengine",
                         APPENGINE_V1,
-                        &format!("v1/apps/{project}/services/{sid}/versions"),
+                        &format!("{api_ver}/apps/{project}/services/{sid}/versions"),
                         &[("alt", "json"), ("pageSize", "100")],
                         "versions",
                         "pageToken",
@@ -695,7 +696,7 @@ pub fn dispatch_app(
                         ctx,
                         "appengine",
                         APPENGINE_V1,
-                        &format!("v1/apps/{project}/services/{sid}/versions"),
+                        &format!("{api_ver}/apps/{project}/services/{sid}/versions"),
                         &[("alt", "json"), ("pageSize", "100")],
                         "versions",
                         "pageToken",

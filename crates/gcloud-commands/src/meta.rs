@@ -409,6 +409,71 @@ pub fn cmd_info(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
         }
     };
 
+    let locale_pair: Vec<serde_json::Value> = {
+        let raw_loc = std::env::var("LC_ALL")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .or_else(|| std::env::var("LANG").ok().filter(|s| !s.is_empty()))
+            .unwrap_or_else(|| "en_US.UTF-8".to_string());
+        if let Some((lang, enc)) = raw_loc.split_once('.') {
+            let enc_clean = enc.split('@').next().unwrap_or(enc);
+            vec![json!(lang), json!(enc_clean)]
+        } else if raw_loc == "C" || raw_loc == "POSIX" {
+            vec![serde_json::Value::Null, json!("UTF-8")]
+        } else {
+            vec![json!(raw_loc), json!("UTF-8")]
+        }
+    };
+    let path_list: Vec<String> = std::env::var("PATH")
+        .unwrap_or_default()
+        .split(':')
+        .filter(|s| !s.is_empty())
+        .map(&scrub_str)
+        .collect();
+    let python_path_list: Vec<String> = {
+        let mut pp: Vec<String> = Vec::new();
+        if let Some(ref root) = sdk_root {
+            pp.push(scrub_str(
+                &root.join("lib/third_party").display().to_string(),
+            ));
+            pp.push(scrub_str(&root.join("lib").display().to_string()));
+        }
+        if let Ok(env_pp) = std::env::var("PYTHONPATH") {
+            for entry in env_pp.split(':').filter(|s| !s.is_empty()) {
+                let s = scrub_str(entry);
+                if !pp.contains(&s) {
+                    pp.push(s);
+                }
+            }
+        }
+        pp
+    };
+    let default_ca_certs_file = sdk_root.as_ref().map(|p| {
+        scrub_str(
+            &p.join("lib/third_party/certifi/cacert.pem")
+                .display()
+                .to_string(),
+        )
+    });
+    let kubectl_path = std::env::var_os("PATH").and_then(|paths| {
+        std::env::split_paths(&paths)
+            .map(|dir| dir.join("kubectl"))
+            .find(|p| p.is_file())
+            .map(|p| scrub_str(&p.to_string_lossy()))
+    });
+    let on_path = sdk_root_str.as_deref().is_some_and(|root| {
+        let bin_dir = std::path::Path::new(root).join("bin");
+        let canon_bin = std::fs::canonicalize(&bin_dir).unwrap_or(bin_dir);
+        std::env::var_os("PATH").is_some_and(|paths| {
+            std::env::split_paths(&paths).any(|p| {
+                let cp = std::fs::canonicalize(&p).unwrap_or(p);
+                cp == canon_bin
+            })
+        })
+    });
+    let git_version = probe_tool_version("git", &["--version"]);
+    let ssh_version = probe_tool_version("ssh", &["-V"]);
+
     if ctx
         .flags
         .format
@@ -443,45 +508,6 @@ pub fn cmd_info(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
             .take(5)
             .map(|p| scrub_str(&p.display().to_string()))
             .collect();
-        let locale_pair: Vec<serde_json::Value> = {
-            let raw_loc = std::env::var("LC_ALL")
-                .ok()
-                .filter(|s| !s.is_empty())
-                .or_else(|| std::env::var("LANG").ok().filter(|s| !s.is_empty()))
-                .unwrap_or_else(|| "en_US.UTF-8".to_string());
-            if let Some((lang, enc)) = raw_loc.split_once('.') {
-                let enc_clean = enc.split('@').next().unwrap_or(enc);
-                vec![json!(lang), json!(enc_clean)]
-            } else if raw_loc == "C" || raw_loc == "POSIX" {
-                vec![serde_json::Value::Null, json!("UTF-8")]
-            } else {
-                vec![json!(raw_loc), json!("UTF-8")]
-            }
-        };
-        let path_list: Vec<String> = std::env::var("PATH")
-            .unwrap_or_default()
-            .split(':')
-            .filter(|s| !s.is_empty())
-            .map(&scrub_str)
-            .collect();
-        let python_path_list: Vec<String> = {
-            let mut pp: Vec<String> = Vec::new();
-            if let Some(ref root) = sdk_root {
-                pp.push(scrub_str(
-                    &root.join("lib/third_party").display().to_string(),
-                ));
-                pp.push(scrub_str(&root.join("lib").display().to_string()));
-            }
-            if let Ok(env_pp) = std::env::var("PYTHONPATH") {
-                for entry in env_pp.split(':').filter(|s| !s.is_empty()) {
-                    let s = scrub_str(entry);
-                    if !pp.contains(&s) {
-                        pp.push(s);
-                    }
-                }
-            }
-            pp
-        };
         let val = json!({
             "basic": {
                 "architecture": {
@@ -489,7 +515,7 @@ pub fn cmd_info(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
                     "id": std::env::consts::ARCH,
                     "name": std::env::consts::ARCH,
                 },
-                "default_ca_certs_file": sdk_root.as_ref().map(|p| scrub_str(&p.join("lib/third_party/certifi/cacert.pem").display().to_string())),
+                "default_ca_certs_file": default_ca_certs_file,
                 "locale": locale_pair,
                 "operating_system": {
                     "clean_version": os_ver_short,
@@ -530,24 +556,11 @@ pub fn cmd_info(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
                     .unwrap_or_default(),
                 "components": comps,
                 "duplicate_tool_paths": [],
-                "kubectl": std::env::var_os("PATH")
-                    .and_then(|paths| {
-                        std::env::split_paths(&paths)
-                            .map(|dir| dir.join("kubectl"))
-                            .find(|p| p.is_file())
-                    })
-                    .map(|p| json!(scrub_str(&p.to_string_lossy())))
+                "kubectl": kubectl_path
+                    .as_ref()
+                    .map(|p| json!(p))
                     .unwrap_or_else(|| json!([])),
-                "on_path": sdk_root_str.as_deref().is_some_and(|root| {
-                    let bin_dir = std::path::Path::new(root).join("bin");
-                    let canon_bin = std::fs::canonicalize(&bin_dir).unwrap_or(bin_dir);
-                    std::env::var_os("PATH").is_some_and(|paths| {
-                        std::env::split_paths(&paths).any(|p| {
-                            let cp = std::fs::canonicalize(&p).unwrap_or(p);
-                            cp == canon_bin
-                        })
-                    })
-                }),
+                "on_path": on_path,
                 "other_tool_paths": [],
                 "path": path_list,
                 "python_path": python_path_list,
@@ -561,8 +574,8 @@ pub fn cmd_info(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
                 "logs_dir": scrub_str(&logs_dir),
             },
             "tools": {
-                "git_version": probe_tool_version("git", &["--version"]),
-                "ssh_version": probe_tool_version("ssh", &["-V"]),
+                "git_version": git_version,
+                "ssh_version": ssh_version,
             },
         });
         let opts = make_display_options(ctx, "yaml");
@@ -581,12 +594,27 @@ pub fn cmd_info(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
         }
         return Ok(CommandOutput::ok(String::new()));
     }
+    let locale_fmt = {
+        let l0 = match locale_pair.first() {
+            Some(serde_json::Value::String(s)) => format!("'{s}'"),
+            _ => "None".to_string(),
+        };
+        let l1 = match locale_pair.get(1) {
+            Some(serde_json::Value::String(s)) => format!("'{s}'"),
+            _ => "None".to_string(),
+        };
+        format!("({l0}, {l1})")
+    };
     let mut stdout = format!(
-        "Google Cloud SDK [{}]\n\nPlatform: [{}, {}]\n",
+        "Google Cloud SDK [{}]\n\nPlatform: [{}, {}]\nLocale: {locale_fmt}\n",
         ctx.sdk_version,
         os_name,
         std::env::consts::ARCH,
     );
+    if let Some(ref ca) = default_ca_certs_file {
+        stdout.push_str(&format!("Default CA certs file: [{ca}]\n"));
+    }
+    stdout.push_str("Site Packages: [Disabled]\n");
     if let Some(ref root) = sdk_root_str {
         stdout.push_str(&format!("\nInstallation Root: [{}]\n", scrub_str(root)));
     }
@@ -594,6 +622,16 @@ pub fn cmd_info(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
     for (k, v) in &comps {
         stdout.push_str(&format!("  {k}: [{v}]\n"));
     }
+    stdout.push_str(&format!("System PATH: [{}]\n", path_list.join(":")));
+    stdout.push_str(&format!("Python PATH: [{}]\n", python_path_list.join(":")));
+    stdout.push_str(&format!(
+        "Cloud SDK on PATH: [{}]\n",
+        if on_path { "True" } else { "False" }
+    ));
+    stdout.push_str(&format!(
+        "Kubectl on PATH: [{}]\n",
+        kubectl_path.as_deref().unwrap_or("False")
+    ));
     if let Some(ref ip) = inst_props_path {
         stdout.push_str(&format!("\nInstallation Properties: [{}]\n", scrub_str(ip)));
     } else {
@@ -651,6 +689,7 @@ pub fn cmd_info(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
         "Last Log File: [{}]\n",
         last_log_str.as_deref().unwrap_or("None")
     ));
+    stdout.push_str(&format!("\ngit: [{git_version}]\nssh: [{ssh_version}]\n\n"));
     Ok(CommandOutput::ok(stdout))
 }
 

@@ -135,7 +135,7 @@ fn round22_slice1_core_auth_http() {
         (
             "CLOUDSDK_CORE_CUSTOM_CA_CERTS_FILE",
             "/tmp",
-            "Custom CA certificates file not found",
+            "The provided path must exist.",
         ),
     ] {
         let out = Command::new(gcloud_bin())

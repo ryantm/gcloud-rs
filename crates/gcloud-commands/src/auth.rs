@@ -95,7 +95,7 @@ fn parse_token_lifetime_and_scopes(
                     if !has_cli_imp {
                         return Err(GcloudError::CommandError {
                             command: ctx.command_dot_path.clone(),
-                            message: "Invalid value for [--lifetime]: Lifetime can only be specified when using --impersonate-service-account."
+                            message: "Invalid value for [--lifetime]: Lifetime flag is for service account impersonation only. It must be used together with the --impersonate-service-account flag."
                                 .into(),
                         });
                     }
@@ -104,12 +104,20 @@ fn parse_token_lifetime_and_scopes(
                 if secs == 0 { None } else { Some(secs) }
             }
             None => {
+                // Upstream `arg_parsers.Duration(lower_bound='0s', upper_bound='43200s')`
+                let msg = match gcloud_core::parse_duration_seconds(lt.trim(), "s") {
+                    Ok(d_secs) if d_secs < 0.0 => {
+                        format!("value must be greater than or equal to 0; received: {lt}")
+                    }
+                    Ok(d_secs) if d_secs > 43200.0 => {
+                        format!("value must be less than or equal to 43200s; received: {lt}")
+                    }
+                    _ => format!("Failed to parse duration: [{lt}]."),
+                };
                 return Err(GcloudError::InvalidArgument {
                     command: ctx.command_dot_path.clone(),
                     flag: "--lifetime".into(),
-                    message: format!(
-                        "Invalid lifetime duration [{lt}]: must be between 0s and 43200s (12h)."
-                    ),
+                    message: msg,
                 });
             }
         }
@@ -212,30 +220,46 @@ fn cmd_activate_sa(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Command
         });
     }
     if has_pw_file || has_prompt_pw {
-        // Upstream `activate_service_account.py`: read & parse `--key-file` FIRST, and raise
-        // `InvalidArgumentException` (exit code 1) when a password flag is passed with a `.json` key.
-        let key_content =
+        // Upstream `activate_service_account.py:100-113, 145-154`: read & parse JSON key FIRST
+        // (supporting `--key-file=-`), and always report `[--password-file]` even when
+        // `--prompt-for-password` was passed.
+        let key_content = if key_file == "-" {
+            use std::io::Read;
+            let mut buf = String::new();
+            std::io::stdin()
+                .read_to_string(&mut buf)
+                .map_err(|e| GcloudError::CommandError {
+                    command: ctx.command_dot_path.clone(),
+                    message: format!("Could not read json file {key_file}: {e}"),
+                })?;
+            buf
+        } else {
             std::fs::read_to_string(key_file).map_err(|e| GcloudError::CommandError {
                 command: ctx.command_dot_path.clone(),
                 message: format!("Could not read json file {key_file}: {e}"),
-            })?;
-        let is_json = Path::new(key_file)
+            })?
+        };
+        let is_json_ext = Path::new(key_file)
             .extension()
             .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("json"))
-            || key_content.trim_start().starts_with('{');
-        if is_json {
-            let flag = if has_pw_file {
-                "--password-file"
-            } else {
-                "--prompt-for-password"
-            };
-            return Err(GcloudError::CommandError {
-                command: ctx.command_dot_path.clone(),
-                message: format!(
-                    "Invalid value for [{flag}]: A .json service account key does not require a password."
-                ),
-            });
+            .is_some_and(|e| e.eq_ignore_ascii_case("json"));
+        let parsed_json: std::result::Result<serde_json::Value, _> =
+            serde_json::from_str(&key_content);
+        match parsed_json {
+            Ok(v) if v.is_object() => {
+                return Err(GcloudError::CommandError {
+                    command: ctx.command_dot_path.clone(),
+                    message: "Invalid value for [--password-file]: A .json service account key does not require a password."
+                        .into(),
+                });
+            }
+            Err(e) if is_json_ext || key_content.trim_start().starts_with('{') => {
+                return Err(GcloudError::CommandError {
+                    command: ctx.command_dot_path.clone(),
+                    message: format!("Could not read json file {key_file}: {e}"),
+                });
+            }
+            _ => {}
         }
     }
     let account_override = args
@@ -474,10 +498,8 @@ fn cmd_adc_set_quota_project(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Resu
     if !adc_path.exists() {
         return Err(GcloudError::CommandError {
             command: ctx.command_dot_path.clone(),
-            message: format!(
-                "Application Default Credentials file [{}] does not exist.",
-                adc_path.display()
-            ),
+            message: "Application default credentials have not been set up. Run $ gcloud auth application-default login to set it up first."
+                .into(),
         });
     }
     let raw = std::fs::read_to_string(&adc_path).map_err(|e| GcloudError::CommandError {

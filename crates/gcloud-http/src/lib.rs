@@ -120,20 +120,18 @@ impl HttpClient {
             ctx.config
                 .get_validated_bool("auth", "disable_ssl_validation", &ctx.flags, false)?;
         let trust_env = gcloud_proxy.is_none();
-        // Eagerly validate explicit `core/custom_ca_certs_file` (matching upstream
-        // `ExistingAbsoluteFilepathValidator`), but defer `REQUESTS_CA_BUNDLE`/`CURL_CA_BUNDLE`
-        // loading until an actual `https://` connection is opened so plain `http://` endpoints
-        // and `CLOUDSDK_CORE_DRY_RUN=1` are not broken by an invalid env bundle path.
-        let eager_tls =
-            if custom_ca.as_deref().is_some_and(|s| !s.is_empty()) || disable_ssl_validation {
-                Some(Arc::new(build_tls_config(
-                    custom_ca.as_deref(),
-                    disable_ssl_validation,
-                    false,
-                )?))
-            } else {
-                None
-            };
+        // Eagerly validate explicit `core/custom_ca_certs_file` (including `Some("")`, matching
+        // upstream `ExistingAbsoluteFilepathValidator`), while deferring `REQUESTS_CA_BUNDLE` /
+        // `CURL_CA_BUNDLE` loading until an actual `https://` connection is opened.
+        let eager_tls = if custom_ca.is_some() || disable_ssl_validation {
+            Some(Arc::new(build_tls_config(
+                custom_ca.as_deref(),
+                disable_ssl_validation,
+                false,
+            )?))
+        } else {
+            None
+        };
         let log_http = ctx
             .config
             .get_validated_bool("core", "log_http", &ctx.flags, false)?;
@@ -392,21 +390,21 @@ impl HttpClient {
             }
             eprintln!("== headers end ==");
             eprintln!("== body start ==");
-            if !req.body.is_empty() {
-                if self.log_http_redact_token && token_uri {
-                    // Upstream `core/transport.py:479-489`: `log_http_redact_token` on token URIs
-                    // takes strict precedence over `log_http_show_request_body`.
-                    eprintln!(
-                        "Body redacted: Contains oauth token. Set log_http_redact_token property to false to print the body of this request."
-                    );
-                } else if !self.log_http_show_request_body && self.log_http_redact_token {
-                    eprintln!(
-                        "{}",
-                        redact_body_secrets(&String::from_utf8_lossy(&req.body))
-                    );
-                } else {
-                    eprintln!("{}", String::from_utf8_lossy(&req.body));
-                }
+            if req.body.is_empty() {
+                eprintln!();
+            } else if self.log_http_redact_token && token_uri {
+                // Upstream `core/transport.py:479-489`: `log_http_redact_token` on token URIs
+                // takes strict precedence over `log_http_show_request_body`.
+                eprintln!(
+                    "Body redacted: Contains oauth token. Set log_http_redact_token property to false to print the body of this request."
+                );
+            } else if !self.log_http_show_request_body && self.log_http_redact_token {
+                eprintln!(
+                    "{}",
+                    redact_body_secrets(&String::from_utf8_lossy(&req.body))
+                );
+            } else {
+                eprintln!("{}", String::from_utf8_lossy(&req.body));
             }
             eprintln!("== body end ==");
             eprintln!("==== request end ====");
@@ -468,15 +466,17 @@ impl HttpClient {
             }
             eprintln!("-- headers end --");
             eprintln!("-- body start --");
-            if !resp.body.is_empty() {
-                if self.log_http_redact_token && token_uri {
-                    eprintln!("--- Token Redacted ---");
-                } else if self.log_http_redact_token {
-                    let raw_body = String::from_utf8_lossy(&resp.body);
-                    eprintln!("{}", redact_body_secrets(&raw_body));
-                } else {
-                    eprintln!("{}", String::from_utf8_lossy(&resp.body));
-                }
+            if resp.body.is_empty() {
+                eprintln!();
+            } else if self.log_http_redact_token && token_uri {
+                eprintln!(
+                    "Body redacted: Contains oauth token. Set log_http_redact_token property to false to print the body of this response."
+                );
+            } else if self.log_http_redact_token {
+                let raw_body = String::from_utf8_lossy(&resp.body);
+                eprintln!("{}", redact_body_secrets(&raw_body));
+            } else {
+                eprintln!("{}", String::from_utf8_lossy(&resp.body));
             }
             eprintln!("-- body end --");
             eprintln!(
@@ -577,25 +577,20 @@ impl HttpClient {
         };
 
         let mut final_url = url.to_string();
-        // Upstream `api_lib/util/apis_internal.py:222-224`: forward `core/api_key` as global `key` query param.
-        if let Some(api_key) = ctx
-            .config
-            .get_property("core", "api_key", &ctx.flags)
-            .filter(|s| !s.is_empty())
+        let mut injected_api_key = false;
+        // Upstream `api_lib/util/apis_internal.py:222-227`: forward `core/api_key` ONLY on
+        // Google Cloud API requests (not credential-minting calls where `enable_resource_quota=false`),
+        // placing `key=` in the apitools global-param slot right after `alt`/`fields` and setting
+        // `X-Google-Project-Override: apikey`.
+        if enable_resource_quota
+            && let Some(api_key) = ctx
+                .config
+                .get_property("core", "api_key", &ctx.flags)
+                .filter(|s| !s.is_empty())
         {
-            let has_key_param = Url::parse(&final_url)
-                .ok()
-                .is_some_and(|u| u.query_pairs().any(|(k, _)| k == "key"));
-            if !has_key_param {
-                let encoded_key: String =
-                    url::form_urlencoded::byte_serialize(api_key.as_bytes()).collect();
-                if final_url.contains('?') {
-                    final_url.push_str("&key=");
-                } else {
-                    final_url.push_str("?key=");
-                }
-                final_url.push_str(&encoded_key);
-            }
+            let (new_url, added) = inject_api_key_query_param(&final_url, &api_key);
+            final_url = new_url;
+            injected_api_key = added;
         }
         let _ = ctx.validated_universe_domain()?;
         let mut headers = IndexMap::new();
@@ -603,6 +598,13 @@ impl HttpClient {
         headers.insert("accept-encoding".to_string(), "gzip, deflate".to_string());
         headers.insert("accept".to_string(), "application/json".to_string());
         headers.insert("Connection".to_string(), "keep-alive".to_string());
+        if injected_api_key {
+            upsert_header_ci(
+                &mut headers,
+                "X-Google-Project-Override".to_string(),
+                "apikey".to_string(),
+            );
+        }
         if !body.is_empty() {
             // Exact Python requests/urllib3 header casing & order for non-empty POST/PUT/PATCH bodies
             headers.insert("Content-Length".to_string(), body.len().to_string());
@@ -1326,7 +1328,7 @@ pub fn redact_url_secrets(raw_url: &str) -> String {
     redact_form_secrets(&sanitized)
 }
 
-fn redact_json_value(val: &mut Value, parent_key: Option<&str>) {
+fn redact_json_value(val: &mut Value, parent_key: Option<&str>, redacted: &mut bool) {
     match val {
         Value::Object(map) => {
             let in_secret_payload = parent_key.is_some_and(|p| p.eq_ignore_ascii_case("payload"));
@@ -1335,15 +1337,16 @@ fn redact_json_value(val: &mut Value, parent_key: Option<&str>) {
                 {
                     if !v.is_null() {
                         *v = Value::String("---".to_string());
+                        *redacted = true;
                     }
                 } else {
-                    redact_json_value(v, Some(k));
+                    redact_json_value(v, Some(k), redacted);
                 }
             }
         }
         Value::Array(arr) => {
             for item in arr.iter_mut() {
-                redact_json_value(item, parent_key);
+                redact_json_value(item, parent_key, redacted);
             }
         }
         _ => {}
@@ -1355,8 +1358,17 @@ pub fn redact_body_secrets(raw_body: &str) -> String {
     if (trimmed.starts_with('{') || trimmed.starts_with('['))
         && let Ok(mut val) = serde_json::from_str::<Value>(trimmed)
     {
-        redact_json_value(&mut val, None);
-        return serde_json::to_string_pretty(&val).unwrap_or_else(|_| raw_body.to_string());
+        let mut redacted = false;
+        redact_json_value(&mut val, None, &mut redacted);
+        if !redacted {
+            // Upstream `transport.py`: do not reformat/pretty-print JSON bodies that contain no secrets.
+            return raw_body.to_string();
+        }
+        return if raw_body.contains('\n') {
+            serde_json::to_string_pretty(&val).unwrap_or_else(|_| raw_body.to_string())
+        } else {
+            serde_json::to_string(&val).unwrap_or_else(|_| raw_body.to_string())
+        };
     }
     // Fallback redaction for form-urlencoded, mixed form+JSON, NDJSON, multipart, or truncated bodies:
     // always run case-insensitive inline JSON key redaction AND form key=value redaction.
@@ -1366,8 +1378,13 @@ pub fn redact_body_secrets(raw_body: &str) -> String {
         if (lt.starts_with('{') || lt.starts_with('['))
             && let Ok(mut val) = serde_json::from_str::<Value>(lt)
         {
-            redact_json_value(&mut val, None);
-            out_lines.push(serde_json::to_string(&val).unwrap_or_else(|_| line.to_string()));
+            let mut redacted = false;
+            redact_json_value(&mut val, None, &mut redacted);
+            if !redacted {
+                out_lines.push(line.to_string());
+            } else {
+                out_lines.push(serde_json::to_string(&val).unwrap_or_else(|_| line.to_string()));
+            }
         } else {
             let step1 = redact_inline_json_keys(line);
             let step2 = if step1.contains('=') {
@@ -1830,18 +1847,20 @@ fn build_tls_config(
     disable_ssl_validation: bool,
     trust_env: bool,
 ) -> Result<ClientConfig> {
-    // Upstream validates `core/custom_ca_certs_file` (ExistingAbsoluteFilepathValidator)
-    // before considering `auth/disable_ssl_validation`. Empty string `""` is invalid too!
+    // Upstream `core/properties/validators.py:112-119` (`ExistingAbsoluteFilepathValidator`):
+    // checks `os.path.isfile` BEFORE `os.path.isabs`, and validates before `disable_ssl_validation`.
     if let Some(ca_path) = custom_ca_file {
-        if !Path::new(ca_path).is_absolute() {
-            return Err(GcloudError::Message(format!(
-                "Invalid value [{ca_path}] for property [core/custom_ca_certs_file]: The provided path must be absolute."
-            )));
-        }
         if !Path::new(ca_path).is_file() {
-            return Err(GcloudError::Message(format!(
-                "Custom CA certificates file not found: {ca_path}"
-            )));
+            return Err(GcloudError::Message(
+                "Invalid value for property [core/custom_ca_certs_file]: The provided path must exist."
+                    .to_string(),
+            ));
+        }
+        if !Path::new(ca_path).is_absolute() {
+            return Err(GcloudError::Message(
+                "Invalid value for property [core/custom_ca_certs_file]: The provided path must be absolute."
+                    .to_string(),
+            ));
         }
     }
     if disable_ssl_validation {
@@ -2429,8 +2448,16 @@ fn is_user_account_credential_json(val: &Value) -> bool {
 
 /// Upstream `google.auth.metrics._metric_header_for_usage`: emit `cred-type/{u,sa,jwt,mds,imp}`
 /// on `x-goog-api-client` for credential classes that define a usage metric (static access tokens
-/// from `CLOUDSDK_AUTH_ACCESS_TOKEN` / `--access-token-file` omit it, matching upstream).
+/// from `CLOUDSDK_AUTH_ACCESS_TOKEN` / `--access-token-file` omit it UNLESS wrapped by
+/// impersonation, matching upstream `impersonated_credentials.py:280-281`).
 fn resolve_cred_metric_header(ctx: &RuntimeContext) -> Option<&'static str> {
+    if ctx
+        .config
+        .get_explicit_property("auth", "impersonate_service_account", &ctx.flags)
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return Some("cred-type/imp");
+    }
     if std::env::var("CLOUDSDK_AUTH_ACCESS_TOKEN")
         .ok()
         .is_some_and(|s| !s.is_empty())
@@ -2443,13 +2470,6 @@ fn resolve_cred_metric_header(ctx: &RuntimeContext) -> Option<&'static str> {
         .is_some_and(|s| !s.trim().is_empty())
     {
         return None;
-    }
-    if ctx
-        .config
-        .get_explicit_property("auth", "impersonate_service_account", &ctx.flags)
-        .is_some_and(|s| !s.trim().is_empty())
-    {
-        return Some("cred-type/imp");
     }
     let classify_cred_json = |val: &Value| -> Option<&'static str> {
         let ctype = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
@@ -2535,6 +2555,17 @@ fn resolve_cred_metric_header(ctx: &RuntimeContext) -> Option<&'static str> {
                     return classify_cred_json(&val);
                 }
             }
+        }
+        // If explicit `--account` / `core/account` is not in `credentials.db`, check if it is
+        // backed by the GCE metadata server (matching `compute_engine/credentials.py:131-132`).
+        if ctx.config.check_gce_metadata_enabled(&ctx.flags)
+            && gcloud_core::config::query_gce_metadata(
+                &ctx.config.config_dir,
+                &format!("/computeMetadata/v1/instance/service-accounts/{acct_trim}/email"),
+            )
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            return Some("cred-type/mds");
         }
         return None;
     }
@@ -2806,6 +2837,52 @@ pub fn encode_resource_path(s: &str) -> Result<String> {
         encoded.push(encode_path_segment(seg));
     }
     Ok(encoded.join("/"))
+}
+
+/// Insert `key=<api_key>` in the apitools global-param slot immediately after `alt` / `fields`
+/// while preserving any URL `#fragment` and existing query param encoding.
+fn inject_api_key_query_param(url: &str, api_key: &str) -> (String, bool) {
+    let (without_frag, frag) = match url.split_once('#') {
+        Some((before, f)) => (before, Some(f)),
+        None => (url, None),
+    };
+    let (base, query) = match without_frag.split_once('?') {
+        Some((b, q)) => (b, Some(q)),
+        None => (without_frag, None),
+    };
+    let existing: Vec<&str> = query
+        .map(|q| q.split('&').filter(|s| !s.is_empty()).collect())
+        .unwrap_or_default();
+    if existing
+        .iter()
+        .any(|p| p.split_once('=').map(|(k, _)| k).unwrap_or(p) == "key")
+    {
+        return (url.to_string(), false);
+    }
+    let key_pair = build_query_string(&[("key", api_key)]);
+    let insert_idx = existing
+        .iter()
+        .take_while(|p| {
+            let k = p.split_once('=').map(|(k, _)| k).unwrap_or(p);
+            matches!(k, "alt" | "fields")
+        })
+        .count();
+    let mut parts: Vec<String> = Vec::with_capacity(existing.len() + 1);
+    for (i, p) in existing.iter().enumerate() {
+        if i == insert_idx {
+            parts.push(key_pair.clone());
+        }
+        parts.push((*p).to_string());
+    }
+    if insert_idx == existing.len() {
+        parts.push(key_pair);
+    }
+    let mut out = format!("{base}?{}", parts.join("&"));
+    if let Some(f) = frag {
+        out.push('#');
+        out.push_str(f);
+    }
+    (out, true)
 }
 
 /// Encode query parameters with exact Python `urllib.parse.urlencode` + sorted key order

@@ -560,7 +560,7 @@ impl AuthManager {
             )?;
             let encoded_sa = gcloud_http::encode_path_segment(final_sa);
             let url = format!(
-                "{}v1/projects/-/serviceAccounts/{}:generateAccessToken?alt=json",
+                "{}v1/projects/-/serviceAccounts/{}:generateAccessToken",
                 base, encoded_sa
             );
             validate_token_endpoint_url(&url)?;
@@ -694,7 +694,7 @@ impl AuthManager {
                 )?;
                 let encoded_sa = gcloud_http::encode_path_segment(final_sa);
                 let url = format!(
-                    "{}v1/projects/-/serviceAccounts/{}:generateIdToken?alt=json",
+                    "{}v1/projects/-/serviceAccounts/{}:generateIdToken",
                     base, encoded_sa
                 );
                 validate_token_endpoint_url(&url)?;
@@ -707,6 +707,8 @@ impl AuthManager {
                         .map(|d| format!("projects/-/serviceAccounts/{d}"))
                         .collect();
                     body_obj.insert("delegates".into(), serde_json::json!(delegates));
+                } else {
+                    body_obj.insert("delegates".into(), Value::Null);
                 }
                 let body = Value::Object(body_obj);
                 let resp = http.api_request_no_redirects_no_quota(
@@ -924,6 +926,7 @@ impl AuthManager {
                         gce_include_license,
                     )
                 {
+                    Self::check_gce_universe_domain(ctx)?;
                     return Ok(tok);
                 }
                 return Err(GcloudError::AuthError(format!(
@@ -1024,11 +1027,35 @@ impl AuthManager {
             && let Ok(tok) =
                 Self::fetch_metadata_identity_token(gce_aud, gce_token_format, gce_include_license)
         {
+            Self::check_gce_universe_domain(ctx)?;
             return Ok(tok);
         }
         Err(GcloudError::AuthError(
             "Unable to obtain an OIDC identity token for the target audience.".into(),
         ))
+    }
+
+    /// Upstream `core/credentials/store.py:169-204` (`_HandleGceUniverseDomain`):
+    /// verify that GCE metadata credentials match an explicitly configured `core/universe_domain`
+    /// so GCE tokens are never leaked across universes.
+    fn check_gce_universe_domain(ctx: &RuntimeContext) -> Result<()> {
+        let gce_univ = gcloud_core::config::query_gce_metadata(
+            &ctx.config.config_dir,
+            "/computeMetadata/v1/universe/universe-domain",
+        )
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "googleapis.com".to_string());
+        let ctx_univ = ctx.validated_universe_domain()?;
+        if ctx_univ != gce_univ {
+            return Err(GcloudError::CommandError {
+                command: ctx.command_dot_path.clone(),
+                message: format!(
+                    "Your credentials are from \"{gce_univ}\", but your [core/universe_domain] property is set to \"{ctx_univ}\". Update your active account to an account from \"{ctx_univ}\" or update the [core/universe_domain] property to \"{gce_univ}\"."
+                ),
+            });
+        }
+        Ok(())
     }
 
     fn warn_impersonation_once(ctx: &RuntimeContext, final_sa: &str) {
@@ -1138,6 +1165,7 @@ impl AuthManager {
                 .get_validated_bool("core", "check_gce_metadata", &ctx.flags, true)?
                 && let Ok((tok, exp)) = Self::fetch_metadata_access_token_for(&account)
             {
+                Self::check_gce_universe_domain(ctx)?;
                 return Ok((tok, Some(exp)));
             }
             return Err(GcloudError::AuthError(format!(
@@ -1151,6 +1179,7 @@ impl AuthManager {
             .get_validated_bool("core", "check_gce_metadata", &ctx.flags, true)?
             && let Ok((tok, exp)) = Self::fetch_metadata_access_token()
         {
+            Self::check_gce_universe_domain(ctx)?;
             return Ok((tok, Some(exp)));
         }
 
@@ -2119,11 +2148,16 @@ impl AuthManager {
         ctx: &RuntimeContext,
         account: &str,
     ) -> Result<serde_json::Value> {
+        let missing_acct_msg = || {
+            format!(
+                "Your current active account [{account}] does not have any valid credentials\nPlease run:\n\n  $ gcloud auth login\n\nto obtain new credentials.\n\nFor service account, please activate it first:\n\n  $ gcloud auth activate-service-account ACCOUNT"
+            )
+        };
         let db_path = Self::credentials_db_path(ctx);
         if !db_path.exists() {
             return Err(GcloudError::CommandError {
                 command: ctx.command_dot_path.clone(),
-                message: format!("The credentialed account [{account}] does not exist."),
+                message: missing_acct_msg(),
             });
         }
         let conn = Self::open_readonly_db(&db_path)?;
@@ -2173,7 +2207,7 @@ impl AuthManager {
         }
         Err(GcloudError::CommandError {
             command: ctx.command_dot_path.clone(),
-            message: format!("The credentialed account [{account}] does not exist."),
+            message: missing_acct_msg(),
         })
     }
 
@@ -2182,12 +2216,55 @@ impl AuthManager {
         target_accounts: &[String],
         revoke_all: bool,
     ) -> Result<Vec<String>> {
+        let active = ctx.account();
+        // Upstream `core/credentials/store.py:1462-1463`: explicitly targeting a GCE metadata
+        // account (or default active GCE account when not `--all`) must fail with
+        // `Cannot revoke GCE-provided credentials.` even if `credentials.db` does not exist.
+        if !revoke_all
+            && ctx
+                .config
+                .check_gce_metadata_enabled_strict(&ctx.flags, &ctx.command_dot_path)?
+        {
+            let check_targets: Vec<&str> = if target_accounts.is_empty() {
+                active.iter().map(|s| s.as_str()).collect()
+            } else {
+                target_accounts.iter().map(|s| s.as_str()).collect()
+            };
+            if !check_targets.is_empty()
+                && let Some(sa_list) = gcloud_core::config::query_gce_metadata(
+                    &ctx.config.config_dir,
+                    "/computeMetadata/v1/instance/service-accounts/",
+                )
+            {
+                let mut gce_accounts: Vec<String> = sa_list
+                    .lines()
+                    .map(|l| l.trim().trim_end_matches('/').to_string())
+                    .filter(|s| !s.is_empty() && s != "default")
+                    .collect();
+                if let Some(def_email) = gcloud_core::config::query_gce_metadata(
+                    &ctx.config.config_dir,
+                    "/computeMetadata/v1/instance/service-accounts/default/email",
+                ) {
+                    let e = def_email.trim().to_string();
+                    if !e.is_empty() && !gce_accounts.contains(&e) {
+                        gce_accounts.push(e);
+                    }
+                }
+                for t in check_targets {
+                    if gce_accounts.iter().any(|g| g == t) {
+                        return Err(GcloudError::CommandError {
+                            command: ctx.command_dot_path.clone(),
+                            message: "Cannot revoke GCE-provided credentials.".into(),
+                        });
+                    }
+                }
+            }
+        }
         let db_path = Self::credentials_db_path(ctx);
         if !db_path.exists() {
             return Ok(Vec::new());
         }
         let conn = Self::init_credentials_db(&db_path)?;
-        let active = ctx.account();
         let persisted_account = if ctx.config.active_config_name != "NONE"
             && ctx.config.validate_active_config().is_ok()
         {
@@ -3390,7 +3467,7 @@ impl AuthManager {
             )?;
             let encoded_sa = gcloud_http::encode_path_segment(&sa.client_email);
             let url = format!(
-                "{}v1/projects/-/serviceAccounts/{}:generateIdToken?alt=json",
+                "{}v1/projects/-/serviceAccounts/{}:generateIdToken",
                 base, encoded_sa
             );
             validate_token_endpoint_url(&url)?;

@@ -827,6 +827,17 @@ impl ConfigStore {
         command: &str,
     ) -> Result<Option<String>> {
         self.validate_active_config_ini()?;
+        let sec = crate::properties::canonical_section(section);
+        // Upstream `store.py` / `properties.py`: when falling back to GCE metadata callbacks for
+        // `core/account`, `core/project`, or `core/universe_domain`, validate `core/check_gce_metadata`
+        // strictly so bogus values fail with InvalidValueError instead of silently disabling GCE checks.
+        if matches!(
+            (sec, name),
+            ("core", "account") | ("core", "project") | ("core", "universe_domain")
+        ) && self.get_explicit_property(sec, name, flags).is_none()
+        {
+            let _ = self.check_gce_metadata_enabled_strict(flags, command)?;
+        }
         let val = self.get_property(section, name, flags);
         if let Some(ref v) = val {
             self.validate_property_value(section, name, v, command)?;

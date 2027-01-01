@@ -268,6 +268,14 @@ fn validate_format_depth(fmt: &str, depth: usize) -> Result<(), String> {
                     ));
                 }
             }
+            if parsed_name == "table" && kt == "pad" {
+                let raw_pad = projection::unquote(vt);
+                if raw_pad.parse::<i64>().is_err() {
+                    return Err(format!(
+                        "Invalid integer value [{raw_pad}] for table attribute [pad] in format [{trimmed}]."
+                    ));
+                }
+            }
             if parsed_name == "diff" && kt == "format" {
                 let sub_fmt = unescape_format_attr(vt);
                 if sub_fmt.trim().is_empty() {
@@ -486,11 +494,19 @@ fn resolve_effective_format(fmt: &str, default_format: &str) -> String {
         return default_format.trim().to_string();
     }
     // Upstream `resource_printer.py:231-237`: `if print_format.endswith('default') and default_format_property:`
-    // Only bare `default` (not `default[...]` or `default(...)`) substitutes `core/default_format`.
-    if f == "default"
+    // Substitute `core/default_format` for bare `default` AND composed formats ending in `default`
+    // (e.g. `table(name:alias=N) default`), but NOT `default[...]` or `default(...)`.
+    if (f == "default"
+        || f.ends_with(" default")
+        || f.ends_with(")default")
+        || f.ends_with("]default"))
         && let Some(core_def) = active_core_default_format()
     {
-        return core_def;
+        if f == "default" {
+            return core_def;
+        }
+        let prefix = &f[..f.len() - "default".len()];
+        return format!("{prefix}{core_def}");
     }
     // In upstream Python gcloud, `--format=default` explicitly selects YAML (not the command's
     // table/config default); `[...]`, `(...)`, and `:(...)` modifier expressions merge onto `default_format`.
@@ -1040,7 +1056,7 @@ pub fn format_list(mut items: Vec<Value>, opts: &DisplayOptions) -> String {
     // 2. Filter
     if let Some(ref f) = opts.filter {
         let expanded_f = expand_aliases_in_filter(f, &def_aliases);
-        items.retain(|item| filter::matches_filter(item, &expanded_f));
+        filter::filter_items(&mut items, &expanded_f);
     }
 
     // 3. Sort
@@ -1204,7 +1220,7 @@ pub fn format_single(item: &Value, opts: &DisplayOptions) -> String {
     if opts.filter.is_some() || !opts.sort_by.is_empty() || opts.limit.is_some() {
         let mut items = vec![item.clone()];
         if let Some(ref f) = opts.filter {
-            items.retain(|it| filter::matches_filter(it, f));
+            filter::filter_items(&mut items, f);
         }
         if let Some(limit) = opts.limit {
             items.truncate(limit);
@@ -1386,7 +1402,7 @@ fn render_items_depth(
     if composed.len() > 1 {
         let mut alias_map: std::collections::HashMap<String, DefaultAlias> =
             std::collections::HashMap::new();
-        let mut extra_sort: Vec<String> = sort_by.to_vec();
+        let extra_sort: Vec<String> = sort_by.to_vec();
         let mut cur_items: Vec<Value> = items.to_vec();
         for seg in &composed[..composed.len() - 1] {
             let expanded_seg = if alias_map.is_empty() {
@@ -1444,16 +1460,9 @@ fn render_items_depth(
                             {
                                 alias_map.insert(a, alias_entry);
                             }
-                            if col.sort_order.is_some() && !col.key.is_empty() {
-                                let sk = if col.reverse {
-                                    format!("~{}", col.key)
-                                } else {
-                                    col.key.clone()
-                                };
-                                if !extra_sort.contains(&sk) {
-                                    extra_sort.push(sk);
-                                }
-                            }
+                            // R28-S3-8: Do NOT promote earlier composed-segment `:sort=N` into
+                            // `extra_sort` (`--sort-by`); upstream only sorts by keys projected in
+                            // the final table (`self.column_attributes.Order()`).
                         }
                     }
                 }
@@ -1572,9 +1581,10 @@ fn render_items_depth(
     let mut eff_sort_by: Vec<String> = sort_by.to_vec();
     if kind == "table" && !key_only.is_empty() && !inner.is_empty() {
         let projected_cols = projection::parse_columns(&inner);
-        let mut ko_sorts: Vec<(usize, String, bool)> = projection::parse_columns(&key_only)
+        let mut ko_sorts: Vec<(i64, usize, String, bool)> = projection::parse_columns(&key_only)
             .into_iter()
-            .filter_map(|c| {
+            .enumerate()
+            .filter_map(|(idx, c)| {
                 if c.key.is_empty() {
                     return None;
                 }
@@ -1585,15 +1595,15 @@ fn render_items_depth(
                     return None;
                 }
                 if let Some(ord) = c.sort_order {
-                    Some((ord, c.key, c.reverse))
+                    Some((ord, idx, c.key, c.reverse))
                 } else if c.reverse {
-                    Some((usize::MAX, c.key, true))
+                    Some((i64::MAX, idx, c.key, true))
                 } else {
                     None
                 }
             })
             .collect();
-        ko_sorts.sort_by_key(|x| x.0);
+        ko_sorts.sort_by_key(|x| (x.0, x.1));
         if !ko_sorts.is_empty() {
             let mut sorted_vec = working_owned.take().unwrap_or_else(|| items.to_vec());
             sorted_vec.sort_by(|a, b| {
@@ -1616,7 +1626,7 @@ fn render_items_depth(
                         return ord;
                     }
                 }
-                for (_, k, rev) in &ko_sorts {
+                for (_, _, k, rev) in &ko_sorts {
                     let va = projection::lookup_single(a, k)
                         .map(|v| projection::scalar_to_string(&v))
                         .unwrap_or_default();
@@ -1632,7 +1642,7 @@ fn render_items_depth(
                 std::cmp::Ordering::Equal
             });
             working_owned = Some(sorted_vec);
-            for (_, k, rev) in ko_sorts {
+            for (_, _, k, rev) in ko_sorts {
                 let sk = if rev { format!("~{k}") } else { k };
                 if !eff_sort_by.contains(&sk) {
                     eff_sort_by.push(sk);
@@ -2927,6 +2937,13 @@ fn is_python_falsy(val: &Value) -> bool {
     }
 }
 
+fn console_display_width(s: &str) -> usize {
+    s.split('\n')
+        .map(|line| line.chars().count())
+        .max()
+        .unwrap_or(0)
+}
+
 fn py_center_pads(width: usize, text_len: usize) -> (usize, usize) {
     let pad = width.saturating_sub(text_len);
     let left = if !pad.is_multiple_of(2) && text_len.is_multiple_of(2) {
@@ -3201,20 +3218,20 @@ fn render_table(
     // Upstream `calliope/display.py` + `TablePrinter.Finish()`: `--sort-by` takes highest
     // precedence, and column `:sort=N:reverse` acts as secondary tie-breaker!
     {
-        let mut sort_cols: Vec<(usize, usize, bool)> = cols
+        let mut sort_cols: Vec<(i64, usize, bool)> = cols
             .iter()
             .enumerate()
             .filter_map(|(idx, c)| {
                 if let Some(o) = c.sort_order {
                     Some((o, idx, c.reverse))
                 } else if c.reverse {
-                    Some((usize::MAX, idx, true))
+                    Some((i64::MAX, idx, true))
                 } else {
                     None
                 }
             })
             .collect();
-        sort_cols.sort_by_key(|x| x.0);
+        sort_cols.sort_by_key(|x| (x.0, x.1));
         if !sort_cols.is_empty() || !sort_by.is_empty() {
             rows.sort_by(|(orig_a, a), (orig_b, b)| {
                 for key in sort_by {
@@ -3405,7 +3422,7 @@ fn render_table(
         };
         if let Some(ref t) = title {
             let sum_w: usize = widths.iter().sum();
-            let tw = t.chars().count();
+            let tw = console_display_width(t);
             if sum_w < tw && !widths.is_empty() && !has_any_wrap {
                 let extra = tw.div_ceil(widths.len());
                 for w in &mut widths {
@@ -3449,27 +3466,23 @@ fn render_table(
         );
         let has_title = title.as_deref().is_some_and(|t| !t.is_empty());
         if let Some(t) = title {
-            let title_lines = split_cell_lines(&t);
-            let max_t_w = title_lines
-                .iter()
-                .map(|l| l.chars().count())
-                .max()
-                .unwrap_or(0);
+            // Upstream `table_printer.py:562-568`: never splits `title` on `\n`; centers the
+            // entire string once using console display width (`DisplayWidth` = max line width on `\n`,
+            // or non-control display width matching `console_attr.DisplayWidth`).
+            let tw = console_display_width(&t);
             let box_inner = if has_any_wrap {
                 inner_total_w
             } else {
-                inner_total_w.max(max_t_w + 2)
+                inner_total_w.max(tw + 2)
             };
             out.push_str(&format!("{tl}{}{tr}\n", h_ch.repeat(box_inner)));
-            for tl_line in title_lines {
-                let (pad_left, pad_right) = py_center_pads(box_inner, tl_line.chars().count());
-                out.push_str(&format!(
-                    "{v_ch}{}{}{}{v_ch}\n",
-                    " ".repeat(pad_left),
-                    tl_line,
-                    " ".repeat(pad_right)
-                ));
-            }
+            let (pad_left, pad_right) = py_center_pads(box_inner, tw);
+            out.push_str(&format!(
+                "{v_ch}{}{}{}{v_ch}\n",
+                " ".repeat(pad_left),
+                t,
+                " ".repeat(pad_right)
+            ));
             out.push_str(if t.is_empty() {
                 &top_no_title
             } else {
@@ -3547,7 +3560,7 @@ fn render_table(
 
     if let Some(t) = title {
         let sum_w: usize = widths.iter().sum();
-        let tw = t.chars().count();
+        let tw = console_display_width(&t);
         if sum_w < tw && !widths.is_empty() && !has_any_wrap {
             let extra = tw.div_ceil(widths.len());
             for w in &mut widths {

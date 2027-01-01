@@ -12,7 +12,7 @@ pub struct ColumnSpec {
     pub transforms: Vec<Transform>,
     pub align_right: bool,
     pub align_center: bool,
-    pub sort_order: Option<usize>,
+    pub sort_order: Option<i64>,
     pub reverse: bool,
     pub optional: bool,
     pub width: Option<usize>,
@@ -836,7 +836,9 @@ fn parse_single_column(raw: &str) -> ColumnSpec {
             align_right = false;
             align_center = false;
         } else if let Some(s) = attr.strip_prefix("sort=") {
-            sort_order = s.parse().ok();
+            // Upstream `resource_projection_spec.py:352`: `:sort=0` is falsy (unordered) while
+            // negative integers like `:sort=-1` sort ahead of positive integers.
+            sort_order = s.parse::<i64>().ok().filter(|&n| n != 0);
         } else if attr == "reverse" {
             reverse = true;
         } else if attr == "no-reverse" {
@@ -3491,12 +3493,61 @@ fn apply_transform(val: Value, t: &Transform, depth: usize) -> Value {
             {
                 Ok(re) => {
                     let rust_rep = translate_py_re_replacement(replacement);
-                    let out = if *count > 0 {
-                        re.replacen(&s, *count as usize, rust_rep.as_str())
-                            .into_owned()
+                    // Python 3.7+ `re.sub` matches zero-width empty strings immediately after a
+                    // non-empty match (`re.sub(".*", "X", "alpha") == "XX"`), whereas Rust's
+                    // `Regex::replace_all` skips adjacent zero-width matches.
+                    let limit = if *count > 0 {
+                        *count as usize
                     } else {
-                        re.replace_all(&s, rust_rep.as_str()).into_owned()
+                        usize::MAX
                     };
+                    let mut out = String::with_capacity(s.len());
+                    let mut last_end = 0usize;
+                    let mut search_from = 0usize;
+                    let mut replaced_cnt = 0usize;
+                    let mut last_was_empty = false;
+                    while replaced_cnt < limit && search_from <= s.len() {
+                        let Some(caps) = re.captures_at(&s, search_from) else {
+                            break;
+                        };
+                        let m = caps.get(0).unwrap();
+                        if m.start() == m.end() && last_was_empty && m.start() == search_from {
+                            // Advance past one UTF-8 char after a zero-width match to avoid looping.
+                            if search_from < s.len() {
+                                let ch_len = s[search_from..]
+                                    .chars()
+                                    .next()
+                                    .map(|c| c.len_utf8())
+                                    .unwrap_or(1);
+                                search_from += ch_len;
+                                last_was_empty = false;
+                                continue;
+                            } else {
+                                break;
+                            }
+                        }
+                        out.push_str(&s[last_end..m.start()]);
+                        caps.expand(rust_rep.as_str(), &mut out);
+                        last_end = m.end();
+                        replaced_cnt += 1;
+                        if m.start() == m.end() {
+                            last_was_empty = true;
+                            if m.end() < s.len() {
+                                let ch_len = s[m.end()..]
+                                    .chars()
+                                    .next()
+                                    .map(|c| c.len_utf8())
+                                    .unwrap_or(1);
+                                search_from = m.end() + ch_len;
+                            } else {
+                                break;
+                            }
+                        } else {
+                            last_was_empty = false;
+                            search_from = m.end();
+                        }
+                    }
+                    out.push_str(&s[last_end..]);
                     Value::String(out)
                 }
                 Err(_) => Value::String(s),

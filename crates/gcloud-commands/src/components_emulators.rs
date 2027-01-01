@@ -51,11 +51,10 @@ pub fn dispatch_components(
                 };
                 Ok(Some(CommandOutput::with_stderr(String::new(), stderr)))
             } else {
-                let items: Vec<Value> = repos
-                    .into_iter()
-                    .map(|r| json!({"repository": r}))
-                    .collect();
-                let opts = make_display_options(ctx, "table(repository:label=REPOSITORY)");
+                // Upstream `components/repositories/list.py:63-74`: always pass string items
+                // through `table(.:label=REPOSITORY)` so `--filter` schema matches `--format`.
+                let items: Vec<Value> = repos.into_iter().map(Value::String).collect();
+                let opts = make_display_options(ctx, "table(.:label=REPOSITORY)");
                 Ok(Some(CommandOutput::ok(format_list(items, &opts))))
             }
         }
@@ -634,7 +633,8 @@ fn components_repositories_add(
             added.push(url.clone());
         }
     }
-    ctx.config.set_property(
+    // Upstream `components/repositories/add.py:81-84`: persist with Scope.INSTALLATION.
+    ctx.config.set_installation_property(
         "component_manager",
         "additional_repositories",
         &repos.join(","),
@@ -694,12 +694,12 @@ fn components_repositories_remove(
         return Ok(CommandOutput::with_stderr(String::new(), stderr));
     }
     if !removed.is_empty() {
+        // Upstream `components/repositories/remove.py:98-102`: persist with Scope.INSTALLATION.
         if repos.is_empty() {
-            let _ = ctx
-                .config
-                .unset_property("component_manager", "additional_repositories");
+            ctx.config
+                .unset_installation_property("component_manager", "additional_repositories")?;
         } else {
-            ctx.config.set_property(
+            ctx.config.set_installation_property(
                 "component_manager",
                 "additional_repositories",
                 &repos.join(","),

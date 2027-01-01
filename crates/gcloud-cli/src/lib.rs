@@ -93,15 +93,27 @@ where
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ImmediateExitAction {
+    ShortHelp,
+    FullHelp,
+    Version,
+}
+
 #[derive(Debug, Default)]
 struct ParseMeta {
     unknown_short_flags: Vec<String>,
     raw_limits: Vec<String>,
     raw_page_sizes: Vec<String>,
-    raw_verbosities: Vec<String>,
+    raw_verbosities: Vec<(usize, String)>,
     uri_flag_seen: Option<&'static str>,
     raw_sort_by: Option<String>,
     version_before_cmd: bool,
+    version_flag_raw: Option<String>,
+    first_exit_action: Option<ImmediateExitAction>,
+    project_before_exit: Option<String>,
+    verbosities_before_exit: Vec<(usize, String)>,
+    user_output_before_exit: Option<bool>,
     /// `(cmd_tokens_len_when_seen, flag_name_without_dashes)` for non-global flags
     /// so subcommand-specific flags placed before the leaf command are rejected with exit 2.
     cmd_flag_positions: Vec<(usize, String)>,
@@ -113,11 +125,25 @@ fn execute_args(raw: &[String]) -> gcloud_core::Result<CommandOutput> {
     let expanded = expand_flags_files(raw)?;
     let (global_flags, track, cmd_tokens, cmd_args, meta) = parse_argv(&expanded)?;
     let cfg_check = gcloud_core::ConfigStore::open(global_flags.configuration.as_deref());
-    let suppress_output = !cfg_check.get_bool("core", "user_output_enabled", &global_flags)
-        && cfg_check
-            .get_explicit_property("core", "user_output_enabled", &global_flags)
-            .is_some();
-    let is_help_request = global_flags.help || global_flags.short_help;
+    let is_help_request = matches!(
+        meta.first_exit_action,
+        Some(ImmediateExitAction::ShortHelp | ImmediateExitAction::FullHelp)
+    );
+    let suppress_output = if meta.first_exit_action == Some(ImmediateExitAction::Version) {
+        // Upstream Calliope left-to-right FunctionExitAction: `--no-user-output-enabled` only
+        // suppresses `--version` if it appeared BEFORE `--version` (or via config/env).
+        let mut flags_before_exit = global_flags.clone();
+        flags_before_exit.user_output_enabled = meta.user_output_before_exit;
+        !cfg_check.get_bool("core", "user_output_enabled", &flags_before_exit)
+            && cfg_check
+                .get_explicit_property("core", "user_output_enabled", &flags_before_exit)
+                .is_some()
+    } else {
+        !cfg_check.get_bool("core", "user_output_enabled", &global_flags)
+            && cfg_check
+                .get_explicit_property("core", "user_output_enabled", &global_flags)
+                .is_some()
+    };
     let mut out = execute_parsed(global_flags, track, cmd_tokens, cmd_args, meta)?;
     if suppress_output && !is_help_request {
         out.stdout.clear();
@@ -186,7 +212,7 @@ fn validate_global_flags(
             args: "--version".to_string(),
         });
     }
-    for v in &meta.raw_verbosities {
+    for (_, v) in &meta.raw_verbosities {
         const VALID: &[&str] = &["critical", "debug", "error", "info", "none", "warning"];
         if !VALID.contains(&v.as_str()) {
             return Err(GcloudError::InvalidArgument {
@@ -392,34 +418,86 @@ fn execute_parsed(
     cmd_args: ParsedCmdArgs,
     meta: ParseMeta,
 ) -> gcloud_core::Result<CommandOutput> {
-    if meta.version_before_cmd || (global_flags.version && cmd_tokens.is_empty()) {
-        if !meta.version_before_cmd && track != ReleaseTrack::Ga {
-            let root_dot = match track {
-                ReleaseTrack::Ga => "gcloud",
-                ReleaseTrack::Beta => "gcloud.beta",
-                ReleaseTrack::Alpha => "gcloud.alpha",
-                ReleaseTrack::Preview => "gcloud.preview",
-            };
-            return Err(GcloudError::UnrecognizedArguments {
-                command: root_dot.to_string(),
-                args: "--version (did you mean '--verbosity'?)".into(),
-            });
+    // R28-S2-1: Honor left-to-right Calliope exit action precedence (`-h`, `--help`, `-v`/`--version`)
+    // and validate StoreProperty/choice flags (`--project`, `--verbosity`) that appeared BEFORE the exit action.
+    let validate_pre_exit_flags = |dot_for_err: &str| -> gcloud_core::Result<()> {
+        if let Some(ref proj) = meta.project_before_exit
+            && !proj.is_empty()
+        {
+            let store = gcloud_core::ConfigStore::open(global_flags.configuration.as_deref());
+            store.validate_property_value("core", "project", proj, "gcloud")?;
         }
-        // Bare `gcloud --version` (or `gcloud --version beta` / `-v alpha`) short-circuits in
-        // Python gcloud (`FunctionExitAction`) before track/flag validation and ignores `--format`.
-        let mut ver_flags = global_flags;
-        ver_flags.format = None;
-        ver_flags.filter = None;
-        ver_flags.flatten.clear();
-        let ctx = RuntimeContext::new(ver_flags, "gcloud.version".into());
-        return gcloud_commands::meta::cmd_version(&ctx);
+        for (v_cmd_len, v) in &meta.verbosities_before_exit {
+            // Upstream Calliope argparse validates `--verbosity` when leaving an ancestor parser
+            // (`v_cmd_len < cmd_tokens.len()`, e.g. `gcloud --verbosity=bogus config list --help`),
+            // while same-parser `--help` (`gcloud --verbosity=bogus --help` or
+            // `gcloud config list --verbosity=bogus --help`) exits 0 before choice validation.
+            if *v_cmd_len >= cmd_tokens.len() {
+                continue;
+            }
+            const VALID: &[&str] = &["critical", "debug", "error", "info", "none", "warning"];
+            if !VALID.contains(&v.as_str()) {
+                return Err(GcloudError::InvalidArgument {
+                    command: dot_for_err.to_string(),
+                    flag: "--verbosity".to_string(),
+                    message: format!(
+                        "Invalid choice: '{v}'.\nValid choices are [critical, debug, error, info, none, warning]."
+                    ),
+                });
+            }
+        }
+        Ok(())
+    };
+    let help_err_dot = {
+        let track_prefix = match track {
+            ReleaseTrack::Ga => "gcloud",
+            ReleaseTrack::Beta => "gcloud.beta",
+            ReleaseTrack::Alpha => "gcloud.alpha",
+            ReleaseTrack::Preview => "gcloud.preview",
+        };
+        if cmd_tokens.is_empty() {
+            track_prefix.to_string()
+        } else {
+            format!("{track_prefix}.{}", cmd_tokens.join("."))
+        }
+    };
+    match meta.first_exit_action {
+        Some(ImmediateExitAction::Version) => {
+            validate_pre_exit_flags("gcloud")?;
+            let mut ver_flags = global_flags;
+            ver_flags.format = None;
+            ver_flags.filter = None;
+            ver_flags.flatten.clear();
+            let ctx = RuntimeContext::new(ver_flags, "gcloud.version".into());
+            return gcloud_commands::meta::cmd_version(&ctx);
+        }
+        Some(ImmediateExitAction::ShortHelp) => {
+            validate_pre_exit_flags(&help_err_dot)?;
+            return Ok(render_short_help(&cmd_tokens, track));
+        }
+        Some(ImmediateExitAction::FullHelp) => {
+            validate_pre_exit_flags(&help_err_dot)?;
+            return Ok(render_help(&cmd_tokens, track));
+        }
+        None => {}
     }
-
-    if global_flags.short_help {
-        return Ok(render_short_help(&cmd_tokens, track));
-    }
-    if global_flags.help {
-        return Ok(render_help(&cmd_tokens, track));
+    if global_flags.version && cmd_tokens.is_empty() && track != ReleaseTrack::Ga {
+        let root_dot = match track {
+            ReleaseTrack::Ga => "gcloud",
+            ReleaseTrack::Beta => "gcloud.beta",
+            ReleaseTrack::Alpha => "gcloud.alpha",
+            ReleaseTrack::Preview => "gcloud.preview",
+        };
+        let raw_v = meta.version_flag_raw.as_deref().unwrap_or("--version");
+        let args_msg = if raw_v == "-v" {
+            "-v".to_string()
+        } else {
+            "--version (did you mean '--verbosity'?)".to_string()
+        };
+        return Err(GcloudError::UnrecognizedArguments {
+            command: root_dot.to_string(),
+            args: args_msg,
+        });
     }
     if cmd_tokens.is_empty() {
         let root_dot = match track {
@@ -523,10 +601,12 @@ fn execute_parsed(
         let page = match get_help_archive().get_page(&topic_key) {
             Some(p) => p,
             None => {
+                let reg = get_registry();
+                let usage = format_invalid_choice_usage(reg, "topic", track);
                 return Err(GcloudError::InvalidChoice {
                     command: track_dot,
                     choice: cmd_tokens[1].clone(),
-                    detail: String::new(),
+                    detail: usage,
                 });
             }
         };
@@ -906,6 +986,26 @@ fn execute_parsed(
         });
     }
 
+    // R28-S2-6: Nested release track tokens (`gcloud alpha beta`, `gcloud beta alpha`, etc.)
+    // report an alternate-track hint matching Calliope `parser_extensions.py`.
+    if track != ReleaseTrack::Ga
+        && let Some(&first_tok) = token_refs.first()
+        && let Some(target_track) = match first_tok {
+            "alpha" => Some(ReleaseTrack::Alpha),
+            "beta" => Some(ReleaseTrack::Beta),
+            "preview" => Some(ReleaseTrack::Preview),
+            _ => None,
+        }
+        && target_track != track
+    {
+        let alt = format_alternate_tracks(&cmd_tokens[1..], &[target_track]);
+        return Err(GcloudError::InvalidChoice {
+            command: track_prefix.to_string(),
+            choice: first_tok.to_string(),
+            detail: alt,
+        });
+    }
+
     // Check if an intermediate group or leaf command exists in another release track (ga/alpha/beta/preview)
     for split in 1..token_refs.len() {
         let candidate = token_refs[..split].join(" ");
@@ -1001,6 +1101,12 @@ fn match_native_prefix(tokens: &[&str], track: ReleaseTrack) -> Option<(usize, S
         &["config", "configurations", "describe"],
         &["config", "configurations", "delete"],
         &["config", "configurations", "rename"],
+        &["config", "virtualenv", "describe"],
+        &["config", "virtualenv", "create"],
+        &["config", "virtualenv", "delete"],
+        &["config", "virtualenv", "enable"],
+        &["config", "virtualenv", "disable"],
+        &["config", "virtualenv", "update"],
         &["config", "list"],
         &["config", "get"],
         &["config", "get-value"],
@@ -2138,13 +2244,49 @@ fn parse_argv(
 
         if tok == "-h" {
             global.short_help = true;
+            if meta.first_exit_action.is_none() {
+                meta.first_exit_action = Some(ImmediateExitAction::ShortHelp);
+                meta.project_before_exit = global.project.clone();
+                meta.verbosities_before_exit = meta.raw_verbosities.clone();
+                meta.user_output_before_exit = global.user_output_enabled;
+            }
             i += 1;
             continue;
         }
+        if let Some(val) = tok.strip_prefix("-h=") {
+            return Err(GcloudError::InvalidArgument {
+                command: resolve_command_dot_path(track, &cmd_tokens, &prescanned),
+                flag: "-h".to_string(),
+                message: format!("ignored explicit argument '{val}'"),
+            });
+        }
         if tok == "--help" {
             global.help = true;
+            if meta.first_exit_action.is_none() {
+                meta.first_exit_action = Some(ImmediateExitAction::FullHelp);
+                meta.project_before_exit = global.project.clone();
+                meta.verbosities_before_exit = meta.raw_verbosities.clone();
+                meta.user_output_before_exit = global.user_output_enabled;
+            }
             i += 1;
             continue;
+        }
+        if let Some(val) = tok.strip_prefix("-q=") {
+            return Err(GcloudError::InvalidArgument {
+                command: resolve_command_dot_path(track, &cmd_tokens, &prescanned),
+                flag: "--quiet/-q".to_string(),
+                message: format!("ignored explicit argument '{val}'"),
+            });
+        }
+        if cmd_tokens.is_empty()
+            && track == ReleaseTrack::Ga
+            && let Some(val) = tok.strip_prefix("-v=")
+        {
+            return Err(GcloudError::InvalidArgument {
+                command: "gcloud".to_string(),
+                flag: "-v/--version".to_string(),
+                message: format!("ignored explicit argument '{val}'"),
+            });
         }
         let is_storage_cp_mv_toks = cmd_tokens.len() >= 2
             && cmd_tokens[0] == "storage"
@@ -2161,8 +2303,17 @@ fn parse_argv(
                     == Some(false);
             if !version_is_value_param {
                 global.version = true;
+                if meta.version_flag_raw.is_none() {
+                    meta.version_flag_raw = Some(tok.clone());
+                }
                 if cmd_tokens.is_empty() && track == ReleaseTrack::Ga {
                     meta.version_before_cmd = true;
+                    if meta.first_exit_action.is_none() {
+                        meta.first_exit_action = Some(ImmediateExitAction::Version);
+                        meta.project_before_exit = global.project.clone();
+                        meta.verbosities_before_exit = meta.raw_verbosities.clone();
+                        meta.user_output_before_exit = global.user_output_enabled;
+                    }
                 }
                 i += 1;
                 continue;
@@ -2316,7 +2467,7 @@ fn parse_argv(
                 }
                 "verbosity" => {
                     let v = take_flag_val(&err_cmd_dot(), name, inline_val, args, &mut i)?;
-                    meta.raw_verbosities.push(v.clone());
+                    meta.raw_verbosities.push((cmd_tokens.len(), v.clone()));
                     global.verbosity = Some(v);
                     i += 1;
                     continue;
@@ -3454,13 +3605,16 @@ fn format_alternate_tracks(tokens: &[String], tracks: &[ReleaseTrack]) -> String
         ReleaseTrack::Preview,
     ] {
         if tracks.contains(&t) {
+            let suffix = if tokens.is_empty() {
+                String::new()
+            } else {
+                format!(" {}", tokens.join(" "))
+            };
             match t {
-                ReleaseTrack::Ga => lines.push(format!("  gcloud {}", tokens.join(" "))),
-                ReleaseTrack::Alpha => lines.push(format!("  gcloud alpha {}", tokens.join(" "))),
-                ReleaseTrack::Beta => lines.push(format!("  gcloud beta {}", tokens.join(" "))),
-                ReleaseTrack::Preview => {
-                    lines.push(format!("  gcloud preview {}", tokens.join(" ")))
-                }
+                ReleaseTrack::Ga => lines.push(format!("  gcloud{suffix}")),
+                ReleaseTrack::Alpha => lines.push(format!("  gcloud alpha{suffix}")),
+                ReleaseTrack::Beta => lines.push(format!("  gcloud beta{suffix}")),
+                ReleaseTrack::Preview => lines.push(format!("  gcloud preview{suffix}")),
             }
         }
     }
@@ -3966,6 +4120,11 @@ fn format_invalid_help_choice_output(cmd_tokens: &[String], track: ReleaseTrack)
             break;
         }
     }
+    let parent_key = if deepest_valid > 0 {
+        cmd_tokens[..deepest_valid].join(" ")
+    } else {
+        String::new()
+    };
     let parent = if deepest_valid > 0 {
         format!("{track_prefix}.{}", cmd_tokens[..deepest_valid].join("."))
     } else {
@@ -3975,10 +4134,11 @@ fn format_invalid_help_choice_output(cmd_tokens: &[String], track: ReleaseTrack)
         .get(deepest_valid)
         .map(|s| s.as_str())
         .unwrap_or("");
+    let usage = format_invalid_choice_usage(reg, &parent_key, track);
     CommandOutput {
         stdout: String::new(),
         stdout_bytes: None,
-        stderr: format!("ERROR: ({parent}) Invalid choice: '{bad}'.\n"),
+        stderr: format!("ERROR: ({parent}) Invalid choice: '{bad}'.{usage}\n"),
         exit_code: 2,
     }
 }
@@ -4162,7 +4322,11 @@ fn render_short_help(cmd_tokens: &[String], track: ReleaseTrack) -> CommandOutpu
     {
         let after = &page[syn_start + "SYNOPSIS\n".len()..];
         let syn_end = after.find("\n\n").unwrap_or(after.len());
-        let syn_text = after[..syn_end].replace('\n', " ");
+        // R28-S2-4: Collapse multi-line continuation indentation inside SYNOPSIS.
+        let syn_text = after[..syn_end]
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
         let ga_cmd = if key.is_empty() {
             "gcloud".to_string()
         } else {
@@ -4311,6 +4475,10 @@ fn render_short_help(cmd_tokens: &[String], track: ReleaseTrack) -> CommandOutpu
     // `beta emulators pubsub start -h`) include all track-available flags and list flags.
     let track_bit = track_to_bit(track);
     if let Some(nm) = native_cli_meta::lookup_native_meta(&token_refs_short) {
+        if track != ReleaseTrack::Ga {
+            opt_flags.clear();
+            opt_flags.insert("--help".to_string());
+        }
         for f in nm.flags {
             if (f.tracks & track_bit) != 0 {
                 opt_flags.insert(format!("--{}", f.name));
@@ -4334,6 +4502,12 @@ fn render_short_help(cmd_tokens: &[String], track: ReleaseTrack) -> CommandOutpu
     } else if let Some(entry) = reg.get_command(&key)
         && let Some(ref spec) = entry.declarative
     {
+        // R28-S2-5: On non-GA tracks backed by a GA help archive page, clear GA-only scraped
+        // optional flags when the compiled declarative spec knows this track's exact flags.
+        if track != ReleaseTrack::Ga && (!spec.params.is_empty() || spec.tree_flags_validated) {
+            opt_flags.clear();
+            opt_flags.insert("--help".to_string());
+        }
         let had_ga_reqs = !req_tokens.is_empty();
         for p in &spec.params {
             if !p.hidden && (p.release_tracks.is_empty() || p.release_tracks.contains(&track)) {
@@ -4508,12 +4682,65 @@ fn render_help(cmd_tokens: &[String], track: ReleaseTrack) -> CommandOutput {
             ReleaseTrack::Preview => "(PREVIEW) ",
             ReleaseTrack::Ga => "",
         };
-        let mut rewritten = clean.replace(&ga_cmd, &full_cmd);
+        // R28-S2-3: Split off `NOTES` before rewriting `gcloud <key>` -> `gcloud <track> <key>`
+        // so alternate-track commands in `NOTES` are never rewritten to self-reference the active track,
+        // and regenerate `NOTES` with the track's disclaimer + true alternate public tracks.
+        let body_part = if let Some(notes_pos) = clean.rfind("\nNOTES\n") {
+            &clean[..notes_pos]
+        } else {
+            clean.as_str()
+        };
+        let mut rewritten = body_part.replace(&ga_cmd, &full_cmd);
         if let Some(desc_pos) = rewritten.find("\nDESCRIPTION\n    ") {
             let insert_at = desc_pos + "\nDESCRIPTION\n    ".len();
             if !rewritten[insert_at..].starts_with(track_tag) {
                 rewritten.insert_str(insert_at, track_tag);
             }
+        }
+        let track_note = match track {
+            ReleaseTrack::Alpha => {
+                "This command is currently in alpha and might change without notice. If this\n    command fails with API permission errors despite specifying the correct\n    project, you might be trying to access an API with an invitation-only early\n    access allowlist."
+            }
+            ReleaseTrack::Beta => {
+                "This command is currently in beta and might change without notice."
+            }
+            ReleaseTrack::Preview => {
+                "This command is currently in preview and might change without notice."
+            }
+            ReleaseTrack::Ga => "",
+        };
+        let pub_tracks: Vec<ReleaseTrack> = reg
+            .get_command(&key)
+            .map(|e| e.public_tracks.clone())
+            .or_else(|| reg.get_group(&key).map(|g| g.public_tracks.clone()))
+            .unwrap_or_else(|| vec![ReleaseTrack::Ga, ReleaseTrack::Beta, ReleaseTrack::Alpha]);
+        let mut alt_cmds: Vec<String> = Vec::new();
+        for t in [ReleaseTrack::Ga, ReleaseTrack::Beta, ReleaseTrack::Alpha] {
+            if t != track && pub_tracks.contains(&t) {
+                let cmd_s = match t {
+                    ReleaseTrack::Ga => format!("gcloud {key}"),
+                    ReleaseTrack::Beta => format!("gcloud beta {key}"),
+                    ReleaseTrack::Alpha => format!("gcloud alpha {key}"),
+                    ReleaseTrack::Preview => continue,
+                };
+                alt_cmds.push(cmd_s);
+            }
+        }
+        rewritten = rewritten.trim_end_matches('\n').to_string();
+        rewritten.push_str("\n\nNOTES\n    ");
+        rewritten.push_str(track_note);
+        if !alt_cmds.is_empty() {
+            if alt_cmds.len() == 1 {
+                rewritten.push_str(" This variant is also available:\n");
+            } else {
+                rewritten.push_str(" These variants are also available:\n");
+            }
+            for ac in alt_cmds {
+                rewritten.push_str(&format!("\n        $ {ac}\n"));
+            }
+            rewritten.push('\n');
+        } else {
+            rewritten.push_str("\n\n");
         }
         return CommandOutput::ok(apply_console_bullets(rewritten));
     }

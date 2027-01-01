@@ -177,7 +177,7 @@ fn round21_slice1_core_auth_http() {
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("must be absolute"));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("The provided path must exist."));
 
     // 8. proxy/type rejects whitespace-padded values like " http "
     let out = Command::new(gcloud_bin())

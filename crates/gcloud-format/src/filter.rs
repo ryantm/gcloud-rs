@@ -250,6 +250,13 @@ pub fn validate_filter(expr: &str) -> Result<(), String> {
                         } else {
                             prev_ended_comma = false;
                         }
+                    } else if matches!(
+                        &raw_tokens[j],
+                        Token::And | Token::Or | Token::Not | Token::DashNot
+                    ) {
+                        // Upstream `resource_filter.py:320-325`: logical keywords inside an IN-list
+                        // are valid tokens (filtered out after lexing), so they satisfy a preceding comma.
+                        prev_ended_comma = false;
                     }
                     j += 1;
                 }
@@ -724,19 +731,59 @@ fn merge_spaced_operators(tokens: Vec<Token>) -> Vec<Token> {
     out
 }
 
+/// Filter a slice of resources while maintaining per-filter-term datetime normalization state
+/// across items (matching upstream `resource_expr.py:500-535, 590-591`).
+pub fn filter_items(items: &mut Vec<Value>, expr: &str) {
+    struct DtNormGuard;
+    impl Drop for DtNormGuard {
+        fn drop(&mut self) {
+            DT_NORM_KEYS.with(|c| {
+                c.borrow_mut().clear();
+            });
+            DT_NORM_ACTIVE.with(|a| a.set(false));
+        }
+    }
+    DT_NORM_KEYS.with(|c| c.borrow_mut().clear());
+    DT_NORM_ACTIVE.with(|a| a.set(true));
+    let _guard = DtNormGuard;
+    items.retain(|item| matches_filter(item, expr));
+}
+
+thread_local! {
+    static DT_NORM_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static DT_NORM_KEYS: std::cell::RefCell<std::collections::HashSet<String>> =
+        std::cell::RefCell::new(std::collections::HashSet::new());
+}
+
+fn format_py_datetime_repr(dt: chrono::DateTime<chrono::Utc>) -> String {
+    use chrono::{Datelike, Timelike};
+    let y = dt.year();
+    let m = dt.month();
+    let d = dt.day();
+    let h = dt.hour();
+    let min = dt.minute();
+    let sec = dt.second();
+    let micro = dt.timestamp_subsec_micros();
+    if micro > 0 {
+        format!("datetime.datetime({y}, {m}, {d}, {h}, {min}, {sec}, {micro}, tzinfo=tzutc())")
+    } else if sec > 0 {
+        format!("datetime.datetime({y}, {m}, {d}, {h}, {min}, {sec}, tzinfo=tzutc())")
+    } else {
+        format!("datetime.datetime({y}, {m}, {d}, {h}, {min}, tzinfo=tzutc())")
+    }
+}
+
 /// True when `tok` starts with a valid binary comparison operator immediately followed by a
 /// non-empty RHS (e.g. `=val`, `!=val`, `:val`, `~^foo`, `>=5`), rejecting any malformed 2-char
 /// operator combination where both bytes are in `:=!<>~` except `!=`, `!~`, `<=`, `>=`.
+/// Upstream `_ParseOperator` consumes at most 2 operator chars, so a 3rd operator char (`!==val`)
+/// begins the RHS operand.
 fn starts_with_valid_op_and_rhs(tok: &str) -> bool {
     let bytes = tok.as_bytes();
     let is_op_byte = |b: u8| matches!(b, b':' | b'=' | b'!' | b'<' | b'>' | b'~');
     if bytes.len() >= 2 && is_op_byte(bytes[0]) && is_op_byte(bytes[1]) {
         let pair = &tok[..2];
         if !matches!(pair, "!=" | "!~" | "<=" | ">=") {
-            return false;
-        }
-        // Reject 3-char malformed operator like `!==`, `<==`, `>==`
-        if bytes.len() >= 3 && is_op_byte(bytes[2]) {
             return false;
         }
         return bytes.len() > 2;
@@ -768,7 +815,8 @@ fn tokenize(input: &str) -> Vec<Token> {
     let mut i = 0;
     while i < chars.len() {
         if chars[i].is_whitespace() {
-            last_was_dash_not = false;
+            // Upstream `_ParseTerm` consumes at most ONE leading `-` even across whitespace
+            // (`- -key=val` parses `-key` as the key name), so keep `last_was_dash_not` across spaces.
             i += 1;
             continue;
         }
@@ -1165,7 +1213,17 @@ fn eval_comparison(res: &Value, path: &str, op: &str, rhs: &str) -> bool {
             "!=" => !(rhs.is_empty() || rhs.eq_ignore_ascii_case("null")),
             "~" => Regex::new(rhs).map(|re| re.is_match("")).unwrap_or(false),
             "!~" => Regex::new(rhs).map(|re| !re.is_match("")).unwrap_or(true),
-            "<" | "<=" | ">" | ">=" => compare_ord(&Value::Null, rhs, op),
+            "<" | "<=" | ">" | ">=" => {
+                // Upstream `resource_expr.py:590-591`: if this key was normalized to datetime
+                // on a prior resource (or operand is a datetime), `None`/missing never matches ordering.
+                let key_is_dt = DT_NORM_ACTIVE.with(|a| a.get())
+                    && DT_NORM_KEYS.with(|c| c.borrow().contains(path));
+                if key_is_dt {
+                    false
+                } else {
+                    compare_ord(&Value::Null, rhs, op)
+                }
+            }
             _ => false,
         };
     }
@@ -1231,9 +1289,30 @@ fn eval_comparison(res: &Value, path: &str, op: &str, rhs: &str) -> bool {
                 })
             })
             .unwrap_or(true),
-        "<" | "<=" | ">" | ">=" => values
-            .iter()
-            .any(|v| compare_ord_opts(v, rhs, op, allow_dt_norm)),
+        "<" | "<=" | ">" | ">=" => {
+            if allow_dt_norm && DT_NORM_ACTIVE.with(|a| a.get()) {
+                for v in &values {
+                    if let Value::String(s) = v
+                        && parse_filter_resource_datetime(s).is_some()
+                        && parse_filter_datetime(rhs).is_some()
+                    {
+                        DT_NORM_KEYS.with(|c| {
+                            c.borrow_mut().insert(path.to_string());
+                        });
+                        break;
+                    }
+                }
+            }
+            let key_is_dt = allow_dt_norm
+                && DT_NORM_ACTIVE.with(|a| a.get())
+                && DT_NORM_KEYS.with(|c| c.borrow().contains(path));
+            values.iter().any(|v| {
+                if key_is_dt && (v.is_null() || v.as_str().is_some_and(|s| s.is_empty())) {
+                    return false;
+                }
+                compare_ord_opts(v, rhs, op, allow_dt_norm)
+            })
+        }
         _ => false,
     }
 }
@@ -1329,15 +1408,19 @@ fn value_matches_has_opts(val: &Value, rhs: &str, allow_dt_norm: bool) -> bool {
                 return stripped.chars().any(|c| c != '\n');
             }
             if !rhs.contains('*') {
-                // Upstream `resource_expr.py:135-141, 520-531`: normalize ISO datetimes on HAS too.
+                // Upstream `resource_expr.py:135-143, 520-531`: normalize ISO datetimes on HAS;
+                // if equal return true, else fall through to `NormalizeForSearch(repr(datetime))`.
                 if allow_dt_norm
                     && let Value::String(s) = val
-                    && let (Some(a), Some(b)) = (
-                        parse_filter_resource_datetime(s),
-                        parse_filter_datetime(rhs),
-                    )
+                    && let Some(a) = parse_filter_resource_datetime(s)
                 {
-                    return a == b;
+                    if let Some(b) = parse_filter_datetime(rhs)
+                        && a == b
+                    {
+                        return true;
+                    }
+                    let py_repr = format_py_datetime_repr(a);
+                    return str_matches_has(&py_repr, rhs);
                 }
                 // Upstream `resource_expr.py:115-126, 581-588`: when RHS is a non-boolean numeric
                 // operand and `val` parses numerically, HAS matches against the canonicalized

@@ -67,8 +67,14 @@ pub fn dispatch_run(
                     });
                     let sym = match ready.and_then(|c| c.get("status").and_then(|s| s.as_str())) {
                         Some("True") => "✔",
-                        Some("False") => "X",
-                        _ => "!",
+                        Some("False") => {
+                            let has_ready_rev = item
+                                .pointer("/status/latestReadyRevisionName")
+                                .and_then(|v| v.as_str())
+                                .is_some_and(|s| !s.is_empty());
+                            if has_ready_rev { "!" } else { "X" }
+                        }
+                        _ => "…",
                     };
                     let last_at = ready
                         .and_then(|c| c.get("lastTransitionTime").and_then(|s| s.as_str()))
@@ -77,6 +83,46 @@ pub fn dispatch_run(
                     if let Some(obj) = item.as_object_mut() {
                         obj.insert("__ready_sym".into(), json!(sym));
                         obj.insert("__last_deployed_at".into(), json!(last_at));
+                    }
+                }
+            }
+            if ctx.flags.uri {
+                let resolved_base = ctx.resolve_api_base_url("run", &base);
+                for item in &mut items {
+                    let has_uri = item.get("uri").is_some();
+                    let sl_opt = item
+                        .pointer("/metadata/selfLink")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+                    let loc = item
+                        .pointer("/metadata/labels/cloud.googleapis.com~1location")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+                    if !has_uri
+                        && let Some(sl) = sl_opt
+                        && let Some(obj) = item.as_object_mut()
+                    {
+                        let sl_slash = if sl.starts_with('/') {
+                            sl
+                        } else {
+                            format!("/{sl}")
+                        };
+                        let synth_uri = if let Some((scheme, after_scheme)) =
+                            resolved_base.split_once("://")
+                        {
+                            let authority = after_scheme.split('/').next().unwrap_or(after_scheme);
+                            let reg_authority = if let Some(ref r) = loc
+                                && !authority.starts_with(&format!("{r}-"))
+                            {
+                                format!("{r}-{authority}")
+                            } else {
+                                authority.to_string()
+                            };
+                            format!("{scheme}://{reg_authority}{sl_slash}")
+                        } else {
+                            format!("{}{sl_slash}", resolved_base.trim_end_matches('/'))
+                        };
+                        obj.insert("uri".into(), json!(synth_uri));
                     }
                 }
             }
@@ -159,7 +205,7 @@ pub fn dispatch_run(
                     let sym = match ready.and_then(|c| c.get("status").and_then(|s| s.as_str())) {
                         Some("True") => "✔",
                         Some("False") => "X",
-                        _ => "!",
+                        _ => "…",
                     };
                     let last_run = item
                         .pointer("/status/latestCreatedExecution/creationTimestamp")
@@ -1652,18 +1698,22 @@ pub fn dispatch_logging(
             crate::reject_mutex_flags(
                 ctx,
                 &[
-                    ("--organization", args.flag("organization").is_some()),
-                    ("--folder", args.flag("folder").is_some()),
                     ("--billing-account", args.flag("billing-account").is_some()),
+                    ("--folder", args.flag("folder").is_some()),
+                    ("--organization", args.flag("organization").is_some()),
+                    ("--project", ctx.flags.project.is_some()),
                 ],
             )?;
-            let parent = if let Some(org) = args.flag("organization") {
+            let parent = if let Some(raw_org) = args.flag("organization") {
+                let org = raw_org.strip_prefix("organizations/").unwrap_or(raw_org);
                 gcloud_http::validate_path_segment(org, "--organization")?;
                 format!("organizations/{org}")
-            } else if let Some(folder) = args.flag("folder") {
+            } else if let Some(raw_folder) = args.flag("folder") {
+                let folder = raw_folder.strip_prefix("folders/").unwrap_or(raw_folder);
                 gcloud_http::validate_path_segment(folder, "--folder")?;
                 format!("folders/{folder}")
-            } else if let Some(ba) = args.flag("billing-account") {
+            } else if let Some(raw_ba) = args.flag("billing-account") {
+                let ba = raw_ba.strip_prefix("billingAccounts/").unwrap_or(raw_ba);
                 gcloud_http::validate_path_segment(ba, "--billing-account")?;
                 format!("billingAccounts/{ba}")
             } else {
@@ -1713,7 +1763,7 @@ pub fn dispatch_dns(
         ["managed-zones", "list"] => {
             let project = ctx.require_project()?;
             gcloud_http::validate_path_segment(&project, "project")?;
-            let items = api_list_paginated(
+            let mut items = api_list_paginated(
                 ctx,
                 "dns",
                 DNS_V1,
@@ -1722,6 +1772,21 @@ pub fn dispatch_dns(
                 "managedZones",
                 "pageToken",
             )?;
+            if ctx.flags.uri {
+                let uri_base = ctx.resolve_api_base_url("dns", &format!("{DNS_V1}{dns_ver}/"));
+                for item in &mut items {
+                    if let Some(obj) = item.as_object_mut()
+                        && !obj.contains_key("uri")
+                        && let Some(zname) = obj.get("name").and_then(|v| v.as_str())
+                        && !zname.is_empty()
+                    {
+                        obj.insert(
+                            "uri".into(),
+                            json!(format!("{uri_base}projects/{project}/managedZones/{zname}")),
+                        );
+                    }
+                }
+            }
             let opts = make_display_options(ctx, "table(name, dnsName, description, visibility)");
             Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
@@ -2277,6 +2342,25 @@ pub fn dispatch_builds(
                     }
                 }
             }
+            if builds_ctx.flags.uri {
+                let uri_base = builds_ctx.resolve_api_base_url("cloudbuild", BUILD_V1);
+                for item in &mut items {
+                    if let Some(obj) = item.as_object_mut()
+                        && !obj.contains_key("uri")
+                        && let Some(bid) = obj.get("id").and_then(|v| v.as_str())
+                        && !bid.is_empty()
+                    {
+                        let pid = obj
+                            .get("projectId")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or(&project);
+                        obj.insert(
+                            "uri".into(),
+                            json!(format!("{uri_base}v1/projects/{pid}/builds/{bid}")),
+                        );
+                    }
+                }
+            }
             let opts = make_display_options(
                 &builds_ctx,
                 "table(id, createTime.date('%Y-%m-%dT%H:%M:%S%Oz', undefined='-'):label=CREATE_TIME, __duration:label=DURATION, __source:label=SOURCE, __images:label=IMAGES, status)",
@@ -2357,6 +2441,7 @@ pub fn dispatch_functions(
                 &format!("v1/projects/{project}/locations"),
                 &[("alt", "json")],
             );
+            let v2_ver = crate::api_version_for_track(ctx, "v2", "v2beta", "v2alpha");
             for loc in &locs {
                 if loc != "-" {
                     crate::validate_resource_id(loc, "--regions")?;
@@ -2365,7 +2450,7 @@ pub fn dispatch_functions(
                     ctx,
                     "cloudfunctions",
                     FUNC_V2,
-                    &format!("v2/projects/{project}/locations/{loc}/functions"),
+                    &format!("{v2_ver}/projects/{project}/locations/{loc}/functions"),
                     &[
                         ("alt", "json"),
                         ("filter", "environment=\"GEN_2\""),
@@ -2461,24 +2546,27 @@ pub fn dispatch_functions(
                 gcloud_http::validate_path_segment(&project, "project")?;
                 (project, loc, name_raw.to_string())
             };
+            let v2_ver = crate::api_version_for_track(ctx, "v2", "v2beta", "v2alpha");
+            // Use `get_explicit_property` (not `get_property`) so the registry default `"false"`
+            // for `functions/gen2` does NOT force v1 when neither `--v2`/`--gen2` nor config was set.
+            let explicit_gen2_prop =
+                ctx.config
+                    .get_explicit_property("functions", "gen2", &ctx.flags);
             let explicit_gen = args.has_flag("v2")
                 || args.has_flag("no-v2")
                 || args.has_flag("gen2")
                 || args.has_flag("no-gen2")
-                || ctx
-                    .config
-                    .get_property("functions", "gen2", &ctx.flags)
-                    .is_some();
+                || explicit_gen2_prop.is_some();
             let use_v1 = if args.has_flag("v2") || args.has_flag("no-v2") {
                 !args.bool_flag("v2")
             } else if args.has_flag("gen2") || args.has_flag("no-gen2") {
                 !args.bool_flag("gen2")
-            } else if let Some(prop) = ctx.config.get_property("functions", "gen2", &ctx.flags) {
+            } else if let Some(ref prop) = explicit_gen2_prop {
                 matches!(prop.to_ascii_lowercase().as_str(), "false" | "0" | "no")
             } else {
                 false
             };
-            let api_ver = if use_v1 { "v1" } else { "v2" };
+            let api_ver = if use_v1 { "v1" } else { v2_ver };
             let mut val = api_get(
                 ctx,
                 "cloudfunctions",

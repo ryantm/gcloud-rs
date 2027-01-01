@@ -82,22 +82,38 @@ pub fn run_bq(args: &[String]) -> i32 {
         let a = &a_norm;
         if let Some(p) = a.strip_prefix("--project_id=") {
             project = Some(p.to_string());
-        } else if a == "--project_id" && i + 1 < args.len() {
+        } else if a == "--project_id" {
+            if i + 1 >= args.len() {
+                eprintln!("FATAL Flags parsing error: Missing value for flag {a}");
+                return 1;
+            }
             i += 1;
             project = Some(args[i].clone());
         } else if let Some(f) = a.strip_prefix("--format=") {
             format = Some(f.to_string());
-        } else if a == "--format" && i + 1 < args.len() {
+        } else if a == "--format" {
+            if i + 1 >= args.len() {
+                eprintln!("FATAL Flags parsing error: Missing value for flag {a}");
+                return 1;
+            }
             i += 1;
             format = Some(args[i].clone());
         } else if let Some(u) = a.strip_prefix("--api=") {
             api_override = Some(u.to_string());
-        } else if a == "--api" && i + 1 < args.len() {
+        } else if a == "--api" {
+            if i + 1 >= args.len() {
+                eprintln!("FATAL Flags parsing error: Missing value for flag {a}");
+                return 1;
+            }
             i += 1;
             api_override = Some(args[i].clone());
         } else if !seen_sub && let Some(loc) = a.strip_prefix("--location=") {
             global_location = Some(loc.to_string());
-        } else if !seen_sub && a == "--location" && i + 1 < args.len() {
+        } else if !seen_sub && a == "--location" {
+            if i + 1 >= args.len() {
+                eprintln!("FATAL Flags parsing error: Missing value for flag {a}");
+                return 1;
+            }
             i += 1;
             global_location = Some(args[i].clone());
         } else if !seen_sub
@@ -156,8 +172,11 @@ pub fn run_bq(args: &[String]) -> i32 {
                 a.as_str(),
                 "--apilog" | "--api_version" | "--credential_file" | "--bigqueryrc"
             )
-            && i + 1 < args.len()
         {
+            if i + 1 >= args.len() {
+                eprintln!("FATAL Flags parsing error: Missing value for flag {a}");
+                return 1;
+            }
             i += 1;
         } else if a == "--version" && sub_args.is_empty() {
             println!("This is BigQuery CLI 2.1.42");
@@ -2166,11 +2185,15 @@ fn execute_bq(
             let mut want_dataset = false;
             let mut mi = 1;
             while mi < args.len() {
-                let a = &args[mi];
-                if a == "--" {
+                let a_raw = &args[mi];
+                if a_raw == "--" {
                     break;
                 }
-                if mk_value_flags.contains(&a.as_str()) {
+                // R28-S4-15: Normalize single-dash absl long flags (`-dataset`, `-table`,
+                // `-description=...`) before matching so `-dataset` is not treated as `-d -a -t...`.
+                let a_cow = norm_bq_long_tok(a_raw);
+                let a = a_cow.as_ref();
+                if mk_value_flags.contains(&a) {
                     if mi + 1 >= args.len() {
                         return Err(gcloud_core::GcloudError::Message(format!(
                             "FATAL Flags parsing error: flag {a} requires a value."
@@ -2179,7 +2202,7 @@ fn execute_bq(
                     mi += 2;
                     continue;
                 }
-                match a.as_str() {
+                match a {
                     "-t" | "--table" => want_table = true,
                     "--notable" => want_table = false,
                     "-d" | "--dataset" => want_dataset = true,
@@ -2190,7 +2213,7 @@ fn execute_bq(
                     | "--transfer_config" | "--capacity_commitment" => {
                         return Err(gcloud_core::GcloudError::InvalidArgument {
                             command: "bq.mk".into(),
-                            flag: a.clone(),
+                            flag: a.to_string(),
                             message: format!(
                                 "Unsupported BigQuery resource type flag '{a}' in bq mk."
                             ),
@@ -2812,7 +2835,13 @@ fn execute_bq(
             if batch_opt == Some(true) {
                 qcfg.insert("priority".into(), json!("BATCH"));
             } else if let Some(pr) = priority_flag {
-                qcfg.insert("priority".into(), json!(pr.to_ascii_uppercase()));
+                let pr_up = pr.trim().to_ascii_uppercase();
+                if !matches!(pr_up.as_str(), "INTERACTIVE" | "BATCH") {
+                    return Err(gcloud_core::GcloudError::Message(format!(
+                        "FATAL Flags parsing error: flag --priority={pr}: value should be one of <INTERACTIVE|BATCH>"
+                    )));
+                }
+                qcfg.insert("priority".into(), json!(pr_up));
             }
             if let Some(alr) = allow_large_opt {
                 qcfg.insert("allowLargeResults".into(), json!(alr));
@@ -2825,11 +2854,23 @@ fn execute_bq(
             } else if append_opt == Some(true) {
                 qcfg.insert("writeDisposition".into(), json!("WRITE_APPEND"));
             } else if let Some(wd) = write_disp_flag {
-                qcfg.insert("writeDisposition".into(), json!(wd.to_ascii_uppercase()));
+                let wd_up = wd.trim().to_ascii_uppercase();
+                if !matches!(
+                    wd_up.as_str(),
+                    "WRITE_TRUNCATE" | "WRITE_APPEND" | "WRITE_EMPTY"
+                ) {
+                    return Err(gcloud_core::GcloudError::Message(format!(
+                        "FATAL Flags parsing error: flag --write_disposition={wd}: invalid value"
+                    )));
+                }
+                qcfg.insert("writeDisposition".into(), json!(wd_up));
             }
-            if let Some(mbt) = max_billing_tier
-                && let Ok(n) = mbt.trim().parse::<i64>()
-            {
+            if let Some(mbt) = max_billing_tier {
+                let n = mbt.trim().parse::<i64>().map_err(|_| {
+                    gcloud_core::GcloudError::Message(format!(
+                        "FATAL Flags parsing error: flag --maximum_billing_tier={mbt}: invalid literal for int() with base 10: '{mbt}'"
+                    ))
+                })?;
                 qcfg.insert("maximumBillingTier".into(), json!(n));
             }
             if let Some(ds) = default_dataset {
@@ -3353,8 +3394,8 @@ fn execute_bq(
                 "--append_table",
             ];
             validate_bq_subcmd_flags(args, &cp_value_flags, &cp_bool_flags, &['f', 'n', 'a'])?;
-            let force = bq_bool_flag(args, &["-f", "--force"], &cp_value_flags)?.unwrap_or(false);
-            let _no_clobber =
+            let _force = bq_bool_flag(args, &["-f", "--force"], &cp_value_flags)?.unwrap_or(false);
+            let no_clobber =
                 bq_bool_flag(args, &["-n", "--no_clobber"], &cp_value_flags)?.unwrap_or(false);
             let append =
                 bq_bool_flag(args, &["-a", "--append_table"], &cp_value_flags)?.unwrap_or(false);
@@ -3381,15 +3422,20 @@ fn execute_bq(
             };
             let dst = parse_tbl(pos[pos.len() - 1])?;
             let mut srcs = Vec::new();
+            // Upstream `command_copy.py:241`: comma-separated source tables (`ds.t1,ds.t2`).
             for s in &pos[..pos.len() - 1] {
-                srcs.push(parse_tbl(s)?);
+                for part in s.split(',').map(|p| p.trim()).filter(|p| !p.is_empty()) {
+                    srcs.push(parse_tbl(part)?);
+                }
             }
-            let write_disp = if force {
-                "WRITE_TRUNCATE"
-            } else if append {
+            // Upstream `command_copy.py:250-258`: append -> WRITE_APPEND, no_clobber -> WRITE_EMPTY,
+            // default -> WRITE_TRUNCATE.
+            let write_disp = if append {
                 "WRITE_APPEND"
-            } else {
+            } else if no_clobber {
                 "WRITE_EMPTY"
+            } else {
+                "WRITE_TRUNCATE"
             };
             let http = HttpClient::from_context(ctx)?;
             let tok = AuthManager::get_access_token(ctx, &http)?;
@@ -3496,7 +3542,11 @@ fn execute_bq(
             let mut labels_map = serde_json::Map::new();
             let mut i_arg = 1usize;
             while i_arg < args.len() {
-                let a = args[i_arg].as_str();
+                if args[i_arg] == "--" {
+                    break;
+                }
+                let a_cow = norm_bq_long_tok(&args[i_arg]);
+                let a = a_cow.as_ref();
                 if let Some(v) = a.strip_prefix("--set_label=") {
                     if let Some((k, lv)) = v.split_once(':') {
                         labels_map.insert(k.to_string(), json!(lv));
@@ -3802,6 +3852,16 @@ fn execute_bq(
             let raw_job = pos.first().copied().ok_or_else(|| {
                 gcloud_core::GcloudError::Message("Must specify a job_id to wait for.".into())
             })?;
+            if let Some(&secs_raw) = pos.get(1) {
+                match secs_raw.trim().parse::<i64>() {
+                    Ok(n) if n >= 0 => {}
+                    _ => {
+                        return Err(gcloud_core::GcloudError::Message(format!(
+                            "Invalid wait time: {secs_raw}"
+                        )));
+                    }
+                }
+            }
             let default_proj = if raw_job.contains(':') {
                 String::new()
             } else {

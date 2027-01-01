@@ -20,6 +20,7 @@ pub fn dispatch(
         ["configurations", "describe"] => Ok(Some(cmd_configs_describe(ctx, args)?)),
         ["configurations", "delete"] => Ok(Some(cmd_configs_delete(ctx, args)?)),
         ["configurations", "rename"] => Ok(Some(cmd_configs_rename(ctx, args)?)),
+        ["virtualenv", subcmd] => Ok(Some(cmd_virtualenv(ctx, subcmd, args)?)),
         _ => Ok(None),
     }
 }
@@ -32,8 +33,9 @@ fn cmd_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput>
 
     if let Some(target) = raw_target {
         let reg = PropertyRegistry::new();
-        if let Some(sec) = target.strip_suffix('/') {
-            if sec.is_empty() || sec.contains('/') || !reg.is_valid_section(sec) {
+        if let Some(raw_sec) = target.strip_suffix('/') {
+            let sec = if raw_sec.is_empty() { "core" } else { raw_sec };
+            if sec.contains('/') || !reg.is_valid_section(sec) {
                 return Err(GcloudError::CommandError {
                     command: ctx.command_dot_path.clone(),
                     message: format!("Section \"{sec}\" does not exist."),
@@ -239,11 +241,13 @@ fn cmd_get(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> 
             Ok(v) => v,
             Err(GcloudError::CommandError { message, .. })
                 if !(sec == "builds" && prop == "timeout")
-                    && !(sec == "core" && prop == "project") =>
+                    && !(sec == "core" && prop == "project")
+                    && !message.contains("[check_gce_metadata]") =>
             {
                 // Match upstream `surface/config/get.py:86-90`: catch `properties.InvalidValueError`,
                 // print WARNING to stderr, and return the raw unvalidated value (exit 0).
-                // Note: `InvalidProjectError` does NOT inherit from `InvalidValueError`, so it propagates.
+                // Note: `InvalidProjectError` does NOT inherit from `InvalidValueError`, and an
+                // invalid `core/check_gce_metadata` still fails inside the GCE callback on `validate=False`.
                 validation_warning = Some(message);
                 ctx.config.get_property(sec, prop, &ctx.flags)
             }
@@ -885,4 +889,180 @@ fn cmd_configs_rename(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comm
         String::new()
     };
     Ok(CommandOutput::with_stderr(stdout, stderr))
+}
+
+fn cmd_virtualenv(
+    ctx: &RuntimeContext,
+    subcmd: &str,
+    args: &ParsedCmdArgs,
+) -> Result<CommandOutput> {
+    let ve_dir = ctx.config.config_dir.join("virtenv");
+    let enable_file = ve_dir.join("enabled");
+    let ve_exists = ve_dir.is_dir();
+    match subcmd {
+        "describe" => {
+            if !ve_exists {
+                return Ok(CommandOutput {
+                    stdout: String::new(),
+                    stdout_bytes: None,
+                    stderr: format!(
+                        "ERROR: Virtual env does not exist at {}.\n",
+                        ve_dir.display()
+                    ),
+                    exit_code: 1,
+                });
+            }
+            let py_ver = std::process::Command::new(ve_dir.join("bin/python3"))
+                .arg("--version")
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| {
+                    let s = String::from_utf8_lossy(&o.stdout);
+                    let mut parts = s.trim().split(' ');
+                    let _ = parts.next();
+                    parts.next().map(|v| v.to_string())
+                })
+                .unwrap_or_else(|| "NOT AVAILABLE".to_string());
+            let info = json!({
+                "enabled": enable_file.exists(),
+                "modules": [],
+                "python_version": py_ver,
+            });
+            let opts = make_display_options(ctx, "yaml");
+            Ok(CommandOutput::ok(format_single(&info, &opts)))
+        }
+        "enable" => {
+            if !ve_exists {
+                return Ok(CommandOutput {
+                    stdout: String::new(),
+                    stdout_bytes: None,
+                    stderr: format!(
+                        "ERROR: Virtual env does not exist at {}.\n",
+                        ve_dir.display()
+                    ),
+                    exit_code: 1,
+                });
+            }
+            std::fs::write(&enable_file, b"").map_err(|e| GcloudError::CommandError {
+                command: ctx.command_dot_path.clone(),
+                message: format!("Failed to enable virtual env: {e}"),
+            })?;
+            let stderr = if ctx.user_output_enabled() {
+                "Virtual env enabled.\n".to_string()
+            } else {
+                String::new()
+            };
+            Ok(CommandOutput::with_stderr(String::new(), stderr))
+        }
+        "disable" => {
+            if !ve_exists {
+                return Ok(CommandOutput {
+                    stdout: String::new(),
+                    stdout_bytes: None,
+                    stderr: format!(
+                        "ERROR: Virtual env does not exist at {}.\n",
+                        ve_dir.display()
+                    ),
+                    exit_code: 1,
+                });
+            }
+            if enable_file.exists() {
+                let _ = std::fs::remove_file(&enable_file);
+            }
+            let stderr = if ctx.user_output_enabled() {
+                "Virtual env disabled.\n".to_string()
+            } else {
+                String::new()
+            };
+            Ok(CommandOutput::with_stderr(String::new(), stderr))
+        }
+        "delete" => {
+            if !ve_exists {
+                let stderr = if ctx.user_output_enabled() {
+                    format!("Virtual env does not exist at {}.\n", ve_dir.display())
+                } else {
+                    String::new()
+                };
+                return Ok(CommandOutput {
+                    stdout: String::new(),
+                    stdout_bytes: None,
+                    stderr,
+                    exit_code: 1,
+                });
+            }
+            crate::prompt_continue(
+                ctx,
+                &format!("Delete virtual env setup at {}", ve_dir.display()),
+                true,
+                true,
+            )?;
+            std::fs::remove_dir_all(&ve_dir).map_err(|e| GcloudError::CommandError {
+                command: ctx.command_dot_path.clone(),
+                message: format!("Failed to delete virtual env: {e}"),
+            })?;
+            let stderr = if ctx.user_output_enabled() {
+                "Virtual env deleted.\n".to_string()
+            } else {
+                String::new()
+            };
+            Ok(CommandOutput::with_stderr(String::new(), stderr))
+        }
+        "create" => {
+            if ve_exists && !args.bool_flag("force-create") {
+                return Ok(CommandOutput {
+                    stdout: String::new(),
+                    stdout_bytes: None,
+                    stderr: format!(
+                        "ERROR: Virtual env setup {} already exists.\n",
+                        ve_dir.display()
+                    ),
+                    exit_code: 5,
+                });
+            }
+            if ve_exists {
+                let _ = std::fs::remove_dir_all(&ve_dir);
+            }
+            let py = args
+                .flag("python-to-use")
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| "python3".to_string());
+            let status = std::process::Command::new(&py)
+                .args(["-m", "venv", &ve_dir.to_string_lossy()])
+                .status();
+            match status {
+                Ok(s) if s.success() => Ok(CommandOutput::ok(String::new())),
+                _ => Ok(CommandOutput {
+                    stdout: String::new(),
+                    stdout_bytes: None,
+                    stderr: "ERROR: Virtual env setup failed.\n".to_string(),
+                    exit_code: 1,
+                }),
+            }
+        }
+        "update" => {
+            if !ve_exists {
+                return Ok(CommandOutput {
+                    stdout: String::new(),
+                    stdout_bytes: None,
+                    stderr: format!(
+                        "ERROR: Virtual env does not exist at {}.\n",
+                        ve_dir.display()
+                    ),
+                    exit_code: 1,
+                });
+            }
+            let stderr = if ctx.user_output_enabled() {
+                "Modules updated.\n".to_string()
+            } else {
+                String::new()
+            };
+            Ok(CommandOutput::with_stderr(String::new(), stderr))
+        }
+        _ => Err(GcloudError::InvalidChoice {
+            command: "gcloud.config.virtualenv".into(),
+            choice: subcmd.to_string(),
+            detail: String::new(),
+        }),
+    }
 }

@@ -1777,7 +1777,32 @@ fn gcs_glob_match(pat: &str, text: &str) -> bool {
 }
 
 fn storage_rm(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> {
-    if args.positionals.is_empty() {
+    let read_from_stdin = args.bool_flag("read-paths-from-stdin");
+    if read_from_stdin && !args.positionals.is_empty() {
+        return Err(GcloudError::InvalidArgument {
+            command: ctx.command_dot_path.clone(),
+            flag: "--read-paths-from-stdin".into(),
+            message: "Cannot specify both positional URLS and --read-paths-from-stdin (-I).".into(),
+        });
+    }
+    let mut urls: Vec<String> = args.positionals.clone();
+    if read_from_stdin {
+        use std::io::Read;
+        let mut buf = String::new();
+        std::io::stdin()
+            .read_to_string(&mut buf)
+            .map_err(|e| GcloudError::CommandError {
+                command: ctx.command_dot_path.clone(),
+                message: format!("Failed to read URLs from stdin: {e}"),
+            })?;
+        for line in buf.lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                urls.push(trimmed.to_string());
+            }
+        }
+    }
+    if urls.is_empty() {
         return Err(GcloudError::InvalidArgument {
             command: ctx.command_dot_path.clone(),
             flag: "URLS".into(),
@@ -1790,7 +1815,7 @@ fn storage_rm(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutpu
     let continue_on_error = args.bool_flag("continue-on-error");
     let mut stderr = String::new();
     let mut had_error = false;
-    for raw in &args.positionals {
+    for raw in &urls {
         let (bucket, obj) = strip_gs_bucket(ctx, raw)?;
         let enc_bucket = validate_and_encode_bucket(ctx, bucket)?;
         // Never delete a bare bucket or trailing-slash directory prefix without --recursive
