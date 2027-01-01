@@ -78,10 +78,38 @@ fn sa_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
         "accounts",
         "pageToken",
     )?;
-    // Python gcloud hydrates proto3 default `disabled: false` when omitted by live IAM API.
+    // Python gcloud hydrates proto3 default `disabled: false` when omitted by live IAM API,
+    // and synthesizes `--uri` from `uniqueId` (`iam_util.py:ServiceAccountsUriFunc`).
+    let iam_uri_base = if ctx.flags.uri {
+        Some(
+            ctx.resolve_api_base_url("iam", IAM_V1)
+                .trim_end_matches('/')
+                .to_string(),
+        )
+    } else {
+        None
+    };
     for item in &mut items {
         if let Some(obj) = item.as_object_mut() {
             obj.entry("disabled").or_insert(json!(false));
+            if let Some(ref base_trim) = iam_uri_base
+                && let Some(uid) = obj
+                    .get("uniqueId")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+            {
+                let pid = obj
+                    .get("projectId")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&project);
+                obj.insert(
+                    "uri".into(),
+                    json!(format!(
+                        "{base_trim}/v1/projects/{pid}/serviceAccounts/{uid}"
+                    )),
+                );
+            }
         }
     }
     let opts = make_display_options(
@@ -934,7 +962,7 @@ fn billing_projects_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<C
         "cloudbilling",
         BILLING_V1,
         &account_path,
-        &[("alt", "json")],
+        &[("alt", "json"), ("pageSize", "100")],
         "projectBillingInfo",
         "pageToken",
     )?;

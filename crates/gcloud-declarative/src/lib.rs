@@ -69,23 +69,6 @@ pub fn execute_declarative(
     } else {
         gcloud_registry::ReleaseTrack::Ga
     };
-    // R28-S2-13: Honor YAML `deprecate:` metadata (`is_removed`, `warning`, `error`).
-    if spec.deprecate_is_removed {
-        let msg = spec
-            .deprecate_error
-            .clone()
-            .unwrap_or_else(|| "This command has been removed.".to_string());
-        return Err(GcloudError::CommandError {
-            command: ctx.command_dot_path.clone(),
-            message: msg,
-        });
-    }
-    if let Some(ref warn) = spec.deprecate_warning
-        && !warn.is_empty()
-        && ctx.user_output_enabled()
-    {
-        eprintln!("WARNING: {warn}");
-    }
     let mut effective_collection: &str = spec
         .track_collections
         .get(&active_track)
@@ -698,23 +681,62 @@ pub fn execute_declarative(
             }
         }
         if grp.required && active_branches.is_empty() {
-            let all_flags: Vec<String> = grp
+            let mut all_flags: Vec<String> = grp
                 .branches
                 .iter()
                 .flat_map(|b| b.iter().map(|f| format!("--{f}")))
                 .collect();
+            if grp.mutex {
+                return Err(GcloudError::InvalidArgument {
+                    command: ctx.command_dot_path.clone(),
+                    flag: all_flags.join(" | "),
+                    message: "Exactly one of these must be specified.".into(),
+                });
+            }
+            all_flags.sort();
+            all_flags.dedup();
             return Err(GcloudError::InvalidArgument {
                 command: ctx.command_dot_path.clone(),
-                flag: all_flags.join(" | "),
-                message: "Exactly one of these must be specified.".into(),
+                flag: format!("({})", all_flags.join(" ")),
+                message: "Must be specified.".into(),
             });
         }
     }
+
+    let eff_verbosity = ctx
+        .config
+        .get_property("core", "verbosity", &ctx.flags)
+        .unwrap_or_else(|| "warning".to_string())
+        .to_ascii_lowercase();
+    let emit_warnings = !matches!(eff_verbosity.as_str(), "error" | "critical" | "none");
 
     for param in &active_params {
         let neg_arg = format!("no-{}", param.arg_name);
         let pos_vals = resolve_param_vals(param);
         let has_neg = args.has_flag(&neg_arg);
+        // R29-S2-11: Enforce flag-level `action: { deprecated: { removed, warn, error } }`.
+        if !pos_vals.is_empty() || has_neg {
+            let flag_display = format!("--{}", param.arg_name);
+            if param.deprecate_removed {
+                let raw_err = param
+                    .deprecate_error
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Flag {flag_name} has been removed.");
+                let msg = raw_err.replace("{flag_name}", &flag_display);
+                return Err(GcloudError::CommandError {
+                    command: ctx.command_dot_path.clone(),
+                    message: msg,
+                });
+            }
+            if let Some(ref raw_warn) = param.deprecate_warn
+                && !raw_warn.is_empty()
+                && emit_warnings
+            {
+                let msg = raw_warn.replace("{flag_name}", &flag_display);
+                eprintln!("WARNING: {msg}");
+            }
+        }
         if param.required && pos_vals.is_empty() && !has_neg && param.default_value.is_none() {
             let label = if param.is_positional {
                 param.arg_name.to_ascii_uppercase().replace('-', "_")
@@ -781,6 +803,20 @@ pub fn execute_declarative(
                             });
                         };
                         seen_keys.insert(sf.arg_name.clone());
+                        if sf.param_type.contains("PemCertificatesFilesList") {
+                            let delim = if sf.param_type.contains("Semicolon") {
+                                ';'
+                            } else {
+                                ','
+                            };
+                            let _ = expand_pem_cert_files_list(
+                                &ctx.command_dot_path,
+                                &format!("--{}", param.arg_name),
+                                &[val_t],
+                                delim,
+                            )?;
+                            continue;
+                        }
                         let elems_to_check: Vec<&str> = if sf.repeated {
                             let d = sf.list_delim.unwrap_or(',');
                             val_t.split(d).map(|x| x.trim()).collect()
@@ -853,18 +889,19 @@ pub fn execute_declarative(
             }
         }
         // Validate dict / `arg_object_map` / `__update_map__` syntax (and GCP label key/value
-        // constraints on `labels`/`update-labels`) BEFORE auth / network I/O.
+        // constraints on map-typed `labels`/`update-labels`) BEFORE auth / network I/O.
+        // R29-S2-9: Never force dict validation on non-dict string/list `--labels` flags
+        // (e.g. `gcloud identity groups search --labels=...`).
         let is_arg_object_map = param.param_type == "arg_object_map";
         let is_dict_allow_key_only = param.param_type == "dict_allow_key_only";
-        let is_label_map_flag = matches!(param.arg_name.as_str(), "labels" | "update-labels");
-        if (is_arg_object_map
+        let is_explicit_dict = is_arg_object_map
             || is_dict_allow_key_only
             || param.param_type == "dict"
             || param.api_field.starts_with("__update_map__")
-            || param.api_field.ends_with(".additionalProperties")
-            || is_label_map_flag)
-            && !pos_vals.is_empty()
-        {
+            || param.api_field.ends_with(".additionalProperties");
+        let is_label_map_flag =
+            is_explicit_dict && matches!(param.arg_name.as_str(), "labels" | "update-labels");
+        if is_explicit_dict && !pos_vals.is_empty() {
             for raw in &pos_vals {
                 if param.arg_name == "condition" && raw == "None" {
                     continue;
@@ -988,19 +1025,8 @@ pub fn execute_declarative(
             } else {
                 ','
             };
-            let mut certs = Vec::new();
-            for raw in &all_vals {
-                for raw_path in raw.split(delim).map(|s| s.trim()).filter(|s| !s.is_empty()) {
-                    let bytes =
-                        read_file_or_stdin(raw_path).map_err(|e| GcloudError::InvalidArgument {
-                            command: ctx.command_dot_path.clone(),
-                            flag: flag_label.clone(),
-                            message: format!("Unable to read file [{raw_path}]: {e}"),
-                        })?;
-                    let pem = String::from_utf8_lossy(&bytes).trim().to_string();
-                    certs.push(serde_json::json!({ "pemCertificate": pem }));
-                }
-            }
+            let certs =
+                expand_pem_cert_files_list(&ctx.command_dot_path, &flag_label, &all_vals, delim)?;
             precomputed_param_values.insert(param.arg_name.clone(), Value::Array(certs));
         } else if is_file_contents_param(&param.param_type) {
             let is_binary = param.param_type.contains("binary=True")
@@ -1266,10 +1292,33 @@ pub fn execute_declarative(
         "update-user-env-vars",
         "update-annotations",
     ] {
+        // R29-S2-9: Skip flags explicitly declared in `active_params` (already validated by schema type).
+        if active_params.iter().any(|p| p.arg_name == dict_flag) {
+            continue;
+        }
         let vals = args.flag_values(dict_flag);
         for raw in vals {
             validate_dict_arg_value(&ctx.command_dot_path, dict_flag, &raw)?;
         }
+    }
+
+    // R29-S2-11: Emit command-level `deprecate:` error/warning AFTER argument validation,
+    // gating warnings on `--verbosity` rather than `--no-user-output-enabled`.
+    if spec.deprecate_is_removed {
+        let msg = spec
+            .deprecate_error
+            .clone()
+            .unwrap_or_else(|| "This command has been removed.".to_string());
+        return Err(GcloudError::CommandError {
+            command: ctx.command_dot_path.clone(),
+            message: msg,
+        });
+    }
+    if let Some(ref warn) = spec.deprecate_warning
+        && !warn.is_empty()
+        && emit_warnings
+    {
+        eprintln!("WARNING: {warn}");
     }
 
     // If the user passed a full resource name (`projects/p/locations/l/...`) as the positional
@@ -1894,15 +1943,16 @@ pub fn execute_declarative(
     if !spec.resource_method_params.is_empty() {
         let rel_no_ver = {
             let trimmed = resolved_path.trim_start_matches('/');
-            if let Some((first, rest)) = trimmed.split_once('/')
+            let stripped = if let Some((first, rest)) = trimmed.split_once('/')
                 && first.starts_with('v')
                 && first.len() >= 2
                 && first.as_bytes()[1].is_ascii_digit()
             {
-                rest.to_string()
+                rest
             } else {
-                trimmed.to_string()
-            }
+                trimmed
+            };
+            percent_decode_path(stripped)
         };
         let leaf_short = args
             .positionals
@@ -2162,8 +2212,7 @@ pub fn execute_declarative(
         let is_dict_field = param.param_type == "dict"
             || param.param_type == "dict_allow_key_only"
             || param.param_type == "arg_object_map"
-            || param.api_field.ends_with(".additionalProperties")
-            || matches!(param.arg_name.as_str(), "labels" | "update-labels");
+            || param.api_field.ends_with(".additionalProperties");
         if is_dict_field {
             let target_field = param
                 .api_field
@@ -2784,16 +2833,44 @@ pub fn execute_declarative(
         }
     }
 
-    if let Some(ps) = ctx.flags.page_size {
-        if method.query_params.iter().any(|q| q == "pageSize")
-            && !query_pairs.iter().any(|(k, _)| k == "pageSize")
+    // R29-S2-12: Honor `request.disable_pagination: true` (suppress wire `pageSize`/`maxResults`)
+    // and cap `pageSize` to `min(limit, page_size)` when both `--page-size` and `--limit` are set.
+    if !spec.disable_pagination {
+        if let Some(ps) = ctx.flags.page_size {
+            let effective_ps = match ctx.flags.limit {
+                Some(lim)
+                    if ctx.flags.filter.is_none()
+                        && ctx.flags.sort_by.is_empty()
+                        && ctx.flags.flatten.is_empty() =>
+                {
+                    ps.min(lim)
+                }
+                _ => ps,
+            };
+            if method.query_params.iter().any(|q| q == "pageSize")
+                && !query_pairs.iter().any(|(k, _)| k == "pageSize")
+            {
+                query_pairs.push(("pageSize".into(), effective_ps.to_string()));
+            } else if api_name != "compute"
+                && method.query_params.iter().any(|q| q == "maxResults")
+                && !query_pairs.iter().any(|(k, _)| k == "maxResults")
+            {
+                query_pairs.push(("maxResults".into(), effective_ps.to_string()));
+            }
+        }
+        if let Some(lim) = ctx.flags.limit
+            && ctx.flags.filter.is_none()
+            && ctx.flags.sort_by.is_empty()
+            && ctx.flags.flatten.is_empty()
         {
-            query_pairs.push(("pageSize".into(), ps.to_string()));
-        } else if api_name != "compute"
-            && method.query_params.iter().any(|q| q == "maxResults")
-            && !query_pairs.iter().any(|(k, _)| k == "maxResults")
-        {
-            query_pairs.push(("maxResults".into(), ps.to_string()));
+            for (k, v) in &mut query_pairs {
+                if (k == "pageSize" || k == "maxResults")
+                    && let Ok(ps) = v.parse::<usize>()
+                    && ps > lim
+                {
+                    *v = lim.to_string();
+                }
+            }
         }
     }
 
@@ -2828,7 +2905,7 @@ pub fn execute_declarative(
                 }),
             "full" => {
                 let trimmed = resolved_path.trim_start_matches('/');
-                let rel = if let Some((first, rest)) = trimmed.split_once('/')
+                let rel_raw = if let Some((first, rest)) = trimmed.split_once('/')
                     && first.starts_with('v')
                     && first.len() >= 2
                     && first.as_bytes()[1].is_ascii_digit()
@@ -2837,6 +2914,7 @@ pub fn execute_declarative(
                 } else {
                     trimmed
                 };
+                let rel = percent_decode_path(rel_raw);
                 if !rel.is_empty() {
                     // On `create` methods, `resolved_path` is the parent collection endpoint
                     // (e.g. `.../processes/p1/runs`); append `/{leaf_id}` from the resource spec
@@ -2863,7 +2941,7 @@ pub fn execute_declarative(
                     {
                         Some(format!("{rel}/{lid}"))
                     } else {
-                        Some(rel.to_string())
+                        Some(rel)
                     }
                 } else {
                     None
@@ -2951,11 +3029,24 @@ pub fn execute_declarative(
                 && let Ok(existing) = get_resp.json()
                 && existing.as_object() == Some(&import_map)
             {
-                let res_label = args
-                    .positionals
-                    .first()
-                    .map(|s| s.as_str())
-                    .unwrap_or("resource");
+                let trimmed_rel = resolved_path.trim_start_matches('/');
+                let rel_no_ver = if let Some((first, rest)) = trimmed_rel.split_once('/')
+                    && first.starts_with('v')
+                    && first.len() >= 2
+                    && first.as_bytes()[1].is_ascii_digit()
+                {
+                    percent_decode_path(rest)
+                } else {
+                    percent_decode_path(trimmed_rel)
+                };
+                let res_label = if !rel_no_ver.is_empty() {
+                    rel_no_ver
+                } else {
+                    args.positionals
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| "resource".to_string())
+                };
                 if ctx.user_output_enabled() {
                     eprintln!("Request not sent for [{res_label}]: No changes detected.");
                 }
@@ -3000,6 +3091,8 @@ pub fn execute_declarative(
             } else {
                 Some(Value::Object(Map::new()))
             }
+        } else if body_root.as_object().is_some_and(|m| m.is_empty()) {
+            None
         } else {
             Some(body_root)
         }
@@ -3313,7 +3406,8 @@ pub fn execute_declarative(
             let out_json = sresp.json()?;
             if ctx.user_output_enabled() {
                 let kind = declarative_display_kind(res_spec.as_ref(), effective_collection);
-                let rname = declarative_display_name(args, &path_vars, &out_json);
+                let rname =
+                    declarative_display_name(args, &path_vars, res_spec.as_ref(), &out_json);
                 if !rname.is_empty() {
                     if kind.is_empty() {
                         eprintln!("Updated IAM policy for [{rname}].");
@@ -3419,6 +3513,9 @@ pub fn execute_declarative(
                 && ctx.flags.sort_by.is_empty()
                 && all_items.len() >= lim
             {
+                break;
+            }
+            if spec.disable_pagination {
                 break;
             }
             if let Some(next) = json
@@ -3552,14 +3649,30 @@ pub fn execute_declarative(
                 })
                 .map(|s| s.to_string());
             if !is_wait_cmd && ctx.user_output_enabled() {
-                let rname = declarative_display_name(args, &path_vars, &json);
-                let action_verb = match spec.command_type.as_deref() {
-                    Some("CREATE") => "Create request issued",
-                    Some("DELETE") => "Delete request issued",
-                    Some("UPDATE") => "Update request issued",
-                    _ => "Request issued",
+                let rname = if spec.disable_resource_check {
+                    String::new()
+                } else {
+                    declarative_display_name(args, &path_vars, res_spec.as_ref(), &json)
                 };
-                if !rname.is_empty() {
+                let action_verb = spec
+                    .async_request_issued_message
+                    .as_deref()
+                    .map(|m| {
+                        m.trim_end_matches(" for: [{__name__}]")
+                            .trim_end_matches(" for: [{name}]")
+                    })
+                    .unwrap_or(match spec.command_type.as_deref() {
+                        Some("CREATE") => "Create request issued",
+                        Some("DELETE") => "Delete request issued",
+                        Some("UPDATE") => "Request issued",
+                        _ => "Request issued",
+                    });
+                if let Some(ref custom_msg) = spec.async_request_issued_message {
+                    let rendered = custom_msg
+                        .replace("{__name__}", &rname)
+                        .replace("{name}", &rname);
+                    eprintln!("{rendered}");
+                } else if !rname.is_empty() {
                     eprintln!("{action_verb} for: [{rname}]");
                 } else {
                     eprintln!("{action_verb}");
@@ -3572,7 +3685,7 @@ pub fn execute_declarative(
                         message: msg,
                     });
                 }
-                if spec.async_extract_resource_result {
+                if spec.async_extract_resource_result && !spec.disable_resource_check {
                     if let Some(fetched) = fetch_primary_resource_after_lro(
                         ctx,
                         &http,
@@ -3590,6 +3703,10 @@ pub fn execute_declarative(
                     } else if let Some(res_obj) = json.get("response").cloned() {
                         json = res_obj;
                     }
+                } else if spec.async_extract_resource_result
+                    && let Some(res_obj) = json.get("response").cloned()
+                {
+                    json = res_obj;
                 }
                 if let Some(ref attr) = spec.async_result_attribute
                     && let Some(sub) = lookup_dotted_json(&json, attr).cloned()
@@ -3597,7 +3714,11 @@ pub fn execute_declarative(
                     json = sub;
                 }
             } else if let Some(op_name) = raw_op_target {
-                // R28-S2-8: Honor YAML `async.method` (e.g. `wait` -> `POST .../wait`) and `async.api_version`.
+                // R28-S2-8 + R29-S2-5: Resolve LRO poll URL via `async.collection` +
+                // `async.api_version` + `async.method` + `api_endpoint_overrides`, parsing
+                // `selfLink` into a relative operation path instead of rejecting `www.googleapis.com`
+                // or ignoring `async.api_version`, and NEVER corrupting `zone`/`region` via
+                // alphabetically-sorted `m.path_params.last()`.
                 let poll_method_name = spec.async_method.as_deref().unwrap_or("get");
                 let mut poll_http_method: String = if poll_method_name.eq_ignore_ascii_case("wait")
                 {
@@ -3605,26 +3726,20 @@ pub fn execute_declarative(
                 } else {
                     "GET".to_string()
                 };
-                let poll_url = if op_name.starts_with("http://") || op_name.starts_with("https://")
-                {
-                    let mut parsed =
-                        validate_lro_poll_origin(&ctx.command_dot_path, &base, &op_name)?;
-                    parsed.set_fragment(None);
-                    if poll_method_name.eq_ignore_ascii_case("wait")
-                        && !parsed.path().ends_with("/wait")
-                    {
-                        let new_path = format!("{}/wait", parsed.path().trim_end_matches('/'));
-                        parsed.set_path(&new_path);
-                    }
-                    let has_alt = parsed.query_pairs().any(|(k, _)| k == "alt");
-                    if !has_alt {
-                        parsed.query_pairs_mut().append_pair("alt", "json");
-                    }
-                    parsed.to_string()
-                } else {
-                    let trimmed_op = op_name.trim_start_matches('/');
-                    let coll_poll = if !trimmed_op.contains('/')
-                        && let Some(ac) = effective_async_coll
+                let op_display_name = json
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&op_name)
+                    .to_string();
+                let parsed_rel_op: Option<String> =
+                    if op_name.starts_with("http://") || op_name.starts_with("https://") {
+                        strip_self_link_prefix(&op_name)
+                    } else {
+                        Some(op_name.trim_start_matches('/').to_string())
+                    };
+                let poll_url = if let Some(ref trimmed_op) = parsed_rel_op {
+                    let coll_poll = if let Some(ac) = effective_async_coll
                         && let Some((ac_api_name, ac_rest)) = ac.split_once('.')
                     {
                         let ac_api = if ac_api_name == api.name && spec.async_api_version.is_none()
@@ -3644,12 +3759,38 @@ pub fn execute_declarative(
                             )
                             .ok()?;
                             let mut vars = path_vars.clone();
-                            // Bind the operation ID placeholder (e.g. `operation`, `operationsId`, `name`)
-                            for k in ["operation", "operationsId", "operationId"] {
-                                vars.insert(k.to_string(), trimmed_op.to_string());
-                            }
-                            if let Some(last_p) = m.path_params.last() {
-                                vars.insert(last_p.clone(), trimmed_op.to_string());
+                            if trimmed_op.contains('/') {
+                                let mut op_segs = BTreeMap::new();
+                                extract_full_resource_segments(trimmed_op, &mut op_segs);
+                                for (k, v) in op_segs {
+                                    vars.insert(k, v);
+                                }
+                                let leaf_op = trimmed_op.rsplit('/').next().unwrap_or(trimmed_op);
+                                for k in ["operation", "operationsId", "operationId"] {
+                                    vars.insert(k.to_string(), leaf_op.to_string());
+                                }
+                                vars.insert("name".to_string(), trimmed_op.clone());
+                            } else {
+                                for k in ["operation", "operationsId", "operationId"] {
+                                    vars.insert(k.to_string(), trimmed_op.clone());
+                                }
+                                // Find the last `{...}` placeholder in template order (never
+                                // alphabetically-sorted `m.path_params.last()` which could be `zone`!).
+                                if let Some(last_tpl_var) = last_template_placeholder(tpl)
+                                    && !matches!(
+                                        last_tpl_var,
+                                        "project"
+                                            | "projectsId"
+                                            | "zone"
+                                            | "zonesId"
+                                            | "region"
+                                            | "regionsId"
+                                            | "location"
+                                            | "locationsId"
+                                    )
+                                {
+                                    vars.insert(last_tpl_var.to_string(), trimmed_op.clone());
+                                }
                             }
                             let rendered_path =
                                 substitute_path_template(ctx, tpl, &vars, args, None).ok()?;
@@ -3669,7 +3810,8 @@ pub fn execute_declarative(
                         u
                     } else {
                         let safe_op = gcloud_http::encode_resource_path(trimmed_op)?;
-                        let ver_prefix = format!("{}/", api.version);
+                        let target_ver = spec.async_api_version.as_deref().unwrap_or(&api.version);
+                        let ver_prefix = format!("{target_ver}/");
                         let mut poll_path = if safe_op.starts_with(&ver_prefix) {
                             safe_op
                         } else {
@@ -3682,7 +3824,25 @@ pub fn execute_declarative(
                         }
                         format!("{}?alt=json", join_declarative_url(&base, &poll_path))
                     }
+                } else {
+                    let mut parsed =
+                        validate_lro_poll_origin(&ctx.command_dot_path, &base, &op_name)?;
+                    parsed.set_fragment(None);
+                    if poll_method_name.eq_ignore_ascii_case("wait")
+                        && !parsed.path().ends_with("/wait")
+                    {
+                        let new_path = format!("{}/wait", parsed.path().trim_end_matches('/'));
+                        parsed.set_path(&new_path);
+                    }
+                    let has_alt = parsed.query_pairs().any(|(k, _)| k == "alt");
+                    if !has_alt {
+                        parsed.query_pairs_mut().append_pair("alt", "json");
+                    }
+                    parsed.to_string()
                 };
+                if ctx.user_output_enabled() {
+                    eprint!("Waiting for operation [{op_display_name}] to complete...");
+                }
                 let mut completed = false;
                 for attempt in 0..120u32 {
                     let wait_ms = if attempt < 5 { 500 } else { 2000 };
@@ -3696,17 +3856,26 @@ pub fn execute_declarative(
                         extra_headers.as_ref(),
                     )?;
                     if !presp.is_success() {
+                        if ctx.user_output_enabled() {
+                            eprintln!("failed.");
+                        }
                         return Err(format_api_error(&ctx.command_dot_path, &presp));
                     }
                     let pjson = presp.json()?;
                     if is_lro_done(&pjson) {
                         if let Some(msg) = extract_lro_err(&pjson) {
+                            if ctx.user_output_enabled() {
+                                eprintln!("failed.");
+                            }
                             return Err(GcloudError::CommandError {
                                 command: ctx.command_dot_path.clone(),
                                 message: msg,
                             });
                         }
-                        if spec.async_extract_resource_result {
+                        if ctx.user_output_enabled() {
+                            eprintln!("done.");
+                        }
+                        if spec.async_extract_resource_result && !spec.disable_resource_check {
                             if let Some(fetched) = fetch_primary_resource_after_lro(
                                 ctx,
                                 &http,
@@ -3726,6 +3895,12 @@ pub fn execute_declarative(
                             } else {
                                 json = pjson;
                             }
+                        } else if spec.async_extract_resource_result {
+                            if let Some(res_obj) = pjson.get("response").cloned() {
+                                json = res_obj;
+                            } else {
+                                json = pjson;
+                            }
                         } else {
                             json = pjson;
                         }
@@ -3739,10 +3914,13 @@ pub fn execute_declarative(
                     }
                 }
                 if !completed {
+                    if ctx.user_output_enabled() {
+                        eprintln!("failed.");
+                    }
                     return Err(GcloudError::CommandError {
                         command: ctx.command_dot_path.clone(),
                         message: format!(
-                            "Timed out waiting for operation [{op_name}] to complete."
+                            "Timed out waiting for operation [{op_display_name}] to complete."
                         ),
                     });
                 }
@@ -3764,26 +3942,50 @@ pub fn execute_declarative(
         // `format_single(&json, &disp)` render stdout (`none` -> empty for CREATE/DELETE,
         // Operation YAML for UPDATE/IMPORT/GENERIC).
         if effective_async_coll.is_some() && args.bool_flag("async") && ctx.user_output_enabled() {
-            let res_name = args.positionals.first().map(|s| s.as_str()).unwrap_or("");
-            let action_verb = match spec.command_type.as_deref() {
-                Some("CREATE") => "Create request issued",
-                Some("DELETE") => "Delete request issued",
-                Some("UPDATE") => "Update request issued",
-                _ => "Request issued",
-            };
-            if !res_name.is_empty() {
-                eprintln!("{action_verb} for: [{res_name}]");
+            let res_name = if spec.disable_resource_check {
+                String::new()
             } else {
-                eprintln!("{action_verb}");
+                declarative_display_name(args, &path_vars, res_spec.as_ref(), &json)
+            };
+            if let Some(ref custom_msg) = spec.async_request_issued_message {
+                let rendered = custom_msg
+                    .replace("{__name__}", &res_name)
+                    .replace("{name}", &res_name);
+                eprintln!("{rendered}");
+            } else {
+                let action_verb = match spec.command_type.as_deref() {
+                    Some("CREATE") => "Create request issued",
+                    Some("DELETE") => "Delete request issued",
+                    Some("UPDATE") => "Request issued",
+                    _ => "Request issued",
+                };
+                if !res_name.is_empty() {
+                    eprintln!("{action_verb} for: [{res_name}]");
+                } else {
+                    eprintln!("{action_verb}");
+                }
             }
             if let Some(op_name) = json.get("name").and_then(|v| v.as_str()) {
                 eprintln!("Check operation [{op_name}] for status.");
             }
+            // Upstream `UpdateCommandGenerator` (`yaml_command_translator.py:1183-1191`) still
+            // emits `Updated <kind> [<name>].` even when `--async` is set.
+            if spec.command_type.as_deref() == Some("UPDATE") && !res_name.is_empty() {
+                let kind = spec.display_resource_type.clone().unwrap_or_else(|| {
+                    declarative_display_kind(res_spec.as_ref(), effective_collection)
+                });
+                if kind.is_empty() {
+                    eprintln!("Updated [{res_name}].");
+                } else {
+                    eprintln!("Updated {kind} [{res_name}].");
+                }
+            }
         } else if ctx.user_output_enabled() {
-            // R28-S2-14: Emit standard Calliope lifecycle notices on stderr for synchronous
-            // CREATE / DELETE / UPDATE / SET_IAM_POLICY commands.
-            let kind = declarative_display_kind(res_spec.as_ref(), effective_collection);
-            let rname = declarative_display_name(args, &path_vars, &json);
+            // R28-S2-14 + R29-S2-14: Emit standard Calliope lifecycle notices on stderr.
+            let kind = spec.display_resource_type.clone().unwrap_or_else(|| {
+                declarative_display_kind(res_spec.as_ref(), effective_collection)
+            });
+            let rname = declarative_display_name(args, &path_vars, res_spec.as_ref(), &json);
             if !rname.is_empty() {
                 match spec.command_type.as_deref() {
                     Some("CREATE") => {
@@ -4190,17 +4392,28 @@ fn declarative_display_kind(res_spec: Option<&ResourceSpec>, collection: &str) -
 fn declarative_display_name(
     args: &ParsedCmdArgs,
     path_vars: &BTreeMap<String, String>,
+    res_spec: Option<&ResourceSpec>,
     json: &Value,
 ) -> String {
     if let Some(pos) = args.positionals.first().filter(|s| !s.is_empty()) {
         return pos.rsplit('/').next().unwrap_or(pos).to_string();
     }
-    if let Some(n) = json
-        .get("name")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
+    // R29-S2-14: Check `res_spec`'s leaf attribute in `path_vars` BEFORE `json["name"]`
+    // so flag-based resources (e.g. `--database=(default)`) never leak the LRO op ID!
+    if let Some(rs) = res_spec
+        && let Some(leaf) = rs
+            .leaf_attribute
+            .as_deref()
+            .and_then(|la| lookup_path_var(path_vars, la))
+            .or_else(|| {
+                rs.attributes.last().and_then(|a| {
+                    lookup_path_var(path_vars, &a.parameter_name)
+                        .or_else(|| lookup_path_var(path_vars, &a.attribute_name))
+                })
+            })
+        && !leaf.is_empty()
     {
-        return n.rsplit('/').next().unwrap_or(n).to_string();
+        return leaf.rsplit('/').next().unwrap_or(leaf).to_string();
     }
     for (k, v) in path_vars.iter().rev() {
         if !matches!(
@@ -4217,6 +4430,13 @@ fn declarative_display_name(
         {
             return v.rsplit('/').next().unwrap_or(v).to_string();
         }
+    }
+    if let Some(n) = json
+        .get("name")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        return n.rsplit('/').next().unwrap_or(n).to_string();
     }
     String::new()
 }
@@ -4311,7 +4531,24 @@ fn substitute_path_template(
             ""
         };
         let is_last_placeholder = !remaining_after.contains('{');
-        if let Some(val) = lookup_path_var(vars, var_name) {
+        if let Some(val) = lookup_path_var(vars, var_name).or_else(|| {
+            // R29-S2-10: Match Discovery `{<collection>Id}` (e.g. `{servicesId}`) against
+            // `res_spec.attributes` via singularized attribute name (e.g. `service` / `serviceName`).
+            let sing = english_singularize_flag(var_name);
+            res_spec.and_then(|rs| {
+                rs.attributes
+                    .iter()
+                    .find(|a| {
+                        a.attribute_name.eq_ignore_ascii_case(&sing)
+                            || a.parameter_name.eq_ignore_ascii_case(&sing)
+                            || a.parameter_name.eq_ignore_ascii_case(var_name)
+                    })
+                    .and_then(|a| {
+                        lookup_path_var(vars, &a.parameter_name)
+                            .or_else(|| lookup_path_var(vars, &a.attribute_name))
+                    })
+            })
+        }) {
             if var_name == "association" {
                 // `compute.hosts.list` uses optional multi-segment `{association}` (e.g. `""` or `"reservations/my-res"`)
                 if !val.is_empty() {
@@ -4323,6 +4560,23 @@ fn substitute_path_template(
                 out.push_str(&encode_path_segment_checked(val)?);
             }
         } else if var_name == "parent" || var_name == "name" {
+            // R29-S2-16: For `additional_arguments_hook` commands without `res_spec` whose
+            // positional[0] is a parent resource or org/folder/project ID (e.g. `scc assets group 12345`),
+            // bind positional[0] when `locationsId` is not present.
+            if var_name == "parent"
+                && res_spec.is_none()
+                && lookup_path_var(vars, "locationsId").is_none()
+                && let Some(pos0) = args.positionals.first().filter(|s| !s.is_empty())
+            {
+                let full_parent = if pos0.contains('/') {
+                    pos0.to_string()
+                } else {
+                    format!("organizations/{pos0}")
+                };
+                out.push_str(&encode_reserved_path(&full_parent)?);
+                rest = remaining_after;
+                continue;
+            }
             // Construct hierarchical resource path (e.g. projects/{projectsId}/locations/{locationsId}...)
             let proj = lookup_path_var(vars, "projectsId").unwrap_or("-");
             let loc = match lookup_path_var(vars, "locationsId") {
@@ -4365,9 +4619,9 @@ fn substitute_path_template(
                     message: "Must be specified.".into(),
                 });
             }
-        } else if var_name == "resource" && !is_reserved {
-            // R17-S2-13: Compute IAM commands use `use_relative_name: false` with `{resource}` bound
-            // to the primary resource's leaf attribute (e.g. `disk`, `instance`, `image`) or positional[0].
+        } else if var_name == "resource" {
+            // R17-S2-13 + R29-S2-10: Bind `{resource}` (and `{+resource}` on single-leaf
+            // collections like `endpoints services *-iam-policy*`) from `res_spec` or positional[0].
             let leaf_val = res_spec
                 .and_then(|rs| {
                     rs.leaf_attribute
@@ -4382,8 +4636,12 @@ fn substitute_path_template(
                 })
                 .or_else(|| args.positionals.first().map(|s| s.as_str()));
             if let Some(rv) = leaf_val {
-                let leaf = rv.rsplit('/').next().unwrap_or(rv);
-                out.push_str(&encode_path_segment_checked(leaf)?);
+                if is_reserved {
+                    out.push_str(&encode_reserved_path(rv)?);
+                } else {
+                    let leaf = rv.rsplit('/').next().unwrap_or(rv);
+                    out.push_str(&encode_path_segment_checked(leaf)?);
+                }
             } else {
                 return Err(GcloudError::InvalidArgument {
                     command: ctx.command_dot_path.clone(),
@@ -4391,6 +4649,17 @@ fn substitute_path_template(
                     message: "Must be specified.".into(),
                 });
             }
+        } else if res_spec.is_none()
+            && is_last_placeholder
+            && matches!(var_name, "organization" | "organizationsId")
+            && let Some(first_pos) = args.positionals.first().filter(|s| !s.is_empty())
+        {
+            // R29-S2-16: `additional_arguments_hook` commands like `scc assets group 12345`
+            // accept a positional org ID directly.
+            let org_id = first_pos
+                .strip_prefix("organizations/")
+                .unwrap_or(first_pos);
+            out.push_str(&encode_path_segment_checked(org_id)?);
         } else if res_spec.is_none()
             && is_last_placeholder
             && !matches!(
@@ -5031,7 +5300,10 @@ fn coerce_arg_object_with_schema(
     let mut out_val = Value::Object(Map::new());
     let mut seen_names: std::collections::HashSet<String> = std::collections::HashSet::new();
     for (k, v) in map {
-        let Some(field) = schema.iter().find(|f| f.name == k || f.api_field == k) else {
+        let Some(field) = schema
+            .iter()
+            .find(|f| f.name == k || (f.name.is_empty() && f.api_field == k))
+        else {
             return Err(format!(
                 "valid keys are [{}]; received: {k}",
                 valid_keys.join(", ")
@@ -5108,6 +5380,17 @@ fn build_arg_dict_object(raw: &str, spec_fields: &[gcloud_registry::ArgDictSpecF
                     };
                     parse_typed_value(&mapped, &sf.param_type)
                 };
+                if sf.param_type.contains("PemCertificatesFilesList") {
+                    let delim = if sf.param_type.contains("Semicolon") {
+                        ';'
+                    } else {
+                        ','
+                    };
+                    if let Ok(certs) = expand_pem_cert_files_list("gcloud", key_t, &[v], delim) {
+                        insert_dotted_json_raw(&mut obj, &sf.api_field, Value::Array(certs), &[]);
+                        continue;
+                    }
+                }
                 let val_out = if sf.repeated {
                     let d = sf.list_delim.unwrap_or(',');
                     let arr: Vec<Value> = v.split(d).map(convert_one).collect();
@@ -5725,11 +6008,114 @@ fn deep_merge_json_with_replace(
 }
 
 fn lookup_dotted_json<'a>(val: &'a Value, dotted: &str) -> Option<&'a Value> {
-    let mut cur = val;
-    for seg in dotted.split('.').filter(|s| !s.is_empty()) {
-        cur = cur.get(seg)?;
+    let segs: Vec<&str> = dotted.split('.').filter(|s| !s.is_empty()).collect();
+    lookup_dotted_json_segs(val, &segs)
+}
+
+fn lookup_dotted_json_segs<'a>(val: &'a Value, segs: &[&str]) -> Option<&'a Value> {
+    if segs.is_empty() {
+        return Some(val);
     }
-    Some(cur)
+    match val {
+        Value::Object(map) => {
+            let next = map.get(segs[0])?;
+            lookup_dotted_json_segs(next, &segs[1..])
+        }
+        Value::Array(items) => {
+            // Upstream `yaml_command_translator.py:659-687` (`_FindPopulatedAttribute`):
+            // traverse arrays and return the first populated non-null match.
+            for item in items {
+                if let Some(found) = lookup_dotted_json_segs(item, segs)
+                    && !found.is_null()
+                    && !found.as_object().is_some_and(|m| m.is_empty())
+                {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn percent_decode_path(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| input.to_string())
+}
+
+fn last_template_placeholder(tpl: &str) -> Option<&str> {
+    let mut last: Option<&str> = None;
+    let mut rest = tpl;
+    while let Some(open) = rest.find('{') {
+        let after = &rest[open + 1..];
+        let Some(close) = after.find('}') else {
+            break;
+        };
+        last = Some(after[..close].trim_start_matches('+'));
+        rest = &after[close + 1..];
+    }
+    last
+}
+
+/// Upstream `command_lib/certificate_manager/arg_parsers.py` (`PemCertificatesFile`):
+/// split multi-certificate PEM bundles using PEM BEGIN/END boundaries into individual
+/// `{"pemCertificate": ...}` objects.
+fn expand_pem_cert_files_list(
+    command: &str,
+    flag_label: &str,
+    raw_vals: &[&str],
+    delim: char,
+) -> Result<Vec<Value>> {
+    const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
+    const END: &str = "-----END CERTIFICATE-----";
+    let mut certs = Vec::new();
+    for raw in raw_vals {
+        for raw_path in raw.split(delim).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            let bytes = read_file_or_stdin(raw_path).map_err(|e| GcloudError::InvalidArgument {
+                command: command.to_string(),
+                flag: flag_label.to_string(),
+                message: format!("Unable to read file [{raw_path}]: {e}"),
+            })?;
+            let text = String::from_utf8_lossy(&bytes);
+            let mut rest = text.as_ref();
+            let mut found_any = false;
+            while let Some(start_idx) = rest.find(BEGIN) {
+                let from_start = &rest[start_idx..];
+                if let Some(end_rel) = from_start.find(END) {
+                    let block = &from_start[..end_rel + END.len()];
+                    certs.push(serde_json::json!({ "pemCertificate": block.trim() }));
+                    found_any = true;
+                    rest = &from_start[end_rel + END.len()..];
+                } else {
+                    break;
+                }
+            }
+            if !found_any {
+                let pem = text.trim().to_string();
+                if !pem.is_empty() {
+                    certs.push(serde_json::json!({ "pemCertificate": pem }));
+                }
+            }
+        }
+    }
+    Ok(certs)
 }
 
 #[allow(clippy::too_many_arguments)]

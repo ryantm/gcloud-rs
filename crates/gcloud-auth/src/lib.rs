@@ -383,8 +383,34 @@ impl AuthManager {
                 )?;
                 return Ok((tok, Some(exp)));
             }
+            if ctx
+                .config
+                .check_gce_metadata_enabled_strict(&ctx.flags, &ctx.command_dot_path)?
+            {
+                let gce_target = ctx
+                    .account()
+                    .filter(|a| Self::is_gce_metadata_account(ctx, a))
+                    .or_else(|| Self::gce_default_account(ctx));
+                if let Some(gce_acct) = gce_target {
+                    Self::check_gce_universe_domain(ctx)?;
+                    if ctx.user_output_enabled() {
+                        eprintln!(
+                            "WARNING: `--scopes` flag may not work as expected and will be ignored for account type gce."
+                        );
+                    }
+                    let mut scope_list: Vec<String> = custom_scopes.to_vec();
+                    for extra in ["openid", "https://www.googleapis.com/auth/userinfo.email"] {
+                        if !scope_list.iter().any(|s| s == extra) {
+                            scope_list.push(extra.to_string());
+                        }
+                    }
+                    let (tok, exp) =
+                        Self::fetch_metadata_access_token_for_scopes(&gce_acct, Some(&scope_list))?;
+                    return Ok((tok, Some(exp)));
+                }
+            }
             return Err(GcloudError::AuthError(
-                "Custom [--scopes] requires a service account, external account, authorized user credential, or --impersonate-service-account.".into(),
+                "You do not currently have an active account selected.\nPlease run:\n\n  $ gcloud auth login\n\nto obtain new credentials.\n\nIf you have already logged in with a different account, run:\n\n  $ gcloud config set account ACCOUNT\n\nto select an already authenticated account to use.".into(),
             ));
         }
 
@@ -589,7 +615,7 @@ impl AuthManager {
             if parts.len() > 1 {
                 let delegates: Vec<String> = parts[..parts.len() - 1]
                     .iter()
-                    .map(|d| format!("projects/-/serviceAccounts/{d}"))
+                    .map(|d| (*d).to_string())
                     .collect();
                 body_obj.insert("delegates".into(), serde_json::json!(delegates));
             } else {
@@ -651,9 +677,13 @@ impl AuthManager {
         honor_disable_credentials: bool,
     ) -> Result<String> {
         if honor_disable_credentials
-            && ctx
-                .config
-                .get_validated_bool("auth", "disable_credentials", &ctx.flags, false)?
+            && ctx.config.get_validated_bool_for_command(
+                "auth",
+                "disable_credentials",
+                &ctx.flags,
+                false,
+                &ctx.command_dot_path,
+            )?
         {
             return Err(GcloudError::AuthError(
                 "Credentials are disabled (auth/disable_credentials=true).".into(),
@@ -674,7 +704,7 @@ impl AuthManager {
                 return Err(GcloudError::CommandError {
                     command: ctx.command_dot_path.clone(),
                     message:
-                        "'--token-format' or '--include-license' can only be used for GCE accounts."
+                        "Invalid account type for `--token-format` or `--include-license`. Requires a valid GCE service account."
                             .into(),
                 });
             }
@@ -704,7 +734,7 @@ impl AuthManager {
                 if parts.len() > 1 {
                     let delegates: Vec<String> = parts[..parts.len() - 1]
                         .iter()
-                        .map(|d| format!("projects/-/serviceAccounts/{d}"))
+                        .map(|d| (*d).to_string())
                         .collect();
                     body_obj.insert("delegates".into(), serde_json::json!(delegates));
                 } else {
@@ -743,9 +773,10 @@ impl AuthManager {
             .is_some_and(|p| !p.trim().is_empty())
             || std::env::var("CLOUDSDK_AUTH_ACCESS_TOKEN").is_ok_and(|t| !t.is_empty())
         {
-            return Err(GcloudError::AuthError(
-                "Static access tokens (auth/access_token_file or CLOUDSDK_AUTH_ACCESS_TOKEN) cannot mint OIDC identity tokens without --impersonate-service-account.".into(),
-            ));
+            return Err(GcloudError::CommandError {
+                command: ctx.command_dot_path.clone(),
+                message: "No identity token can be obtained from the current credentials.".into(),
+            });
         }
         // 2. credential_file_override (fail closed — never fall through to active account / ADC / metadata)
         if let Some(cred_file) =
@@ -768,13 +799,13 @@ impl AuthManager {
                     if include_email {
                         return Err(GcloudError::CommandError {
                             command: ctx.command_dot_path.clone(),
-                            message: "Invalid account type for '--include-email'. Can only be used for impersonated accounts or GCE accounts.".into(),
+                            message: "Invalid account type for `--include-email`. Requires an impersonate service account.".into(),
                         });
                     }
                     if gce_token_format.is_some() || gce_include_license {
                         return Err(GcloudError::CommandError {
                             command: ctx.command_dot_path.clone(),
-                            message: "'--token-format' or '--include-license' can only be used for GCE accounts.".into(),
+                            message: "Invalid account type for `--token-format` or `--include-license`. Requires a valid GCE service account.".into(),
                         });
                     }
                     let aud = audience
@@ -789,19 +820,19 @@ impl AuthManager {
                     if audience.is_some_and(|a| !a.is_empty()) {
                         return Err(GcloudError::CommandError {
                             command: ctx.command_dot_path.clone(),
-                            message: "Invalid account type for '--audiences'. Requires valid service account.".into(),
+                            message: "Invalid account type for `--audiences`. Requires valid service account.".into(),
                         });
                     }
                     if include_email {
                         return Err(GcloudError::CommandError {
                             command: ctx.command_dot_path.clone(),
-                            message: "Invalid account type for '--include-email'. Can only be used for impersonated accounts.".into(),
+                            message: "Invalid account type for `--include-email`. Requires an impersonate service account.".into(),
                         });
                     }
                     if gce_token_format.is_some() || gce_include_license {
                         return Err(GcloudError::CommandError {
                             command: ctx.command_dot_path.clone(),
-                            message: "'--token-format' or '--include-license' can only be used for GCE accounts.".into(),
+                            message: "Invalid account type for `--token-format` or `--include-license`. Requires a valid GCE service account.".into(),
                         });
                     }
                     let au: AuthorizedUserCreds = serde_json::from_value(val).map_err(|e| {
@@ -814,15 +845,17 @@ impl AuthManager {
                     {
                         return Ok(id_tok);
                     }
-                    return Err(GcloudError::AuthError(format!(
-                        "credential_file_override [{cred_file}] did not return a matching OIDC identity token."
-                    )));
+                    return Err(GcloudError::CommandError {
+                        command: ctx.command_dot_path.clone(),
+                        message: "No identity token can be obtained from the current credentials."
+                            .into(),
+                    });
                 }
                 "impersonated_service_account" => {
                     if gce_token_format.is_some() || gce_include_license {
                         return Err(GcloudError::CommandError {
                             command: ctx.command_dot_path.clone(),
-                            message: "'--token-format' or '--include-license' can only be used for GCE accounts.".into(),
+                            message: "Invalid account type for `--token-format` or `--include-license`. Requires a valid GCE service account.".into(),
                         });
                     }
                     let aud = audience
@@ -897,41 +930,45 @@ impl AuthManager {
             }
         }
         // 3. Explicit active account (fail closed — never fall through to ADC / metadata for a different identity!)
-        let check_gce =
-            ctx.config
-                .get_validated_bool("core", "check_gce_metadata", &ctx.flags, true)?;
+        let check_gce = ctx
+            .config
+            .check_gce_metadata_enabled_strict(&ctx.flags, &ctx.command_dot_path)?;
         if let Some(account) = ctx.account() {
             let Some(cred_json) = Self::read_stored_credential(ctx, &account)? else {
-                // Allow GCE VM metadata account if explicitly matching
-                if include_email {
-                    return Err(GcloudError::CommandError {
-                        command: ctx.command_dot_path.clone(),
-                        message: "Invalid account type for '--include-email'. Can only be used for impersonated accounts.".into(),
-                    });
-                }
-                if gce_include_license && gce_token_format != Some("full") {
-                    return Err(GcloudError::CommandError {
-                        command: ctx.command_dot_path.clone(),
-                        message: "The '--include-license' flag can only be used when '--token-format=full' is specified.".into(),
-                    });
-                }
-                let gce_aud = audience
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(CLOUDSDK_CLIENT_ID);
-                if check_gce
-                    && let Ok(tok) = Self::fetch_metadata_identity_token_for(
+                // Allow GCE VM metadata account if explicitly matching; verify existence and
+                // universe domain BEFORE fetching `/identity` (matching upstream `store.py`).
+                if check_gce && Self::is_gce_metadata_account(ctx, &account) {
+                    Self::check_gce_universe_domain(ctx)?;
+                    if include_email {
+                        return Err(GcloudError::CommandError {
+                            command: ctx.command_dot_path.clone(),
+                            message: "Invalid account type for `--include-email`. Requires an impersonate service account.".into(),
+                        });
+                    }
+                    if gce_include_license && gce_token_format != Some("full") {
+                        return Err(GcloudError::CommandError {
+                            command: ctx.command_dot_path.clone(),
+                            message: "`--include-license` can only be specified when `--token-format=full`.".into(),
+                        });
+                    }
+                    let gce_aud = audience
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(CLOUDSDK_CLIENT_ID);
+                    if let Ok(tok) = Self::fetch_metadata_identity_token_for(
                         &account,
                         gce_aud,
                         gce_token_format,
                         gce_include_license,
-                    )
-                {
-                    Self::check_gce_universe_domain(ctx)?;
-                    return Ok(tok);
+                    ) {
+                        return Ok(tok);
+                    }
                 }
-                return Err(GcloudError::AuthError(format!(
-                    "The account [{account}] does not have valid credentials for minting an identity token."
-                )));
+                return Err(GcloudError::CommandError {
+                    command: ctx.command_dot_path.clone(),
+                    message: format!(
+                        "Your current active account [{account}] does not have any valid credentials\nPlease run:\n\n  $ gcloud auth login\n\nto obtain new credentials.\n\nFor service account, please activate it first:\n\n  $ gcloud auth activate-service-account ACCOUNT"
+                    ),
+                });
             };
             let val: Value = serde_json::from_str(&cred_json).map_err(|e| {
                 GcloudError::AuthError(format!("Malformed credentials for [{account}]: {e}"))
@@ -941,13 +978,13 @@ impl AuthManager {
                 if include_email {
                     return Err(GcloudError::CommandError {
                         command: ctx.command_dot_path.clone(),
-                        message: "Invalid account type for '--include-email'. Can only be used for impersonated accounts.".into(),
+                        message: "Invalid account type for `--include-email`. Requires an impersonate service account.".into(),
                     });
                 }
                 if gce_token_format.is_some() || gce_include_license {
                     return Err(GcloudError::CommandError {
                         command: ctx.command_dot_path.clone(),
-                        message: "'--token-format' or '--include-license' can only be used for GCE accounts.".into(),
+                        message: "Invalid account type for `--token-format` or `--include-license`. Requires a valid GCE service account.".into(),
                     });
                 }
                 let aud = audience
@@ -962,21 +999,21 @@ impl AuthManager {
                 return Err(GcloudError::CommandError {
                     command: ctx.command_dot_path.clone(),
                     message:
-                        "Invalid account type for '--audiences'. Requires valid service account."
+                        "Invalid account type for `--audiences`. Requires valid service account."
                             .into(),
                 });
             }
             if include_email {
                 return Err(GcloudError::CommandError {
                     command: ctx.command_dot_path.clone(),
-                    message: "Invalid account type for '--include-email'. Can only be used for impersonated accounts.".into(),
+                    message: "Invalid account type for `--include-email`. Requires an impersonate service account.".into(),
                 });
             }
             if gce_token_format.is_some() || gce_include_license {
                 return Err(GcloudError::CommandError {
                     command: ctx.command_dot_path.clone(),
                     message:
-                        "'--token-format' or '--include-license' can only be used for GCE accounts."
+                        "Invalid account type for `--token-format` or `--include-license`. Requires a valid GCE service account."
                             .into(),
                 });
             }
@@ -1003,36 +1040,87 @@ impl AuthManager {
                     return Ok(refreshed_id_tok);
                 }
             }
-            return Err(GcloudError::AuthError(format!(
-                "Unable to obtain a valid OIDC identity token for account [{account}]."
-            )));
+            return Err(GcloudError::CommandError {
+                command: ctx.command_dot_path.clone(),
+                message: "No identity token can be obtained from the current credentials.".into(),
+            });
         }
         // 4. GCE metadata server (standard gcloud CLI never falls back to ADC / GOOGLE_APPLICATION_CREDENTIALS)
-        if include_email {
-            return Err(GcloudError::CommandError {
-                command: ctx.command_dot_path.clone(),
-                message: "Invalid account type for '--include-email'. Can only be used for impersonated accounts.".into(),
-            });
-        }
-        if gce_include_license && gce_token_format != Some("full") {
-            return Err(GcloudError::CommandError {
-                command: ctx.command_dot_path.clone(),
-                message: "The '--include-license' flag can only be used when '--token-format=full' is specified.".into(),
-            });
-        }
-        let gce_aud = audience
-            .filter(|s| !s.is_empty())
-            .unwrap_or(CLOUDSDK_CLIENT_ID);
-        if check_gce
-            && let Ok(tok) =
-                Self::fetch_metadata_identity_token(gce_aud, gce_token_format, gce_include_license)
-        {
+        if check_gce && Self::gce_default_account(ctx).is_some() {
             Self::check_gce_universe_domain(ctx)?;
-            return Ok(tok);
+            if include_email {
+                return Err(GcloudError::CommandError {
+                    command: ctx.command_dot_path.clone(),
+                    message: "Invalid account type for `--include-email`. Requires an impersonate service account.".into(),
+                });
+            }
+            if gce_include_license && gce_token_format != Some("full") {
+                return Err(GcloudError::CommandError {
+                    command: ctx.command_dot_path.clone(),
+                    message:
+                        "`--include-license` can only be specified when `--token-format=full`."
+                            .into(),
+                });
+            }
+            let gce_aud = audience
+                .filter(|s| !s.is_empty())
+                .unwrap_or(CLOUDSDK_CLIENT_ID);
+            if let Ok(tok) =
+                Self::fetch_metadata_identity_token(gce_aud, gce_token_format, gce_include_license)
+            {
+                return Ok(tok);
+            }
         }
         Err(GcloudError::AuthError(
-            "Unable to obtain an OIDC identity token for the target audience.".into(),
+            "You do not currently have an active account selected.\nPlease run:\n\n  $ gcloud auth login\n\nto obtain new credentials.\n\nIf you have already logged in with a different account, run:\n\n  $ gcloud config set account ACCOUNT\n\nto select an already authenticated account to use.".into(),
         ))
+    }
+
+    fn gce_metadata_accounts(ctx: &RuntimeContext) -> Vec<String> {
+        let mut gce_accounts: Vec<String> = Vec::new();
+        if let Some(sa_list) = gcloud_core::config::query_gce_metadata(
+            &ctx.config.config_dir,
+            "/computeMetadata/v1/instance/service-accounts/",
+        ) {
+            for line in sa_list.lines() {
+                let s = line.trim().trim_end_matches('/');
+                if !s.is_empty()
+                    && s != "default"
+                    && s != gcloud_core::config::CLOUDTOP_COMMON_SERVICE_ACCOUNT
+                    && !gce_accounts.iter().any(|x| x == s)
+                {
+                    gce_accounts.push(s.to_string());
+                }
+            }
+        }
+        if let Some(def_email) = gcloud_core::config::query_gce_metadata(
+            &ctx.config.config_dir,
+            "/computeMetadata/v1/instance/service-accounts/default/email",
+        ) {
+            let e = def_email.trim().to_string();
+            if !e.is_empty()
+                && e != gcloud_core::config::CLOUDTOP_COMMON_SERVICE_ACCOUNT
+                && !gce_accounts.iter().any(|x| x == &e)
+            {
+                gce_accounts.push(e);
+            }
+        }
+        gce_accounts
+    }
+
+    fn gce_default_account(ctx: &RuntimeContext) -> Option<String> {
+        gcloud_core::config::query_gce_metadata(
+            &ctx.config.config_dir,
+            "/computeMetadata/v1/instance/service-accounts/default/email",
+        )
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && s != gcloud_core::config::CLOUDTOP_COMMON_SERVICE_ACCOUNT)
+    }
+
+    fn is_gce_metadata_account(ctx: &RuntimeContext, account: &str) -> bool {
+        Self::gce_metadata_accounts(ctx)
+            .iter()
+            .any(|g| g == account)
     }
 
     /// Upstream `core/credentials/store.py:169-204` (`_HandleGceUniverseDomain`):
@@ -1159,28 +1247,33 @@ impl AuthManager {
                 }
                 return Ok((token, Some(expiry)));
             }
-            // Support GCE VM service account when active account is on GCE metadata server
+            // Support GCE VM service account when active account is on GCE metadata server;
+            // verify existence and universe domain BEFORE requesting `/token`.
             if ctx
                 .config
-                .get_validated_bool("core", "check_gce_metadata", &ctx.flags, true)?
-                && let Ok((tok, exp)) = Self::fetch_metadata_access_token_for(&account)
+                .check_gce_metadata_enabled_strict(&ctx.flags, &ctx.command_dot_path)?
+                && Self::is_gce_metadata_account(ctx, &account)
             {
                 Self::check_gce_universe_domain(ctx)?;
-                return Ok((tok, Some(exp)));
+                if let Ok((tok, exp)) = Self::fetch_metadata_access_token_for(&account) {
+                    return Ok((tok, Some(exp)));
+                }
             }
             return Err(GcloudError::AuthError(format!(
-                "The account [{account}] does not have valid credentials.\nPlease run:\n\n  $ gcloud auth login\n\nto obtain new credentials."
+                "Your current active account [{account}] does not have any valid credentials\nPlease run:\n\n  $ gcloud auth login\n\nto obtain new credentials.\n\nFor service account, please activate it first:\n\n  $ gcloud auth activate-service-account ACCOUNT"
             )));
         }
 
         // Standard gcloud CLI never falls back to GOOGLE_APPLICATION_CREDENTIALS or ADC.
         if ctx
             .config
-            .get_validated_bool("core", "check_gce_metadata", &ctx.flags, true)?
-            && let Ok((tok, exp)) = Self::fetch_metadata_access_token()
+            .check_gce_metadata_enabled_strict(&ctx.flags, &ctx.command_dot_path)?
+            && Self::gce_default_account(ctx).is_some()
         {
             Self::check_gce_universe_domain(ctx)?;
-            return Ok((tok, Some(exp)));
+            if let Ok((tok, exp)) = Self::fetch_metadata_access_token() {
+                return Ok((tok, Some(exp)));
+            }
         }
 
         Err(GcloudError::AuthError(
@@ -1294,7 +1387,7 @@ impl AuthManager {
             }
             if gce_scopes.is_some() && ctx.user_output_enabled() {
                 eprintln!(
-                    "WARNING: --scopes flag may not work as expected and will be ignored for account type gce."
+                    "WARNING: `--scopes` flag may not work as expected and will be ignored for account type gce."
                 );
             }
             (tok, Some(exp))
@@ -1881,15 +1974,25 @@ impl AuthManager {
                 })?;
             buf
         } else {
-            fs::read_to_string(key_file).map_err(|e| GcloudError::CommandError {
-                command: "gcloud.auth.activate-service-account".into(),
-                message: format!("Could not read json file {}: {e}", key_file.display()),
+            fs::read_to_string(key_file).map_err(|e| {
+                let detail = if e.kind() == std::io::ErrorKind::NotFound {
+                    format!(
+                        "[Errno 2] No such file or directory: '{}'",
+                        key_file.display()
+                    )
+                } else {
+                    e.to_string()
+                };
+                GcloudError::CommandError {
+                    command: "gcloud.auth.activate-service-account".into(),
+                    message: format!("Unable to read file [{}]: {detail}", key_file.display()),
+                }
             })?
         };
         let key: ServiceAccountKey =
             serde_json::from_str(&raw).map_err(|e| GcloudError::CommandError {
                 command: "gcloud.auth.activate-service-account".into(),
-                message: format!("Failed to parse service account key file: {e}"),
+                message: format!("Could not read json file {}: {e}", key_file.display()),
             })?;
         if key.key_type != "service_account" {
             return Err(GcloudError::CommandError {
@@ -1913,10 +2016,7 @@ impl AuthManager {
         {
             return Err(GcloudError::CommandError {
                 command: "gcloud.auth.activate-service-account".into(),
-                message: format!(
-                    "The given account name [{acc}] does not match the client_email [{}] in the key file.",
-                    key.client_email
-                ),
+                message: "Invalid value for [ACCOUNT_NAME]: The given account name does not match the account name in the key file.  This argument can be omitted when using .json keys.".into(),
             });
         }
         let account = account_override.unwrap_or(&key.client_email);
@@ -1958,11 +2058,6 @@ impl AuthManager {
             .clone()
             .unwrap_or_else(|| "googleapis.com".to_string());
         let configured_universe = ctx.universe_domain();
-        if configured_universe != effective_universe {
-            eprintln!(
-                "WARNING: The universe domain of the credential [{effective_universe}] does not match the current core/universe_domain [{configured_universe}]."
-            );
-        }
         // Upstream `surface/auth/activate_service_account.py:131-135` + `store.py:1385-1395`:
         // `HandleUniverseDomainConflict` resolves the active universe to `effective_universe`
         // BEFORE validating the service account via token refresh, and NEVER persists
@@ -2010,6 +2105,9 @@ impl AuthManager {
         if configured_universe != effective_universe {
             ctx.config
                 .set_property("core", "universe_domain", &effective_universe)?;
+            if ctx.user_output_enabled() {
+                eprintln!("Updated property [core/universe_domain].");
+            }
         }
         ctx.config.set_property("core", "account", account)?;
         Ok(key)
@@ -2117,6 +2215,8 @@ impl AuthManager {
                 }
             }
         }
+        // Upstream `core/credentials/store.py:374-386` (`AvailableAccounts`): return sorted list.
+        raw_entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         let has_non_default_universe = raw_entries.iter().any(|(_, u)| {
             u.as_deref()
                 .is_some_and(|ud| !ud.is_empty() && ud != "googleapis.com")
@@ -2154,7 +2254,34 @@ impl AuthManager {
             )
         };
         let db_path = Self::credentials_db_path(ctx);
+        let try_gce_describe = || -> Result<Option<serde_json::Value>> {
+            if ctx
+                .config
+                .check_gce_metadata_enabled_strict(&ctx.flags, &ctx.command_dot_path)?
+                && Self::is_gce_metadata_account(ctx, account)
+            {
+                Self::check_gce_universe_domain(ctx)?;
+                let mut map = serde_json::Map::new();
+                map.insert("_id_token".into(), Value::Null);
+                map.insert("_service_account_email".into(), serde_json::json!(account));
+                map.insert("service_account_email".into(), serde_json::json!(account));
+                map.insert("token".into(), Value::Null);
+                map.insert("expiry".into(), Value::Null);
+                if let Ok((tok, exp)) = Self::fetch_metadata_access_token_for(account) {
+                    map.insert("token".into(), serde_json::json!(tok));
+                    map.insert(
+                        "expiry".into(),
+                        serde_json::json!(exp.format("%Y-%m-%dT%H:%M:%SZ").to_string()),
+                    );
+                }
+                return Ok(Some(Value::Object(map)));
+            }
+            Ok(None)
+        };
         if !db_path.exists() {
+            if let Some(gce_val) = try_gce_describe()? {
+                return Ok(gce_val);
+            }
             return Err(GcloudError::CommandError {
                 command: ctx.command_dot_path.clone(),
                 message: missing_acct_msg(),
@@ -2178,6 +2305,9 @@ impl AuthManager {
                 })?;
             return Ok(parsed);
         }
+        if let Some(gce_val) = try_gce_describe()? {
+            return Ok(gce_val);
+        }
         // Check if account exists under other universe domain(s) for accurate upstream diagnostics
         let mut other_universes = Vec::new();
         if let Ok(mut stmt) = conn.prepare("SELECT account_id FROM credentials")
@@ -2197,11 +2327,11 @@ impl AuthManager {
         }
         if !other_universes.is_empty() {
             other_universes.sort();
+            let list_str = other_universes.join(", ");
             return Err(GcloudError::CommandError {
                 command: ctx.command_dot_path.clone(),
                 message: format!(
-                    "The account [{account}] is available in the following universe domain(s): [{}], but it is not available in [{universe}].",
-                    other_universes.join(", ")
+                    "The account [{account}] is available in the following universe domain(s): [{list_str}], but it is not available in [{universe}] which is specified by the [core/universe_domain] property. Update your active account to an account from {universe} or update the [core/universe_domain] property to one of [{list_str}]."
                 ),
             });
         }
@@ -2217,47 +2347,34 @@ impl AuthManager {
         revoke_all: bool,
     ) -> Result<Vec<String>> {
         let active = ctx.account();
-        // Upstream `core/credentials/store.py:1462-1463`: explicitly targeting a GCE metadata
-        // account (or default active GCE account when not `--all`) must fail with
-        // `Cannot revoke GCE-provided credentials.` even if `credentials.db` does not exist.
-        if !revoke_all
-            && ctx
-                .config
-                .check_gce_metadata_enabled_strict(&ctx.flags, &ctx.command_dot_path)?
+        // Upstream `surface/auth/revoke.py:92-123` + `core/credentials/store.py:1462-1463`:
+        // GCE metadata accounts CANNOT be revoked (neither explicitly nor via `--all`), even
+        // when `credentials.db` does not exist.
+        let gce_accounts = if ctx
+            .config
+            .check_gce_metadata_enabled_strict(&ctx.flags, &ctx.command_dot_path)?
         {
-            let check_targets: Vec<&str> = if target_accounts.is_empty() {
-                active.iter().map(|s| s.as_str()).collect()
+            Self::gce_metadata_accounts(ctx)
+        } else {
+            Vec::new()
+        };
+        if !gce_accounts.is_empty() {
+            let hits_gce = if revoke_all {
+                true
+            } else if target_accounts.is_empty() {
+                active
+                    .as_deref()
+                    .is_some_and(|a| gce_accounts.iter().any(|g| g == a))
             } else {
-                target_accounts.iter().map(|s| s.as_str()).collect()
+                target_accounts
+                    .iter()
+                    .any(|t| gce_accounts.iter().any(|g| g == t))
             };
-            if !check_targets.is_empty()
-                && let Some(sa_list) = gcloud_core::config::query_gce_metadata(
-                    &ctx.config.config_dir,
-                    "/computeMetadata/v1/instance/service-accounts/",
-                )
-            {
-                let mut gce_accounts: Vec<String> = sa_list
-                    .lines()
-                    .map(|l| l.trim().trim_end_matches('/').to_string())
-                    .filter(|s| !s.is_empty() && s != "default")
-                    .collect();
-                if let Some(def_email) = gcloud_core::config::query_gce_metadata(
-                    &ctx.config.config_dir,
-                    "/computeMetadata/v1/instance/service-accounts/default/email",
-                ) {
-                    let e = def_email.trim().to_string();
-                    if !e.is_empty() && !gce_accounts.contains(&e) {
-                        gce_accounts.push(e);
-                    }
-                }
-                for t in check_targets {
-                    if gce_accounts.iter().any(|g| g == t) {
-                        return Err(GcloudError::CommandError {
-                            command: ctx.command_dot_path.clone(),
-                            message: "Cannot revoke GCE-provided credentials.".into(),
-                        });
-                    }
-                }
+            if hits_gce {
+                return Err(GcloudError::CommandError {
+                    command: ctx.command_dot_path.clone(),
+                    message: "Cannot revoke GCE-provided credentials.".into(),
+                });
             }
         }
         let db_path = Self::credentials_db_path(ctx);
@@ -2404,7 +2521,7 @@ impl AuthManager {
                     return Err(GcloudError::CommandError {
                         command: ctx.command_dot_path.clone(),
                         message:
-                            "The --lifetime flag is only supported for impersonated credentials."
+                            "Invalid value for [--lifetime]: Lifetime flag is for service account impersonation only. It must be used together with either --impersonate-service-account flag or auth/impersonate_service_account property, or the application default credential json file must have `impersonated_service_account` type."
                                 .into(),
                     });
                 }
@@ -2549,7 +2666,7 @@ impl AuthManager {
                     return Err(GcloudError::CommandError {
                         command: ctx.command_dot_path.clone(),
                         message:
-                            "The --lifetime flag is only supported for impersonated credentials."
+                            "Invalid value for [--lifetime]: Lifetime flag is for service account impersonation only. It must be used together with either --impersonate-service-account flag or auth/impersonate_service_account property, or the application default credential json file must have `impersonated_service_account` type."
                                 .into(),
                     });
                 }
@@ -2565,7 +2682,9 @@ impl AuthManager {
                 if lifetime_secs.is_some() {
                     return Err(GcloudError::CommandError {
                         command: ctx.command_dot_path.clone(),
-                        message: "Custom --lifetime is not supported for authorized_user credentials without --impersonate-service-account.".into(),
+                        message:
+                            "Invalid value for [--lifetime]: Lifetime flag is for service account impersonation only. It must be used together with either --impersonate-service-account flag or auth/impersonate_service_account property, or the application default credential json file must have `impersonated_service_account` type."
+                                .into(),
                     });
                 }
                 let au: AuthorizedUserCreds = serde_json::from_value(val).map_err(|e| {

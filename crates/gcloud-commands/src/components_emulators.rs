@@ -41,7 +41,10 @@ pub fn dispatch_components(
                 .is_some_and(|s| !s.is_empty())
             {
                 let items: Vec<Value> = repos.into_iter().map(Value::String).collect();
-                let opts = make_display_options(ctx, "table(.:label=REPOSITORY)");
+                let opts = make_display_options(
+                    ctx,
+                    "table(.:label=REPOSITORY, last_update:label=LAST_UPDATE)",
+                );
                 Ok(Some(CommandOutput::ok(format_list(items, &opts))))
             } else if repos.is_empty() {
                 let stderr = if ctx.user_output_enabled() {
@@ -52,9 +55,12 @@ pub fn dispatch_components(
                 Ok(Some(CommandOutput::with_stderr(String::new(), stderr)))
             } else {
                 // Upstream `components/repositories/list.py:63-74`: always pass string items
-                // through `table(.:label=REPOSITORY)` so `--filter` schema matches `--format`.
+                // through `table(.:label=REPOSITORY, last_update:label=LAST_UPDATE)`.
                 let items: Vec<Value> = repos.into_iter().map(Value::String).collect();
-                let opts = make_display_options(ctx, "table(.:label=REPOSITORY)");
+                let opts = make_display_options(
+                    ctx,
+                    "table(.:label=REPOSITORY, last_update:label=LAST_UPDATE)",
+                );
                 Ok(Some(CommandOutput::ok(format_list(items, &opts))))
             }
         }
@@ -634,11 +640,19 @@ fn components_repositories_add(
         }
     }
     // Upstream `components/repositories/add.py:81-84`: persist with Scope.INSTALLATION.
-    ctx.config.set_installation_property(
-        "component_manager",
-        "additional_repositories",
-        &repos.join(","),
-    )?;
+    ctx.config
+        .set_installation_property(
+            "component_manager",
+            "additional_repositories",
+            &repos.join(","),
+        )
+        .map_err(|e| match e {
+            GcloudError::CommandError { message, .. } => GcloudError::CommandError {
+                command: ctx.command_dot_path.clone(),
+                message,
+            },
+            other => other,
+        })?;
     let mut stderr = String::new();
     if ctx.user_output_enabled() {
         for url in &added {
@@ -695,15 +709,25 @@ fn components_repositories_remove(
     }
     if !removed.is_empty() {
         // Upstream `components/repositories/remove.py:98-102`: persist with Scope.INSTALLATION.
+        let remap = |e: GcloudError| match e {
+            GcloudError::CommandError { message, .. } => GcloudError::CommandError {
+                command: ctx.command_dot_path.clone(),
+                message,
+            },
+            other => other,
+        };
         if repos.is_empty() {
             ctx.config
-                .unset_installation_property("component_manager", "additional_repositories")?;
+                .unset_installation_property("component_manager", "additional_repositories")
+                .map_err(remap)?;
         } else {
-            ctx.config.set_installation_property(
-                "component_manager",
-                "additional_repositories",
-                &repos.join(","),
-            )?;
+            ctx.config
+                .set_installation_property(
+                    "component_manager",
+                    "additional_repositories",
+                    &repos.join(","),
+                )
+                .map_err(remap)?;
         }
     }
     let mut stderr = String::new();

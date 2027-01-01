@@ -393,7 +393,49 @@ fn collect_positionals_skipping_flags<'a>(
     out
 }
 
-fn resolve_storage_base(ctx: &RuntimeContext) -> String {
+fn gcs_append_user_project(ctx: &RuntimeContext, url: &str) -> String {
+    if let Some(bp) = ctx
+        .flags
+        .billing_project
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        && !url.contains("userProject=")
+    {
+        let sep = if url.contains('?') { '&' } else { '?' };
+        let enc = utf8_percent_encode(bp, GCS_ENCODE_SET);
+        return format!("{url}{sep}userProject={enc}");
+    }
+    url.to_string()
+}
+
+trait GcsHttpExt {
+    fn gcs_api_request(
+        &self,
+        ctx: &RuntimeContext,
+        method: &str,
+        url: &str,
+        token: Option<&str>,
+        body: Option<&Value>,
+        extra_headers: Option<&IndexMap<String, String>>,
+    ) -> gcloud_core::Result<gcloud_http::HttpResponse>;
+}
+
+impl GcsHttpExt for HttpClient {
+    fn gcs_api_request(
+        &self,
+        ctx: &RuntimeContext,
+        method: &str,
+        url: &str,
+        token: Option<&str>,
+        body: Option<&Value>,
+        extra_headers: Option<&IndexMap<String, String>>,
+    ) -> gcloud_core::Result<gcloud_http::HttpResponse> {
+        let final_url = gcs_append_user_project(ctx, url);
+        self.api_request(ctx, method, &final_url, token, body, extra_headers)
+    }
+}
+
+fn resolve_storage_base(ctx: &RuntimeContext) -> gcloud_core::Result<String> {
     if let Ok(emu) = std::env::var("STORAGE_EMULATOR_HOST")
         && !emu.is_empty()
     {
@@ -402,9 +444,9 @@ fn resolve_storage_base(ctx: &RuntimeContext) -> String {
         } else {
             format!("http://{emu}")
         };
-        return if u.ends_with('/') { u } else { format!("{u}/") };
+        return Ok(if u.ends_with('/') { u } else { format!("{u}/") });
     }
-    ctx.resolve_api_base_url("storage", STORAGE_BASE)
+    ctx.try_resolve_api_base_url("storage", STORAGE_BASE)
 }
 
 fn has_gs_glob_meta(s: &str) -> bool {
@@ -667,7 +709,7 @@ fn execute_gsutil(
                     if gcs_client.is_none() {
                         let http = HttpClient::from_context(ctx)?;
                         let tok = AuthManager::get_access_token(ctx, &http)?;
-                        let base = resolve_storage_base(ctx);
+                        let base = resolve_storage_base(ctx)?;
                         gcs_client = Some((http, tok, base));
                     }
                     let (http, tok, base) = gcs_client.as_ref().unwrap();
@@ -680,24 +722,13 @@ fn execute_gsutil(
                         "{}?{qs}",
                         join_gcs_url(base, &format!("storage/v1/b/{enc_b}/o/{enc_o}"))
                     );
-                    let resp = http.api_request(ctx, "GET", &url, Some(tok), None, None)?;
+                    let resp = http.gcs_api_request(ctx, "GET", &url, Some(tok), None, None)?;
                     if !resp.is_success() {
                         return Err(format_api_error("gsutil.hash", &resp));
                     }
                     let val = resp.json()?;
-                    out.push_str(&format!("Hashes [{fmt_label}] for {path}:\n"));
+                    out.push_str(&format!("Hashes [{fmt_label}] for {o}:\n"));
                     use base64::Engine;
-                    if show_crc && let Some(raw_crc) = val.get("crc32c").and_then(|v| v.as_str()) {
-                        let c_str = if use_hex {
-                            base64::engine::general_purpose::STANDARD
-                                .decode(raw_crc)
-                                .map(|bs| bs.iter().map(|x| format!("{x:02X}")).collect::<String>())
-                                .unwrap_or_else(|_| raw_crc.to_string())
-                        } else {
-                            raw_crc.to_string()
-                        };
-                        out.push_str(&format!("\tHash (crc32c):\t\t{c_str}\n"));
-                    }
                     if show_md5 && let Some(raw_md5) = val.get("md5Hash").and_then(|v| v.as_str()) {
                         let m_str = if use_hex {
                             base64::engine::general_purpose::STANDARD
@@ -708,6 +739,17 @@ fn execute_gsutil(
                             raw_md5.to_string()
                         };
                         out.push_str(&format!("\tHash (md5):\t\t{m_str}\n"));
+                    }
+                    if show_crc && let Some(raw_crc) = val.get("crc32c").and_then(|v| v.as_str()) {
+                        let c_str = if use_hex {
+                            base64::engine::general_purpose::STANDARD
+                                .decode(raw_crc)
+                                .map(|bs| bs.iter().map(|x| format!("{x:02X}")).collect::<String>())
+                                .unwrap_or_else(|_| raw_crc.to_string())
+                        } else {
+                            raw_crc.to_string()
+                        };
+                        out.push_str(&format!("\tHash (crc32c):\t\t{c_str}\n"));
                     }
                     continue;
                 }
@@ -838,7 +880,7 @@ fn execute_gsutil(
             };
             let http = HttpClient::from_context(ctx)?;
             let tok = AuthManager::get_access_token(ctx, &http)?;
-            let base = resolve_storage_base(ctx);
+            let base = resolve_storage_base(ctx)?;
             let mut parsed_ls_targets: Vec<(String, String, String, Option<String>)> = Vec::new();
             let mut unmatched_bucket_wild = false;
             if any_bucket_wild {
@@ -853,7 +895,7 @@ fn execute_gsutil(
                     }
                     let qs = build_query_string(&q);
                     let url = format!("{}?{qs}", join_gcs_url(&base, "storage/v1/b"));
-                    let resp = http.api_request(ctx, "GET", &url, Some(&tok), None, None)?;
+                    let resp = http.gcs_api_request(ctx, "GET", &url, Some(&tok), None, None)?;
                     if !resp.is_success() {
                         return Err(format_api_error("gsutil.ls", &resp));
                     }
@@ -986,7 +1028,7 @@ fn execute_gsutil(
                     }
                     let qs = build_query_string(&q);
                     let url = format!("{}?{qs}", join_gcs_url(&base, "storage/v1/b"));
-                    let resp = http.api_request(ctx, "GET", &url, Some(&tok), None, None)?;
+                    let resp = http.gcs_api_request(ctx, "GET", &url, Some(&tok), None, None)?;
                     if !resp.is_success() {
                         return Err(format_api_error("gsutil.ls", &resp));
                     }
@@ -1021,7 +1063,7 @@ fn execute_gsutil(
                         "{}?{qs}",
                         join_gcs_url(&base, &format!("storage/v1/b/{enc_b}"))
                     );
-                    let resp = http.api_request(ctx, "GET", &url, Some(&tok), None, None)?;
+                    let resp = http.gcs_api_request(ctx, "GET", &url, Some(&tok), None, None)?;
                     if !resp.is_success() {
                         return Err(format_api_error("gsutil.ls", &resp));
                     }
@@ -1077,7 +1119,8 @@ fn execute_gsutil(
                             "{}?{qs}",
                             join_gcs_url(&base, &format!("storage/v1/b/{enc_b}/o"))
                         );
-                        let resp = http.api_request(ctx, "GET", &url, Some(&tok), None, None)?;
+                        let resp =
+                            http.gcs_api_request(ctx, "GET", &url, Some(&tok), None, None)?;
                         if !resp.is_success() {
                             return Err(format_api_error("gsutil.ls", &resp));
                         }
@@ -1176,7 +1219,7 @@ fn execute_gsutil(
                                 join_gcs_url(&base, &format!("storage/v1/b/{enc_b}/o"))
                             );
                             let resp =
-                                http.api_request(ctx, "GET", &url, Some(&tok), None, None)?;
+                                http.gcs_api_request(ctx, "GET", &url, Some(&tok), None, None)?;
                             if !resp.is_success() {
                                 return Err(format_api_error("gsutil.ls", &resp));
                             }
@@ -1333,7 +1376,7 @@ fn execute_gsutil(
             }
             let http = HttpClient::from_context(ctx)?;
             let tok = AuthManager::get_access_token(ctx, &http)?;
-            let base = resolve_storage_base(ctx);
+            let base = resolve_storage_base(ctx)?;
             let hdrs_opt = if extra_hdrs.is_empty() {
                 None
             } else {
@@ -1366,7 +1409,7 @@ fn execute_gsutil(
                                 join_gcs_url(&base, &format!("storage/v1/b/{enc_b}/o"))
                             );
                             let resp =
-                                http.api_request(ctx, "GET", &url, Some(&tok), None, None)?;
+                                http.gcs_api_request(ctx, "GET", &url, Some(&tok), None, None)?;
                             if !resp.is_success() {
                                 return Err(format_api_error("gsutil.cat", &resp));
                             }
@@ -1413,7 +1456,8 @@ fn execute_gsutil(
                         "{}?{qs}",
                         join_gcs_url(&base, &format!("storage/v1/b/{enc_b}/o/{enc}"))
                     );
-                    let resp = http.api_request(ctx, "GET", &url, Some(&tok), None, hdrs_opt)?;
+                    let resp =
+                        http.gcs_api_request(ctx, "GET", &url, Some(&tok), None, hdrs_opt)?;
                     if !resp.is_success() {
                         return Err(format_api_error("gsutil.cat", &resp));
                     }
@@ -1628,7 +1672,7 @@ fn execute_gsutil(
             }
             let http = HttpClient::from_context(ctx)?;
             let tok = AuthManager::get_access_token(ctx, &http)?;
-            let base = resolve_storage_base(ctx);
+            let base = resolve_storage_base(ctx)?;
             let mut stdout_bytes: Vec<u8> = Vec::new();
             let list_gcs_src_objects = |enc_sb: &str,
                                         sobj: Option<&str>,
@@ -1689,7 +1733,7 @@ fn execute_gsutil(
                         "{}?{qs}",
                         join_gcs_url(&base, &format!("storage/v1/b/{enc_sb}/o"))
                     );
-                    let resp = http.api_request(ctx, "GET", &url, Some(&tok), None, None)?;
+                    let resp = http.gcs_api_request(ctx, "GET", &url, Some(&tok), None, None)?;
                     if !resp.is_success() {
                         return Err(format_api_error("gsutil.cp", &resp));
                     }
@@ -1869,7 +1913,7 @@ fn execute_gsutil(
                                 build_query_string(&dq)
                             );
                             let dresp =
-                                http.api_request(ctx, "DELETE", &durl, Some(&tok), None, None)?;
+                                http.gcs_api_request(ctx, "DELETE", &durl, Some(&tok), None, None)?;
                             if !dresp.is_success() {
                                 return Err(format_api_error("gsutil.mv", &dresp));
                             }
@@ -1911,7 +1955,7 @@ fn execute_gsutil(
                             Some(global_headers)
                         };
                         let resp =
-                            http.api_request(ctx, "GET", &url, Some(&tok), None, hdrs_opt)?;
+                            http.gcs_api_request(ctx, "GET", &url, Some(&tok), None, hdrs_opt)?;
                         if !resp.is_success() {
                             return Err(format_api_error("gsutil.cp", &resp));
                         }
@@ -1960,8 +2004,14 @@ fn execute_gsutil(
                                     join_gcs_url(&base, &format!("storage/v1/b/{enc_b}/o/{enc}")),
                                     build_query_string(&dq)
                                 );
-                                let dresp =
-                                    http.api_request(ctx, "DELETE", &durl, Some(&tok), None, None)?;
+                                let dresp = http.gcs_api_request(
+                                    ctx,
+                                    "DELETE",
+                                    &durl,
+                                    Some(&tok),
+                                    None,
+                                    None,
+                                )?;
                                 if !dresp.is_success() {
                                     return Err(format_api_error("gsutil.mv", &dresp));
                                 }
@@ -2235,9 +2285,10 @@ fn execute_gsutil(
                             headers.retain(|ek, _| !ek.eq_ignore_ascii_case("authorization"));
                             headers.insert("authorization".into(), format!("Bearer {tok}"));
                         }
+                        let final_url = gcs_append_user_project(ctx, &url);
                         let resp = http.execute(&HttpRequest {
                             method: "POST".into(),
-                            url,
+                            url: final_url,
                             headers,
                             body: req_body,
                         })?;
@@ -2365,7 +2416,7 @@ fn execute_gsutil(
             let raw_targets = collect_positionals_skipping_flags(args, &["-e", "-X"]);
             let http = HttpClient::from_context(ctx)?;
             let tok = AuthManager::get_access_token(ctx, &http)?;
-            let base = resolve_storage_base(ctx);
+            let base = resolve_storage_base(ctx)?;
             let mut parsed_du_targets: Vec<(String, String, Option<String>, String)> = Vec::new();
             if raw_targets.is_empty() || raw_targets == ["gs://"] {
                 let proj = ctx.require_project()?;
@@ -2383,7 +2434,7 @@ fn execute_gsutil(
                     }
                     let qs = build_query_string(&bq);
                     let url = format!("{}?{qs}", join_gcs_url(&base, "storage/v1/b"));
-                    let resp = http.api_request(ctx, "GET", &url, Some(&tok), None, None)?;
+                    let resp = http.gcs_api_request(ctx, "GET", &url, Some(&tok), None, None)?;
                     if !resp.is_success() {
                         return Err(format_api_error("gsutil.du", &resp));
                     }
@@ -2431,7 +2482,7 @@ fn execute_gsutil(
                                 let qs = build_query_string(&bq);
                                 let url = format!("{}?{qs}", join_gcs_url(&base, "storage/v1/b"));
                                 let resp =
-                                    http.api_request(ctx, "GET", &url, Some(&tok), None, None)?;
+                                    http.gcs_api_request(ctx, "GET", &url, Some(&tok), None, None)?;
                                 if !resp.is_success() {
                                     return Err(format_api_error("gsutil.du", &resp));
                                 }
@@ -2518,7 +2569,7 @@ fn execute_gsutil(
                         "{}?{qs}",
                         join_gcs_url(&base, &format!("storage/v1/b/{enc_b}/o"))
                     );
-                    let resp = http.api_request(ctx, "GET", &url, Some(&tok), None, None)?;
+                    let resp = http.gcs_api_request(ctx, "GET", &url, Some(&tok), None, None)?;
                     if !resp.is_success() {
                         return Err(format_api_error("gsutil.du", &resp));
                     }
@@ -2882,7 +2933,7 @@ fn execute_gsutil(
             };
             let http = HttpClient::from_context(ctx)?;
             let tok = AuthManager::get_access_token(ctx, &http)?;
-            let base = resolve_storage_base(ctx);
+            let base = resolve_storage_base(ctx)?;
             for b in validated_buckets {
                 let qs = build_query_string(&[("alt", "json"), ("project", proj.as_str())]);
                 let url = format!("{}?{qs}", join_gcs_url(&base, "storage/v1/b"));
@@ -2988,6 +3039,11 @@ fn execute_gsutil(
                 .map(|s| s.to_string())
                 .collect();
             if read_stdin {
+                if !targets_owned.is_empty() {
+                    return Err(gcloud_core::GcloudError::Message(
+                        "CommandException: No arguments allowed with the -I flag.".into(),
+                    ));
+                }
                 use std::io::Read;
                 let mut buf = String::new();
                 let _ = std::io::stdin().read_to_string(&mut buf);
@@ -3026,7 +3082,7 @@ fn execute_gsutil(
             }
             let http = HttpClient::from_context(ctx)?;
             let tok = AuthManager::get_access_token(ctx, &http)?;
-            let base = resolve_storage_base(ctx);
+            let base = resolve_storage_base(ctx)?;
             let mut out = String::new();
             let mut first_err: Option<gcloud_core::GcloudError> = None;
             for t in targets {
@@ -3052,7 +3108,7 @@ fn execute_gsutil(
                         "{}?alt=json",
                         join_gcs_url(&base, &format!("storage/v1/b/{enc_b}"))
                     );
-                    let resp = http.api_request(ctx, "DELETE", &url, Some(&tok), None, None)?;
+                    let resp = http.gcs_api_request(ctx, "DELETE", &url, Some(&tok), None, None)?;
                     if !resp.is_success() {
                         let err = format_api_error("gsutil.rb", &resp);
                         if !force {
@@ -3109,7 +3165,7 @@ fn execute_gsutil(
                             join_gcs_url(&base, &format!("storage/v1/b/{enc_b}/o"))
                         );
                         let lresp =
-                            http.api_request(ctx, "GET", &list_url, Some(&tok), None, None)?;
+                            http.gcs_api_request(ctx, "GET", &list_url, Some(&tok), None, None)?;
                         if !lresp.is_success() {
                             let err = format_api_error("gsutil.rm", &lresp);
                             if !force {
@@ -3171,8 +3227,14 @@ fn execute_gsutil(
                                     "{}?{dqs}",
                                     join_gcs_url(&base, &format!("storage/v1/b/{enc_b}/o/{enc}"))
                                 );
-                                let dresp =
-                                    http.api_request(ctx, "DELETE", &durl, Some(&tok), None, None)?;
+                                let dresp = http.gcs_api_request(
+                                    ctx,
+                                    "DELETE",
+                                    &durl,
+                                    Some(&tok),
+                                    None,
+                                    None,
+                                )?;
                                 if !dresp.is_success() {
                                     let err = format_api_error("gsutil.rm", &dresp);
                                     if !force {
@@ -3206,7 +3268,7 @@ fn execute_gsutil(
                             join_gcs_url(&base, &format!("storage/v1/b/{enc_b}"))
                         );
                         let bresp =
-                            http.api_request(ctx, "DELETE", &burl, Some(&tok), None, None)?;
+                            http.gcs_api_request(ctx, "DELETE", &burl, Some(&tok), None, None)?;
                         if !bresp.is_success() {
                             let err = format_api_error("gsutil.rm", &bresp);
                             if !force {
@@ -3250,7 +3312,7 @@ fn execute_gsutil(
                         "{}?{qs}",
                         join_gcs_url(&base, &format!("storage/v1/b/{enc_b}/o/{enc}"))
                     );
-                    let resp = http.api_request(ctx, "DELETE", &url, Some(&tok), None, None)?;
+                    let resp = http.gcs_api_request(ctx, "DELETE", &url, Some(&tok), None, None)?;
                     if !resp.is_success() {
                         let err = format_api_error("gsutil.rm", &resp);
                         if !force {
@@ -3318,7 +3380,7 @@ fn execute_gsutil(
             }
             let http = HttpClient::from_context(ctx)?;
             let tok = AuthManager::get_access_token(ctx, &http)?;
-            let base = resolve_storage_base(ctx);
+            let base = resolve_storage_base(ctx)?;
             let mut out = String::new();
             let mut found_nonmatching_arg = false;
             for st in parsed_targets {
@@ -3333,7 +3395,8 @@ fn execute_gsutil(
                             "{}?{qs}",
                             join_gcs_url(&base, &format!("storage/v1/b/{enc_b}/o/{enc}"))
                         );
-                        let resp = http.api_request(ctx, "GET", &url, Some(&tok), None, None)?;
+                        let resp =
+                            http.gcs_api_request(ctx, "GET", &url, Some(&tok), None, None)?;
                         if resp.status == 404 {
                             if !stat_quiet {
                                 eprintln!("No URLs matched: {raw_t}");
@@ -3385,7 +3448,7 @@ fn execute_gsutil(
                                 join_gcs_url(&base, &format!("storage/v1/b/{enc_b}/o"))
                             );
                             let resp =
-                                http.api_request(ctx, "GET", &url, Some(&tok), None, None)?;
+                                http.gcs_api_request(ctx, "GET", &url, Some(&tok), None, None)?;
                             if resp.status == 404 {
                                 not_found = true;
                                 break;
@@ -3540,7 +3603,7 @@ fn execute_gsutil(
                     });
                     let http = HttpClient::from_context(ctx)?;
                     let tok = AuthManager::get_access_token(ctx, &http)?;
-                    let base = resolve_storage_base(ctx);
+                    let base = resolve_storage_base(ctx)?;
                     let enc_b = encode_gs_seg(b, "rsync", "BUCKET")?;
                     let mut page_token: Option<String> = None;
                     for _ in 0..1000 {
@@ -3561,7 +3624,8 @@ fn execute_gsutil(
                             join_gcs_url(&base, &format!("storage/v1/b/{enc_b}/o")),
                             build_query_string(&qrefs)
                         );
-                        let resp = http.api_request(ctx, "GET", &url, Some(&tok), None, None)?;
+                        let resp =
+                            http.gcs_api_request(ctx, "GET", &url, Some(&tok), None, None)?;
                         if !resp.is_success() {
                             return Err(format_api_error("gsutil.rsync", &resp));
                         }
@@ -3745,7 +3809,7 @@ fn execute_gsutil(
             }
             let http = HttpClient::from_context(ctx)?;
             let tok = AuthManager::get_access_token(ctx, &http)?;
-            let base = resolve_storage_base(ctx);
+            let base = resolve_storage_base(ctx)?;
             let body_val = Value::Object(patch_body);
             for t in targets {
                 let (b, obj_opt) = parse_gs_url("setmeta", t)?;
@@ -3765,8 +3829,11 @@ fn execute_gsutil(
                     url.push_str("&generation=");
                     url.push_str(g);
                 }
+                if !quiet {
+                    eprintln!("Setting metadata on {t}...");
+                }
                 let resp =
-                    http.api_request(ctx, "PATCH", &url, Some(&tok), Some(&body_val), None)?;
+                    http.gcs_api_request(ctx, "PATCH", &url, Some(&tok), Some(&body_val), None)?;
                 if !resp.is_success() {
                     return Err(format_api_error("gsutil.setmeta", &resp));
                 }
@@ -3780,7 +3847,7 @@ fn execute_gsutil(
                     let buckets = parse_gs_bucket_only_urls("versioning", &args[2..])?;
                     let http = HttpClient::from_context(ctx)?;
                     let tok = AuthManager::get_access_token(ctx, &http)?;
-                    let base = resolve_storage_base(ctx);
+                    let base = resolve_storage_base(ctx)?;
                     let mut out = String::new();
                     for b in buckets {
                         let enc_b = encode_gs_seg(b, "versioning", "BUCKET")?;
@@ -3788,7 +3855,8 @@ fn execute_gsutil(
                             "{}?alt=json",
                             join_gcs_url(&base, &format!("storage/v1/b/{enc_b}"))
                         );
-                        let resp = http.api_request(ctx, "GET", &url, Some(&tok), None, None)?;
+                        let resp =
+                            http.gcs_api_request(ctx, "GET", &url, Some(&tok), None, None)?;
                         if !resp.is_success() {
                             return Err(format_api_error("gsutil.versioning", &resp));
                         }
@@ -3821,7 +3889,7 @@ fn execute_gsutil(
                     let buckets = parse_gs_bucket_only_urls("versioning", &args[3..])?;
                     let http = HttpClient::from_context(ctx)?;
                     let tok = AuthManager::get_access_token(ctx, &http)?;
-                    let base = resolve_storage_base(ctx);
+                    let base = resolve_storage_base(ctx)?;
                     let body = json!({ "versioning": { "enabled": enabled } });
                     for b in buckets {
                         let enc_b = encode_gs_seg(b, "versioning", "BUCKET")?;
@@ -3829,8 +3897,20 @@ fn execute_gsutil(
                             "{}?alt=json",
                             join_gcs_url(&base, &format!("storage/v1/b/{enc_b}"))
                         );
-                        let resp =
-                            http.api_request(ctx, "PATCH", &url, Some(&tok), Some(&body), None)?;
+                        if !quiet {
+                            eprintln!(
+                                "{} versioning for gs://{b}/...",
+                                if enabled { "Enabling" } else { "Suspending" }
+                            );
+                        }
+                        let resp = http.gcs_api_request(
+                            ctx,
+                            "PATCH",
+                            &url,
+                            Some(&tok),
+                            Some(&body),
+                            None,
+                        )?;
                         if !resp.is_success() {
                             return Err(format_api_error("gsutil.versioning", &resp));
                         }
@@ -3851,7 +3931,7 @@ fn execute_gsutil(
                     let buckets = parse_gs_bucket_only_urls(sub, &args[2..])?;
                     let http = HttpClient::from_context(ctx)?;
                     let tok = AuthManager::get_access_token(ctx, &http)?;
-                    let base = resolve_storage_base(ctx);
+                    let base = resolve_storage_base(ctx)?;
                     let mut out = String::new();
                     for b in buckets {
                         let enc_b = encode_gs_seg(b, sub, "BUCKET")?;
@@ -3859,7 +3939,8 @@ fn execute_gsutil(
                             "{}?alt=json",
                             join_gcs_url(&base, &format!("storage/v1/b/{enc_b}"))
                         );
-                        let resp = http.api_request(ctx, "GET", &url, Some(&tok), None, None)?;
+                        let resp =
+                            http.gcs_api_request(ctx, "GET", &url, Some(&tok), None, None)?;
                         if !resp.is_success() {
                             return Err(format_api_error(&format!("gsutil.{sub}"), &resp));
                         }
@@ -3895,8 +3976,26 @@ fn execute_gsutil(
                             "Invalid JSON in [{cfg_file}]: {e}"
                         ))
                     })?;
-                    let body = if field == "lifecycle" && parsed.get("lifecycle").is_some() {
-                        parsed
+                    let body = if field == "lifecycle" {
+                        let is_empty_lifecycle = parsed.as_object().is_some_and(|m| m.is_empty())
+                            || parsed
+                                .get("rule")
+                                .and_then(|v| v.as_array())
+                                .is_some_and(|a| a.is_empty())
+                            || parsed
+                                .pointer("/lifecycle/rule")
+                                .and_then(|v| v.as_array())
+                                .is_some_and(|a| a.is_empty())
+                            || parsed.get("lifecycle").is_some_and(|v| {
+                                v.is_null() || v.as_object().is_some_and(|m| m.is_empty())
+                            });
+                        if is_empty_lifecycle {
+                            json!({ "lifecycle": Value::Null })
+                        } else if parsed.get("lifecycle").is_some() {
+                            parsed
+                        } else {
+                            json!({ "lifecycle": parsed })
+                        }
                     } else {
                         let mut m = serde_json::Map::new();
                         m.insert(field.to_string(), parsed);
@@ -3904,15 +4003,28 @@ fn execute_gsutil(
                     };
                     let http = HttpClient::from_context(ctx)?;
                     let tok = AuthManager::get_access_token(ctx, &http)?;
-                    let base = resolve_storage_base(ctx);
+                    let base = resolve_storage_base(ctx)?;
                     for b in buckets {
                         let enc_b = encode_gs_seg(b, sub, "BUCKET")?;
                         let url = format!(
                             "{}?alt=json",
                             join_gcs_url(&base, &format!("storage/v1/b/{enc_b}"))
                         );
-                        let resp =
-                            http.api_request(ctx, "PATCH", &url, Some(&tok), Some(&body), None)?;
+                        if !quiet {
+                            if field == "cors" {
+                                eprintln!("Setting CORS on gs://{b}/...");
+                            } else {
+                                eprintln!("Setting lifecycle configuration on gs://{b}/...");
+                            }
+                        }
+                        let resp = http.gcs_api_request(
+                            ctx,
+                            "PATCH",
+                            &url,
+                            Some(&tok),
+                            Some(&body),
+                            None,
+                        )?;
                         if !resp.is_success() {
                             return Err(format_api_error(&format!("gsutil.{sub}"), &resp));
                         }
@@ -3931,7 +4043,7 @@ fn execute_gsutil(
                     let buckets = parse_gs_bucket_only_urls("label", &args[2..])?;
                     let http = HttpClient::from_context(ctx)?;
                     let tok = AuthManager::get_access_token(ctx, &http)?;
-                    let base = resolve_storage_base(ctx);
+                    let base = resolve_storage_base(ctx)?;
                     let mut out = String::new();
                     for b in buckets {
                         let enc_b = encode_gs_seg(b, "label", "BUCKET")?;
@@ -3939,7 +4051,8 @@ fn execute_gsutil(
                             "{}?alt=json",
                             join_gcs_url(&base, &format!("storage/v1/b/{enc_b}"))
                         );
-                        let resp = http.api_request(ctx, "GET", &url, Some(&tok), None, None)?;
+                        let resp =
+                            http.gcs_api_request(ctx, "GET", &url, Some(&tok), None, None)?;
                         if !resp.is_success() {
                             return Err(format_api_error("gsutil.label", &resp));
                         }
@@ -3977,7 +4090,7 @@ fn execute_gsutil(
                     })?;
                     let http = HttpClient::from_context(ctx)?;
                     let tok = AuthManager::get_access_token(ctx, &http)?;
-                    let base = resolve_storage_base(ctx);
+                    let base = resolve_storage_base(ctx)?;
                     for b in buckets {
                         let enc_b = encode_gs_seg(b, "label", "BUCKET")?;
                         let url = format!(
@@ -3985,7 +4098,8 @@ fn execute_gsutil(
                             join_gcs_url(&base, &format!("storage/v1/b/{enc_b}"))
                         );
                         let mut merged = new_map.clone();
-                        let gresp = http.api_request(ctx, "GET", &url, Some(&tok), None, None)?;
+                        let gresp =
+                            http.gcs_api_request(ctx, "GET", &url, Some(&tok), None, None)?;
                         if !gresp.is_success() {
                             return Err(format_api_error("gsutil.label", &gresp));
                         }
@@ -3997,9 +4111,18 @@ fn execute_gsutil(
                                 merged.entry(old_k.clone()).or_insert(Value::Null);
                             }
                         }
+                        if !quiet {
+                            eprintln!("Setting label configuration on gs://{b}/...");
+                        }
                         let body = json!({ "labels": Value::Object(merged) });
-                        let resp =
-                            http.api_request(ctx, "PATCH", &url, Some(&tok), Some(&body), None)?;
+                        let resp = http.gcs_api_request(
+                            ctx,
+                            "PATCH",
+                            &url,
+                            Some(&tok),
+                            Some(&body),
+                            None,
+                        )?;
                         if !resp.is_success() {
                             return Err(format_api_error("gsutil.label", &resp));
                         }
@@ -4066,7 +4189,7 @@ fn execute_gsutil(
                     let buckets = parse_gs_bucket_only_urls("label", &bucket_raws)?;
                     let http = HttpClient::from_context(ctx)?;
                     let tok = AuthManager::get_access_token(ctx, &http)?;
-                    let base = resolve_storage_base(ctx);
+                    let base = resolve_storage_base(ctx)?;
                     let body = json!({ "labels": Value::Object(patch) });
                     for b in buckets {
                         let enc_b = encode_gs_seg(b, "label", "BUCKET")?;
@@ -4074,8 +4197,17 @@ fn execute_gsutil(
                             "{}?alt=json",
                             join_gcs_url(&base, &format!("storage/v1/b/{enc_b}"))
                         );
-                        let resp =
-                            http.api_request(ctx, "PATCH", &url, Some(&tok), Some(&body), None)?;
+                        if !quiet {
+                            eprintln!("Setting label configuration on gs://{b}/...");
+                        }
+                        let resp = http.gcs_api_request(
+                            ctx,
+                            "PATCH",
+                            &url,
+                            Some(&tok),
+                            Some(&body),
+                            None,
+                        )?;
                         if !resp.is_success() {
                             return Err(format_api_error("gsutil.label", &resp));
                         }
@@ -4094,7 +4226,7 @@ fn execute_gsutil(
                     let buckets = parse_gs_bucket_only_urls("iam", &args[2..])?;
                     let http = HttpClient::from_context(ctx)?;
                     let tok = AuthManager::get_access_token(ctx, &http)?;
-                    let base = resolve_storage_base(ctx);
+                    let base = resolve_storage_base(ctx)?;
                     let mut out = String::new();
                     for b in buckets {
                         let enc_b = encode_gs_seg(b, "iam", "BUCKET")?;
@@ -4102,7 +4234,8 @@ fn execute_gsutil(
                             "{}?alt=json&optionsRequestedPolicyVersion=3",
                             join_gcs_url(&base, &format!("storage/v1/b/{enc_b}/iam"))
                         );
-                        let resp = http.api_request(ctx, "GET", &url, Some(&tok), None, None)?;
+                        let resp =
+                            http.gcs_api_request(ctx, "GET", &url, Some(&tok), None, None)?;
                         if !resp.is_success() {
                             return Err(format_api_error("gsutil.iam", &resp));
                         }
@@ -4127,7 +4260,7 @@ fn execute_gsutil(
                         })?;
                     let http = HttpClient::from_context(ctx)?;
                     let tok = AuthManager::get_access_token(ctx, &http)?;
-                    let base = resolve_storage_base(ctx);
+                    let base = resolve_storage_base(ctx)?;
                     for b in buckets {
                         let enc_b = encode_gs_seg(b, "iam", "BUCKET")?;
                         let url = format!(
@@ -4135,7 +4268,7 @@ fn execute_gsutil(
                             join_gcs_url(&base, &format!("storage/v1/b/{enc_b}/iam"))
                         );
                         let resp =
-                            http.api_request(ctx, "PUT", &url, Some(&tok), Some(&body), None)?;
+                            http.gcs_api_request(ctx, "PUT", &url, Some(&tok), Some(&body), None)?;
                         if !resp.is_success() {
                             return Err(format_api_error("gsutil.iam", &resp));
                         }
@@ -4336,7 +4469,7 @@ fn execute_gsutil(
                     let buckets = parse_gs_bucket_only_urls("iam", &bucket_raws)?;
                     let http = HttpClient::from_context(ctx)?;
                     let tok = AuthManager::get_access_token(ctx, &http)?;
-                    let base = resolve_storage_base(ctx);
+                    let base = resolve_storage_base(ctx)?;
                     for b in buckets {
                         let enc_b = encode_gs_seg(b, "iam", "BUCKET")?;
                         let get_url = format!(
@@ -4348,7 +4481,7 @@ fn execute_gsutil(
                             join_gcs_url(&base, &format!("storage/v1/b/{enc_b}/iam"))
                         );
                         let gresp =
-                            http.api_request(ctx, "GET", &get_url, Some(&tok), None, None)?;
+                            http.gcs_api_request(ctx, "GET", &get_url, Some(&tok), None, None)?;
                         if !gresp.is_success() {
                             return Err(format_api_error("gsutil.iam", &gresp));
                         }
@@ -4410,8 +4543,14 @@ fn execute_gsutil(
                                     .is_none_or(|a| !a.is_empty())
                             });
                         }
-                        let presp =
-                            http.api_request(ctx, "PUT", &put_url, Some(&tok), Some(&pol), None)?;
+                        let presp = http.gcs_api_request(
+                            ctx,
+                            "PUT",
+                            &put_url,
+                            Some(&tok),
+                            Some(&pol),
+                            None,
+                        )?;
                         if !presp.is_success() {
                             return Err(format_api_error("gsutil.iam", &presp));
                         }
@@ -4482,15 +4621,78 @@ fn execute_gsutil(
             }
             let http = HttpClient::from_context(ctx)?;
             let tok = AuthManager::get_access_token(ctx, &http)?;
-            let base = resolve_storage_base(ctx);
+            let base = resolve_storage_base(ctx)?;
             let enc_b = encode_gs_seg(dst_b, "compose", "BUCKET")?;
             let enc_o = encode_gs_seg(dst_o, "compose", "OBJECT")?;
+            let mut dest_meta = serde_json::Map::new();
+            let mut hdr_ct: Option<String> = None;
+            let mut hdr_ce: Option<String> = None;
+            for (k, v) in global_headers {
+                if k.eq_ignore_ascii_case("content-type") {
+                    hdr_ct = Some(v.clone());
+                } else if k.eq_ignore_ascii_case("content-encoding") {
+                    hdr_ce = Some(v.clone());
+                }
+            }
+            if let Some(ref ct) = hdr_ct {
+                dest_meta.insert("contentType".into(), json!(ct));
+            }
+            if let Some(ref ce) = hdr_ce {
+                dest_meta.insert("contentEncoding".into(), json!(ce));
+            }
+            if hdr_ct.is_none()
+                && let Some(first_src) = src_objs.first()
+                && let Some(first_name) = first_src.get("name").and_then(|v| v.as_str())
+            {
+                let enc_first = encode_gs_seg(first_name, "compose", "OBJECT")?;
+                let mut q = vec![("alt", "json"), ("projection", "noAcl")];
+                let gen_s = first_src
+                    .get("generation")
+                    .and_then(|v| v.as_i64())
+                    .map(|g| g.to_string());
+                if let Some(ref gs) = gen_s {
+                    q.push(("generation", gs.as_str()));
+                }
+                let src_url = format!(
+                    "{}?{}",
+                    join_gcs_url(&base, &format!("storage/v1/b/{enc_b}/o/{enc_first}")),
+                    build_query_string(&q)
+                );
+                if let Ok(sresp) =
+                    http.gcs_api_request(ctx, "GET", &src_url, Some(&tok), None, None)
+                    && sresp.is_success()
+                    && let Ok(sv) = sresp.json()
+                {
+                    if let Some(ct) = sv.get("contentType").and_then(|v| v.as_str())
+                        && !ct.is_empty()
+                    {
+                        dest_meta.insert("contentType".into(), json!(ct));
+                    }
+                    if hdr_ce.is_none()
+                        && let Some(ce) = sv.get("contentEncoding").and_then(|v| v.as_str())
+                        && !ce.is_empty()
+                    {
+                        dest_meta.insert("contentEncoding".into(), json!(ce));
+                    }
+                }
+            }
+            if !quiet {
+                eprintln!(
+                    "Composing gs://{dst_b}/{dst_o} from {} component object(s).",
+                    src_objs.len()
+                );
+            }
             let url = format!(
                 "{}?alt=json",
                 join_gcs_url(&base, &format!("storage/v1/b/{enc_b}/o/{enc_o}/compose"))
             );
-            let body = json!({ "sourceObjects": src_objs });
-            let resp = http.api_request(ctx, "POST", &url, Some(&tok), Some(&body), None)?;
+            let mut body_map = serde_json::Map::new();
+            body_map.insert("sourceObjects".into(), Value::Array(src_objs));
+            if !dest_meta.is_empty() {
+                body_map.insert("destination".into(), Value::Object(dest_meta));
+            }
+            let body = Value::Object(body_map);
+            let resp = http.gcs_api_request(ctx, "POST", &url, Some(&tok), Some(&body), None)?;
             if !resp.is_success() {
                 return Err(format_api_error("gsutil.compose", &resp));
             }

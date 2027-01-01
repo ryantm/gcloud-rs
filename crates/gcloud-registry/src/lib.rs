@@ -289,6 +289,18 @@ pub struct DeclarativeCommandSpec {
     /// `async.api_version` override for LRO polling.
     #[serde(default)]
     pub async_api_version: Option<String>,
+    /// `async.request_issued_message` override for LRO status messages.
+    #[serde(default)]
+    pub async_request_issued_message: Option<String>,
+    /// `request.disable_pagination` suppresses wire `pageSize`/`maxResults` and pagination loop.
+    #[serde(default)]
+    pub disable_pagination: bool,
+    /// `request.disable_resource_check` suppresses post-LRO primary resource GET.
+    #[serde(default)]
+    pub disable_resource_check: bool,
+    /// `request.display_resource_type` override for lifecycle stderr messages.
+    #[serde(default)]
+    pub display_resource_type: Option<String>,
     /// YAML `deprecate:` metadata (`is_removed`, `warning`, `error`).
     #[serde(default)]
     pub deprecate_is_removed: bool,
@@ -378,7 +390,7 @@ fn default_true() -> bool {
     true
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeclarativeParam {
     pub arg_name: String,
     pub api_field: String,
@@ -404,6 +416,13 @@ pub struct DeclarativeParam {
     pub processor: Option<String>,
     #[serde(default)]
     pub release_tracks: Vec<ReleaseTrack>,
+    /// Flag-level `action: { deprecated: { removed, warn, error } }` metadata.
+    #[serde(default)]
+    pub deprecate_removed: bool,
+    #[serde(default)]
+    pub deprecate_warn: Option<String>,
+    #[serde(default)]
+    pub deprecate_error: Option<String>,
 }
 
 const MAX_REGISTRY_DECOMPRESSED_BYTES: u64 = 256 * 1024 * 1024;

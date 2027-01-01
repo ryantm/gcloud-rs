@@ -155,8 +155,8 @@ pub fn cmd_info(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
     if args.bool_flag("run-diagnostics") && args.bool_flag("show-log") {
         return Err(gcloud_core::GcloudError::InvalidArgument {
             command: ctx.command_dot_path.clone(),
-            flag: "--run-diagnostics".into(),
-            message: "At most one of --run-diagnostics | --show-log can be specified.".into(),
+            flag: "--show-log".into(),
+            message: "At most one of --show-log | [--run-diagnostics : --check-certs --ignore-hidden-property-allowlist] can be specified.".into(),
         });
     }
     if args.bool_flag("run-diagnostics") {
@@ -409,20 +409,24 @@ pub fn cmd_info(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
         }
     };
 
-    let locale_pair: Vec<serde_json::Value> = {
+    let locale_json: serde_json::Value = {
         let raw_loc = std::env::var("LC_ALL")
             .ok()
             .filter(|s| !s.is_empty())
             .or_else(|| std::env::var("LANG").ok().filter(|s| !s.is_empty()))
-            .unwrap_or_else(|| "en_US.UTF-8".to_string());
+            .unwrap_or_else(|| "C".to_string());
         if let Some((lang, enc)) = raw_loc.split_once('.') {
             let enc_clean = enc.split('@').next().unwrap_or(enc);
-            vec![json!(lang), json!(enc_clean)]
+            json!([lang, enc_clean])
         } else if raw_loc == "C" || raw_loc == "POSIX" {
-            vec![serde_json::Value::Null, json!("UTF-8")]
+            serde_json::Value::Null
         } else {
-            vec![json!(raw_loc), json!("UTF-8")]
+            json!([raw_loc, "UTF-8"])
         }
+    };
+    let locale_pair: Vec<serde_json::Value> = match &locale_json {
+        serde_json::Value::Array(arr) => arr.clone(),
+        _ => vec![serde_json::Value::Null, serde_json::Value::Null],
     };
     let path_list: Vec<String> = std::env::var("PATH")
         .unwrap_or_default()
@@ -516,7 +520,7 @@ pub fn cmd_info(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
                     "name": std::env::consts::ARCH,
                 },
                 "default_ca_certs_file": default_ca_certs_file,
-                "locale": locale_pair,
+                "locale": locale_json,
                 "operating_system": {
                     "clean_version": os_ver_short,
                     "file_name": os_file_name,

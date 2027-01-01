@@ -253,8 +253,37 @@ fn compile_sdk(sdk_root: &Path) -> Result<SdkRegistry> {
     infer_implicit_param_types(&mut reg, &msg_types, &explicit_no_repeat, sdk_root);
 
     // 4. Build command group tree & overlay exact public track trees from STATIC_COMPLETION_CLI_TREE
-    let (mut hidden_ga_paths, mut hidden_ga_groups, mut regional_ep_groups, mut not_regional_paths) =
-        scan_surface_hidden_ga_and_regional_endpoints(&surface_dir);
+    let (
+        mut hidden_ga_paths,
+        mut hidden_ga_groups,
+        mut regional_ep_groups,
+        mut not_regional_paths,
+        deprecated_py_paths,
+    ) = scan_surface_hidden_ga_and_regional_endpoints(&surface_dir);
+    // Propagate parent-group `@base.Deprecate(...)` and Python command `@base.Deprecate(...)`
+    // onto descendant commands that do not define their own command-level `deprecate:`.
+    for (cmd_path, entry) in &mut reg.commands {
+        let Some(ref mut decl) = entry.declarative else {
+            continue;
+        };
+        if decl.deprecate_is_removed || decl.deprecate_warning.is_some() {
+            continue;
+        }
+        let parts: Vec<&str> = cmd_path.split(' ').collect();
+        for depth in (1..=parts.len()).rev() {
+            let candidate = parts[..depth].join(" ");
+            if let Some((is_rem, warn, err)) = deprecated_py_paths.get(&candidate) {
+                decl.deprecate_is_removed = *is_rem;
+                if decl.deprecate_warning.is_none() {
+                    decl.deprecate_warning = warn.clone();
+                }
+                if decl.deprecate_error.is_none() {
+                    decl.deprecate_error = err.clone();
+                }
+                break;
+            }
+        }
+    }
     for (src_pfx, dst_pfx, track_filter) in &aliases {
         let allow_ga = track_filter
             .as_ref()
@@ -433,9 +462,12 @@ fn extract_python_detailed_help(src: &str) -> (String, String, String) {
         examples = dedent_block(s);
     }
 
-    // Fallback: extract class docstring (`class Foo(base.Command):\n  """brief.\n\n  desc"""`)
+    // Fallback: extract class docstring (`class Foo(base.Command):\n  # pylint: ...\n  """brief.\n\n  desc"""`)
     if brief.is_empty() || desc.is_empty() {
-        let cls_re = Regex::new(r#"(?s)class\s+\w+\([^)]*base\.\w+Command[^)]*\):\s*\n\s*(?:r?"""(.*?)"""|r?'''(.*?)''')"#).unwrap();
+        let cls_re = Regex::new(
+            r#"(?s)class\s+\w+\([^)]*base\.\w+Command[^)]*\):\s*\n(?:\s*#[^\n]*\n)*\s*(?:r?"""(.*?)"""|r?'''(.*?)''')"#,
+        )
+        .unwrap();
         if let Some(c) = cls_re.captures(src) {
             let raw_doc = dedent_block(
                 c.get(1)
@@ -2281,6 +2313,7 @@ fn extract_declarative(
                         secondary_resource_method_param: None,
                         processor: None,
                         release_tracks: Vec::new(),
+                        ..Default::default()
                     });
                 }
             };
@@ -2366,6 +2399,7 @@ fn extract_declarative(
                     secondary_resource_method_param: None,
                     processor: None,
                     release_tracks: param_tracks,
+                    ..Default::default()
                 });
             }
         };
@@ -2615,6 +2649,7 @@ fn extract_declarative(
             secondary_collection: None,
             secondary_resource_method_param: None,
             processor: None,
+            ..Default::default()
         });
     }
 
@@ -2804,6 +2839,19 @@ fn extract_declarative(
         .and_then(|m| lookup_req_track_or_top(m, tracks, "api_version"))
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
+    let async_request_issued_message = async_map
+        .and_then(|m| lookup_req_track_or_top(m, tracks, "request_issued_message"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let disable_pagination = lookup_req_track_or_top(req, tracks, "disable_pagination")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let disable_resource_check = lookup_req_track_or_top(req, tracks, "disable_resource_check")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let display_resource_type = lookup_req_track_or_top(req, tracks, "display_resource_type")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
     let deprecate_map = map.get("deprecate").and_then(|v| v.as_mapping());
     let deprecate_is_removed = deprecate_map
         .and_then(|m| m.get("is_removed"))
@@ -2933,6 +2981,10 @@ fn extract_declarative(
         async_result_attribute,
         async_method,
         async_api_version,
+        async_request_issued_message,
+        disable_pagination,
+        disable_resource_check,
+        display_resource_type,
         deprecate_is_removed,
         deprecate_warning,
         deprecate_error,
@@ -3090,7 +3142,7 @@ fn collect_params(
     groups: &mut Vec<ArgumentGroupConstraint>,
     arg_dict_specs: &mut BTreeMap<String, Vec<ArgDictSpecField>>,
     arg_object_schemas: &mut BTreeMap<String, Vec<ArgObjectFieldSchema>>,
-    removed_flags: &mut Vec<String>,
+    _removed_flags: &mut Vec<String>,
 ) {
     if depth > 32 {
         return;
@@ -3115,7 +3167,7 @@ fn collect_params(
                     groups,
                     arg_dict_specs,
                     arg_object_schemas,
-                    removed_flags,
+                    _removed_flags,
                 );
             } else {
                 collect_params(
@@ -3132,7 +3184,7 @@ fn collect_params(
                     groups,
                     arg_dict_specs,
                     arg_object_schemas,
-                    removed_flags,
+                    _removed_flags,
                 );
             }
             continue;
@@ -3158,7 +3210,7 @@ fn collect_params(
                             groups,
                             arg_dict_specs,
                             arg_object_schemas,
-                            removed_flags,
+                            _removed_flags,
                         );
                         continue;
                     }
@@ -3253,6 +3305,7 @@ fn collect_params(
                             secondary_resource_method_param: None,
                             processor: None,
                             release_tracks: grp_tracks.clone(),
+                            ..Default::default()
                         },
                     );
                 }
@@ -3276,6 +3329,7 @@ fn collect_params(
                             secondary_resource_method_param: None,
                             processor: None,
                             release_tracks: grp_tracks.clone(),
+                            ..Default::default()
                         },
                     );
                 }
@@ -3309,7 +3363,7 @@ fn collect_params(
                         groups,
                         arg_dict_specs,
                         arg_object_schemas,
-                        removed_flags,
+                        _removed_flags,
                     );
                     let mut branch_flags: Vec<String> = Vec::new();
                     for p in &out[child_start..] {
@@ -3476,22 +3530,26 @@ fn collect_params(
                     .get("required")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(is_positional);
-            // R21-S2-12: Handle mapping-valued `action: { deprecated: { removed: true, ... } }`
-            if pmap
+            // R21-S2-12 + R29-S2-11: Extract mapping-valued `action: { deprecated: { removed, warn, error } }`
+            // onto `DeclarativeParam` so removed/deprecated flags emit exact Calliope warnings/errors
+            // (instead of `unrecognized arguments` when `removed: true`).
+            let dep_action_map = pmap
                 .get("action")
                 .and_then(|v| v.as_mapping())
                 .and_then(|m| m.get("deprecated"))
-                .and_then(|v| v.as_mapping())
+                .and_then(|v| v.as_mapping());
+            let param_deprecate_removed = dep_action_map
                 .and_then(|dm| dm.get("removed"))
                 .and_then(|v| v.as_bool())
-                == Some(true)
-            {
-                let rm = arg_name.replace('_', "-");
-                if !removed_flags.contains(&rm) {
-                    removed_flags.push(rm);
-                }
-                continue;
-            }
+                .unwrap_or(false);
+            let param_deprecate_warn = dep_action_map
+                .and_then(|dm| dm.get("warn"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let param_deprecate_error = dep_action_map
+                .and_then(|dm| dm.get("error"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
             let action = pmap.get("action").and_then(|v| v.as_str()).unwrap_or("");
             let raw_type = pmap.get("type").and_then(|v| v.as_str()).unwrap_or("");
             let arg_dict_map = pmap
@@ -3857,6 +3915,7 @@ fn collect_params(
                                     secondary_resource_method_param: None,
                                     processor: None,
                                     release_tracks: item_tracks.clone(),
+                                    ..Default::default()
                                 },
                             );
                         }
@@ -3908,6 +3967,7 @@ fn collect_params(
                         secondary_resource_method_param: None,
                         processor: None,
                         release_tracks: item_tracks.clone(),
+                        ..Default::default()
                     },
                 );
                 push_or_merge_param(
@@ -3928,6 +3988,7 @@ fn collect_params(
                         secondary_resource_method_param: None,
                         processor: None,
                         release_tracks: item_tracks.clone(),
+                        ..Default::default()
                     },
                 );
                 push_or_merge_param(
@@ -3948,6 +4009,7 @@ fn collect_params(
                         secondary_resource_method_param: None,
                         processor: None,
                         release_tracks: item_tracks.clone(),
+                        ..Default::default()
                     },
                 );
             } else if is_clearable && repeated {
@@ -3969,6 +4031,7 @@ fn collect_params(
                         secondary_resource_method_param: None,
                         processor: None,
                         release_tracks: item_tracks.clone(),
+                        ..Default::default()
                     },
                 );
                 push_or_merge_param(
@@ -3989,6 +4052,7 @@ fn collect_params(
                         secondary_resource_method_param: None,
                         processor: None,
                         release_tracks: item_tracks.clone(),
+                        ..Default::default()
                     },
                 );
                 push_or_merge_param(
@@ -4009,6 +4073,7 @@ fn collect_params(
                         secondary_resource_method_param: None,
                         processor: None,
                         release_tracks: item_tracks.clone(),
+                        ..Default::default()
                     },
                 );
             } else if is_clearable {
@@ -4030,6 +4095,7 @@ fn collect_params(
                         secondary_resource_method_param: None,
                         processor: None,
                         release_tracks: item_tracks.clone(),
+                        ..Default::default()
                     },
                 );
             }
@@ -4051,6 +4117,9 @@ fn collect_params(
                     secondary_resource_method_param,
                     processor,
                     release_tracks: item_tracks,
+                    deprecate_removed: param_deprecate_removed,
+                    deprecate_warn: param_deprecate_warn,
+                    deprecate_error: param_deprecate_error,
                 },
             );
         }
@@ -4131,6 +4200,7 @@ fn build_groups(reg: &mut SdkRegistry) {
 ///    `hidden_ga_groups` so all descendants of a hidden GA group keep `ReleaseTrack::Ga`),
 /// 2) `@base.RegionalEndpointsSupported` / `@base.RegionalEndpointsRequired` groups, and
 /// 3) `@base.RegionalEndpointsNotSupported` overrides so they do NOT inherit `--endpoint-mode`.
+#[allow(clippy::type_complexity)]
 fn scan_surface_hidden_ga_and_regional_endpoints(
     surface_dir: &Path,
 ) -> (
@@ -4138,13 +4208,22 @@ fn scan_surface_hidden_ga_and_regional_endpoints(
     BTreeSet<String>,
     BTreeSet<String>,
     BTreeSet<String>,
+    BTreeMap<String, (bool, Option<String>, Option<String>)>,
 ) {
     let mut hidden_ga = BTreeSet::new();
     let mut hidden_ga_groups = BTreeSet::new();
     let mut regional_groups = BTreeSet::new();
     let mut not_regional = BTreeSet::new();
+    let mut deprecated_py: BTreeMap<String, (bool, Option<String>, Option<String>)> =
+        BTreeMap::new();
     if !surface_dir.exists() {
-        return (hidden_ga, hidden_ga_groups, regional_groups, not_regional);
+        return (
+            hidden_ga,
+            hidden_ga_groups,
+            regional_groups,
+            not_regional,
+            deprecated_py,
+        );
     }
     for entry in WalkDir::new(surface_dir).into_iter().filter_map(|e| e.ok()) {
         if !entry.file_type().is_file() {
@@ -4215,6 +4294,9 @@ fn scan_surface_hidden_ga_and_regional_endpoints(
                     hidden_ga_groups.insert(cmd_path.clone());
                 }
             }
+            if let Some(dep) = extract_python_deprecate(&src) {
+                deprecated_py.entry(cmd_path.clone()).or_insert(dep);
+            }
         } else if ext == "yaml" {
             // Match top-level and list-doc-level `hidden: true` / `is_hidden: true`
             // (indent 0 or 2 spaces, never 4+ space param-level `hidden: true`).
@@ -4244,7 +4326,116 @@ fn scan_surface_hidden_ga_and_regional_endpoints(
             }
         }
     }
-    (hidden_ga, hidden_ga_groups, regional_groups, not_regional)
+    (
+        hidden_ga,
+        hidden_ga_groups,
+        regional_groups,
+        not_regional,
+        deprecated_py,
+    )
+}
+
+/// Extract `@base.Deprecate(is_removed=..., warning=..., error=...)` from Python surface modules.
+fn extract_python_deprecate(src: &str) -> Option<(bool, Option<String>, Option<String>)> {
+    let idx = src.find("@base.Deprecate(")?;
+    let after = &src[idx + "@base.Deprecate(".len()..];
+    let mut depth = 1i32;
+    let mut end = 0usize;
+    let mut in_sq = false;
+    let mut in_dq = false;
+    let mut prev_bs = false;
+    for (i, ch) in after.char_indices() {
+        if in_sq {
+            if ch == '\'' && !prev_bs {
+                in_sq = false;
+            }
+            prev_bs = ch == '\\' && !prev_bs;
+            continue;
+        }
+        if in_dq {
+            if ch == '"' && !prev_bs {
+                in_dq = false;
+            }
+            prev_bs = ch == '\\' && !prev_bs;
+            continue;
+        }
+        match ch {
+            '\'' => in_sq = true,
+            '"' => in_dq = true,
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    end = i;
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    if end == 0 && depth > 0 {
+        return None;
+    }
+    let body = &after[..end];
+    let is_removed = body.contains("is_removed=True");
+    let extract_kw_str = |kw: &str| -> Option<String> {
+        let needle = format!("{kw}=");
+        let pos = body.find(&needle)?;
+        let rest = body[pos + needle.len()..].trim_start();
+        let mut out = String::new();
+        let mut cur = rest;
+        if cur.starts_with('(') {
+            let mut d = 0i32;
+            let mut block_end = cur.len();
+            for (j, ch) in cur.char_indices() {
+                if ch == '(' {
+                    d += 1;
+                } else if ch == ')' {
+                    d -= 1;
+                    if d == 0 {
+                        block_end = j;
+                        break;
+                    }
+                }
+            }
+            cur = &cur[1..block_end];
+        }
+        let bytes = cur.as_bytes();
+        let mut i = 0;
+        let mut found_any = false;
+        while i < bytes.len() {
+            if bytes[i] == b'\'' || bytes[i] == b'"' {
+                let q = bytes[i];
+                i += 1;
+                found_any = true;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        match bytes[i + 1] {
+                            b'n' => out.push('\n'),
+                            b't' => out.push('\t'),
+                            other => out.push(other as char),
+                        }
+                        i += 2;
+                    } else if bytes[i] == q {
+                        i += 1;
+                        break;
+                    } else {
+                        let ch = cur[i..].chars().next().unwrap();
+                        out.push(ch);
+                        i += ch.len_utf8();
+                    }
+                }
+            } else if bytes[i] == b',' && found_any {
+                break;
+            } else {
+                i += 1;
+            }
+        }
+        if found_any { Some(out) } else { None }
+    };
+    let warning = extract_kw_str("warning");
+    let error = extract_kw_str("error");
+    Some((is_removed, warning, error))
 }
 
 /// Returns true iff a Python surface module defines at least one `class` whose OWN decorator
@@ -4594,6 +4785,7 @@ fn parse_static_completion_cli_tree(
                         secondary_collection: None,
                         secondary_resource_method_param: None,
                         processor: None,
+                        ..Default::default()
                     });
                 }
             }
@@ -4819,6 +5011,7 @@ fn parse_static_completion_cli_tree(
                         choices,
                         release_tracks: uncovered,
                         help_text: String::new(),
+                        ..Default::default()
                     });
                 }
             }
@@ -4988,6 +5181,18 @@ fn parse_static_completion_cli_tree(
                     } else {
                         let (backfilled_api_field, bf_ptype, bf_rep, bf_app) = match fname.as_str()
                         {
+                            "labels" if !is_bool && !decl.is_list => {
+                                ("labels".to_string(), "dict".to_string(), false, false)
+                            }
+                            "set-env-vars"
+                            | "update-env-vars"
+                            | "set-user-env-vars"
+                            | "update-user-env-vars"
+                            | "update-annotations"
+                                if !is_bool =>
+                            {
+                                (to_camel_case(&fname), "dict".to_string(), false, false)
+                            }
                             "update-labels" => (
                                 "__update_map__:labels".to_string(),
                                 "dict".to_string(),
@@ -5041,6 +5246,7 @@ fn parse_static_completion_cli_tree(
                             secondary_resource_method_param: None,
                             processor: None,
                             release_tracks: tracks_for_flag,
+                            ..Default::default()
                         });
                     }
                 }
@@ -5074,6 +5280,18 @@ fn parse_static_completion_cli_tree(
                     if !already {
                         let (backfilled_api_field, bf_ptype, bf_rep, bf_app) = match fname.as_str()
                         {
+                            "labels" if !*is_bool && !decl.is_list => {
+                                ("labels".to_string(), "dict".to_string(), false, false)
+                            }
+                            "set-env-vars"
+                            | "update-env-vars"
+                            | "set-user-env-vars"
+                            | "update-user-env-vars"
+                            | "update-annotations"
+                                if !*is_bool =>
+                            {
+                                (to_camel_case(fname), "dict".to_string(), false, false)
+                            }
                             "update-labels" => (
                                 "__update_map__:labels".to_string(),
                                 "dict".to_string(),
@@ -5129,6 +5347,7 @@ fn parse_static_completion_cli_tree(
                                 secondary_resource_method_param: None,
                                 processor: None,
                                 release_tracks: vec![t],
+                                ..Default::default()
                             },
                         );
                     }
@@ -5412,6 +5631,7 @@ fn synthesize_python_command(
                 secondary_resource_method_param: None,
                 processor: None,
                 release_tracks: Vec::new(),
+                ..Default::default()
             });
         }
     }
@@ -5568,6 +5788,7 @@ fn synthesize_python_command(
                 secondary_resource_method_param: None,
                 processor: None,
                 release_tracks: Vec::new(),
+                ..Default::default()
             });
         }
         let is_prompted_delete = leaf == "delete"
@@ -5648,6 +5869,10 @@ fn synthesize_python_command(
             async_result_attribute: None,
             async_method: None,
             async_api_version: None,
+            async_request_issued_message: None,
+            disable_pagination: false,
+            disable_resource_check: false,
+            display_resource_type: None,
             deprecate_is_removed: false,
             deprecate_warning: None,
             deprecate_error: None,
@@ -7264,6 +7489,7 @@ fn harvest_version_flag_from_cmd_help(cmd_key: &str, help_text: &str, reg: &mut 
         secondary_resource_method_param: None,
         processor: None,
         release_tracks: Vec::new(),
+        ..Default::default()
     });
 }
 

@@ -382,10 +382,16 @@ fn test_cloud_run_proxy_rejects_ssrf_authority_target() {
     #[cfg(unix)]
     std::os::unix::fs::symlink(gcloud_bin(), &link).unwrap();
 
-    // Grab an ephemeral free port then drop listener so cloud-run-proxy can bind it
-    let probe = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = probe.local_addr().unwrap().port();
-    drop(probe);
+    // Grab a free non-ephemeral port (outside Linux's 32768-60999 ephemeral range)
+    // so parallel `bind("127.0.0.1:0")` tests cannot race and steal the port.
+    let mut port = 29421u16;
+    while port < 30000 {
+        if let Ok(probe) = TcpListener::bind(("127.0.0.1", port)) {
+            drop(probe);
+            break;
+        }
+        port += 1;
+    }
 
     let mut proxy = Command::new(&link)
         .args(["-host=http://127.0.0.1:1", &format!("-port={port}")])

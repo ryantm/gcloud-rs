@@ -758,12 +758,15 @@ fn api_list_paginated_inner(
     let mut page_token: Option<String> = None;
     let mut seen_tokens: std::collections::HashSet<String> = std::collections::HashSet::new();
 
-    // Endpoints that do NOT accept `pageSize`/`maxResults` query params:
+    // Endpoints that do NOT forward `--page-size` onto wire `pageSize`/`maxResults`:
     // - `run` (Knative v1)
     // - `sql`/`sqladmin` `/databases`
-    // - `cloudresourcemanager` (handles its own `pageSize` in `base_query`)
+    // - `cloudresourcemanager` `v1/projects` (handles its own `pageSize` in `base_query`;
+    //   `v1/liens` and `v2/folders` DO accept `--page-size`)
+    // - `cloudbilling` (upstream `billing_client.py` always sends `pageSize=100`)
     let skip_ps_inject = ignore_limit
-        || matches!(api_name, "cloudresourcemanager" | "run")
+        || matches!(api_name, "run" | "cloudbilling")
+        || (api_name == "cloudresourcemanager" && path == "v1/projects")
         || (matches!(api_name, "sql" | "sqladmin") && path.contains("/databases"));
     let ps_override = (!skip_ps_inject)
         .then_some(ctx.flags.page_size)

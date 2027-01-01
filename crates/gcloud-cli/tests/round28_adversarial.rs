@@ -743,6 +743,7 @@ fn r28_s4_gsutil_mv_safety_rsync_checksum_and_bq_cp_flags() {
             &base,
             "--project_id=p",
             "cp",
+            "-f",
             "ds.t1,ds.t2",
             "ds.dst",
         ])

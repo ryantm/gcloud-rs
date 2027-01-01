@@ -785,21 +785,47 @@ impl ConfigStore {
             }
             // Upstream `validators.py:177, 196`: Python `int(value)` strips surrounding whitespace
             // and accepts PEP-515 digit-group underscores (`1_0`, `8_080`).
-            if def.is_nonneg_int && parse_py_int(val).map(|n| n < 0).unwrap_or(true) {
-                return Err(GcloudError::CommandError {
-                    command: command.to_string(),
-                    message: format!(
-                        "Invalid value for property [{sec}/{name}]: The [{name}] property must be a non-negative integer value: [{val}]."
-                    ),
-                });
+            if def.is_nonneg_int {
+                match parse_py_int(val) {
+                    Some(n) if n >= 0 => {}
+                    Some(_) => {
+                        return Err(GcloudError::CommandError {
+                            command: command.to_string(),
+                            message: format!(
+                                "Invalid value for property [{sec}/{name}]: The value [{val}] is not valid. Only integer values greater than or equal to 0 are allowed."
+                            ),
+                        });
+                    }
+                    None => {
+                        return Err(GcloudError::CommandError {
+                            command: command.to_string(),
+                            message: format!(
+                                "Invalid value for property [{sec}/{name}]: The value [{val}] is not valid. Only integer values are allowed."
+                            ),
+                        });
+                    }
+                }
             }
-            if def.is_pos_int && parse_py_int(val).map(|n| n <= 0).unwrap_or(true) {
-                return Err(GcloudError::CommandError {
-                    command: command.to_string(),
-                    message: format!(
-                        "Invalid value for property [{sec}/{name}]: The [{name}] property must be a positive integer value: [{val}]."
-                    ),
-                });
+            if def.is_pos_int {
+                match parse_py_int(val) {
+                    Some(n) if n > 0 => {}
+                    Some(_) => {
+                        return Err(GcloudError::CommandError {
+                            command: command.to_string(),
+                            message: format!(
+                                "Invalid value for property [{sec}/{name}]: The value [{val}] is not valid. Only positive integer values are allowed."
+                            ),
+                        });
+                    }
+                    None => {
+                        return Err(GcloudError::CommandError {
+                            command: command.to_string(),
+                            message: format!(
+                                "Invalid value for property [{sec}/{name}]: The value [{val}] is not valid. Only integer values are allowed."
+                            ),
+                        });
+                    }
+                }
             }
             if !def.is_bool && !def.choices.is_empty() && !def.choices.contains(&val) {
                 let choices_str = def
@@ -840,6 +866,9 @@ impl ConfigStore {
         }
         let val = self.get_property(section, name, flags);
         if let Some(ref v) = val {
+            if sec == "core" && name == "universe_domain" && v.is_empty() {
+                return Ok(None);
+            }
             self.validate_property_value(section, name, v, command)?;
         }
         Ok(val)
@@ -932,9 +961,27 @@ impl ConfigStore {
             "true" | "1" | "on" | "yes" | "y" => Ok(true),
             "false" | "0" | "off" | "no" | "n" | "" | "none" => Ok(false),
             _ => Err(GcloudError::Message(format!(
-                "The [{section}/{name}] value [{raw}] is not valid. Possible values: [true, 1, on, yes, y, false, 0, off, no, n, '', none]."
+                "The [{name}] value [{raw}] is not valid. Possible values: [true, 1, on, yes, y, false, 0, off, no, n, '', none]. (See http://yaml.org/type/bool.html)"
             ))),
         }
+    }
+
+    pub fn get_validated_bool_for_command(
+        &self,
+        section: &str,
+        name: &str,
+        flags: &GlobalFlags,
+        default_val: bool,
+        command: &str,
+    ) -> Result<bool> {
+        self.get_validated_bool(section, name, flags, default_val)
+            .map_err(|e| match e {
+                GcloudError::Message(message) => GcloudError::CommandError {
+                    command: command.to_string(),
+                    message,
+                },
+                other => other,
+            })
     }
 
     fn validate_ini_kv(section: &str, name: &str, value: &str) -> Result<()> {
@@ -992,26 +1039,30 @@ impl ConfigStore {
         value: &str,
     ) -> Result<()> {
         use crate::upstream_properties::PropertyValidator as PV;
-        let err = |msg: String| GcloudError::CommandError {
+        let raw_err = |msg: String| GcloudError::CommandError {
             command: "gcloud.config.set".into(),
             message: msg,
+        };
+        let prop_err = |msg: String| GcloudError::CommandError {
+            command: "gcloud.config.set".into(),
+            message: format!("Invalid value for property [{section}/{name}]: {msg}"),
         };
         match validator {
             PV::Project => {
                 if let Err(msg) = validate_project_id_message(value) {
-                    return Err(err(msg));
+                    return Err(raw_err(msg));
                 }
             }
             PV::EndpointOverride => {
                 if !is_valid_endpoint_override(value) {
-                    return Err(err(format!(
+                    return Err(prop_err(format!(
                         "The endpoint_overrides property must be an absolute URI beginning with http:// or https:// and ending with a trailing '/'. [{value}] is not a valid endpoint override."
                     )));
                 }
             }
             PV::StorageGrpcEndpointOverride => {
                 if !is_valid_storage_grpc_endpoint_override(value) {
-                    return Err(err(format!(
+                    return Err(prop_err(format!(
                         "The endpoint_overrides property must be an absolute URI (http:// or https:// ending with '/'), a gRPC Target (dns:///, google-c2p:///), or a valid hostname:port. [{value}] is not a valid endpoint override."
                     )));
                 }
@@ -1019,60 +1070,62 @@ impl ConfigStore {
             PV::ExistingAbsoluteFilepath => {
                 let p = Path::new(value);
                 if !p.is_file() {
-                    return Err(err("The provided path must exist.".into()));
+                    return Err(prop_err("The provided path must exist.".into()));
                 }
                 if !p.is_absolute() {
-                    return Err(err("The provided path must be absolute.".into()));
+                    return Err(prop_err("The provided path must be absolute.".into()));
                 }
             }
             PV::UserAgentHeaderValue => {
                 if value.trim().is_empty() {
-                    return Err(err("Value cannot be empty or whitespace only.".into()));
+                    return Err(prop_err("Value cannot be empty or whitespace only.".into()));
                 }
                 if value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
-                    return Err(err(
-                        "Value cannot contain newline or control characters.".into()
+                    return Err(prop_err(
+                        "Value cannot contain newline or control characters.".into(),
                     ));
                 }
                 if !value.is_ascii() {
-                    return Err(err("Value must contain only ASCII characters.".into()));
+                    return Err(prop_err("Value must contain only ASCII characters.".into()));
                 }
             }
             PV::AccessPolicy => {
                 if value.is_empty() || !value.chars().all(is_py_isdigit) {
-                    return Err(err(
+                    return Err(prop_err(
                         "The access_context_manager.policy property must be set to the policy number, not a string.".into(),
                     ));
                 }
             }
             PV::AccessContextManagerOrganization => {
                 if value.is_empty() || !value.chars().all(is_py_isdigit) {
-                    return Err(err(
+                    return Err(prop_err(
                         "The access_context_manager.organization property must be set to the organization ID number, not a string.".into(),
                     ));
                 }
             }
-            PV::BuildTimeout => {
-                if !is_valid_positive_duration(value) {
-                    return Err(err("Timeout must be a positive time duration.".into()));
+            PV::BuildTimeout => match parse_duration_seconds(value, "s") {
+                Err(parse_err) => return Err(raw_err(parse_err)),
+                Ok(secs) if secs <= 0.0 => {
+                    return Err(prop_err("Timeout must be a positive time duration.".into()));
                 }
-            }
+                Ok(_) => {}
+            },
             PV::HumanReadableByteAmount => {
                 if !is_valid_human_readable_byte_amount(value) {
-                    return Err(err(format!(
-                        "Invalid value [{value}] for property [{section}/{name}]: expected a human-readable byte amount (e.g., 100MiB)."
+                    return Err(prop_err(format!(
+                        "expected a human-readable byte amount (e.g., 100MiB), got [{value}]."
                     )));
                 }
             }
             PV::Integer => match parse_py_int(value) {
                 Some(n) if n >= 0 => {}
                 Some(_) => {
-                    return Err(err(format!(
+                    return Err(prop_err(format!(
                         "The value [{value}] is not valid. Only integer values greater than or equal to 0 are allowed."
                     )));
                 }
                 None => {
-                    return Err(err(format!(
+                    return Err(prop_err(format!(
                         "The value [{value}] is not valid. Only integer values are allowed."
                     )));
                 }
@@ -1080,12 +1133,12 @@ impl ConfigStore {
             PV::PositiveInteger => match parse_py_int(value) {
                 Some(n) if n > 0 => {}
                 Some(_) => {
-                    return Err(err(format!(
+                    return Err(prop_err(format!(
                         "The value [{value}] is not valid. Only positive integer values are allowed."
                     )));
                 }
                 None => {
-                    return Err(err(format!(
+                    return Err(prop_err(format!(
                         "The value [{value}] is not valid. Only integer values are allowed."
                     )));
                 }
@@ -1469,7 +1522,7 @@ impl ConfigStore {
             if !props
                 .get("core")
                 .and_then(|m| m.get("account"))
-                .is_some_and(|v| v.as_deref().is_some_and(|s| !s.is_empty()))
+                .is_some_and(Option::is_some)
                 && let Some(acct) = query_gce_metadata(
                     &self.config_dir,
                     "/computeMetadata/v1/instance/service-accounts/default/email",
@@ -1486,7 +1539,7 @@ impl ConfigStore {
             if !props
                 .get("core")
                 .and_then(|m| m.get("project"))
-                .is_some_and(|v| v.as_deref().is_some_and(|s| !s.is_empty()))
+                .is_some_and(Option::is_some)
                 && let Some(proj) =
                     query_gce_metadata(&self.config_dir, "/computeMetadata/v1/project/project-id")
                         .map(|s| s.trim().to_string())
@@ -1501,7 +1554,7 @@ impl ConfigStore {
             if !props
                 .get("core")
                 .and_then(|m| m.get("universe_domain"))
-                .is_some_and(|v| v.as_deref().is_some_and(|s| !s.is_empty()))
+                .is_some_and(Option::is_some)
             {
                 if let Some(ud) = query_gce_metadata(
                     &self.config_dir,
@@ -2012,6 +2065,7 @@ impl RuntimeContext {
                 format!("{ov}/")
             });
         }
+        self.validated_universe_domain()?;
         Ok(self.resolve_api_base_url_without_override(default_base))
     }
 
@@ -2087,12 +2141,9 @@ impl RuntimeContext {
         } else {
             "False"
         };
-        let term = std::env::var("TERM").unwrap_or_else(|_| "dumb".to_string());
-        let term = if term.is_empty() {
-            "dumb".to_string()
-        } else {
-            term
-        };
+        let term = std::env::var("TERM")
+            .unwrap_or_default()
+            .to_ascii_lowercase();
 
         // Detect agent-name fragment identically to upstream `core/util/agents.py:DetectAIAgent`
         let agent_fragment = if let Ok(agent) = std::env::var("GCLOUD_RS_AGENT_NAME") {
@@ -2137,6 +2188,14 @@ impl RuntimeContext {
                     .is_some_and(|s| !s.is_empty())
                 {
                     Some("devshell".to_string())
+                } else if self.config.check_gce_metadata_enabled(&self.flags)
+                    && query_gce_metadata(
+                        &self.config.config_dir,
+                        "/computeMetadata/v1/project/numeric-project-id",
+                    )
+                    .is_some()
+                {
+                    Some("GCE".to_string())
                 } else {
                     None
                 }
@@ -2948,15 +3007,15 @@ pub fn parse_duration_seconds(raw: &str, default_suffix: &str) -> std::result::R
     if body.is_empty() {
         return Err(format!("Invalid duration [{raw}]."));
     }
-    let upper = body.to_ascii_uppercase();
     // Unified parser matching upstream `iso_duration.py:250-319` (`Duration.Parse`):
     // - Optional leading `P` puts `M` into calendar-month mode until `T` or a time unit or second `M`.
     // - Without leading `P`, `M` is minutes (time mode), yet an embedded `T` separator (`1dT2h`, `1mT30s`, `T10S`) is still valid.
     // - Empty body with `P`, `PT`, or `T` parses as 0.0 seconds.
-    let (has_p, iso) = if let Some(rest) = upper.strip_prefix('P') {
+    let (has_p, iso) = if let Some(rest) = body.strip_prefix('P').or_else(|| body.strip_prefix('p'))
+    {
         (true, rest)
     } else {
-        (false, upper.as_str())
+        (false, body)
     };
     if has_p && iso == "0" {
         return Ok(0.0);
@@ -2979,7 +3038,7 @@ pub fn parse_duration_seconds(raw: &str, default_suffix: &str) -> std::result::R
                 chars.collect::<String>()
             ));
         }
-        if c == 'T' {
+        if c == 'T' || c == 't' {
             if t_separator {
                 return Err(format!("Invalid ISO-8601 duration [{raw}]."));
             }
@@ -3002,18 +3061,34 @@ pub fn parse_duration_seconds(raw: &str, default_suffix: &str) -> std::result::R
                 break;
             }
         }
+        if num_buf.is_empty() {
+            let mut bad = String::new();
+            while let Some(&ch) = chars.peek() {
+                if unicode_decimal_digit(ch).is_some() || ch == '.' || ch == ',' {
+                    break;
+                }
+                bad.push(ch);
+                chars.next();
+            }
+            return Err(format!(
+                "Duration unit '{bad}' must be preceded by a number."
+            ));
+        }
         let mut unit_buf = String::new();
         while let Some(&ch) = chars.peek() {
             if ch.is_ascii_alphabetic() {
-                if ch == 'T' && unit_buf.is_empty() {
+                let cu = ch.to_ascii_uppercase();
+                if cu == 'T' && unit_buf.is_empty() {
                     break;
                 }
-                unit_buf.push(ch);
+                unit_buf.push(cu);
                 chars.next();
-                if unit_buf.len() == 1 && !matches!(ch, 'M' | 'U' | 'N') {
+                if unit_buf.len() == 1 && !matches!(cu, 'M' | 'U' | 'N') {
                     break;
                 }
-                if unit_buf.len() == 1 && chars.peek() != Some(&'S') {
+                if unit_buf.len() == 1
+                    && !matches!(chars.peek().map(|x| x.to_ascii_uppercase()), Some('S'))
+                {
                     break;
                 }
                 if unit_buf.len() == 2 {
@@ -3022,16 +3097,6 @@ pub fn parse_duration_seconds(raw: &str, default_suffix: &str) -> std::result::R
             } else {
                 break;
             }
-        }
-        if num_buf.is_empty() {
-            let bad = if unit_buf.is_empty() {
-                chars.next().map(|x| x.to_string()).unwrap_or_default()
-            } else {
-                unit_buf
-            };
-            return Err(format!(
-                "Duration unit '{bad}' must be preceded by a number."
-            ));
         }
         if unit_buf.is_empty() {
             return Err("Duration must end with time part character.".into());
@@ -3255,10 +3320,6 @@ fn scale_duration_unit(val: f64, unit: &str) -> Option<f64> {
         "y" => Some(val * DAYS_PER_YEAR * 86400.0),
         _ => None,
     }
-}
-
-fn is_valid_positive_duration(raw: &str) -> bool {
-    parse_duration_seconds(raw, "s").is_ok_and(|secs| secs > 0.0)
 }
 
 fn is_valid_human_readable_byte_amount(raw: &str) -> bool {

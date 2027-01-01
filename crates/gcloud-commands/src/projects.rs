@@ -370,16 +370,13 @@ fn projects_create(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Command
         .unwrap_or("")
         .to_string();
     let crm_base = ctx.try_resolve_api_base_url("cloudresourcemanager", CRM_V1)?;
-    let op_uri = format!(
-        "{}/v1/{}",
-        crm_base.trim_end_matches('/'),
-        op_name.trim_start_matches('/')
+    let proj_uri = format!(
+        "{}/v1/projects/{project_id}",
+        crm_base.trim_end_matches('/')
     );
     let mut stderr = String::new();
     if ctx.user_output_enabled() {
-        stderr.push_str(&format!(
-            "Create in progress for [https://cloudresourcemanager.googleapis.com/v1/projects/{project_id}].\n"
-        ));
+        stderr.push_str(&format!("Create in progress for [{proj_uri}].\n"));
     }
     if !args.bool_flag("async") {
         let done_op = crate::poll_lro(ctx, "cloudresourcemanager", CRM_V1, val, |op| {
@@ -390,7 +387,7 @@ fn projects_create(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Command
         })?;
         val = done_op.get("response").cloned().unwrap_or(done_op);
         if ctx.user_output_enabled() {
-            stderr.push_str(&format!("Waiting for [{op_uri}] to finish...\n.done.\n"));
+            stderr.push_str(&format!("Waiting for [{op_name}] to finish...\n.done.\n"));
         }
         // Enable `cloudapis.googleapis.com` by default unless `--no-enable-cloud-apis` is set
         let enable_cloud_apis =
@@ -462,9 +459,14 @@ fn projects_delete(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Command
         &[("alt", "json")],
         None,
     )?;
+    let crm_base = ctx.try_resolve_api_base_url("cloudresourcemanager", CRM_V1)?;
+    let proj_uri = format!(
+        "{}/v1/projects/{project_id}",
+        crm_base.trim_end_matches('/')
+    );
     let stderr = if ctx.user_output_enabled() {
         format!(
-            "Deleted [https://cloudresourcemanager.googleapis.com/v1/projects/{project_id}].\n\nYou can undo this operation for a limited period by running the command below.\n    $ gcloud projects undelete {project_id}\n\nSee https://cloud.google.com/resource-manager/docs/creating-managing-projects for information on shutting down projects.\n"
+            "Deleted [{proj_uri}].\n\nYou can undo this operation for a limited period by running the command below.\n    $ gcloud projects undelete {project_id}\n\nSee https://cloud.google.com/resource-manager/docs/creating-managing-projects for information on shutting down projects.\n"
         )
     } else {
         String::new()
@@ -491,10 +493,13 @@ fn projects_undelete(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comma
         &[("alt", "json")],
         Some(&json!({})),
     )?;
+    let crm_base = ctx.try_resolve_api_base_url("cloudresourcemanager", CRM_V1)?;
+    let proj_uri = format!(
+        "{}/v1/projects/{project_id}",
+        crm_base.trim_end_matches('/')
+    );
     let stderr = if ctx.user_output_enabled() {
-        format!(
-            "Restored project [https://cloudresourcemanager.googleapis.com/v1/projects/{project_id}].\n"
-        )
+        format!("Restored project [{proj_uri}].\n")
     } else {
         String::new()
     };

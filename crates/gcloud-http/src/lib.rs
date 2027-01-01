@@ -80,15 +80,14 @@ pub struct HttpClient {
     log_http_show_request_body: bool,
     dry_run: bool,
     timeout: Duration,
+    negative_timeout_raw: Option<String>,
+    command_dot_path: String,
     tls_pool: Mutex<HashMap<(String, u16), StreamOwned<ClientConnection, TcpStream>>>,
     token_refresher: Mutex<Option<TokenRefresher>>,
 }
 
 impl HttpClient {
     pub fn from_context(ctx: &RuntimeContext) -> Result<Self> {
-        // Fail closed on invalid core/universe_domain and metrics/request_attribution before any
-        // HTTP client can be constructed (protects api_request() and direct execute() callers).
-        ctx.validated_universe_domain()?;
         if let Some(raw_ra) = ctx
             .config
             .get_property("metrics", "request_attribution", &ctx.flags)
@@ -101,11 +100,12 @@ impl HttpClient {
                 &ctx.command_dot_path,
             )?;
         }
-        if ctx.config.get_validated_bool(
+        if ctx.config.get_validated_bool_for_command(
             "context_aware",
             "use_client_certificate",
             &ctx.flags,
             false,
+            &ctx.command_dot_path,
         )? {
             return Err(GcloudError::CommandError {
                 command: ctx.command_dot_path.clone(),
@@ -116,9 +116,13 @@ impl HttpClient {
         let custom_ca = ctx
             .config
             .get_property("core", "custom_ca_certs_file", &ctx.flags);
-        let disable_ssl_validation =
-            ctx.config
-                .get_validated_bool("auth", "disable_ssl_validation", &ctx.flags, false)?;
+        let disable_ssl_validation = ctx.config.get_validated_bool_for_command(
+            "auth",
+            "disable_ssl_validation",
+            &ctx.flags,
+            false,
+            &ctx.command_dot_path,
+        )?;
         let trust_env = gcloud_proxy.is_none();
         // Eagerly validate explicit `core/custom_ca_certs_file` (including `Some("")`, matching
         // upstream `ExistingAbsoluteFilepathValidator`), while deferring `REQUESTS_CA_BUNDLE` /
@@ -128,13 +132,18 @@ impl HttpClient {
                 custom_ca.as_deref(),
                 disable_ssl_validation,
                 false,
+                Some(&ctx.command_dot_path),
             )?))
         } else {
             None
         };
-        let log_http = ctx
-            .config
-            .get_validated_bool("core", "log_http", &ctx.flags, false)?;
+        let log_http = ctx.config.get_validated_bool_for_command(
+            "core",
+            "log_http",
+            &ctx.flags,
+            false,
+            &ctx.command_dot_path,
+        )?;
         // Upstream `http.py`/`transport.py` only reads `core/log_http_redact_token` and
         // `core/log_http_show_request_body` when `core/log_http` is true.
         let (log_http_redact_token, log_http_show_request_body) = if log_http {
@@ -146,24 +155,22 @@ impl HttpClient {
             (true, false)
         };
         let dry_run = std::env::var("CLOUDSDK_CORE_DRY_RUN").as_deref() == Ok("1");
+        let mut negative_timeout_raw = None;
         let timeout_secs = match ctx.config.get_property("core", "http_timeout", &ctx.flags) {
             Some(raw) => {
                 let parsed =
                     gcloud_core::parse_py_int(&raw).ok_or_else(|| GcloudError::CommandError {
                         command: ctx.command_dot_path.clone(),
                         message: format!(
-                            "The property [core/http_timeout] must have an integer value: [{raw}]."
+                            "The property [core/http_timeout] must have an integer value: [{raw}]"
                         ),
                     })?;
                 if parsed < 0 {
-                    return Err(GcloudError::CommandError {
-                        command: ctx.command_dot_path.clone(),
-                        message: format!(
-                            "The property [core/http_timeout] must be a non-negative integer: [{raw}]."
-                        ),
-                    });
-                }
-                if parsed == 0 {
+                    // Upstream `core/transport.py:721-722`: integer parsing happens eagerly, while
+                    // negative timeout only fails when socket I/O runs (so DRY_RUN=1 succeeds).
+                    negative_timeout_raw = Some(raw);
+                    300.0
+                } else if parsed == 0 {
                     300.0
                 } else {
                     (parsed as f64).clamp(1.0, 86_400.0 * 365.0)
@@ -182,6 +189,8 @@ impl HttpClient {
             log_http_show_request_body,
             dry_run,
             timeout: Duration::from_secs_f64(timeout_secs),
+            negative_timeout_raw,
+            command_dot_path: ctx.command_dot_path.clone(),
             tls_pool: Mutex::new(HashMap::new()),
             token_refresher: Mutex::new(None),
         })
@@ -196,6 +205,7 @@ impl HttpClient {
             self.custom_ca.as_deref(),
             self.disable_ssl_validation,
             self.trust_env,
+            Some(&self.command_dot_path),
         )?);
         *guard = Some(cfg.clone());
         Ok(cfg)
@@ -415,6 +425,14 @@ impl HttpClient {
         if self.dry_run {
             return Err(GcloudError::DryRun);
         }
+        if let Some(ref raw) = self.negative_timeout_raw {
+            return Err(GcloudError::CommandError {
+                command: self.command_dot_path.clone(),
+                message: format!(
+                    "The property [core/http_timeout] must be a non-negative integer: [{raw}]"
+                ),
+            });
+        }
 
         let req_closes = req.headers.iter().any(|(k, v)| {
             k.eq_ignore_ascii_case("connection")
@@ -592,7 +610,6 @@ impl HttpClient {
             final_url = new_url;
             injected_api_key = added;
         }
-        let _ = ctx.validated_universe_domain()?;
         let mut headers = IndexMap::new();
         headers.insert("user-agent".to_string(), ctx.build_user_agent());
         headers.insert("accept-encoding".to_string(), "gzip, deflate".to_string());
@@ -685,9 +702,13 @@ impl HttpClient {
             }
         }
         let has_auth_token = access_token.is_some_and(|t| !t.is_empty());
-        let creds_disabled =
-            ctx.config
-                .get_validated_bool("auth", "disable_credentials", &ctx.flags, false)?;
+        let creds_disabled = ctx.config.get_validated_bool_for_command(
+            "auth",
+            "disable_credentials",
+            &ctx.flags,
+            false,
+            &ctx.command_dot_path,
+        )?;
         if let Some(tok) = access_token
             && !tok.is_empty()
         {
@@ -798,18 +819,22 @@ impl HttpClient {
                     .retain(|k, _| !k.eq_ignore_ascii_case("x-goog-user-project"));
                 continue;
             }
-            // Match upstream `apitools/base/py/http_wrapper.py:221-225`: retry 429 and all 5xx.
-            let retryable = resp.status == 429 || (500..=599).contains(&resp.status);
-            if !retryable || attempt >= max_retries {
-                return Ok(resp);
-            }
+            // Match upstream `apitools/base/py/http_wrapper.py:204-207, 221-225`:
+            // retry 429, all 5xx, AND any response carrying a positive integer `Retry-After` header.
             let retry_after_secs = resp
                 .headers
                 .iter()
                 .find(|(k, _)| k.eq_ignore_ascii_case("retry-after"))
-                .and_then(|(_, v)| parse_retry_after_secs(v))
-                .map(|s| s.min(16));
-            let backoff_secs = retry_after_secs.unwrap_or_else(|| 1u64 << attempt.min(4));
+                .and_then(|(_, v)| parse_retry_after_secs(v));
+            let retryable = resp.status == 429
+                || (500..=599).contains(&resp.status)
+                || retry_after_secs.is_some_and(|s| s > 0);
+            if !retryable || attempt >= max_retries {
+                return Ok(resp);
+            }
+            let backoff_secs = retry_after_secs
+                .map(|s| s.min(16))
+                .unwrap_or_else(|| 1u64 << attempt.min(4));
             std::thread::sleep(Duration::from_secs(backoff_secs));
             attempt += 1;
         }
@@ -1846,18 +1871,26 @@ fn build_tls_config(
     custom_ca_file: Option<&str>,
     disable_ssl_validation: bool,
     trust_env: bool,
+    command: Option<&str>,
 ) -> Result<ClientConfig> {
+    let make_err = |msg: String| match command {
+        Some(cmd) => GcloudError::CommandError {
+            command: cmd.to_string(),
+            message: msg,
+        },
+        None => GcloudError::Message(msg),
+    };
     // Upstream `core/properties/validators.py:112-119` (`ExistingAbsoluteFilepathValidator`):
     // checks `os.path.isfile` BEFORE `os.path.isabs`, and validates before `disable_ssl_validation`.
     if let Some(ca_path) = custom_ca_file {
         if !Path::new(ca_path).is_file() {
-            return Err(GcloudError::Message(
+            return Err(make_err(
                 "Invalid value for property [core/custom_ca_certs_file]: The provided path must exist."
                     .to_string(),
             ));
         }
         if !Path::new(ca_path).is_absolute() {
-            return Err(GcloudError::Message(
+            return Err(make_err(
                 "Invalid value for property [core/custom_ca_certs_file]: The provided path must be absolute."
                     .to_string(),
             ));
@@ -1930,24 +1963,20 @@ fn parse_strict_bool_prop(
     name: &str,
     default_val: bool,
 ) -> Result<bool> {
-    let Some(raw) = ctx.config.get_property(section, name, &ctx.flags) else {
-        return Ok(default_val);
-    };
-    // Upstream `parsers.py:_GetBoolProperty`: `""` -> False, `"none"` -> None (falsy),
-    // invalid string -> InvalidValueError.
-    match raw.to_ascii_lowercase().as_str() {
-        "true" | "1" | "on" | "yes" | "y" => Ok(true),
-        "false" | "0" | "off" | "no" | "n" | "" | "none" => Ok(false),
-        _ => Err(GcloudError::CommandError {
-            command: ctx.command_dot_path.clone(),
-            message: format!(
-                "Invalid value for property [{section}/{name}]: The [{name}] value [{raw}] is not valid. Possible values: [true, 1, on, yes, y, false, 0, off, no, n, '', none] (case insensitive)."
-            ),
-        }),
-    }
+    ctx.config.get_validated_bool_for_command(
+        section,
+        name,
+        &ctx.flags,
+        default_val,
+        &ctx.command_dot_path,
+    )
 }
 
 fn resolve_gcloud_proxy_config(ctx: &RuntimeContext) -> Result<Option<ProxyConfig>> {
+    let cmd_err = |message: String| GcloudError::CommandError {
+        command: ctx.command_dot_path.clone(),
+        message,
+    };
     // Upstream `proxy_config.py:37-49` + `http_proxy_types.py:IsProxyConfigured`:
     // do NOT trim whitespace-only `proxy/address` to None — `"   "` is truthy and MUST
     // trigger partial-proxy validation failure rather than silently bypassing.
@@ -1968,41 +1997,40 @@ fn resolve_gcloud_proxy_config(ctx: &RuntimeContext) -> Result<Option<ProxyConfi
             "http" | "http_no_tunnel" | "socks4" | "socks5"
         )
     {
-        return Err(GcloudError::Message(format!(
+        return Err(cmd_err(format!(
             "Invalid value for property [proxy/type]: [{ptype}] is not one of ['http', 'http_no_tunnel', 'socks4', 'socks5']."
         )));
     }
-    let parsed_port = if let Some(ref port_str) = proxy_port_raw {
+    let parsed_port_i64 = if let Some(ref port_str) = proxy_port_raw {
         let p_i64 = gcloud_core::parse_py_int(port_str).ok_or_else(|| {
-            GcloudError::Message(format!(
-                "The property [proxy/port] must have an integer value: [{port_str}]."
+            cmd_err(format!(
+                "The property [proxy/port] must have an integer value: [{port_str}]"
             ))
         })?;
         // Upstream `proxy_config.py` + `http_proxy_types.py:IsProxyConfigured`:
         // `proxy/port = 0` is falsy (treated as unset when checking proxy completeness).
-        if p_i64 == 0 {
-            None
-        } else if (1..=65535).contains(&p_i64) {
-            Some(p_i64 as u16)
-        } else {
-            return Err(GcloudError::Message(format!(
-                "The property [proxy/port] must have an integer value: [{port_str}]."
-            )));
-        }
+        if p_i64 == 0 { None } else { Some(p_i64) }
     } else {
         None
     };
 
-    if proxy_addr.is_some() || parsed_port.is_some() || proxy_type_raw.is_some() {
+    if proxy_addr.is_some() || parsed_port_i64.is_some() || proxy_type_raw.is_some() {
         // Match upstream http_proxy.py: require all three of proxy/type, proxy/address, proxy/port
-        // (fail closed instead of silently falling back to direct/env connections).
-        let (Some(ptype), Some(addr), Some(port)) =
-            (proxy_type_raw.as_deref(), proxy_addr, parsed_port)
+        // BEFORE checking port range (fail closed instead of silently falling back to direct/env).
+        let (Some(ptype), Some(addr), Some(port_i64)) =
+            (proxy_type_raw.as_deref(), proxy_addr, parsed_port_i64)
         else {
-            return Err(GcloudError::Message(
-                "Please set all or none of the following properties: proxy/type, proxy/address and proxy/port."
+            return Err(cmd_err(
+                "Please set all or none of the following properties: proxy/type, proxy/address and proxy/port"
                     .into(),
             ));
+        };
+        let port = if (1..=65535).contains(&port_i64) {
+            port_i64 as u16
+        } else {
+            return Err(cmd_err(format!(
+                "The property [proxy/port] must have a valid port value (1-65535): [{port_i64}]"
+            )));
         };
         let rdns = parse_strict_bool_prop(ctx, "proxy", "rdns", true)?;
         let scheme = match ptype {

@@ -2317,14 +2317,7 @@ fn execute_bq(
             let label_vals = bq_flag_all_vals(args, "--label", &mk_value_flags);
             let mut labels_map = serde_json::Map::new();
             for lv in label_vals {
-                let (k, v) = lv.split_once(':').or_else(|| lv.split_once('=')).ok_or_else(|| {
-                    gcloud_core::GcloudError::InvalidArgument {
-                        command: "bq.mk".into(),
-                        flag: "--label".into(),
-                        message: format!("Invalid label '{lv}': expected key:value."),
-                    }
-                })?;
-                labels_map.insert(k.trim().to_string(), json!(v.trim()));
+                parse_bq_label_entry(lv, "bq.mk", "--label", &mut labels_map)?;
             }
             let schema_arg =
                 bq_flag_val(args, &["--schema"], &mk_value_flags).or_else(|| pos.get(1).copied());
@@ -2545,8 +2538,16 @@ fn execute_bq(
                 "--table",
                 "-d",
                 "--dataset",
+                "-m",
+                "--model",
+                "--routine",
             ];
-            validate_bq_subcmd_flags(args, &rm_value_flags, &rm_bool_flags, &['r', 'f', 't', 'd'])?;
+            validate_bq_subcmd_flags(
+                args,
+                &rm_value_flags,
+                &rm_bool_flags,
+                &['r', 'f', 't', 'd', 'm'],
+            )?;
             let recursive = bq_bool_flag(args, &["-r", "--recursive"], &rm_value_flags)?
                 .unwrap_or(false);
             let rm_force =
@@ -2555,9 +2556,17 @@ fn execute_bq(
                 bq_bool_flag(args, &["-t", "--table"], &rm_value_flags)?.unwrap_or(false);
             let want_dataset =
                 bq_bool_flag(args, &["-d", "--dataset"], &rm_value_flags)?.unwrap_or(false);
-            if want_table && want_dataset {
+            let want_model =
+                bq_bool_flag(args, &["-m", "--model"], &rm_value_flags)?.unwrap_or(false);
+            let want_routine =
+                bq_bool_flag(args, &["--routine"], &rm_value_flags)?.unwrap_or(false);
+            let type_flag_count = [want_table, want_dataset, want_model, want_routine]
+                .into_iter()
+                .filter(|&b| b)
+                .count();
+            if type_flag_count > 1 {
                 return Err(gcloud_core::GcloudError::Message(
-                    "Cannot specify both --table (-t) and --dataset (-d).".into(),
+                    "Cannot specify more than one of --table (-t), --dataset (-d), --model (-m), and --routine.".into(),
                 ));
             }
             let pos = bq_positionals(args, &rm_value_flags);
@@ -2586,8 +2595,8 @@ fn execute_bq(
                     });
                 }
                 let (target_proj, res) = split_bq_project_resource(raw, &proj);
-                let is_table = res.contains('.');
-                if want_table && !is_table {
+                let has_dot = res.contains('.');
+                if want_table && !has_dot {
                     return Err(gcloud_core::GcloudError::InvalidArgument {
                         command: "bq.rm".into(),
                         flag: "--table".into(),
@@ -2596,7 +2605,25 @@ fn execute_bq(
                         ),
                     });
                 }
-                if want_dataset && is_table {
+                if want_model && !has_dot {
+                    return Err(gcloud_core::GcloudError::InvalidArgument {
+                        command: "bq.rm".into(),
+                        flag: "--model".into(),
+                        message: format!(
+                            "Expected DATASET.MODEL for --model (-m), got '{raw}'."
+                        ),
+                    });
+                }
+                if want_routine && !has_dot {
+                    return Err(gcloud_core::GcloudError::InvalidArgument {
+                        command: "bq.rm".into(),
+                        flag: "--routine".into(),
+                        message: format!(
+                            "Expected DATASET.ROUTINE for --routine, got '{raw}'."
+                        ),
+                    });
+                }
+                if want_dataset && has_dot {
                     return Err(gcloud_core::GcloudError::InvalidArgument {
                         command: "bq.rm".into(),
                         flag: "--dataset".into(),
@@ -2605,20 +2632,37 @@ fn execute_bq(
                         ),
                     });
                 }
-                if recursive && is_table {
+                if recursive && (has_dot || want_model || want_routine) {
                     return Err(gcloud_core::GcloudError::InvalidArgument {
                         command: "bq.rm".into(),
                         flag: "--recursive".into(),
                         message: format!(
-                            "Cannot specify --recursive (-r) when deleting a table ('{raw}')."
+                            "Cannot specify --recursive (-r) when deleting a table, model, or routine ('{raw}')."
                         ),
                     });
                 }
                 let enc_proj = encode_bq_seg(target_proj, "bq.rm", "PROJECT_ID")?;
-                let url = if let Some((ds, tbl)) = res.split_once('.') {
+                let (url, kind) = if let Some((ds, child)) = res.split_once('.') {
                     let enc_ds = encode_bq_seg(ds, "bq.rm", "DATASET")?;
-                    let enc_tbl = encode_bq_seg(tbl, "bq.rm", "TABLE")?;
-                    format!("{base}bigquery/v2/projects/{enc_proj}/datasets/{enc_ds}/tables/{enc_tbl}?alt=json")
+                    if want_model {
+                        let enc_m = encode_bq_seg(child, "bq.rm", "MODEL")?;
+                        (
+                            format!("{base}bigquery/v2/projects/{enc_proj}/datasets/{enc_ds}/models/{enc_m}?alt=json"),
+                            "model",
+                        )
+                    } else if want_routine {
+                        let enc_r = encode_bq_seg(child, "bq.rm", "ROUTINE")?;
+                        (
+                            format!("{base}bigquery/v2/projects/{enc_proj}/datasets/{enc_ds}/routines/{enc_r}?alt=json"),
+                            "routine",
+                        )
+                    } else {
+                        let enc_tbl = encode_bq_seg(child, "bq.rm", "TABLE")?;
+                        (
+                            format!("{base}bigquery/v2/projects/{enc_proj}/datasets/{enc_ds}/tables/{enc_tbl}?alt=json"),
+                            "table",
+                        )
+                    }
                 } else {
                     let enc_ds = encode_bq_seg(res, "bq.rm", "DATASET")?;
                     let mut q = vec![("alt", "json")];
@@ -2626,13 +2670,15 @@ fn execute_bq(
                         q.push(("deleteContents", "true"));
                     }
                     let qs = build_query_string(&q);
-                    format!("{base}bigquery/v2/projects/{enc_proj}/datasets/{enc_ds}?{qs}")
+                    (
+                        format!("{base}bigquery/v2/projects/{enc_proj}/datasets/{enc_ds}?{qs}"),
+                        "dataset",
+                    )
                 };
                 // R25-S4-8: Upstream `bq rm` prompts `(y/N)` unless `-f`/`--force` is specified,
                 // skipping DELETE and exiting 0 when the user declines (or stdin is empty).
                 if !rm_force {
                     use std::io::Write;
-                    let kind = if is_table { "table" } else { "dataset" };
                     eprint!("rm: remove {kind} '{target_proj}:{res}'? (y/N) ");
                     let _ = std::io::stderr().flush();
                     let mut answer = String::new();
@@ -2888,9 +2934,7 @@ fn execute_bq(
             if !labels_raw.is_empty() {
                 let mut lmap = serde_json::Map::new();
                 for lr in labels_raw {
-                    if let Some((k, v)) = lr.split_once(':') {
-                        lmap.insert(k.to_string(), json!(v));
-                    }
+                    parse_bq_label_entry(lr, "bq.query", "--label", &mut lmap)?;
                 }
                 if !lmap.is_empty() {
                     cfg_obj.insert("labels".into(), Value::Object(lmap));
@@ -3103,74 +3147,7 @@ fn execute_bq(
                         .collect()
                 })
                 .unwrap_or_default();
-            let csv_cols = col_names.join(",");
-            let explicit_fmt = ctx
-                .flags
-                .format
-                .as_deref()
-                .map(|s| s.trim().to_ascii_lowercase())
-                .filter(|s| !s.is_empty());
-            if matches!(explicit_fmt.as_deref(), None | Some("pretty")) {
-                return Ok(render_bq_pretty_table(&col_names, &col_types, &rows));
-            }
-            if explicit_fmt.as_deref() == Some("none") {
-                return Ok(String::new());
-            }
-            if explicit_fmt.as_deref() == Some("json") {
-                let sorted: Vec<Value> = rows.iter().map(gcloud_format::sort_json_keys).collect();
-                return Ok(format!(
-                    "{}\n",
-                    serde_json::to_string(&sorted).unwrap_or_else(|_| "[]".into())
-                ));
-            }
-            if explicit_fmt.as_deref() == Some("prettyjson") {
-                let sorted: Vec<Value> = rows.iter().map(gcloud_format::sort_json_keys).collect();
-                return Ok(format!(
-                    "{}\n",
-                    serde_json::to_string_pretty(&sorted).unwrap_or_else(|_| "[]".into())
-                ));
-            }
-            if explicit_fmt.as_deref() == Some("sparse") {
-                let hdrs: Vec<&str> = col_names.iter().map(|s| s.as_str()).collect();
-                let srows: Vec<Vec<String>> = rows
-                    .iter()
-                    .map(|r| {
-                        col_names
-                            .iter()
-                            .map(|c| match r.get(c) {
-                                None | Some(Value::Null) => "NULL".to_string(),
-                                Some(Value::String(s)) => s.clone(),
-                                Some(other) => other.to_string(),
-                            })
-                            .collect()
-                    })
-                    .collect();
-                return Ok(render_bq_sparse_table_with_types(&hdrs, &col_types, &srows));
-            }
-            if explicit_fmt.as_deref() == Some("csv")
-                && let Some(fields) = val.pointer("/schema/fields").and_then(|f| f.as_array())
-            {
-                for f in fields {
-                    let mode = f.get("mode").and_then(|v| v.as_str()).unwrap_or("");
-                    let ftype = f.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                    if mode.eq_ignore_ascii_case("REPEATED")
-                        || ftype.eq_ignore_ascii_case("RECORD")
-                        || ftype.eq_ignore_ascii_case("STRUCT")
-                    {
-                        let fname = f.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                        return Err(gcloud_core::GcloudError::Message(format!(
-                            "Error printing table: Cannot print repeated/record field \"{fname}\" in CSV format."
-                        )));
-                    }
-                }
-            }
-            let table_spec = if col_names.is_empty() {
-                "table".to_string()
-            } else {
-                format!("table({})", col_names.join(", "))
-            };
-            let opts = bq_display_options(ctx, &table_spec, &csv_cols, "json");
-            Ok(format_list(rows, &opts))
+            render_bq_rows_output(ctx, &val, &col_names, &col_types, rows)
         }
         "head" => {
             let head_value_flags = [
@@ -3348,40 +3325,7 @@ fn execute_bq(
                         .collect()
                 })
                 .unwrap_or_default();
-            let explicit_fmt = ctx
-                .flags
-                .format
-                .as_deref()
-                .map(|s| s.trim().to_ascii_lowercase())
-                .filter(|s| !s.is_empty());
-            match explicit_fmt.as_deref() {
-                None | Some("pretty") => Ok(render_bq_pretty_table(&col_names, &col_types, &rows)),
-                Some("none") => Ok(String::new()),
-                Some("json") => {
-                    let sorted: Vec<Value> = rows.iter().map(gcloud_format::sort_json_keys).collect();
-                    Ok(format!(
-                        "{}\n",
-                        serde_json::to_string(&sorted).unwrap_or_else(|_| "[]".into())
-                    ))
-                }
-                Some("prettyjson") => {
-                    let sorted: Vec<Value> = rows.iter().map(gcloud_format::sort_json_keys).collect();
-                    Ok(format!(
-                        "{}\n",
-                        serde_json::to_string_pretty(&sorted).unwrap_or_else(|_| "[]".into())
-                    ))
-                }
-                _ => {
-                    let csv_cols = col_names.join(",");
-                    let table_spec = if col_names.is_empty() {
-                        "table".to_string()
-                    } else {
-                        format!("table({})", col_names.join(", "))
-                    };
-                    let opts = bq_display_options(ctx, &table_spec, &csv_cols, "json");
-                    Ok(format_list(rows, &opts))
-                }
-            }
+            render_bq_rows_output(ctx, &data_val, &col_names, &col_types, rows)
         }
         "cp" => {
             let cp_value_flags = ["--location", "--project_id", "--format"];
@@ -3394,7 +3338,7 @@ fn execute_bq(
                 "--append_table",
             ];
             validate_bq_subcmd_flags(args, &cp_value_flags, &cp_bool_flags, &['f', 'n', 'a'])?;
-            let _force = bq_bool_flag(args, &["-f", "--force"], &cp_value_flags)?.unwrap_or(false);
+            let force = bq_bool_flag(args, &["-f", "--force"], &cp_value_flags)?.unwrap_or(false);
             let no_clobber =
                 bq_bool_flag(args, &["-n", "--no_clobber"], &cp_value_flags)?.unwrap_or(false);
             let append =
@@ -3440,6 +3384,42 @@ fn execute_bq(
             let http = HttpClient::from_context(ctx)?;
             let tok = AuthManager::get_access_token(ctx, &http)?;
             let base = resolve_bq_base(ctx, api_override);
+            let dst_proj = dst.get("projectId").and_then(|v| v.as_str()).unwrap_or(&proj);
+            let dst_ds = dst.get("datasetId").and_then(|v| v.as_str()).unwrap_or("");
+            let dst_tbl = dst.get("tableId").and_then(|v| v.as_str()).unwrap_or("");
+            let dst_ref_str = format!("{dst_proj}:{dst_ds}.{dst_tbl}");
+            let src_ref_str = srcs
+                .iter()
+                .map(|s| {
+                    format!(
+                        "{}:{}.{}",
+                        s.get("projectId").and_then(|v| v.as_str()).unwrap_or(&proj),
+                        s.get("datasetId").and_then(|v| v.as_str()).unwrap_or(""),
+                        s.get("tableId").and_then(|v| v.as_str()).unwrap_or("")
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            if !force && !append && !no_clobber && !ctx.flags.quiet {
+                let enc_dp = encode_bq_seg(dst_proj, "bq.cp", "PROJECT_ID")?;
+                let enc_dd = encode_bq_seg(dst_ds, "bq.cp", "DATASET")?;
+                let enc_dt = encode_bq_seg(dst_tbl, "bq.cp", "TABLE")?;
+                let check_url = format!(
+                    "{base}bigquery/v2/projects/{enc_dp}/datasets/{enc_dd}/tables/{enc_dt}?alt=json"
+                );
+                if let Ok(chk) = http.api_request(ctx, "GET", &check_url, Some(&tok), None, None)
+                    && chk.is_success()
+                {
+                    use std::io::Write;
+                    eprint!("cp: Table {dst_ref_str} already exists. Replace the table? [y/N]: ");
+                    let _ = std::io::stderr().flush();
+                    let mut answer = String::new();
+                    let _ = std::io::stdin().read_line(&mut answer);
+                    if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+                        return Ok(String::new());
+                    }
+                }
+            }
             let enc_proj = encode_bq_seg(&proj, "bq.cp", "PROJECT_ID")?;
             let mut job_ref = serde_json::Map::new();
             job_ref.insert("projectId".into(), json!(proj));
@@ -3461,12 +3441,13 @@ fn execute_bq(
             if !resp.is_success() {
                 return Err(format_api_error("bq.cp", &resp));
             }
-            let val = resp.json()?;
+            let mut val = resp.json()?;
             check_bq_job_errors(&val)?;
             let jid = val
                 .pointer("/jobReference/jobId")
                 .and_then(|v| v.as_str())
-                .unwrap_or("");
+                .unwrap_or("")
+                .to_string();
             if !synchronous_mode {
                 return Ok(format_bq_job_output(
                     ctx,
@@ -3477,14 +3458,20 @@ fn execute_bq(
             if !jid.is_empty()
                 && val.pointer("/status/state").and_then(|v| v.as_str()) != Some("DONE")
             {
-                poll_bq_job_done(ctx, &http, &tok, &base, &proj, jid, loc, "bq.cp")?;
+                val = poll_bq_job_done(ctx, &http, &tok, &base, &proj, &jid, loc, "bq.cp", None)?;
             }
-            Ok(String::new())
+            Ok(format_bq_job_output(
+                ctx,
+                &val,
+                format!("Table '{src_ref_str}' successfully copied to '{dst_ref_str}'\n"),
+            ))
         }
         "update" => {
             let upd_value_flags = [
                 "--description",
                 "--expiration",
+                "--default_table_expiration",
+                "--default_partition_expiration",
                 "--schema",
                 "--set_label",
                 "--clear_label",
@@ -3516,25 +3503,67 @@ fn execute_bq(
                 body.insert("description".into(), json!(desc));
             }
             if let Some(exp) = bq_flag_val(args, &["--expiration"], &upd_value_flags) {
-                let secs: i64 = exp.parse().map_err(|_| {
+                if !is_table {
+                    return Err(gcloud_core::GcloudError::Message(
+                        "Cannot specify --expiration with a dataset.".into(),
+                    ));
+                }
+                let secs: i64 = exp.trim().parse().ok().filter(|&n| n >= 0).ok_or_else(|| {
                     gcloud_core::GcloudError::InvalidArgument {
                         command: "bq.update".into(),
                         flag: "--expiration".into(),
                         message: format!("Invalid --expiration value: '{exp}'"),
                     }
                 })?;
+                if secs == 0 {
+                    body.insert("expirationTime".into(), Value::Null);
+                } else {
+                    let exp_ms = chrono::Utc::now().timestamp_millis() + secs * 1000;
+                    body.insert("expirationTime".into(), json!(exp_ms.to_string()));
+                }
+            }
+            if let Some(dte) = bq_flag_val(args, &["--default_table_expiration"], &upd_value_flags) {
                 if is_table {
-                    if secs == 0 {
-                        body.insert("expirationTime".into(), Value::Null);
-                    } else {
-                        let exp_ms = chrono::Utc::now().timestamp_millis() + secs * 1000;
-                        body.insert("expirationTime".into(), json!(exp_ms.to_string()));
+                    return Err(gcloud_core::GcloudError::Message(
+                        "Cannot specify --default_table_expiration with a table.".into(),
+                    ));
+                }
+                let secs: i64 = dte.trim().parse().ok().filter(|&n| n >= 0).ok_or_else(|| {
+                    gcloud_core::GcloudError::InvalidArgument {
+                        command: "bq.update".into(),
+                        flag: "--default_table_expiration".into(),
+                        message: format!("Invalid --default_table_expiration value: '{dte}'"),
                     }
-                } else if secs == 0 {
+                })?;
+                if secs == 0 {
                     body.insert("defaultTableExpirationMs".into(), Value::Null);
                 } else {
                     body.insert(
                         "defaultTableExpirationMs".into(),
+                        json!((secs * 1000).to_string()),
+                    );
+                }
+            }
+            if let Some(dpe) =
+                bq_flag_val(args, &["--default_partition_expiration"], &upd_value_flags)
+            {
+                if is_table {
+                    return Err(gcloud_core::GcloudError::Message(
+                        "Cannot specify --default_partition_expiration with a table.".into(),
+                    ));
+                }
+                let secs: i64 = dpe.trim().parse().ok().filter(|&n| n >= 0).ok_or_else(|| {
+                    gcloud_core::GcloudError::InvalidArgument {
+                        command: "bq.update".into(),
+                        flag: "--default_partition_expiration".into(),
+                        message: format!("Invalid --default_partition_expiration value: '{dpe}'"),
+                    }
+                })?;
+                if secs == 0 {
+                    body.insert("defaultPartitionExpirationMs".into(), Value::Null);
+                } else {
+                    body.insert(
+                        "defaultPartitionExpirationMs".into(),
                         json!((secs * 1000).to_string()),
                     );
                 }
@@ -3548,13 +3577,14 @@ fn execute_bq(
                 let a_cow = norm_bq_long_tok(&args[i_arg]);
                 let a = a_cow.as_ref();
                 if let Some(v) = a.strip_prefix("--set_label=") {
-                    if let Some((k, lv)) = v.split_once(':') {
-                        labels_map.insert(k.to_string(), json!(lv));
-                    }
+                    parse_bq_label_entry(v, "bq.update", "--set_label", &mut labels_map)?;
                 } else if a == "--set_label" && i_arg + 1 < args.len() {
-                    if let Some((k, lv)) = args[i_arg + 1].split_once(':') {
-                        labels_map.insert(k.to_string(), json!(lv));
-                    }
+                    parse_bq_label_entry(
+                        &args[i_arg + 1],
+                        "bq.update",
+                        "--set_label",
+                        &mut labels_map,
+                    )?;
                     i_arg += 1;
                 } else if let Some(k) = a.strip_prefix("--clear_label=") {
                     labels_map.insert(k.to_string(), Value::Null);
@@ -3711,7 +3741,7 @@ fn execute_bq(
             if !jid.is_empty()
                 && val.pointer("/status/state").and_then(|v| v.as_str()) != Some("DONE")
             {
-                poll_bq_job_done(ctx, &http, &tok, &base, &proj, jid, loc, "bq.load")?;
+                poll_bq_job_done(ctx, &http, &tok, &base, &proj, jid, loc, "bq.load", None)?;
             }
             Ok(String::new())
         }
@@ -3802,7 +3832,7 @@ fn execute_bq(
             if !jid.is_empty()
                 && val.pointer("/status/state").and_then(|v| v.as_str()) != Some("DONE")
             {
-                poll_bq_job_done(ctx, &http, &tok, &base, &proj, jid, loc, "bq.extract")?;
+                poll_bq_job_done(ctx, &http, &tok, &base, &proj, jid, loc, "bq.extract", None)?;
             }
             Ok(String::new())
         }
@@ -3852,16 +3882,18 @@ fn execute_bq(
             let raw_job = pos.first().copied().ok_or_else(|| {
                 gcloud_core::GcloudError::Message("Must specify a job_id to wait for.".into())
             })?;
-            if let Some(&secs_raw) = pos.get(1) {
-                match secs_raw.trim().parse::<i64>() {
-                    Ok(n) if n >= 0 => {}
-                    _ => {
+            let max_wait_secs: Option<u64> = if let Some(&secs_raw) = pos.get(1) {
+                match secs_raw.trim().parse::<u64>() {
+                    Ok(n) => Some(n),
+                    Err(_) => {
                         return Err(gcloud_core::GcloudError::Message(format!(
                             "Invalid wait time: {secs_raw}"
                         )));
                     }
                 }
-            }
+            } else {
+                None
+            };
             let default_proj = if raw_job.contains(':') {
                 String::new()
             } else {
@@ -3876,14 +3908,132 @@ fn execute_bq(
             let http = HttpClient::from_context(ctx)?;
             let tok = AuthManager::get_access_token(ctx, &http)?;
             let base = resolve_bq_base(ctx, api_override);
-            let done_val =
-                poll_bq_job_done(ctx, &http, &tok, &base, target_proj, jid, loc, "bq.wait")?;
+            let done_val = poll_bq_job_done(
+                ctx,
+                &http,
+                &tok,
+                &base,
+                target_proj,
+                jid,
+                loc,
+                "bq.wait",
+                max_wait_secs,
+            )?;
             Ok(format_bq_show_output(ctx, &done_val))
         }
         other => Err(gcloud_core::GcloudError::Message(format!(
             "Unknown bq command: {other}"
         ))),
     }
+}
+
+fn parse_bq_label_entry(
+    raw: &str,
+    cmd: &str,
+    flag: &str,
+    map: &mut serde_json::Map<String, Value>,
+) -> gcloud_core::Result<()> {
+    let (k_raw, v_raw) = match raw.split_once(':') {
+        Some((k, v)) => (k, v),
+        None => (raw, ""),
+    };
+    let k = k_raw.trim();
+    let v = v_raw.trim();
+    if k.is_empty() {
+        return Err(gcloud_core::GcloudError::InvalidArgument {
+            command: cmd.into(),
+            flag: flag.into(),
+            message: format!("Invalid label '{raw}': label key cannot be empty."),
+        });
+    }
+    if map.contains_key(k) {
+        return Err(gcloud_core::GcloudError::InvalidArgument {
+            command: cmd.into(),
+            flag: flag.into(),
+            message: format!("Duplicate label key '{k}'."),
+        });
+    }
+    map.insert(k.to_string(), json!(v));
+    Ok(())
+}
+
+fn render_bq_rows_output(
+    ctx: &RuntimeContext,
+    schema_val: &Value,
+    col_names: &[String],
+    col_types: &[String],
+    rows: Vec<Value>,
+) -> gcloud_core::Result<String> {
+    let csv_cols = col_names.join(",");
+    let explicit_fmt = ctx
+        .flags
+        .format
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    if matches!(explicit_fmt.as_deref(), None | Some("pretty")) {
+        return Ok(render_bq_pretty_table(col_names, col_types, &rows));
+    }
+    if explicit_fmt.as_deref() == Some("none") {
+        return Ok(String::new());
+    }
+    if explicit_fmt.as_deref() == Some("json") {
+        let sorted: Vec<Value> = rows.iter().map(gcloud_format::sort_json_keys).collect();
+        return Ok(format!(
+            "{}\n",
+            serde_json::to_string(&sorted).unwrap_or_else(|_| "[]".into())
+        ));
+    }
+    if explicit_fmt.as_deref() == Some("prettyjson") {
+        let sorted: Vec<Value> = rows.iter().map(gcloud_format::sort_json_keys).collect();
+        return Ok(format!(
+            "{}\n",
+            serde_json::to_string_pretty(&sorted).unwrap_or_else(|_| "[]".into())
+        ));
+    }
+    if explicit_fmt.as_deref() == Some("sparse") {
+        let hdrs: Vec<&str> = col_names.iter().map(|s| s.as_str()).collect();
+        let srows: Vec<Vec<String>> = rows
+            .iter()
+            .map(|r| {
+                col_names
+                    .iter()
+                    .map(|c| match r.get(c) {
+                        None | Some(Value::Null) => "NULL".to_string(),
+                        Some(Value::String(s)) => s.clone(),
+                        Some(other) => other.to_string(),
+                    })
+                    .collect()
+            })
+            .collect();
+        return Ok(render_bq_sparse_table_with_types(&hdrs, col_types, &srows));
+    }
+    if explicit_fmt.as_deref() == Some("csv")
+        && let Some(fields) = schema_val
+            .pointer("/schema/fields")
+            .and_then(|f| f.as_array())
+    {
+        for f in fields {
+            let mode = f.get("mode").and_then(|v| v.as_str()).unwrap_or("");
+            let ftype = f.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            if mode.eq_ignore_ascii_case("REPEATED")
+                || ftype.eq_ignore_ascii_case("RECORD")
+                || ftype.eq_ignore_ascii_case("STRUCT")
+            {
+                let fname = f.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                return Err(gcloud_core::GcloudError::Message(format!(
+                    "Error printing table: Cannot print repeated/record field \"{fname}\" in CSV format."
+                )));
+            }
+        }
+    }
+    let table_spec = if col_names.is_empty() {
+        "table".to_string()
+    } else {
+        format!("table({})", col_names.join(", "))
+    };
+    let opts = bq_display_options(ctx, &table_spec, &csv_cols, "json");
+    Ok(format_list(rows, &opts))
 }
 
 fn format_bq_job_output(ctx: &RuntimeContext, val: &Value, fallback: String) -> String {
@@ -3923,6 +4073,7 @@ fn poll_bq_job_done(
     job_id: &str,
     location: Option<&str>,
     cmd: &str,
+    max_wait_secs: Option<u64>,
 ) -> gcloud_core::Result<Value> {
     let enc_proj = encode_bq_seg(project, cmd, "PROJECT_ID")?;
     let enc_jid = encode_bq_seg(job_id, cmd, "JOB_ID")?;
@@ -3934,9 +4085,23 @@ fn poll_bq_job_done(
         "{base}bigquery/v2/projects/{enc_proj}/jobs/{enc_jid}?{}",
         build_query_string(&q)
     );
+    let start = std::time::Instant::now();
+    let max_dur = max_wait_secs.map(std::time::Duration::from_secs);
+    let mut last_state = "UNKNOWN".to_string();
     for attempt in 0..120 {
         if attempt > 0 {
-            std::thread::sleep(std::time::Duration::from_millis(250));
+            let step = std::time::Duration::from_millis(250);
+            if let Some(limit) = max_dur {
+                let elapsed = start.elapsed();
+                if elapsed >= limit {
+                    return Err(gcloud_core::GcloudError::Message(format!(
+                        "\nWait timed out. Operation not finished, in state {last_state}"
+                    )));
+                }
+                std::thread::sleep((limit - elapsed).min(step));
+            } else {
+                std::thread::sleep(step);
+            }
         }
         let resp = http.api_request(ctx, "GET", &url, Some(tok), None, None)?;
         if !resp.is_success() {
@@ -3944,8 +4109,20 @@ fn poll_bq_job_done(
         }
         let val = resp.json()?;
         check_bq_job_errors(&val)?;
-        if val.pointer("/status/state").and_then(|v| v.as_str()) == Some("DONE") {
+        let state = val
+            .pointer("/status/state")
+            .and_then(|v| v.as_str())
+            .unwrap_or("UNKNOWN");
+        if state == "DONE" {
             return Ok(val);
+        }
+        last_state = state.to_string();
+        if let Some(limit) = max_dur
+            && (limit.is_zero() || start.elapsed() >= limit)
+        {
+            return Err(gcloud_core::GcloudError::Message(format!(
+                "\nWait timed out. Operation not finished, in state {last_state}"
+            )));
         }
     }
     Err(gcloud_core::GcloudError::CommandError {

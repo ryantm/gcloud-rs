@@ -87,44 +87,7 @@ pub fn dispatch_run(
                 }
             }
             if ctx.flags.uri {
-                let resolved_base = ctx.resolve_api_base_url("run", &base);
-                for item in &mut items {
-                    let has_uri = item.get("uri").is_some();
-                    let sl_opt = item
-                        .pointer("/metadata/selfLink")
-                        .and_then(|v| v.as_str())
-                        .map(str::to_string);
-                    let loc = item
-                        .pointer("/metadata/labels/cloud.googleapis.com~1location")
-                        .and_then(|v| v.as_str())
-                        .map(str::to_string);
-                    if !has_uri
-                        && let Some(sl) = sl_opt
-                        && let Some(obj) = item.as_object_mut()
-                    {
-                        let sl_slash = if sl.starts_with('/') {
-                            sl
-                        } else {
-                            format!("/{sl}")
-                        };
-                        let synth_uri = if let Some((scheme, after_scheme)) =
-                            resolved_base.split_once("://")
-                        {
-                            let authority = after_scheme.split('/').next().unwrap_or(after_scheme);
-                            let reg_authority = if let Some(ref r) = loc
-                                && !authority.starts_with(&format!("{r}-"))
-                            {
-                                format!("{r}-{authority}")
-                            } else {
-                                authority.to_string()
-                            };
-                            format!("{scheme}://{reg_authority}{sl_slash}")
-                        } else {
-                            format!("{}{sl_slash}", resolved_base.trim_end_matches('/'))
-                        };
-                        obj.insert("uri".into(), json!(synth_uri));
-                    }
-                }
+                synthesize_run_knative_uris(ctx, &base, &mut items);
             }
             let default_fmt = if is_global {
                 "table(__ready_sym:label='', metadata.name:label=SERVICE, metadata.labels.'cloud.googleapis.com/location':label=REGION, status.url:label=URL, metadata.annotations.'serving.knative.dev/lastModifier':label='LAST DEPLOYED BY', __last_deployed_at:label='LAST DEPLOYED AT')"
@@ -224,6 +187,9 @@ pub fn dispatch_run(
                     }
                 }
             }
+            if ctx.flags.uri {
+                synthesize_run_knative_uris(ctx, &base, &mut items);
+            }
             let opts = make_display_options(
                 ctx,
                 "table(__ready_sym:label='', metadata.name:label=JOB, metadata.labels.'cloud.googleapis.com/location':label=REGION, __last_run_at:label='LAST RUN AT', __created_at:label=CREATED, metadata.annotations.'run.googleapis.com/creator':label='CREATED BY')",
@@ -231,6 +197,45 @@ pub fn dispatch_run(
             Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         _ => Ok(None),
+    }
+}
+
+fn synthesize_run_knative_uris(ctx: &RuntimeContext, base: &str, items: &mut [serde_json::Value]) {
+    let resolved_base = ctx.resolve_api_base_url("run", base);
+    for item in items {
+        let has_uri = item.get("uri").is_some();
+        let sl_opt = item
+            .pointer("/metadata/selfLink")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let loc = item
+            .pointer("/metadata/labels/cloud.googleapis.com~1location")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        if !has_uri
+            && let Some(sl) = sl_opt
+            && let Some(obj) = item.as_object_mut()
+        {
+            let sl_slash = if sl.starts_with('/') {
+                sl
+            } else {
+                format!("/{sl}")
+            };
+            let synth_uri = if let Some((scheme, after_scheme)) = resolved_base.split_once("://") {
+                let authority = after_scheme.split('/').next().unwrap_or(after_scheme);
+                let reg_authority = if let Some(ref r) = loc
+                    && !authority.starts_with(&format!("{r}-"))
+                {
+                    format!("{r}-{authority}")
+                } else {
+                    authority.to_string()
+                };
+                format!("{scheme}://{reg_authority}{sl_slash}")
+            } else {
+                format!("{}{sl_slash}", resolved_base.trim_end_matches('/'))
+            };
+            obj.insert("uri".into(), json!(synth_uri));
+        }
     }
 }
 
@@ -2346,7 +2351,6 @@ pub fn dispatch_builds(
                 let uri_base = builds_ctx.resolve_api_base_url("cloudbuild", BUILD_V1);
                 for item in &mut items {
                     if let Some(obj) = item.as_object_mut()
-                        && !obj.contains_key("uri")
                         && let Some(bid) = obj.get("id").and_then(|v| v.as_str())
                         && !bid.is_empty()
                     {
@@ -2354,6 +2358,8 @@ pub fn dispatch_builds(
                             .get("projectId")
                             .and_then(|v| v.as_str())
                             .unwrap_or(&project);
+                        // R29-S4-03: Override any generic `name`-derived URI with upstream
+                        // `cloudbuild.projects.builds` collection URI (`/v1/projects/{pid}/builds/{bid}`).
                         obj.insert(
                             "uri".into(),
                             json!(format!("{uri_base}v1/projects/{pid}/builds/{bid}")),

@@ -702,6 +702,22 @@ pub fn dispatch_dataproc(
             if let Some(cluster) = args.flag("cluster") {
                 q.push(("clusterName", cluster));
             }
+            if let Some(sf) = args.flag("state-filter") {
+                let matcher = match sf.to_ascii_lowercase().as_str() {
+                    "active" => "ACTIVE",
+                    "inactive" => "NON_ACTIVE",
+                    _ => {
+                        return Err(GcloudError::InvalidArgument {
+                            command: ctx.command_dot_path.clone(),
+                            flag: "--state-filter".into(),
+                            message: format!(
+                                "Invalid choice: '{sf}'. Expected one of: active, inactive."
+                            ),
+                        });
+                    }
+                };
+                q.push(("jobStateMatcher", matcher));
+            }
             let mut items = api_list_paginated(
                 ctx,
                 "dataproc",
@@ -885,6 +901,35 @@ pub fn dispatch_dataflow(
                         obj.insert("__type".into(), serde_json::json!(jtype));
                         obj.insert("__state".into(), serde_json::json!(state));
                         obj.insert("__created".into(), serde_json::json!(created));
+                    }
+                }
+            }
+            if ctx.flags.uri {
+                let df_base = ctx.try_resolve_api_base_url("dataflow", DATAFLOW_V1B3)?;
+                let df_trim = df_base.trim_end_matches('/');
+                let req_region = args.flag("region");
+                for item in &mut items {
+                    let jid = item
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    if !jid.is_empty() {
+                        let loc = item
+                            .get("location")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .or(req_region)
+                            .unwrap_or("us-central1")
+                            .to_string();
+                        if let Some(obj) = item.as_object_mut() {
+                            obj.insert(
+                                "uri".into(),
+                                serde_json::json!(format!(
+                                    "{df_trim}/v1b3/projects/{project}/locations/{loc}/jobs/{jid}"
+                                )),
+                            );
+                        }
                     }
                 }
             }

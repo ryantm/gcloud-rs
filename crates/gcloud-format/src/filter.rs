@@ -277,7 +277,7 @@ pub fn validate_filter(expr: &str) -> Result<(), String> {
     let mut prev_was_term = false;
     let mut scope_has_and: Vec<bool> = vec![false];
     let mut scope_has_or: Vec<bool> = vec![false];
-    for tok in &tokens {
+    for (idx, tok) in tokens.iter().enumerate() {
         match tok {
             Token::LParen => {
                 scope_has_and.push(false);
@@ -333,8 +333,14 @@ pub fn validate_filter(expr: &str) -> Result<(), String> {
                 }
                 prev_was_term = false;
             }
-            Token::Not | Token::DashNot => {
+            Token::Not => {
                 prev_was_term = false;
+            }
+            Token::DashNot => {
+                // Upstream `resource_filter.py`: bare `-` at EOI or before `)` is a no-op
+                // matching all items (not a missing-operand syntax error).
+                let next_is_end = matches!(tokens.get(idx + 1), None | Some(Token::RParen));
+                prev_was_term = next_is_end;
             }
             Token::Word(w) => {
                 if let Some((pos, op)) = find_operator_outside_quotes(w) {
@@ -344,10 +350,17 @@ pub fn validate_filter(expr: &str) -> Result<(), String> {
                         ));
                     }
                     let lhs_raw = &w[..pos];
-                    if has_empty_dotted_key_segment(lhs_raw) {
-                        return Err(format!(
-                            "Malformed dotted key name [{lhs_raw}] in filter [{trimmed}]."
-                        ));
+                    if has_empty_dotted_key_segment(lhs_raw)
+                        || lhs_raw.starts_with('?')
+                        || lhs_raw.split('.').any(|seg| {
+                            let s = seg.trim();
+                            !s.is_empty()
+                                && !s.starts_with('"')
+                                && !s.starts_with('\'')
+                                && s.starts_with('?')
+                        })
+                    {
+                        return Err(format!("Non-empty key name expected [{trimmed}]."));
                     }
                     crate::projection::validate_transform_calls_in_expr(lhs_raw)
                         .map_err(|e| format!("{e} in filter [{trimmed}]."))?;
@@ -371,7 +384,7 @@ pub fn validate_filter(expr: &str) -> Result<(), String> {
                     }
                     if matches!(op, "~" | "!~") {
                         let pat = unquote_unescape(rhs_raw);
-                        if let Err(e) = Regex::new(&pat) {
+                        if let Err(e) = compile_filter_regex(&pat) {
                             return Err(format!("Filter expression RE pattern [{pat}]: {e}"));
                         }
                     }
@@ -856,16 +869,12 @@ fn tokenize(input: &str) -> Vec<Token> {
                         || ends_with_dangling_operator(w)
             );
         if chars[i] == '-' && !prev_is_value_context && !last_was_dash_not {
-            if i + 1 < chars.len() {
-                out.push(Token::DashNot);
-                last_was_dash_not = true;
-                i += 1;
-                continue;
-            } else if out.is_empty() {
-                // Standalone bare `-` is a no-op filter in Python gcloud (matches all items).
-                i += 1;
-                continue;
-            }
+            // Upstream `resource_filter.py:261-308`: `-` ALWAYS acts as DashNot even at EOI
+            // or before `)`, where the inverted empty restriction evaluates to `!true == false`.
+            out.push(Token::DashNot);
+            last_was_dash_not = true;
+            i += 1;
+            continue;
         }
         last_was_dash_not = false;
         let mut word = String::new();
@@ -952,10 +961,13 @@ fn tokenize(input: &str) -> Vec<Token> {
                 i += 1;
             }
         }
+        let next_is_rparen = i < chars.len() && chars[i] == ')';
         match word.as_str() {
             "AND" => out.push(Token::And),
             "OR" => out.push(Token::Or),
-            "NOT" => out.push(Token::Not),
+            // Upstream `resource_filter.py:288-305`: `NOT` immediately followed by `)` (e.g. `(NOT)`)
+            // is a global restriction for `"NOT"`, NOT a prefix negation operator.
+            "NOT" if !next_is_rparen => out.push(Token::Not),
             _ => out.push(Token::Word(word)),
         }
     }
@@ -1015,6 +1027,10 @@ fn eval_not(res: &Value, tokens: &[Token], pos: &mut usize, depth: usize) -> boo
 fn eval_dash_not(res: &Value, tokens: &[Token], pos: &mut usize, depth: usize) -> bool {
     if *pos < tokens.len() && tokens[*pos] == Token::DashNot {
         *pos += 1;
+        if *pos >= tokens.len() || tokens[*pos] == Token::RParen {
+            // Upstream `resource_filter.py`: bare `-` at EOI or before `)` is a no-op (True).
+            return true;
+        }
         return !eval_atom(res, tokens, pos, depth);
     }
     eval_atom(res, tokens, pos, depth)
@@ -1259,21 +1275,77 @@ fn eval_comparison(res: &Value, path: &str, op: &str, rhs: &str) -> bool {
 
     let rhs_is_bool_const =
         rhs.trim().eq_ignore_ascii_case("true") || rhs.trim().eq_ignore_ascii_case("false");
-    match op {
-        "=" => values.iter().any(matches_eq_with_scope),
-        "!=" => values.iter().any(|v| {
-            // Upstream `resource_expr.py:581-596`: when `operand.numeric_constant` is True
-            // (`true`/`false`), numeric match `False` falls through to string comparison so
-            // `"1" != true` evaluates `not _WordMatch("1", "true")` -> `True`, while real
-            // `bool` `true` stays `False`.
-            if rhs_is_bool_const && let Value::String(s) = v {
-                let norm_rhs = normalize_for_search_impl(rhs, false);
-                return !(s == rhs || normalize_for_search(s) == norm_rhs);
+    let check_dt_norm_for_op = |op_name: &str| -> Result<bool, ()> {
+        if !allow_dt_norm || !DT_NORM_ACTIVE.with(|a| a.get()) {
+            return Ok(false);
+        }
+        let mut saw_dt = false;
+        for v in &values {
+            if let Value::String(s) = v
+                && parse_filter_resource_datetime(s).is_some()
+            {
+                saw_dt = true;
+                break;
             }
-            !matches_eq_with_scope(v)
-        }),
+        }
+        if saw_dt {
+            DT_NORM_KEYS.with(|c| {
+                c.borrow_mut().insert(path.to_string());
+            });
+        }
+        let key_is_dt = DT_NORM_KEYS.with(|c| c.borrow().contains(path));
+        if !key_is_dt {
+            return Ok(false);
+        }
+        if parse_filter_datetime(rhs).is_none() {
+            crate::projection::record_transform_error(
+                false,
+                format!("Unknown string format: {rhs}"),
+            );
+            return Err(());
+        }
+        if matches!(op_name, "=" | "!=" | "<" | "<=" | ">" | ">=") {
+            for v in &values {
+                if let Value::String(s) = v
+                    && !s.is_empty()
+                    && parse_filter_resource_datetime(s).is_none()
+                    && parse_filter_datetime(s).is_none()
+                {
+                    crate::projection::record_transform_error(
+                        false,
+                        format!("Unknown string format: {s}"),
+                    );
+                    return Err(());
+                }
+            }
+        }
+        Ok(true)
+    };
+    match op {
+        "=" => {
+            if check_dt_norm_for_op("=").is_err() {
+                return false;
+            }
+            values.iter().any(matches_eq_with_scope)
+        }
+        "!=" => {
+            if check_dt_norm_for_op("!=").is_err() {
+                return false;
+            }
+            values.iter().any(|v| {
+                // Upstream `resource_expr.py:581-596`: when `operand.numeric_constant` is True
+                // (`true`/`false`), numeric match `False` falls through to string comparison so
+                // `"1" != true` evaluates `not _WordMatch("1", "true")` -> `True`, while real
+                // `bool` `true` stays `False`.
+                if rhs_is_bool_const && let Value::String(s) = v {
+                    let norm_rhs = normalize_for_search_impl(rhs, false);
+                    return !(s == rhs || normalize_for_search(s) == norm_rhs);
+                }
+                !matches_eq_with_scope(v)
+            })
+        }
         ":" => values.iter().any(matches_has_with_scope),
-        "~" => Regex::new(rhs)
+        "~" => compile_filter_regex(rhs)
             .map(|re| {
                 values.iter().any(|v| match v {
                     Value::Object(_) | Value::Array(_) => false,
@@ -1281,7 +1353,7 @@ fn eval_comparison(res: &Value, path: &str, op: &str, rhs: &str) -> bool {
                 })
             })
             .unwrap_or(false),
-        "!~" => Regex::new(rhs)
+        "!~" => compile_filter_regex(rhs)
             .map(|re| {
                 values.iter().any(|v| match v {
                     Value::Object(_) | Value::Array(_) => false,
@@ -1290,22 +1362,9 @@ fn eval_comparison(res: &Value, path: &str, op: &str, rhs: &str) -> bool {
             })
             .unwrap_or(true),
         "<" | "<=" | ">" | ">=" => {
-            if allow_dt_norm && DT_NORM_ACTIVE.with(|a| a.get()) {
-                for v in &values {
-                    if let Value::String(s) = v
-                        && parse_filter_resource_datetime(s).is_some()
-                        && parse_filter_datetime(rhs).is_some()
-                    {
-                        DT_NORM_KEYS.with(|c| {
-                            c.borrow_mut().insert(path.to_string());
-                        });
-                        break;
-                    }
-                }
-            }
-            let key_is_dt = allow_dt_norm
-                && DT_NORM_ACTIVE.with(|a| a.get())
-                && DT_NORM_KEYS.with(|c| c.borrow().contains(path));
+            let Ok(key_is_dt) = check_dt_norm_for_op(op) else {
+                return false;
+            };
             values.iter().any(|v| {
                 if key_is_dt && (v.is_null() || v.as_str().is_some_and(|s| s.is_empty())) {
                     return false;
@@ -1317,6 +1376,71 @@ fn eval_comparison(res: &Value, path: &str, op: &str, rhs: &str) -> bool {
     }
 }
 
+enum FilterRegex {
+    Fast(Regex),
+    Fancy(fancy_regex::Regex),
+}
+
+impl FilterRegex {
+    fn is_match(&self, text: &str) -> bool {
+        match self {
+            FilterRegex::Fast(r) => r.is_match(text),
+            FilterRegex::Fancy(r) => r.is_match(text).unwrap_or(false),
+        }
+    }
+}
+
+fn compile_filter_regex(pat: &str) -> Result<FilterRegex, String> {
+    match Regex::new(pat) {
+        Ok(r) => Ok(FilterRegex::Fast(r)),
+        Err(e) => match fancy_regex::Regex::new(pat) {
+            Ok(fr) => Ok(FilterRegex::Fancy(fr)),
+            Err(_) => Err(e.to_string()),
+        },
+    }
+}
+
+/// Strip PEP 515 single-underscore digit separators (`1_000`, `1_0.5_0`, `1e1_0`) matching Python
+/// `int()` / `float()`, returning `None` if underscores are placed illegally.
+fn normalize_py_numeric_underscores(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if !t.contains('_') {
+        return Some(t.to_string());
+    }
+    let bytes = t.as_bytes();
+    let mut out = String::with_capacity(t.len());
+    for i in 0..bytes.len() {
+        if bytes[i] == b'_' {
+            let prev_digit = i > 0 && bytes[i - 1].is_ascii_digit();
+            let next_digit = i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit();
+            if !prev_digit || !next_digit {
+                return None;
+            }
+        } else {
+            out.push(bytes[i] as char);
+        }
+    }
+    Some(out)
+}
+
+fn parse_py_f64(raw: &str) -> Option<f64> {
+    let clean = normalize_py_numeric_underscores(raw)?;
+    clean.parse::<f64>().ok().filter(|f| !f.is_nan())
+}
+
+fn parse_py_i128(raw: &str) -> Option<i128> {
+    let clean = normalize_py_numeric_underscores(raw)?;
+    clean.parse::<i128>().ok()
+}
+
+fn parse_py_u128(raw: &str) -> Option<u128> {
+    let clean = normalize_py_numeric_underscores(raw)?;
+    clean.parse::<u128>().ok()
+}
+
 fn numeric_operand_matches(val: &Value, rhs: &str) -> bool {
     let parse_rhs_num = |s: &str| -> Option<f64> {
         let t = s.trim();
@@ -1326,12 +1450,12 @@ fn numeric_operand_matches(val: &Value, rhs: &str) -> bool {
         if t.eq_ignore_ascii_case("false") {
             return Some(0.0);
         }
-        t.parse::<f64>().ok().filter(|f| !f.is_nan())
+        parse_py_f64(t)
     };
     let val_num: Option<f64> = match val {
         Value::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
         Value::Number(n) => n.as_f64().filter(|f| !f.is_nan()),
-        Value::String(s) => s.trim().parse::<f64>().ok().filter(|f| !f.is_nan()),
+        Value::String(s) => parse_py_f64(s),
         _ => None,
     };
     if let (Some(a), Some(b)) = (val_num, parse_rhs_num(rhs)) {
@@ -1428,13 +1552,10 @@ fn value_matches_has_opts(val: &Value, rhs: &str, allow_dt_norm: bool) -> bool {
                 let rhs_trim = rhs.trim();
                 let rhs_is_bool =
                     rhs_trim.eq_ignore_ascii_case("true") || rhs_trim.eq_ignore_ascii_case("false");
-                if !rhs_is_bool
-                    && let Ok(rhs_num) = rhs_trim.parse::<f64>()
-                    && !rhs_num.is_nan()
-                {
+                if !rhs_is_bool && let Some(rhs_num) = parse_py_f64(rhs_trim) {
                     let val_num = match val {
                         Value::Number(n) => n.as_f64().filter(|f| !f.is_nan()),
-                        Value::String(s) => s.trim().parse::<f64>().ok().filter(|f| !f.is_nan()),
+                        Value::String(s) => parse_py_f64(s),
                         _ => None,
                     };
                     if let Some(vn) = val_num {
@@ -1459,6 +1580,8 @@ fn strip_html_tags(s: &str) -> std::borrow::Cow<'_, str> {
     if !s.contains('<') {
         return std::borrow::Cow::Borrowed(s);
     }
+    // Upstream `resource_expr.py:76-77`: `re.sub('<[^>]*>', '', text)`.
+    // Do NOT flush on nested `<`; an open `<` consumes everything up to the next `>`.
     let mut out = String::with_capacity(s.len());
     let mut in_tag = false;
     let mut tag_buf = String::new();
@@ -1467,10 +1590,6 @@ fn strip_html_tags(s: &str) -> std::borrow::Cow<'_, str> {
             if ch == '>' {
                 in_tag = false;
                 tag_buf.clear();
-            } else if ch == '<' {
-                out.push_str(&tag_buf);
-                tag_buf.clear();
-                tag_buf.push('<');
             } else {
                 tag_buf.push(ch);
             }
@@ -1498,13 +1617,14 @@ fn normalize_for_search_impl(s: &str, strip_html: bool) -> String {
     if s.is_ascii() {
         return s.to_ascii_lowercase();
     }
-    // Full Unicode NFKD decomposition + NonspacingMark (Mn) stripping matching upstream
-    // `unicodedata.normalize('NFKD', s)` + `unicodedata.category(c) != 'Mn'`.
+    // Upstream `resource_expr.py:79-80`: NFKD decomposition filtering `not unicodedata.combining(c)`
+    // (`CanonicalCombiningClass == NotReordered`, NOT `GeneralCategory::NonspacingMark`).
     let nfkd = icu_normalizer::DecomposingNormalizerBorrowed::new_nfkd();
-    let gc = icu_properties::CodePointMapData::<icu_properties::props::GeneralCategory>::new();
+    let ccc =
+        icu_properties::CodePointMapData::<icu_properties::props::CanonicalCombiningClass>::new();
     let mut out = String::with_capacity(s.len());
     for ch in nfkd.normalize_iter(s.chars()) {
-        if gc.get(ch) == icu_properties::props::GeneralCategory::NonspacingMark {
+        if ccc.get(ch) != icu_properties::props::CanonicalCombiningClass::NotReordered {
             continue;
         }
         for lc in ch.to_lowercase() {
@@ -1548,16 +1668,13 @@ fn value_matches_eq_opts(val: &Value, rhs: &str, allow_dt_norm: bool) -> bool {
             if s.eq_ignore_ascii_case(rhs) {
                 return true;
             }
-            if let (Ok(a), Ok(b)) = (s.parse::<i128>(), rhs.parse::<i128>()) {
+            if let (Some(a), Some(b)) = (parse_py_i128(&s), parse_py_i128(rhs)) {
                 return a == b;
             }
-            if let (Ok(a), Ok(b)) = (s.parse::<u128>(), rhs.parse::<u128>()) {
+            if let (Some(a), Some(b)) = (parse_py_u128(&s), parse_py_u128(rhs)) {
                 return a == b;
             }
-            if let (Ok(a), Ok(b)) = (s.parse::<f64>(), rhs.parse::<f64>())
-                && !a.is_nan()
-                && !b.is_nan()
-            {
+            if let (Some(a), Some(b)) = (parse_py_f64(&s), parse_py_f64(rhs)) {
                 return a == b;
             }
             numeric_operand_matches(val, rhs)
@@ -1929,12 +2046,12 @@ fn compare_ord_opts(val: &Value, rhs: &str, op: &str, allow_dt_norm: bool) -> bo
         Value::Object(_) | Value::Array(_) => return false,
         _ => {
             let s = value_to_string(val);
-            if let (Ok(a), Some(bv)) = (s.parse::<i128>(), parse_bool_i128(rhs)) {
+            if let (Some(a), Some(bv)) = (parse_py_i128(&s), parse_bool_i128(rhs)) {
                 if eval_op(a.cmp(&bv)) {
                     return true;
                 }
                 return eval_op(s.as_str().cmp(rhs));
-            } else if let (Ok(af), Some(bv)) = (s.parse::<f64>(), parse_bool_i128(rhs))
+            } else if let (Some(af), Some(bv)) = (parse_py_f64(&s), parse_bool_i128(rhs))
                 && af.is_finite()
             {
                 if let Some(o) = af.partial_cmp(&(bv as f64))
@@ -1943,11 +2060,11 @@ fn compare_ord_opts(val: &Value, rhs: &str, op: &str, allow_dt_norm: bool) -> bo
                     return true;
                 }
                 return eval_op(s.as_str().cmp(rhs));
-            } else if let (Ok(a), Ok(b)) = (s.parse::<i128>(), rhs.parse::<i128>()) {
+            } else if let (Some(a), Some(b)) = (parse_py_i128(&s), parse_py_i128(rhs)) {
                 a.cmp(&b)
-            } else if let (Ok(a), Ok(b)) = (s.parse::<u128>(), rhs.parse::<u128>()) {
+            } else if let (Some(a), Some(b)) = (parse_py_u128(&s), parse_py_u128(rhs)) {
                 a.cmp(&b)
-            } else if let (Ok(a), Ok(b)) = (s.parse::<f64>(), rhs.parse::<f64>()) {
+            } else if let (Some(a), Some(b)) = (parse_py_f64(&s), parse_py_f64(rhs)) {
                 match a.partial_cmp(&b) {
                     Some(o) => o,
                     None => return false,

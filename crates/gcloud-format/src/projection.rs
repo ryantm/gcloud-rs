@@ -397,11 +397,13 @@ fn validate_builtin_transform_args(fn_name: &str, raw_inner: &str) -> Result<(),
     };
     let mut total_args = 0usize;
     for arg in &args {
-        if let Some((lhs, _)) = arg.split_once('=') {
+        // Upstream `resource_lex.py:775`: `Transform` unquotes the token BEFORE splitting `name=val`,
+        // so `"a=b"` in a non-`eq_is_pos` transform (like `sub("a=b","X")` or `regex("a=b",...)`)
+        // is parsed as kwarg `a="b"` and raises `TypeError: ... got an unexpected keyword argument 'a'`.
+        let unq_arg = unquote_unescape(arg);
+        if let Some((lhs, _)) = unq_arg.split_once('=') {
             let kt = lhs.trim();
             if !kt.is_empty()
-                && !kt.starts_with('"')
-                && !kt.starts_with('\'')
                 && kt.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
                 && !allowed_kwargs.contains(&kt)
                 && !eq_is_pos
@@ -461,7 +463,7 @@ pub fn take_transform_error() -> Option<(bool, String)> {
     PENDING_TRANSFORM_ERROR.with(|cell| cell.borrow_mut().take())
 }
 
-fn record_transform_error(is_fatal: bool, msg: String) {
+pub(crate) fn record_transform_error(is_fatal: bool, msg: String) {
     PENDING_TRANSFORM_ERROR.with(|cell| {
         let mut slot = cell.borrow_mut();
         if slot.is_none() {
@@ -836,9 +838,16 @@ fn parse_single_column(raw: &str) -> ColumnSpec {
             align_right = false;
             align_center = false;
         } else if let Some(s) = attr.strip_prefix("sort=") {
-            // Upstream `resource_projection_spec.py:352`: `:sort=0` is falsy (unordered) while
-            // negative integers like `:sort=-1` sort ahead of positive integers.
-            sort_order = s.parse::<i64>().ok().filter(|&n| n != 0);
+            // Upstream `resource_projection_spec.py:352`: `:sort=0` is falsy (unordered),
+            // negative integers sort ahead of positive integers, and non-integer truthy values
+            // (e.g. `:sort=abc`) still sort cleanly (`Some(1)`).
+            let uq = unquote(s.trim());
+            sort_order = match uq.parse::<i64>() {
+                Ok(0) => None,
+                Ok(n) => Some(n),
+                Err(_) if !uq.is_empty() => Some(1),
+                Err(_) => None,
+            };
         } else if attr == "reverse" {
             reverse = true;
         } else if attr == "no-reverse" {
@@ -3505,33 +3514,16 @@ fn apply_transform(val: Value, t: &Transform, depth: usize) -> Value {
                     let mut last_end = 0usize;
                     let mut search_from = 0usize;
                     let mut replaced_cnt = 0usize;
-                    let mut last_was_empty = false;
                     while replaced_cnt < limit && search_from <= s.len() {
                         let Some(caps) = re.captures_at(&s, search_from) else {
                             break;
                         };
                         let m = caps.get(0).unwrap();
-                        if m.start() == m.end() && last_was_empty && m.start() == search_from {
-                            // Advance past one UTF-8 char after a zero-width match to avoid looping.
-                            if search_from < s.len() {
-                                let ch_len = s[search_from..]
-                                    .chars()
-                                    .next()
-                                    .map(|c| c.len_utf8())
-                                    .unwrap_or(1);
-                                search_from += ch_len;
-                                last_was_empty = false;
-                                continue;
-                            } else {
-                                break;
-                            }
-                        }
                         out.push_str(&s[last_end..m.start()]);
                         caps.expand(rust_rep.as_str(), &mut out);
                         last_end = m.end();
                         replaced_cnt += 1;
                         if m.start() == m.end() {
-                            last_was_empty = true;
                             if m.end() < s.len() {
                                 let ch_len = s[m.end()..]
                                     .chars()
@@ -3543,7 +3535,6 @@ fn apply_transform(val: Value, t: &Transform, depth: usize) -> Value {
                                 break;
                             }
                         } else {
-                            last_was_empty = false;
                             search_from = m.end();
                         }
                     }
@@ -5439,6 +5430,10 @@ fn format_date_value(
                 }
             };
             (dt, false)
+        } else if let Some(rel_dt) = crate::filter::parse_filter_datetime(s.trim()) {
+            // Upstream `resource_transform.py:TransformDate` -> `times.ParseDateTime` supports
+            // relative ISO-8601 durations (e.g. `PT1H2M3.5S`, `-P1D`).
+            (Some(rel_dt.fixed_offset()), false)
         } else if let Some(raw_num) = s.trim().parse::<f64>().ok().filter(|x| x.is_finite()) {
             if unit == 0.0 {
                 record_transform_error(false, "float division by zero".to_string());

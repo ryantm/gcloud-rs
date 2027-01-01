@@ -112,6 +112,7 @@ fn parse_token_lifetime_and_scopes(
                     Ok(d_secs) if d_secs > 43200.0 => {
                         format!("value must be less than or equal to 43200s; received: {lt}")
                     }
+                    Err(e) => format!("Failed to parse duration: {}", e.trim_end_matches('.')),
                     _ => format!("Failed to parse duration: [{lt}]."),
                 };
                 return Err(GcloudError::InvalidArgument {
@@ -129,19 +130,20 @@ fn parse_token_lifetime_and_scopes(
         if raw_vals.is_empty() {
             None
         } else {
-            let list: Vec<String> = raw_vals
-                .iter()
-                .flat_map(|v| v.split(','))
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
-            if list.is_empty() {
+            // Upstream `arg_parsers.ArgList(min_length=1)`: only empty raw value (`--scopes=`)
+            // triggers `not enough args`; `--scopes=,` splits to `["", ""]` (len 2 >= 1).
+            if raw_vals.iter().all(|v| v.is_empty()) {
                 return Err(GcloudError::InvalidArgument {
                     command: ctx.command_dot_path.clone(),
                     flag: "--scopes".into(),
                     message: "not enough args".into(),
                 });
             }
+            let list: Vec<String> = raw_vals
+                .iter()
+                .flat_map(|v| v.split(','))
+                .map(|s| s.trim().to_string())
+                .collect();
             Some(list)
         }
     };
@@ -234,9 +236,16 @@ fn cmd_activate_sa(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Command
                 })?;
             buf
         } else {
-            std::fs::read_to_string(key_file).map_err(|e| GcloudError::CommandError {
-                command: ctx.command_dot_path.clone(),
-                message: format!("Could not read json file {key_file}: {e}"),
+            std::fs::read_to_string(key_file).map_err(|e| {
+                let detail = if e.kind() == std::io::ErrorKind::NotFound {
+                    format!("[Errno 2] No such file or directory: '{key_file}'")
+                } else {
+                    e.to_string()
+                };
+                GcloudError::CommandError {
+                    command: ctx.command_dot_path.clone(),
+                    message: format!("Unable to read file [{key_file}]: {detail}"),
+                }
             })?
         };
         let is_json_ext = Path::new(key_file)

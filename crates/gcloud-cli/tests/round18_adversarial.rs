@@ -600,7 +600,12 @@ fn round18_projects_create_and_services_enable_output_parity() {
     assert_eq!(proj_out.status.code(), Some(0));
     assert_eq!(String::from_utf8_lossy(&proj_out.stdout), "");
     let perr = String::from_utf8_lossy(&proj_out.stderr);
-    assert!(perr.contains("Create in progress for [https://cloudresourcemanager.googleapis.com/v1/projects/my-new-proj-18]."), "got: {perr}");
+    assert!(
+        perr.contains(&format!(
+            "Create in progress for [{base2}/v1/projects/my-new-proj-18]."
+        )),
+        "got: {perr}"
+    );
     let _ = std::fs::remove_dir_all(&cfg);
 }
 

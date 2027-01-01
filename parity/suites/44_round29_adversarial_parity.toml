@@ -1,0 +1,128 @@
+# Round 29 adversarial differential parity suite (Slices 1-4)
+suite = "round29_adversarial_parity"
+
+# --- Slice 1: Core/Auth/HTTP ---
+[[cases]]
+name = "r29_s1_proxy_port_runtime_invalid_int"
+args = ["projects", "list"]
+extra_env = { CLOUDSDK_AUTH_ACCESS_TOKEN = "ya29.test", CLOUDSDK_PROXY_TYPE = "http", CLOUDSDK_PROXY_ADDRESS = "127.0.0.1", CLOUDSDK_PROXY_PORT = "abc" }
+
+[[cases]]
+name = "r29_s1_builds_timeout_zero_wrapped"
+args = ["config", "set", "builds/timeout", "0"]
+
+[[cases]]
+name = "r29_s1_builds_timeout_bad_syntax"
+args = ["config", "set", "builds/timeout", "abc"]
+
+[[cases]]
+name = "r29_s1_empty_universe_domain_treated_unset"
+args = ["config", "get-value", "core/universe_domain"]
+extra_env = { CLOUDSDK_CORE_UNIVERSE_DOMAIN = "" }
+check_stderr = false
+
+[[cases]]
+name = "r29_s1_activate_sa_missing_file_wording"
+args = ["auth", "activate-service-account", "--key-file=/nonexistent/r29-missing-key.json"]
+
+[[cases]]
+name = "r29_s1_print_identity_token_include_license_no_account"
+args = ["auth", "print-identity-token", "--include-license"]
+
+[[cases]]
+name = "r29_s1_negative_http_timeout_dry_run"
+args = ["projects", "list"]
+extra_env = { CLOUDSDK_AUTH_ACCESS_TOKEN = "ya29.test", CLOUDSDK_CORE_HTTP_TIMEOUT = "-1", CLOUDSDK_CORE_DRY_RUN = "1" }
+check_stderr = false
+
+# --- Slice 2: CLI/Declarative/Compiler ---
+[[cases]]
+name = "r29_s2_topic_endpoint_override_help"
+args = ["topic", "endpoint-override"]
+
+[[cases]]
+name = "r29_s2_help_universe_domain_banner"
+args = ["--universe-domain=example.com", "projects", "list", "--help"]
+
+[[cases]]
+name = "r29_s2_help_ignores_trailing_bogus_flag"
+args = ["projects", "list", "--help", "--bogus-trailing-flag"]
+
+[[cases]]
+name = "r29_s2_alpha_alpha_rejected"
+args = ["alpha", "alpha"]
+check_stderr = false
+
+[[cases]]
+name = "r29_s2_beta_beta_rejected"
+args = ["beta", "beta"]
+check_stderr = false
+
+[[cases]]
+name = "r29_s2_unrecognized_flag_preserves_value_and_suggests"
+args = ["projects", "list", "--limi=2"]
+check_stderr = false
+
+[[cases]]
+name = "r29_s2_beta_network_security_sse_invalid_choice"
+args = ["beta", "network-security", "secure-service-edge"]
+check_stderr = false
+
+# --- Slice 3: Format/Filter/Local Commands ---
+[[cases]]
+name = "r29_s3_config_list_trailing_slash_prop"
+args = ["config", "list", "core/project/"]
+
+[[cases]]
+name = "r29_s3_info_lc_all_c_null_locale"
+args = ["info", "--format=json"]
+extra_env = { LC_ALL = "C", LANG = "C" }
+check_stdout = false
+check_stderr = false
+
+[[cases]]
+name = "r29_s3_filter_question_mark_key_rejected"
+args = ["config", "configurations", "list", "--filter=?name=default"]
+check_stderr = false
+
+[[cases]]
+name = "r29_s3_filter_bare_dash_not"
+args = ["config", "configurations", "list", "--filter=-", "--format=json"]
+
+[[cases]]
+name = "r29_s3_filter_lookaround_regex"
+args = ["config", "configurations", "list", "--filter=name~\"^(?!zzz).*\"", "--format=json"]
+
+[[cases]]
+name = "r29_s3_format_yaml_v1_1_bool_quoting"
+args = ["config", "configurations", "list", "--format=yaml[version=1.1]"]
+
+[[cases]]
+name = "r29_s3_format_table_negative_pad"
+args = ["config", "configurations", "list", "--format=table[pad=-1](name,is_active)"]
+
+[[cases]]
+name = "r29_s3_format_transform_sub_zero_width"
+args = ["config", "configurations", "list", "--format=value(name.sub('', '-'))"]
+
+[[cases]]
+name = "r29_s3_auth_print_access_token_empty_scopes"
+args = ["auth", "print-access-token", "--scopes=,"]
+check_stderr = false
+
+[[cases]]
+name = "r29_s3_info_mutex_run_diagnostics_show_log"
+args = ["info", "--run-diagnostics", "--show-log"]
+check_stderr = false
+
+# --- Slice 4: Native Commands & Plugins ---
+[[cases]]
+name = "r29_s4_dataproc_jobs_list_bad_state_filter"
+args = ["dataproc", "jobs", "list", "--region=us-central1", "--project=p", "--state-filter=bogus"]
+check_stderr = false
+
+[[cases]]
+name = "r29_s4_liens_list_page_size_accepted_syntax"
+args = ["alpha", "resource-manager", "liens", "list", "--page-size=5", "--project=p"]
+extra_env = { CLOUDSDK_AUTH_ACCESS_TOKEN = "ya29.test", CLOUDSDK_CORE_DRY_RUN = "1" }
+check_stderr = false

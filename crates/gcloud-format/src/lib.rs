@@ -72,20 +72,7 @@ fn validate_key_attributes(raw_col: &str, trimmed_fmt: &str) -> Result<(), Strin
                         ));
                     }
                 }
-                "sort" => {
-                    if v_unq.parse::<i64>().is_err() {
-                        return Err(format!(
-                            "Integer value expected for key attribute [sort] in format [{trimmed_fmt}]."
-                        ));
-                    }
-                }
-                "width" | "wrap" => {
-                    if v_unq.parse::<usize>().is_err() {
-                        return Err(format!(
-                            "Non-negative integer value expected for key attribute [{k}] in format [{trimmed_fmt}]."
-                        ));
-                    }
-                }
+                "sort" | "width" | "wrap" => {}
                 _ => {
                     return Err(format!(
                         "Unknown key attribute [{k}] in format [{trimmed_fmt}]."
@@ -254,7 +241,10 @@ fn validate_format_depth(fmt: &str, depth: usize) -> Result<(), String> {
         if let Some((k, v)) = attr.split_once('=') {
             let kt = k.trim();
             let vt = v.trim();
-            if matches!(kt, "terminator" | "separator" | "delimiter") && vt.is_empty() {
+            if matches!(kt, "terminator" | "separator" | "delimiter")
+                && vt.is_empty()
+                && parsed_name != "flattened"
+            {
                 return Err(format!(
                     "Empty value for format attribute [{k}] in [{trimmed}] (quote literal commas like {k}=',')."
                 ));
@@ -270,7 +260,9 @@ fn validate_format_depth(fmt: &str, depth: usize) -> Result<(), String> {
             }
             if parsed_name == "table" && kt == "pad" {
                 let raw_pad = projection::unquote(vt);
-                if raw_pad.parse::<i64>().is_err() {
+                if raw_pad.parse::<i64>().is_err()
+                    && raw_pad.parse::<f64>().ok().is_none_or(|f| !f.is_finite())
+                {
                     return Err(format!(
                         "Invalid integer value [{raw_pad}] for table attribute [pad] in format [{trimmed}]."
                     ));
@@ -1708,7 +1700,14 @@ fn render_items_depth(
                 }
                 return "\n  null\n".to_string();
             }
-            let body = render_items(&transformed, "yaml", is_list, &eff_sort_by);
+            let body = if yaml_ver.as_deref() == Some("1.1") {
+                YAML_VERSION_1_1.with(|c| c.set(true));
+                let res = render_items(&transformed, "yaml", is_list, &eff_sort_by);
+                YAML_VERSION_1_1.with(|c| c.set(false));
+                res
+            } else {
+                render_items(&transformed, "yaml", is_list, &eff_sort_by)
+            };
             if let Some(ver) = yaml_ver
                 && !ver.is_empty()
                 && !body.is_empty()
@@ -2644,7 +2643,13 @@ fn render_flattened_projected(
         .iter()
         .rev()
         .find_map(|a| a.strip_prefix("separator="))
-        .map(unescape_format_attr)
+        .map(|raw| {
+            if raw.trim().is_empty() {
+                "None".to_string()
+            } else {
+                unescape_format_attr(raw)
+            }
+        })
         .unwrap_or_else(|| ": ".to_string());
     let cols = projection::parse_columns(inner);
     if cols.is_empty() {
@@ -2661,11 +2666,11 @@ fn render_flattened_projected(
             }
             let max_k = pairs
                 .iter()
-                .map(|(k, _)| k.chars().count())
+                .map(|(k, _)| console_display_width(k))
                 .max()
                 .unwrap_or(0);
             for (k, v) in pairs {
-                let k_w = k.chars().count();
+                let k_w = console_display_width(&k);
                 let pad = if no_pad { 0 } else { max_k.saturating_sub(k_w) };
                 let v_escaped = escape_flattened_value(&v);
                 out.push_str(&format!("{k}{sep}{}{v_escaped}\n", " ".repeat(pad)));
@@ -2729,11 +2734,11 @@ fn render_flattened_projected(
         }
         let max_k = triples
             .iter()
-            .map(|(_, k, _)| k.chars().count())
+            .map(|(_, k, _)| console_display_width(k))
             .max()
             .unwrap_or(0);
         for (_, k, v) in triples {
-            let k_w = k.chars().count();
+            let k_w = console_display_width(&k);
             let pad = if no_pad { 0 } else { max_k.saturating_sub(k_w) };
             let v_escaped = escape_flattened_value(&v);
             out.push_str(&format!("{k}{sep}{}{v_escaped}\n", " ".repeat(pad)));
@@ -2937,11 +2942,59 @@ fn is_python_falsy(val: &Value) -> bool {
     }
 }
 
+/// Upstream `core/console/console_attr.py:492-527, 709-741` (`DisplayWidth` / `GetCharacterDisplayWidth`):
+/// strip ANSI CSI sequences, count combining/format characters as 0, East Asian Wide/Fullwidth
+/// characters (including CJK and wide emoji) as 2, and all other printable scalars as 1.
+fn char_display_width(ch: char) -> usize {
+    if ch.is_ascii() {
+        return if ch.is_ascii_control() { 0 } else { 1 };
+    }
+    let ccc =
+        icu_properties::CodePointMapData::<icu_properties::props::CanonicalCombiningClass>::new();
+    if ccc.get(ch) != icu_properties::props::CanonicalCombiningClass::NotReordered {
+        return 0;
+    }
+    let gc = icu_properties::CodePointMapData::<icu_properties::props::GeneralCategory>::new();
+    if matches!(
+        gc.get(ch),
+        icu_properties::props::GeneralCategory::Format
+            | icu_properties::props::GeneralCategory::Control
+            | icu_properties::props::GeneralCategory::NonspacingMark
+    ) {
+        return 0;
+    }
+    let eaw = icu_properties::CodePointMapData::<icu_properties::props::EastAsianWidth>::new();
+    if matches!(
+        eaw.get(ch),
+        icu_properties::props::EastAsianWidth::Fullwidth
+            | icu_properties::props::EastAsianWidth::Wide
+    ) {
+        2
+    } else {
+        1
+    }
+}
+
+fn line_display_width(line: &str) -> usize {
+    let mut width = 0usize;
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for nc in chars.by_ref() {
+                if ('@'..='~').contains(&nc) {
+                    break;
+                }
+            }
+            continue;
+        }
+        width += char_display_width(c);
+    }
+    width
+}
+
 fn console_display_width(s: &str) -> usize {
-    s.split('\n')
-        .map(|line| line.chars().count())
-        .max()
-        .unwrap_or(0)
+    s.split('\n').map(line_display_width).max().unwrap_or(0)
 }
 
 fn py_center_pads(width: usize, text_len: usize) -> (usize, usize) {
@@ -3164,12 +3217,20 @@ fn render_table(
                 _ => None,
             })
             .unwrap_or(false);
-    let pad = attrs
+    let pad: i64 = attrs
         .iter()
         .rev()
-        .find_map(|a| a.strip_prefix("pad=").and_then(|n| n.parse::<usize>().ok()))
+        .find_map(|a| {
+            let raw = projection::unquote(a.strip_prefix("pad=")?);
+            raw.parse::<i64>().ok().or_else(|| {
+                raw.parse::<f64>()
+                    .ok()
+                    .filter(|f| f.is_finite())
+                    .map(|f| f.trunc() as i64)
+            })
+        })
         .unwrap_or(2)
-        .min(256);
+        .clamp(-256, 256);
     let title = attrs
         .iter()
         .rev()
@@ -3296,7 +3357,7 @@ fn render_table(
     let char_width = |s: &str| -> usize {
         split_cell_lines(s)
             .iter()
-            .map(|l| l.chars().count())
+            .map(|l| line_display_width(l))
             .max()
             .unwrap_or(0)
     };
@@ -3343,7 +3404,7 @@ fn render_table(
         let overhead = if boxed {
             widths.len() * 3 + 1
         } else {
-            widths.len().saturating_sub(1) * pad
+            widths.len().saturating_sub(1) * (pad.max(0) as usize)
         };
         let total_w: usize = widths.iter().sum::<usize>() + overhead;
         if total_w > effective_tw {
@@ -3500,7 +3561,7 @@ fn render_table(
                 for (i, hl) in hdr_lines.iter().enumerate() {
                     let seg = hl.get(line_idx).map(|s| s.as_str()).unwrap_or("");
                     let w = widths[i];
-                    let (pad_left, pad_right) = py_center_pads(w, seg.chars().count());
+                    let (pad_left, pad_right) = py_center_pads(w, line_display_width(seg));
                     out.push_str(&format!(
                         " {}{}{} {v_ch}",
                         " ".repeat(pad_left),
@@ -3529,7 +3590,7 @@ fn render_table(
                 for (i, cell_lines) in split_cells.iter().enumerate() {
                     let seg = cell_lines.get(line_idx).map(|s| s.as_str()).unwrap_or("");
                     let w = widths[i];
-                    let seg_w = seg.chars().count();
+                    let seg_w = line_display_width(seg);
                     let pad_total = w.saturating_sub(seg_w);
                     if cols[i].align_center {
                         let (pl, pr) = py_center_pads(w, seg_w);
@@ -3567,11 +3628,12 @@ fn render_table(
                 *w += extra;
             }
         }
+        let pad_pos = pad.max(0) as usize;
         let table_width = widths
             .iter()
             .copied()
             .fold(0usize, usize::saturating_add)
-            .saturating_add(widths.len().saturating_sub(1).saturating_mul(pad));
+            .saturating_add(widths.len().saturating_sub(1).saturating_mul(pad_pos));
         let (t_pad, _) = py_center_pads(table_width, tw);
         if t_pad > 0 {
             out.push_str(&" ".repeat(t_pad));
@@ -3620,26 +3682,26 @@ fn wrap_table_cell(text: &str, max_width: usize) -> String {
     }
     let mut out_lines = Vec::new();
     for raw_line in text.split('\n') {
-        if raw_line.chars().count() <= max_width {
+        if line_display_width(raw_line) <= max_width {
             out_lines.push(raw_line.to_string());
             continue;
         }
         let mut cur = String::new();
         for word in raw_line.split_whitespace() {
-            let wlen = word.chars().count();
+            let wlen = line_display_width(word);
             if cur.is_empty() {
                 if wlen <= max_width {
                     cur.push_str(word);
                 } else {
-                    let chars: Vec<char> = word.chars().collect();
-                    for chunk in chars.chunks(max_width) {
-                        if !cur.is_empty() {
+                    for ch in word.chars() {
+                        let cw = char_display_width(ch);
+                        if !cur.is_empty() && line_display_width(&cur) + cw > max_width {
                             out_lines.push(std::mem::take(&mut cur));
                         }
-                        cur.extend(chunk);
+                        cur.push(ch);
                     }
                 }
-            } else if cur.chars().count() + 1 + wlen <= max_width {
+            } else if line_display_width(&cur) + 1 + wlen <= max_width {
                 cur.push(' ');
                 cur.push_str(word);
             } else {
@@ -3647,12 +3709,12 @@ fn wrap_table_cell(text: &str, max_width: usize) -> String {
                 if wlen <= max_width {
                     cur.push_str(word);
                 } else {
-                    let chars: Vec<char> = word.chars().collect();
-                    for chunk in chars.chunks(max_width) {
-                        if !cur.is_empty() {
+                    for ch in word.chars() {
+                        let cw = char_display_width(ch);
+                        if !cur.is_empty() && line_display_width(&cur) + cw > max_width {
                             out_lines.push(std::mem::take(&mut cur));
                         }
-                        cur.extend(chunk);
+                        cur.push(ch);
                     }
                 }
             }
@@ -3668,29 +3730,39 @@ fn format_plain_row(
     cells: &[String],
     widths: &[usize],
     cols: &[projection::ColumnSpec],
-    pad: usize,
+    pad: i64,
 ) -> String {
-    let sep = " ".repeat(pad);
     let mut line = String::new();
     for (i, cell) in cells.iter().enumerate() {
-        if i > 0 {
-            line.push_str(&sep);
-        }
-        let cw = cell.chars().count();
-        let pad_total = widths[i].saturating_sub(cw);
-        if i + 1 == cells.len() && !cols[i].align_right && !cols[i].align_center {
+        let cw = line_display_width(cell);
+        let is_last = i + 1 == cells.len();
+        let trailing_pad = if is_last {
+            widths[i].saturating_sub(cw)
+        } else {
+            ((widths[i] as i64 - cw as i64) + pad).max(0) as usize
+        };
+        if is_last && !cols[i].align_right && !cols[i].align_center {
             line.push_str(cell);
         } else if cols[i].align_center {
             let (pl, pr) = py_center_pads(widths[i], cw);
             line.push_str(&" ".repeat(pl));
             line.push_str(cell);
-            line.push_str(&" ".repeat(pr));
+            if !is_last {
+                let extra = (pr as i64 + pad).max(0) as usize;
+                line.push_str(&" ".repeat(extra));
+            } else {
+                line.push_str(&" ".repeat(pr));
+            }
         } else if cols[i].align_right {
-            line.push_str(&" ".repeat(pad_total));
+            let left_pad = widths[i].saturating_sub(cw);
+            line.push_str(&" ".repeat(left_pad));
             line.push_str(cell);
+            if !is_last {
+                line.push_str(&" ".repeat(pad.max(0) as usize));
+            }
         } else {
             line.push_str(cell);
-            line.push_str(&" ".repeat(pad_total));
+            line.push_str(&" ".repeat(trailing_pad));
         }
     }
     line
@@ -3895,9 +3967,11 @@ fn render_csv(items: &[Value], attrs: &[String], inner: &str) -> String {
 }
 
 fn csv_escape(s: &str, sep: &str, delim: &str, term: &str) -> String {
-    let needs_quote = (!sep.is_empty() && s.contains(sep))
-        || (!delim.is_empty() && s.contains(delim))
-        || (!term.is_empty() && s.contains(term))
+    // Upstream `csv_printer.py:68-71`: `"" in field` is True in Python, so empty separator/delimiter/terminator
+    // forces quoting on every field.
+    let needs_quote = s.contains(sep)
+        || s.contains(delim)
+        || s.contains(term)
         || s.contains('"')
         || s.chars().next().is_some_and(|c| c.is_whitespace())
         || s.chars().last().is_some_and(|c| c.is_whitespace());
@@ -4096,8 +4170,34 @@ fn find_unquoted_colon_space(s: &str) -> Option<usize> {
     None
 }
 
+thread_local! {
+    static YAML_VERSION_1_1: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn is_yaml_1_1_bool_keyword(s: &str) -> bool {
+    matches!(
+        s,
+        "y" | "Y"
+            | "yes"
+            | "Yes"
+            | "YES"
+            | "n"
+            | "N"
+            | "no"
+            | "No"
+            | "NO"
+            | "on"
+            | "On"
+            | "ON"
+            | "off"
+            | "Off"
+            | "OFF"
+    )
+}
+
 fn format_yaml_single(item: &Value) -> String {
     let raw = serde_yaml_ng::to_string(item).unwrap_or_default();
+    let is_yaml_1_1 = YAML_VERSION_1_1.with(|c| c.get());
     let ts_re = regex::Regex::new(
         r"^(\s*(?:(?:- )+|(?:- )*(?:'[^']+'|\x22[^\x22]+\x22|[^:\s]+): ))(\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?)?)$",
     )
@@ -4199,6 +4299,19 @@ fn format_yaml_single(item: &Value) -> String {
             ts_re.replace(body, "$1'$2'").into_owned()
         } else if num_under_re.is_match(body) {
             num_under_re.replace(body, "$1'$2'").into_owned()
+        } else if is_yaml_1_1
+            && find_unquoted_colon_space(body)
+                .is_some_and(|cp| is_yaml_1_1_bool_keyword(&body[cp + 2..]))
+        {
+            let cp = find_unquoted_colon_space(body).unwrap();
+            format!("{}'{}'", &body[..cp + 2], &body[cp + 2..])
+        } else if is_yaml_1_1
+            && find_unquoted_colon_space(body).is_none()
+            && is_yaml_1_1_bool_keyword(after_dashes.trim())
+        {
+            let seq_val = after_dashes.trim();
+            let prefix_len = body.len() - seq_val.len();
+            format!("{}'{seq_val}'", &body[..prefix_len])
         } else {
             // Upstream `yaml_printer.py:80-82`: render unquoted YAML float scalars via `TransformFloat`.
             let format_yaml_float_scalar = |scalar: &str| -> Option<String> {
@@ -4405,11 +4518,11 @@ fn render_flattened_unprojected(items: &[Value], is_list: bool) -> String {
         }
         let max_k = pairs
             .iter()
-            .map(|(k, _)| k.chars().count())
+            .map(|(k, _)| console_display_width(k))
             .max()
             .unwrap_or(0);
         for (k, v) in pairs {
-            let pad = max_k + 1 - k.chars().count();
+            let pad = max_k + 1 - console_display_width(&k);
             let v_escaped = escape_flattened_value(&v);
             out.push_str(&format!("{k}:{}{v_escaped}\n", " ".repeat(pad)));
         }

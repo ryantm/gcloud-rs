@@ -33,36 +33,45 @@ fn cmd_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput>
 
     if let Some(target) = raw_target {
         let reg = PropertyRegistry::new();
-        if let Some(raw_sec) = target.strip_suffix('/') {
+        // Upstream `surface/config/list.py:95-115`: split on the FIRST `/` (`ParsePropertyString`)
+        // so `core/project/` checks property `project/` in section `[core]` instead of treating
+        // `core/project` as a section name.
+        if let Some((raw_sec, prop)) = target.split_once('/') {
             let sec = if raw_sec.is_empty() { "core" } else { raw_sec };
-            if sec.contains('/') || !reg.is_valid_section(sec) {
+            if prop.is_empty() {
+                if !reg.is_valid_section(sec) {
+                    return Err(GcloudError::CommandError {
+                        command: ctx.command_dot_path.clone(),
+                        message: format!("Section \"{sec}\" does not exist."),
+                    });
+                }
+                filter_section = Some(sec.to_string());
+            } else if include_all {
                 return Err(GcloudError::CommandError {
                     command: ctx.command_dot_path.clone(),
-                    message: format!("Section \"{sec}\" does not exist."),
+                    message: "Commands with the `--all` flag must be in the format `gcloud config list <SECTION>/` without a property specified.".into(),
                 });
+            } else {
+                if !reg.is_valid_section(sec) {
+                    return Err(GcloudError::CommandError {
+                        command: ctx.command_dot_path.clone(),
+                        message: format!("Section \"{sec}\" does not exist."),
+                    });
+                }
+                if !reg.is_valid_property(sec, prop) {
+                    return Err(GcloudError::CommandError {
+                        command: ctx.command_dot_path.clone(),
+                        message: format!("Section [{sec}] has no property [{prop}]."),
+                    });
+                }
+                filter_section = Some(sec.to_string());
+                filter_prop = Some(prop.to_string());
             }
-            filter_section = Some(sec.to_string());
         } else if include_all {
             return Err(GcloudError::CommandError {
                 command: ctx.command_dot_path.clone(),
                 message: "Commands with the `--all` flag must be in the format `gcloud config list <SECTION>/` without a property specified.".into(),
             });
-        } else if let Some((raw_sec, prop)) = target.split_once('/') {
-            let sec = if raw_sec.is_empty() { "core" } else { raw_sec };
-            if !reg.is_valid_section(sec) {
-                return Err(GcloudError::CommandError {
-                    command: ctx.command_dot_path.clone(),
-                    message: format!("Section \"{sec}\" does not exist."),
-                });
-            }
-            if !reg.is_valid_property(sec, prop) {
-                return Err(GcloudError::CommandError {
-                    command: ctx.command_dot_path.clone(),
-                    message: format!("Section [{sec}] has no property [{prop}]."),
-                });
-            }
-            filter_section = Some(sec.to_string());
-            filter_prop = Some(prop.to_string());
         } else {
             // Bare name without trailing `/` is always treated as a property in `[core]`
             if reg.get("core", target).is_none() {
@@ -262,7 +271,13 @@ fn cmd_get(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> 
             Err(e) => return Err(e),
         }
         .or_else(|| {
-            if sec == "core" && prop == "universe_domain" {
+            if sec == "core"
+                && prop == "universe_domain"
+                && ctx
+                    .config
+                    .get_explicit_property("core", "universe_domain", &ctx.flags)
+                    .is_none()
+            {
                 Some("googleapis.com".to_string())
             } else {
                 None
@@ -912,21 +927,54 @@ fn cmd_virtualenv(
                     exit_code: 1,
                 });
             }
-            let py_ver = std::process::Command::new(ve_dir.join("bin/python3"))
+            let py_bin = ve_dir.join("bin/python3");
+            let py_out = std::process::Command::new(&py_bin)
                 .arg("--version")
                 .output()
-                .ok()
-                .filter(|o| o.status.success())
-                .and_then(|o| {
-                    let s = String::from_utf8_lossy(&o.stdout);
-                    let mut parts = s.trim().split(' ');
-                    let _ = parts.next();
-                    parts.next().map(|v| v.to_string())
+                .map_err(|_| GcloudError::CommandError {
+                    command: ctx.command_dot_path.clone(),
+                    message: format!("{}: command not found", py_bin.display()),
+                })?;
+            if !py_out.status.success() {
+                return Err(GcloudError::CommandError {
+                    command: ctx.command_dot_path.clone(),
+                    message: format!("{}: command not found", py_bin.display()),
+                });
+            }
+            let py_ver = {
+                let s = String::from_utf8_lossy(&py_out.stdout);
+                let mut parts = s.split_whitespace();
+                let _ = parts.next();
+                parts.next().unwrap_or("NOT AVAILABLE").to_string()
+            };
+            let pip_bin = ve_dir.join("bin/pip3");
+            let pip_out = std::process::Command::new(&pip_bin)
+                .arg("freeze")
+                .output()
+                .map_err(|_| GcloudError::CommandError {
+                    command: ctx.command_dot_path.clone(),
+                    message: format!("{}: command not found", pip_bin.display()),
+                })?;
+            if !pip_out.status.success() {
+                return Err(GcloudError::CommandError {
+                    command: ctx.command_dot_path.clone(),
+                    message: format!("{}: command not found", pip_bin.display()),
+                });
+            }
+            let modules: Vec<serde_json::Value> = String::from_utf8_lossy(&pip_out.stdout)
+                .lines()
+                .filter_map(|line| {
+                    let t = line.trim();
+                    let (name, ver) = t.split_once("==")?;
+                    Some(json!({
+                        "module_name": name.trim(),
+                        "module_version": ver.trim(),
+                    }))
                 })
-                .unwrap_or_else(|| "NOT AVAILABLE".to_string());
+                .collect();
             let info = json!({
                 "enabled": enable_file.exists(),
-                "modules": [],
+                "modules": modules,
                 "python_version": py_ver,
             });
             let opts = make_display_options(ctx, "yaml");
@@ -995,18 +1043,13 @@ fn cmd_virtualenv(
                 ctx,
                 &format!("Delete virtual env setup at {}", ve_dir.display()),
                 true,
-                true,
+                false,
             )?;
             std::fs::remove_dir_all(&ve_dir).map_err(|e| GcloudError::CommandError {
                 command: ctx.command_dot_path.clone(),
                 message: format!("Failed to delete virtual env: {e}"),
             })?;
-            let stderr = if ctx.user_output_enabled() {
-                "Virtual env deleted.\n".to_string()
-            } else {
-                String::new()
-            };
-            Ok(CommandOutput::with_stderr(String::new(), stderr))
+            Ok(CommandOutput::ok(String::new()))
         }
         "create" => {
             if ve_exists && !args.bool_flag("force-create") {

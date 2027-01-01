@@ -781,7 +781,7 @@ fn r27_s4_plugins_gke_git_docker_bq_gsutil() {
         "err={err_iam_bad}"
     );
 
-    let (base_gcs, reqs_gcs, h_gcs) = start_mock_http(3, |m, path, _h, _b, _| {
+    let (base_gcs, reqs_gcs, h_gcs) = start_mock_http(4, |m, path, _h, _b, _| {
         if path.contains("/iam") {
             (
                 200,
@@ -855,7 +855,13 @@ fn r27_s4_plugins_gke_git_docker_bq_gsutil() {
         "path={}",
         gcs_r[1].1
     );
-    let comp_json: serde_json::Value = serde_json::from_str(&gcs_r[2].3).unwrap();
+    assert_eq!(gcs_r[2].0, "GET");
+    assert!(
+        gcs_r[2].1.contains("/o/a?") && gcs_r[2].1.contains("generation=111"),
+        "path={}",
+        gcs_r[2].1
+    );
+    let comp_json: serde_json::Value = serde_json::from_str(&gcs_r[3].3).unwrap();
     assert_eq!(comp_json["sourceObjects"][0]["name"], "a");
     assert_eq!(comp_json["sourceObjects"][0]["generation"], 111);
     assert_eq!(comp_json["sourceObjects"][1]["name"], "b");

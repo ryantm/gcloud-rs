@@ -435,12 +435,24 @@ pub fn configure_docker_config(registries: &[String], helper_name: &str) -> Resu
     }
 
     let formatted = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
-    write_private_atomic(&cfg_path, format!("{formatted}\n").as_bytes())
-        .map_err(|e| e.to_string())?;
-    Ok(format!(
-        "Docker configuration file updated: {}",
-        cfg_path.display()
-    ))
+    write_private_atomic(&cfg_path, formatted.as_bytes()).map_err(|e| e.to_string())?;
+    let mut lines: Vec<String> = Vec::new();
+    let helper_bin = format!("docker-credential-{helper_name}");
+    let on_path = std::env::var_os("PATH")
+        .map(|paths| {
+            std::env::split_paths(&paths).any(|dir| {
+                let cand = dir.join(&helper_bin);
+                cand.is_file()
+            })
+        })
+        .unwrap_or(false);
+    if !on_path {
+        lines.push(format!("WARNING: `{helper_bin}` not in system PATH."));
+        lines.push("gcloud's Docker credential helper can be configured but it will not work until this is corrected.".to_string());
+    }
+    lines.push(format!("Adding credentials for: {}", target_regs.join(",")));
+    lines.push("Docker configuration file updated.".to_string());
+    Ok(lines.join("\n"))
 }
 
 fn write_private_atomic(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
