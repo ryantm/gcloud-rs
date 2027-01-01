@@ -382,11 +382,14 @@ pub fn validate_filter(expr: &str) -> Result<(), String> {
                         && fn_name
                             .chars()
                             .all(|c| c.is_ascii_alphanumeric() || c == '_')
-                        && !crate::projection::is_known_transform_name(fn_name)
                     {
-                        return Err(format!(
-                            "Unknown transform function [{fn_name}] in filter [{trimmed}]."
-                        ));
+                        if !crate::projection::is_known_transform_name(fn_name) {
+                            return Err(format!(
+                                "Unknown transform function [{fn_name}] in filter [{trimmed}]."
+                            ));
+                        }
+                        crate::projection::validate_transform_calls_in_expr(w)
+                            .map_err(|e| format!("{e} in filter [{trimmed}]."))?;
                     }
                 }
                 prev_was_term = true;
@@ -1070,8 +1073,15 @@ fn unquote_unescape(s: &str) -> String {
         } else if c == '"' || c == '\'' {
             in_quote = Some(c);
         } else if c == '\\' {
+            // Upstream `resource_lex.py:440-449`: outside quotes, `\` ONLY escapes `\`, `"`, `'`;
+            // for any other char (`\d`, `\w`, `\.`, `\b`, `\,`), keep BOTH `\` and the char verbatim.
             if let Some(next_c) = chars.next() {
-                out.push(next_c);
+                if matches!(next_c, '\\' | '"' | '\'') {
+                    out.push(next_c);
+                } else {
+                    out.push('\\');
+                    out.push(next_c);
+                }
             } else {
                 out.push('\\');
             }
@@ -1127,9 +1137,10 @@ fn eval_comparison(res: &Value, path: &str, op: &str, rhs: &str) -> bool {
         };
     }
 
+    let allow_dt_norm = !path.contains('(');
     let match_uri_basename = matches!(path, "zone" | "region");
     let matches_eq_with_scope = |v: &Value| -> bool {
-        if value_matches_eq(v, rhs) {
+        if value_matches_eq_opts(v, rhs, allow_dt_norm) {
             return true;
         }
         if match_uri_basename
@@ -1137,7 +1148,7 @@ fn eval_comparison(res: &Value, path: &str, op: &str, rhs: &str) -> bool {
             && s.contains('/')
             && let Some(base) = s.rsplit('/').next()
         {
-            return value_matches_eq(&Value::String(base.to_string()), rhs);
+            return value_matches_eq_opts(&Value::String(base.to_string()), rhs, allow_dt_norm);
         }
         false
     };
@@ -1175,7 +1186,9 @@ fn eval_comparison(res: &Value, path: &str, op: &str, rhs: &str) -> bool {
                 })
             })
             .unwrap_or(true),
-        "<" | "<=" | ">" | ">=" => values.iter().any(|v| compare_ord(v, rhs, op)),
+        "<" | "<=" | ">" | ">=" => values
+            .iter()
+            .any(|v| compare_ord_opts(v, rhs, op, allow_dt_norm)),
         _ => false,
     }
 }
@@ -1231,7 +1244,11 @@ fn value_matches_has(val: &Value, rhs: &str) -> bool {
         }
         _ => {
             if rhs == "*" {
-                return !value_to_string(val).is_empty();
+                // Upstream `_ExprHAS` runs `NormalizeForSearch(value, html=True)` and matches `.`,
+                // so HTML-only strings (e.g. `<b></b>`) and `\n`-only strings do NOT match `:*`.
+                let s = value_to_string(val);
+                let stripped = strip_html_tags(&s);
+                return stripped.chars().any(|c| c != '\n');
             }
             if !rhs.contains('*') && numeric_operand_matches(val, rhs) {
                 return true;
@@ -1316,7 +1333,7 @@ fn str_matches_has(s: &str, rhs: &str) -> bool {
     }
 }
 
-fn value_matches_eq(val: &Value, rhs: &str) -> bool {
+fn value_matches_eq_opts(val: &Value, rhs: &str, allow_dt_norm: bool) -> bool {
     match val {
         Value::Null => rhs.is_empty() || rhs.eq_ignore_ascii_case("null"),
         Value::Bool(b) => {
@@ -1360,11 +1377,13 @@ fn value_matches_eq(val: &Value, rhs: &str) -> bool {
                         let s = value_to_string(v);
                         s.eq_ignore_ascii_case(rhs) || normalize_for_search(&s) == norm_rhs
                     }
-                    _ => value_matches_eq(v, rhs),
+                    _ => value_matches_eq_opts(v, rhs, allow_dt_norm),
                 }
             })
         }
-        Value::Array(arr) => arr.iter().any(|item| value_matches_eq(item, rhs)),
+        Value::Array(arr) => arr
+            .iter()
+            .any(|item| value_matches_eq_opts(item, rhs, allow_dt_norm)),
         Value::String(s) => {
             let norm_rhs = normalize_for_search_impl(rhs, false);
             if s.eq_ignore_ascii_case(rhs) || normalize_for_search(s) == norm_rhs {
@@ -1382,10 +1401,12 @@ fn value_matches_eq(val: &Value, rhs: &str) -> bool {
             if numeric_operand_matches(val, rhs) {
                 return true;
             }
-            if let (Some(dt_a), Some(dt_b)) = (
-                parse_filter_resource_datetime(s),
-                parse_filter_datetime(rhs),
-            ) {
+            if allow_dt_norm
+                && let (Some(dt_a), Some(dt_b)) = (
+                    parse_filter_resource_datetime(s),
+                    parse_filter_datetime(rhs),
+                )
+            {
                 return dt_a == dt_b;
             }
             false
@@ -1465,7 +1486,8 @@ fn has_empty_dotted_key_segment(lhs: &str) -> bool {
 }
 
 /// Upstream `resource_expr.py:520`: only coerce a RESOURCE string to datetime when it includes
-/// an explicit time component (`YYYY-MM-DD[ T]HH:MM:SS...`), NOT date-only strings like `YYYY-MM-DD`.
+/// an explicit time component with uppercase `T` or space (`YYYY-MM-DD[ T]HH:MM:SS...`),
+/// NOT lowercase `t` or date-only strings.
 fn parse_filter_resource_datetime(raw: &str) -> Option<chrono::DateTime<chrono::Utc>> {
     let s = raw.trim();
     let b = s.as_bytes();
@@ -1475,7 +1497,7 @@ fn parse_filter_resource_datetime(raw: &str) -> Option<chrono::DateTime<chrono::
         || !b[5..7].iter().all(u8::is_ascii_digit)
         || b[7] != b'-'
         || !b[8..10].iter().all(u8::is_ascii_digit)
-        || !matches!(b[10], b'T' | b't' | b' ')
+        || !matches!(b[10], b'T' | b' ')
         || !b[11..13].iter().all(u8::is_ascii_digit)
         || b[13] != b':'
         || !b[14..16].iter().all(u8::is_ascii_digit)
@@ -1605,6 +1627,10 @@ fn parse_filter_datetime(raw: &str) -> Option<chrono::DateTime<chrono::Utc>> {
 }
 
 fn compare_ord(val: &Value, rhs: &str, op: &str) -> bool {
+    compare_ord_opts(val, rhs, op, true)
+}
+
+fn compare_ord_opts(val: &Value, rhs: &str, op: &str, allow_dt_norm: bool) -> bool {
     let parse_bool_i128 = |s: &str| -> Option<i128> {
         if s.eq_ignore_ascii_case("true") {
             Some(1)
@@ -1648,6 +1674,15 @@ fn compare_ord(val: &Value, rhs: &str, op: &str) -> bool {
                     return true;
                 }
                 return eval_op(s.as_str().cmp(rhs));
+            } else if let (Ok(af), Some(bv)) = (s.parse::<f64>(), parse_bool_i128(rhs))
+                && af.is_finite()
+            {
+                if let Some(o) = af.partial_cmp(&(bv as f64))
+                    && eval_op(o)
+                {
+                    return true;
+                }
+                return eval_op(s.as_str().cmp(rhs));
             } else if let (Ok(a), Ok(b)) = (s.parse::<i128>(), rhs.parse::<i128>()) {
                 a.cmp(&b)
             } else if let (Ok(a), Ok(b)) = (s.parse::<u128>(), rhs.parse::<u128>()) {
@@ -1657,10 +1692,12 @@ fn compare_ord(val: &Value, rhs: &str, op: &str) -> bool {
                     Some(o) => o,
                     None => return false,
                 }
-            } else if let (Some(dt_a), Some(dt_b)) = (
-                parse_filter_resource_datetime(&s),
-                parse_filter_datetime(rhs),
-            ) {
+            } else if allow_dt_norm
+                && let (Some(dt_a), Some(dt_b)) = (
+                    parse_filter_resource_datetime(&s),
+                    parse_filter_datetime(rhs),
+                )
+            {
                 dt_a.cmp(&dt_b)
             } else {
                 s.as_str().cmp(rhs)

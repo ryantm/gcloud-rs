@@ -192,16 +192,28 @@ pub fn run_gsutil(args: &[String]) -> i32 {
                 i += 2;
                 continue;
             }
-            if a == "-o" && i + 1 < args.len() {
+            if a == "-o" {
+                if i + 1 >= args.len() {
+                    eprintln!("CommandException: option -o requires argument");
+                    return 1;
+                }
+                let opt = &args[i + 1];
+                let valid_opt = opt.split_once('=').is_some_and(|(lhs, _)| {
+                    lhs.split_once(':')
+                        .is_some_and(|(sec, key)| !sec.trim().is_empty() && !key.trim().is_empty())
+                });
+                if !valid_opt {
+                    eprintln!(
+                        "CommandException: Invalid -o option '{opt}': expected 'section:option=value'."
+                    );
+                    return 1;
+                }
                 i += 2;
                 continue;
             }
             if a == "-h" {
-                // Bare `gsutil -h` with no value -> help
-                sub_args.push("help".to_string());
-                seen_sub = true;
-                i += 1;
-                continue;
+                eprintln!("CommandException: option -h requires argument");
+                return 1;
             }
             if a == "-v" || a == "--version" {
                 sub_args.push("version".to_string());
@@ -1135,35 +1147,55 @@ fn execute_gsutil(
             let mut range_val: Option<String> = None;
             let mut show_header = false;
             let mut idx = 1;
+            let mut targets: Vec<&str> = Vec::new();
+            let mut after_dd = false;
             while idx < args.len() {
-                if args[idx] == "--" {
-                    break;
-                }
                 let a = args[idx].as_str();
-                if a == "-r" {
-                    if idx + 1 >= args.len() {
-                        return Err(gcloud_core::GcloudError::Message(
-                            "CommandException: Option '-r' requires an argument.".into(),
-                        ));
-                    }
-                    range_val = Some(args[idx + 1].clone());
-                    idx += 2;
-                    continue;
-                }
-                if let Some(attached) = a.strip_prefix("-r") {
-                    range_val = Some(attached.to_string());
+                if !after_dd && a == "--" {
+                    after_dd = true;
                     idx += 1;
                     continue;
                 }
-                if a.starts_with("--") {
-                    return Err(gcloud_core::GcloudError::Message(format!(
-                        "CommandException: Incorrect option(s) specified: '{a}' for cat command."
-                    )));
-                }
-                if a.starts_with('-') && a.len() > 1 {
-                    for ch in a[1..].chars() {
+                if !after_dd && a.starts_with('-') && a != "-" {
+                    if a == "-r" {
+                        if idx + 1 >= args.len() {
+                            return Err(gcloud_core::GcloudError::Message(
+                                "CommandException: Option '-r' requires an argument.".into(),
+                            ));
+                        }
+                        range_val = Some(args[idx + 1].clone());
+                        idx += 2;
+                        continue;
+                    }
+                    if let Some(attached) = a.strip_prefix("-r") {
+                        range_val = Some(attached.to_string());
+                        idx += 1;
+                        continue;
+                    }
+                    if a.starts_with("--") {
+                        return Err(gcloud_core::GcloudError::Message(format!(
+                            "CommandException: Incorrect option(s) specified: '{a}' for cat command."
+                        )));
+                    }
+                    for (ci, ch) in a[1..].char_indices() {
                         match ch {
                             'h' => show_header = true,
+                            'r' => {
+                                let rest = &a[1 + ci + ch.len_utf8()..];
+                                if !rest.is_empty() {
+                                    range_val = Some(rest.to_string());
+                                } else {
+                                    if idx + 1 >= args.len() {
+                                        return Err(gcloud_core::GcloudError::Message(
+                                            "CommandException: Option '-r' requires an argument."
+                                                .into(),
+                                        ));
+                                    }
+                                    idx += 1;
+                                    range_val = Some(args[idx].clone());
+                                }
+                                break;
+                            }
                             other => {
                                 return Err(gcloud_core::GcloudError::Message(format!(
                                     "CommandException: Incorrect option(s) specified: '-{other}' for cat command."
@@ -1171,17 +1203,21 @@ fn execute_gsutil(
                             }
                         }
                     }
+                    idx += 1;
+                    continue;
                 }
+                targets.push(a);
                 idx += 1;
             }
-            let targets = collect_positionals_skipping_flags(args, &["-r"]);
             if targets.is_empty() {
                 return Err(gcloud_core::GcloudError::Message(
                     "CommandException: Wrong number of arguments for \"cat\".".into(),
                 ));
             }
             let mut extra_hdrs = global_headers.clone();
-            if let Some(ref r) = range_val {
+            if let Some(ref r) = range_val
+                && r != "-"
+            {
                 if !is_valid_byte_range(r) {
                     return Err(gcloud_core::GcloudError::Message(format!(
                         "CommandException: Invalid -r range value '{r}'."

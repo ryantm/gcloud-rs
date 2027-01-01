@@ -1,0 +1,123 @@
+suite = "round24_adversarial_parity"
+
+[[cases]]
+name = "r24_config_huge_int_max_log_days"
+args = ["config", "set", "core/max_log_days", "99999999999999999999"]
+check_stderr = false
+
+[[cases]]
+name = "r24_config_unicode_digits_max_log_days"
+args = ["config", "set", "core/max_log_days", "١٢"]
+check_stderr = false
+
+[[cases]]
+name = "r24_config_pep515_builds_timeout"
+args = ["config", "set", "builds/timeout", "1_0"]
+check_stderr = false
+
+[[cases]]
+name = "r24_config_universe_domain_spaces_rejected"
+args = ["config", "set", "core/universe_domain", " example.com "]
+check_stderr = false
+
+[[cases]]
+name = "r24_config_storage_grpc_malformed_tail_rejected"
+args = ["config", "set", "api_endpoint_overrides/storage_grpc", "dns:///example.com?/"]
+check_stderr = false
+
+[[cases]]
+name = "r24_filter_unquoted_backslash_regex_preserved"
+args = ["config", "configurations", "list", "--filter=name~\\w+", "--format=value(name)"]
+
+[[cases]]
+name = "r24_filter_float_vs_bool_ordering"
+args = ["config", "configurations", "list", "--filter=is_active>0.5", "--format=value(name)"]
+
+[[cases]]
+name = "r24_filter_any_strips_html_tags"
+args = ["config", "configurations", "list", "--filter=name.sub('default','<b></b>'):*", "--format=value(name)"]
+
+[[cases]]
+name = "r24_filter_transform_predicate_bad_arg_rejected"
+args = ["config", "configurations", "list", "--filter=yesno(1,2,3)", "--format=value(name)"]
+check_stderr = false
+
+[[cases]]
+name = "r24_format_builtin_arity_rejected"
+args = ["config", "configurations", "list", "--format=value(name.len(1))"]
+check_stderr = false
+
+[[cases]]
+name = "r24_format_sub_invalid_count_fallback"
+args = ["config", "configurations", "list", "--format=value(name.sub('a','b',count=notanint))"]
+
+[[cases]]
+name = "r24_format_py_format_precision_on_int_rejected"
+args = ["config", "configurations", "list", "--format=value(format('{0:.2d}', is_active))"]
+check_stderr = false
+
+[[cases]]
+name = "r24_format_py_format_index_subpath"
+args = ["config", "configurations", "list", "--format=value(format('{0[0]}', name))"]
+
+[[cases]]
+name = "r24_format_py_format_zero_pad_comma"
+args = ["config", "configurations", "list", "--format=value(format('{0:010,d}', name.len()))"]
+
+[[cases]]
+name = "r24_format_json_dot_list_is_null"
+args = ["config", "configurations", "list", "--format=json(.)"]
+
+[[cases]]
+name = "r24_format_yaml_version_13_rejected"
+args = ["config", "configurations", "list", "--format=yaml[version=1.3]"]
+check_stdout = false
+check_stderr = false
+
+[[cases]]
+name = "r24_format_decode_utf8_rejected"
+args = ["config", "configurations", "list", "--format=value(name.decode('utf-8'))"]
+
+[[cases]]
+name = "r24_format_date_colonless_offset"
+args = ["config", "configurations", "list", "--format=value(name.sub('default','2024-01-15T12:00:00+0530').date('%Y-%m-%d %H:%M'))"]
+
+[[cases]]
+name = "r24_format_duration_calendar_366_days"
+args = ["config", "configurations", "list", "--format=value(name.sub('default','366d').duration(calendar=true))"]
+
+[[cases]]
+name = "r24_format_duration_negative_unit_fallback"
+args = ["config", "configurations", "list", "--format=value(name.sub('default','1024').duration(unit=-1))"]
+
+[[cases]]
+name = "r24_format_size_above_1024_pib"
+args = ["config", "configurations", "list", "--format=value(name.sub('default','2000000000000000000').size())"]
+
+[[cases]]
+name = "r24_format_alias_inside_format"
+args = ["config", "configurations", "list", "--format=value(name:alias=n, format('{0}', n))"]
+
+[[cases]]
+name = "r24_cli_pep515_limit_accepted"
+args = ["config", "configurations", "list", "--limit=1_0", "--format=value(name)"]
+
+[[cases]]
+name = "r24_cli_non_async_cmd_async_eq_unrecognized"
+args = ["datalineage", "lineage-events", "create", "ev1", "--async=123"]
+check_stderr = false
+
+[[cases]]
+name = "r24_native_dataflow_status_case_sensitive"
+args = ["dataflow", "jobs", "list", "--status=ACTIVE", "--region=us-central1", "--project=p1"]
+check_stderr = false
+
+[[cases]]
+name = "r24_native_pubsub_expiration_case_sensitive"
+args = ["pubsub", "subscriptions", "create", "s1", "--topic=t1", "--expiration-period=NEVER", "--project=p1"]
+check_stderr = false
+
+[[cases]]
+name = "r24_native_storage_negative_soft_delete_rejected"
+args = ["storage", "buckets", "create", "gs://my-new-b", "--soft-delete-duration=-5s", "--project=p1"]
+check_stderr = false

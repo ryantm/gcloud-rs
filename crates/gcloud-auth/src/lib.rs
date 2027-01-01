@@ -124,7 +124,7 @@ impl AuthManager {
         }
         if std::env::var("CLOUDSDK_AUTH_ACCESS_TOKEN")
             .ok()
-            .is_some_and(|s| !s.trim().is_empty())
+            .is_some_and(|s| !s.is_empty())
         {
             return Ok(None);
         }
@@ -170,7 +170,7 @@ impl AuthManager {
         }
         if std::env::var("CLOUDSDK_AUTH_ACCESS_TOKEN")
             .ok()
-            .is_some_and(|s| !s.trim().is_empty())
+            .is_some_and(|s| !s.is_empty())
         {
             return Ok(None);
         }
@@ -240,7 +240,7 @@ impl AuthManager {
                 .is_some_and(|s| !s.is_empty())
                 || std::env::var("CLOUDSDK_AUTH_ACCESS_TOKEN")
                     .ok()
-                    .is_some_and(|s| !s.trim().is_empty());
+                    .is_some_and(|s| !s.is_empty());
             if has_static_token {
                 return Err(GcloudError::AuthError(
                     "Custom [--scopes] cannot be applied to a static access token (--access-token-file / CLOUDSDK_AUTH_ACCESS_TOKEN).".into(),
@@ -283,6 +283,10 @@ impl AuthManager {
                     return Ok((tok, Some(exp)));
                 }
             }
+            let from_override = ctx
+                .config
+                .get_explicit_property("auth", "credential_file_override", &ctx.flags)
+                .is_some_and(|s| !s.is_empty());
             if let Some(sa) = Self::load_active_service_account_key(ctx)? {
                 let mut scope_list: Vec<String> = custom_scopes.to_vec();
                 for extra in ["openid", "https://www.googleapis.com/auth/userinfo.email"] {
@@ -291,8 +295,15 @@ impl AuthManager {
                     }
                 }
                 let scope_str = scope_list.join(" ");
-                let (tok, exp) =
-                    Self::exchange_service_account_with_scope(ctx, http, &sa, &scope_str)?;
+                let active_univ = ctx.universe_domain();
+                let (tok, exp) = Self::exchange_service_account_with_scope_for_universe(
+                    ctx,
+                    http,
+                    &sa,
+                    &scope_str,
+                    &active_univ,
+                    from_override,
+                )?;
                 return Ok((tok, Some(exp)));
             }
             if let Some(au) = Self::load_active_authorized_user(ctx)? {
@@ -305,8 +316,13 @@ impl AuthManager {
                         )));
                     }
                 }
-                let (tok, exp, _) =
-                    Self::exchange_refresh_token_with_scopes(ctx, http, &au, Some(custom_scopes))?;
+                let (tok, exp, _) = Self::exchange_refresh_token_with_scopes_opts(
+                    ctx,
+                    http,
+                    &au,
+                    Some(custom_scopes),
+                    from_override,
+                )?;
                 return Ok((tok, Some(exp)));
             }
             if let Some(raw_ext) = Self::load_active_credential_json(ctx)?
@@ -683,7 +699,7 @@ impl AuthManager {
             .config
             .get_explicit_property("auth", "access_token_file", &ctx.flags)
             .is_some_and(|p| !p.trim().is_empty())
-            || std::env::var("CLOUDSDK_AUTH_ACCESS_TOKEN").is_ok_and(|t| !t.trim().is_empty())
+            || std::env::var("CLOUDSDK_AUTH_ACCESS_TOKEN").is_ok_and(|t| !t.is_empty())
         {
             return Err(GcloudError::AuthError(
                 "Static access tokens (auth/access_token_file or CLOUDSDK_AUTH_ACCESS_TOKEN) cannot mint OIDC identity tokens without --impersonate-service-account.".into(),
@@ -725,7 +741,7 @@ impl AuthManager {
                     let sa: ServiceAccountKey = serde_json::from_value(val).map_err(|e| {
                         GcloudError::AuthError(format!("Invalid service account JSON: {e}"))
                     })?;
-                    return Self::exchange_service_account_id_token(ctx, http, &sa, aud);
+                    return Self::exchange_service_account_id_token_opts(ctx, http, &sa, aud, true);
                 }
                 "authorized_user" | "" => {
                     if audience.is_some_and(|a| !a.is_empty()) {
@@ -749,7 +765,8 @@ impl AuthManager {
                     let au: AuthorizedUserCreds = serde_json::from_value(val).map_err(|e| {
                         GcloudError::AuthError(format!("Invalid authorized_user JSON: {e}"))
                     })?;
-                    let (_, _, id_tok_opt) = Self::exchange_refresh_token_full(ctx, http, &au)?;
+                    let (_, _, id_tok_opt) =
+                        Self::exchange_refresh_token_with_scopes_opts(ctx, http, &au, None, true)?;
                     if let Some(id_tok) = id_tok_opt
                         && audience.is_none_or(|a| jwt_id_token_valid_for_audience(&id_tok, a))
                     {
@@ -995,11 +1012,17 @@ impl AuthManager {
         http: &HttpClient,
     ) -> Result<(String, Option<DateTime<Utc>>)> {
         // Upstream store.py precedence: CLOUDSDK_AUTH_ACCESS_TOKEN > auth/access_token_file
-        if let Ok(tok) = std::env::var("CLOUDSDK_AUTH_ACCESS_TOKEN") {
-            let tok = tok.trim().to_string();
-            if !tok.is_empty() {
-                return Ok((tok, None));
+        // Check non-empty raw string BEFORE trimming so whitespace-only values fail closed.
+        if let Ok(raw_tok) = std::env::var("CLOUDSDK_AUTH_ACCESS_TOKEN")
+            && !raw_tok.is_empty()
+        {
+            let tok = raw_tok.trim().to_string();
+            if tok.is_empty() {
+                return Err(GcloudError::AuthError(
+                    "No access token could be obtained from the current credentials.".into(),
+                ));
             }
+            return Ok((tok, None));
         }
 
         if let Some(tok_file) = ctx
@@ -2175,7 +2198,7 @@ impl AuthManager {
                     &sa,
                     &scope_str,
                     &active_univ,
-                    is_credential_file_override,
+                    is_credential_file_override || is_adc,
                 )?;
                 Ok((tok, exp, None))
             }
@@ -2276,6 +2299,7 @@ impl AuthManager {
                 lifetime_secs,
                 is_adc,
                 is_credential_file_override,
+                append_adc_openid_scopes,
             ),
             "external_account_authorized_user" => {
                 if lifetime_secs.is_some() {
@@ -2290,6 +2314,7 @@ impl AuthManager {
                     ctx,
                     http,
                     &val,
+                    is_adc,
                     is_credential_file_override,
                 )
             }
@@ -2308,7 +2333,7 @@ impl AuthManager {
                     http,
                     &au,
                     scopes,
-                    is_credential_file_override,
+                    is_credential_file_override || is_adc,
                 )
             }
             other => Err(GcloudError::AuthError(format!(
@@ -2356,13 +2381,14 @@ impl AuthManager {
             }
             Ok(tok)
         } else if fmt_type == "text" {
-            let tok = raw.trim().to_string();
-            if tok.is_empty() {
+            // Upstream `identity_pool.py:_parse_token_data` returns text subject token content
+            // verbatim without stripping trailing newlines.
+            if raw.is_empty() {
                 return Err(GcloudError::AuthError(
                     "external_account subject token is empty".into(),
                 ));
             }
-            Ok(tok)
+            Ok(raw.to_string())
         } else {
             Err(GcloudError::AuthError(format!(
                 "Invalid credential_source format type [{fmt_type}]; expected 'text' or 'json'."
@@ -2370,6 +2396,7 @@ impl AuthManager {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn exchange_external_account(
         ctx: &RuntimeContext,
         http: &HttpClient,
@@ -2378,6 +2405,7 @@ impl AuthManager {
         lifetime_secs: Option<u64>,
         is_adc: bool,
         is_credential_file_override: bool,
+        append_adc_openid_scopes: bool,
     ) -> Result<(String, DateTime<Utc>, Option<String>)> {
         let audience = val
             .get("audience")
@@ -2451,7 +2479,7 @@ impl AuthManager {
                     }
                 }
             }
-            let resp = http.execute_no_redirects(&HttpRequest {
+            let resp = http.execute(&HttpRequest {
                 method: "GET".into(),
                 url: url.to_string(),
                 headers: hdrs,
@@ -2499,6 +2527,20 @@ impl AuthManager {
                     }
                 }
             };
+            if let Some(v) = exec_obj.get("interactive_timeout_millis")
+                && !v.is_null()
+            {
+                let ms = v.as_i64().ok_or_else(|| {
+                    GcloudError::AuthError(
+                        "Interactive timeout must be between 30 seconds and 30 minutes.".into(),
+                    )
+                })?;
+                if !(30_000..=1_800_000).contains(&ms) {
+                    return Err(GcloudError::AuthError(
+                        "Interactive timeout must be between 30 seconds and 30 minutes.".into(),
+                    ));
+                }
+            }
             let output_file = exec_obj
                 .get("output_file")
                 .and_then(|v| v.as_str())
@@ -2714,17 +2756,24 @@ impl AuthManager {
                 let stderr_bytes = stderr_handle
                     .and_then(|h| h.join().ok())
                     .unwrap_or_default();
+                // Match `pluggable.py:214-215`: in non-interactive mode, stderr is merged into
+                // stdout (`stderr=subprocess.STDOUT`), so any diagnostic stderr text is part of
+                // the captured output stream.
+                let mut combined_out = stdout_bytes;
+                if !stderr_bytes.is_empty() {
+                    combined_out.extend_from_slice(&stderr_bytes);
+                }
                 if !status.success() {
-                    let err_msg = String::from_utf8_lossy(&stderr_bytes);
+                    let err_msg = String::from_utf8_lossy(&combined_out);
                     return Err(GcloudError::AuthError(format!(
                         "external_account executable failed with status {status}: {err_msg}"
                     )));
                 }
-                // Match `pluggable.py:233-239`: parse stdout if non-empty; otherwise fall back to
-                // reading `output_file` written by the executable. Fresh runs do NOT require
-                // `expiration_time`.
-                let out_json: Value = if !stdout_bytes.iter().all(|b| b.is_ascii_whitespace()) {
-                    serde_json::from_slice(&stdout_bytes).map_err(|e| {
+                // Match `pluggable.py:233-239`: parse stdout+stderr if non-empty; otherwise fall
+                // back to reading `output_file` written by the executable. Fresh runs do NOT
+                // require `expiration_time`.
+                let out_json: Value = if !combined_out.iter().all(|b| b.is_ascii_whitespace()) {
+                    serde_json::from_slice(&combined_out).map_err(|e| {
                         GcloudError::AuthError(format!(
                             "Failed to parse external_account executable JSON output: {e}"
                         ))
@@ -2772,7 +2821,15 @@ impl AuthManager {
         let sts_scope = if imp_url.is_some() {
             "https://www.googleapis.com/auth/iam".to_string()
         } else if let Some(sc) = scopes.filter(|s| !s.is_empty()) {
-            sc.join(" ")
+            let mut list: Vec<String> = sc.to_vec();
+            if append_adc_openid_scopes {
+                for extra in ["openid", "https://www.googleapis.com/auth/userinfo.email"] {
+                    if !list.iter().any(|x| x == extra) {
+                        list.push(extra.to_string());
+                    }
+                }
+            }
+            list.join(" ")
         } else if is_adc {
             "https://www.googleapis.com/auth/cloud-platform".to_string()
         } else {
@@ -2944,14 +3001,18 @@ impl AuthManager {
         ctx: &RuntimeContext,
         http: &HttpClient,
         val: &Value,
+        is_adc: bool,
         is_credential_file_override: bool,
     ) -> Result<(String, DateTime<Utc>, Option<String>)> {
         // Upstream `external_account_authorized_user.py:147-159, 249-257`:
-        // return pre-fetched non-expired `token` + `expiry` even when `refresh_token` is absent.
-        if let Some(tok) = val
-            .get("token")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
+        // return pre-fetched non-expired `token` + `expiry` even when `refresh_token` is absent,
+        // EXCEPT for ADC (`gcloud auth application-default print-access-token`) which unconditionally
+        // calls `creds.refresh(req)`.
+        if !is_adc
+            && let Some(tok) = val
+                .get("token")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
             && let Some(exp_str) = val
                 .get("expiry")
                 .and_then(|v| v.as_str())
@@ -3055,12 +3116,8 @@ impl AuthManager {
 
     /// Upstream `creds.py:GetEffectiveTokenUriFromCreds` 3-step precedence:
     /// 1. `auth/token_host` property/env override
-    /// 2. Custom non-default `token_uri` from the credential JSON (skipped for `auth/credential_file_override`)
+    /// 2. Custom non-default `token_uri` from the credential JSON (skipped for `auth/credential_file_override` and ADC)
     /// 3. `https://oauth2.<universe_domain>/token`
-    fn resolve_token_uri(ctx: &RuntimeContext, cred_token_uri: Option<&str>) -> Result<String> {
-        Self::resolve_token_uri_for_universe(ctx, cred_token_uri, None, false)
-    }
-
     fn resolve_token_uri_for_universe(
         ctx: &RuntimeContext,
         cred_token_uri: Option<&str>,
@@ -3098,6 +3155,16 @@ impl AuthManager {
         http: &HttpClient,
         sa: &ServiceAccountKey,
         audience: &str,
+    ) -> Result<String> {
+        Self::exchange_service_account_id_token_opts(ctx, http, sa, audience, false)
+    }
+
+    fn exchange_service_account_id_token_opts(
+        ctx: &RuntimeContext,
+        http: &HttpClient,
+        sa: &ServiceAccountKey,
+        audience: &str,
+        ignore_cred_token_uri: bool,
     ) -> Result<String> {
         // Upstream `store.py:1292-1293`: honor `auth/service_account_disable_id_token_refresh`.
         if ctx.config.get_validated_bool(
@@ -3165,7 +3232,12 @@ impl AuthManager {
                     )
                 });
         }
-        let token_uri = Self::resolve_token_uri(ctx, sa.token_uri.as_deref())?;
+        let token_uri = Self::resolve_token_uri_for_universe(
+            ctx,
+            sa.token_uri.as_deref(),
+            None,
+            ignore_cred_token_uri,
+        )?;
         let now = Utc::now().timestamp();
         let exp = now + 3600;
         let mut header_map = serde_json::Map::new();
@@ -3756,7 +3828,7 @@ impl AuthManager {
             if let Some(ref tok) = imds_tok {
                 hdrs.insert("x-aws-ec2-metadata-token".into(), tok.clone());
             }
-            let resp = http.execute_no_redirects(&HttpRequest {
+            let resp = http.execute(&HttpRequest {
                 method: "GET".into(),
                 url: url.to_string(),
                 headers: hdrs,

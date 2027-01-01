@@ -59,20 +59,16 @@ pub fn dispatch_spanner(
                 ],
             )?;
             let edition = if let Some(raw_ed) = args.flag("edition") {
-                let upper = raw_ed.trim().to_ascii_uppercase().replace('-', "_");
-                if !matches!(
-                    upper.as_str(),
-                    "STANDARD" | "ENTERPRISE" | "ENTERPRISE_PLUS"
-                ) {
+                if !matches!(raw_ed, "STANDARD" | "ENTERPRISE" | "ENTERPRISE_PLUS") {
                     return Err(GcloudError::InvalidArgument {
                         command: ctx.command_dot_path.clone(),
                         flag: "--edition".into(),
                         message: format!(
-                            "Invalid choice: '{raw_ed}'. Expected one of: standard, enterprise, enterprise-plus."
+                            "Invalid choice: '{raw_ed}'. Expected one of: STANDARD, ENTERPRISE, ENTERPRISE_PLUS."
                         ),
                     });
                 }
-                Some(upper)
+                Some(raw_ed.to_string())
             } else {
                 None
             };
@@ -156,6 +152,14 @@ pub fn dispatch_spanner(
             crate::validate_resource_id(inst, "INSTANCE")?;
             let project = ctx.require_project()?;
             gcloud_http::validate_path_segment(&project, "project")?;
+            let msg = format!("Delete instance [{inst}]. Are you sure?");
+            if !crate::prompt_continue_bool(ctx, Some(&msg), "Do you want to continue", true, true)?
+            {
+                return Err(GcloudError::CommandError {
+                    command: ctx.command_dot_path.clone(),
+                    message: "Aborted by user.".into(),
+                });
+            }
             let _ = api_mutate(
                 ctx,
                 "DELETE",
@@ -204,8 +208,7 @@ pub fn dispatch_spanner(
         }
         ["databases", "create"] => {
             let validated_dialect = if let Some(raw_d) = args.flag("database-dialect") {
-                let upper = raw_d.trim().to_ascii_uppercase().replace('-', "_");
-                if !matches!(upper.as_str(), "GOOGLE_STANDARD_SQL" | "POSTGRESQL") {
+                if !matches!(raw_d, "GOOGLE_STANDARD_SQL" | "POSTGRESQL") {
                     return Err(GcloudError::InvalidArgument {
                         command: ctx.command_dot_path.clone(),
                         flag: "--database-dialect".into(),
@@ -214,7 +217,7 @@ pub fn dispatch_spanner(
                         ),
                     });
                 }
-                Some(upper)
+                Some(raw_d.to_string())
             } else {
                 None
             };
@@ -294,6 +297,14 @@ pub fn dispatch_spanner(
             crate::validate_resource_id(db, "DATABASE")?;
             let project = ctx.require_project()?;
             gcloud_http::validate_path_segment(&project, "project")?;
+            let msg = format!("Delete database [{db}]. Are you sure?");
+            if !crate::prompt_continue_bool(ctx, Some(&msg), "Do you want to continue", true, true)?
+            {
+                return Err(GcloudError::CommandError {
+                    command: ctx.command_dot_path.clone(),
+                    message: "Aborted by user.".into(),
+                });
+            }
             let _ = api_mutate(
                 ctx,
                 "DELETE",
@@ -728,12 +739,7 @@ pub fn dispatch_dataflow(
 ) -> Result<Option<CommandOutput>> {
     match sub {
         ["jobs", "list"] => {
-            let status_filter = match args
-                .flag("status")
-                .unwrap_or("all")
-                .to_ascii_lowercase()
-                .as_str()
-            {
+            let status_filter = match args.flag("status").unwrap_or("all") {
                 "active" => "ACTIVE",
                 "terminated" => "TERMINATED",
                 "all" => "ALL",

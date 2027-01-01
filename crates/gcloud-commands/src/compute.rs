@@ -553,7 +553,7 @@ fn instances_delete(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comman
         ],
     )?;
     let disk_auto_delete_policy: Option<(bool, &'static str)> = if let Some(v) = delete_disks {
-        match v.to_ascii_lowercase().as_str() {
+        match v {
             "all" => Some((true, "all")),
             "boot" => Some((true, "boot")),
             "data" => Some((true, "data")),
@@ -568,7 +568,7 @@ fn instances_delete(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comman
             }
         }
     } else if let Some(v) = keep_disks {
-        match v.to_ascii_lowercase().as_str() {
+        match v {
             "all" => Some((false, "all")),
             "boot" => Some((false, "boot")),
             "data" => Some((false, "data")),
@@ -591,8 +591,7 @@ fn instances_delete(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comman
     if args.bool_flag("no-graceful-shutdown") {
         del_q.push(("noGracefulShutdown", "True"));
     }
-    let mut vals = Vec::new();
-    let mut stderr = String::new();
+    let mut resolved_targets: Vec<(String, String, String)> = Vec::new();
     for raw_name in &args.positionals {
         let (project, zone, name) =
             if let Some((p, Some(("zones", z)), n)) = parse_compute_self_link(raw_name) {
@@ -607,6 +606,29 @@ fn instances_delete(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comman
         gcloud_http::validate_path_segment(&project, "project")?;
         crate::validate_resource_id(&zone, "zone")?;
         crate::validate_resource_id(&name, "INSTANCE_NAME")?;
+        resolved_targets.push((project, zone, name));
+    }
+    let mut prompt_lines = String::from(
+        "The following instances will be deleted. Any attached disks configured to be auto-deleted will be deleted unless they are attached to any other instances or the `--keep-disks` flag is given and specifies them for keeping. Deleting a disk is irreversible and any data on the disk will be lost.\n",
+    );
+    for (_, z, n) in &resolved_targets {
+        prompt_lines.push_str(&format!(" - [{n}] in [{z}]\n"));
+    }
+    if !crate::prompt_continue_bool(
+        ctx,
+        Some(&prompt_lines),
+        "Do you want to continue",
+        true,
+        true,
+    )? {
+        return Err(GcloudError::CommandError {
+            command: ctx.command_dot_path.clone(),
+            message: "Deletion aborted by user.".into(),
+        });
+    }
+    let mut vals = Vec::new();
+    let mut stderr = String::new();
+    for (project, zone, name) in resolved_targets {
         // Upstream `compute instances delete --delete-disks/--keep-disks`: GET instance, then
         // call `POST .../setDiskAutoDelete?alt=json&autoDelete=...&deviceName=...` for each matching disk.
         if let Some((want_auto_delete, scope)) = disk_auto_delete_policy {

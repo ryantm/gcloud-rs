@@ -1813,10 +1813,12 @@ fn parse_strict_bool_prop(
 }
 
 fn resolve_gcloud_proxy_config(ctx: &RuntimeContext) -> Result<Option<ProxyConfig>> {
+    // Upstream `proxy_config.py:37-49` + `http_proxy_types.py:IsProxyConfigured`:
+    // do NOT trim whitespace-only `proxy/address` to None — `"   "` is truthy and MUST
+    // trigger partial-proxy validation failure rather than silently bypassing.
     let proxy_addr = ctx
         .config
         .get_property("proxy", "address", &ctx.flags)
-        .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
     // Do NOT silently swallow empty string `""` for `proxy/port` or `proxy/type`:
     // upstream validates `Some("")` and raises InvalidValueError.
@@ -2312,7 +2314,7 @@ fn is_user_account_credential_json(val: &Value) -> bool {
 fn is_user_account_active(ctx: &RuntimeContext) -> bool {
     if std::env::var("CLOUDSDK_AUTH_ACCESS_TOKEN")
         .ok()
-        .is_some_and(|s| !s.trim().is_empty())
+        .is_some_and(|s| !s.is_empty())
     {
         return false;
     }
@@ -2468,57 +2470,26 @@ fn should_bypass_proxy(host: &str, port: u16) -> bool {
                 }
                 continue;
             }
-            let (entry_host, entry_port): (&str, Option<u16>) =
-                if let Some(rest) = e.strip_prefix('[') {
-                    if let Some((h, after)) = rest.split_once(']') {
-                        if let Some(ps) = after.strip_prefix(':') {
-                            let Ok(p) = ps.parse::<u16>() else {
-                                continue;
-                            };
-                            (h, Some(p))
-                        } else if after.is_empty() {
-                            (h, None)
-                        } else {
-                            continue;
-                        }
-                    } else {
-                        continue;
-                    }
-                } else if e.matches(':').count() == 1 {
-                    if let Some((h, ps)) = e.split_once(':') {
-                        let Ok(p) = ps.parse::<u16>() else {
-                            continue;
-                        };
-                        (h, Some(p))
-                    } else {
-                        continue;
-                    }
-                } else {
-                    // Unbracketed IPv6 literal or bare hostname
-                    (e, None)
-                };
-            if let Some(ep) = entry_port
-                && ep != port
-            {
+            // Upstream `requests.utils.should_bypass_proxies`:
+            // 1. For IPv4 targets, ONLY CIDR ranges or exact `parsed.hostname == entry` match
+            //    (NEVER `ip:port`, and NEVER suffix matching).
+            // 2. For hostnames, match `hostname.endswith(entry)` OR `host_with_port.endswith(entry)`
+            //    (without requiring a leading `.` boundary).
+            if let Some(tip) = target_ip {
+                if let Ok(eip) = e.parse::<std::net::IpAddr>()
+                    && tip == eip
+                {
+                    return true;
+                }
                 continue;
             }
-            let suffix = entry_host
-                .trim_start_matches('*')
-                .trim_start_matches('.')
-                .to_ascii_lowercase();
-            if suffix.is_empty() {
-                continue;
-            }
-            if let (Some(tip), Ok(eip)) = (target_ip, suffix.parse::<std::net::IpAddr>())
-                && tip == eip
-            {
+            let e_low = e.to_ascii_lowercase();
+            let host_with_port = format!("{clean}:{port}");
+            if clean.ends_with(&e_low) || host_with_port.ends_with(&e_low) {
                 return true;
             }
-            if clean == suffix {
-                return true;
-            }
-            // Only apply domain suffix matching to hostnames (never IP literals like 192.168.1.1 vs 168.1.1)
-            if target_ip.is_none() && clean.ends_with(&format!(".{suffix}")) {
+            let suffix = e_low.trim_start_matches('*');
+            if !suffix.is_empty() && (clean.ends_with(suffix) || host_with_port.ends_with(suffix)) {
                 return true;
             }
         }

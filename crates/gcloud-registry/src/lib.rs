@@ -329,6 +329,10 @@ pub struct ArgDictSpecField {
     pub required: bool,
     #[serde(default)]
     pub choices: BTreeMap<String, String>,
+    #[serde(default)]
+    pub repeated: bool,
+    #[serde(default)]
+    pub list_delim: Option<char>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -337,6 +341,12 @@ pub struct ArgObjectFieldSchema {
     pub api_field: String,
     pub kind: String,
     pub repeated: bool,
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default)]
+    pub default_value: Option<String>,
+    #[serde(default)]
+    pub is_map_values: bool,
     #[serde(default)]
     pub choices: BTreeMap<String, String>,
     #[serde(default)]

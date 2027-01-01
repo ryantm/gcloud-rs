@@ -1,99 +1,27 @@
 use gcloud_auth::AuthManager;
-use gcloud_core::{GlobalFlags, RuntimeContext};
+use gcloud_core::RuntimeContext;
 use gcloud_http::HttpClient;
 use std::io::Read;
 
 pub fn run_git_credential(args: &[String]) -> i32 {
-    let mut action: Option<&str> = None;
-    let mut extra_pos: Vec<&str> = Vec::new();
-    let mut gflags = GlobalFlags::default();
     // Upstream `bin/git-credential-gcloud.sh` invokes `gcloud auth git-helper --ignore-unknown "$@"`,
     // so `--ignore-unknown` defaults to `true` unless overridden by `--no-ignore-unknown`, and
-    // standard gcloud global flags are accepted.
-    let mut ignore_unknown = true;
-    let mut i = 0usize;
-    while i < args.len() {
-        let a = args[i].as_str();
-        match a {
-            "--ignore-unknown" => ignore_unknown = true,
-            "--no-ignore-unknown" => ignore_unknown = false,
-            "-h" | "--help" => {
-                println!("Usage: gcloud auth git-helper METHOD [--ignore-unknown]");
-                return 0;
-            }
-            "-q" | "--quiet" => gflags.quiet = true,
-            "--log-http"
-            | "--no-log-http"
-            | "--user-output-enabled"
-            | "--no-user-output-enabled" => {}
-            "--project" if i + 1 < args.len() => {
-                i += 1;
-                gflags.project = Some(args[i].clone());
-            }
-            "--account" if i + 1 < args.len() => {
-                i += 1;
-                gflags.account = Some(args[i].clone());
-            }
-            "--configuration" if i + 1 < args.len() => {
-                i += 1;
-                gflags.configuration = Some(args[i].clone());
-            }
-            "--access-token-file" if i + 1 < args.len() => {
-                i += 1;
-                gflags.access_token_file = Some(args[i].clone());
-            }
-            "--impersonate-service-account" if i + 1 < args.len() => {
-                i += 1;
-                gflags.impersonate_service_account = Some(args[i].clone());
-            }
-            "--verbosity" if i + 1 < args.len() => {
-                i += 1;
-                gflags.verbosity = Some(args[i].clone());
-            }
-            s if s.starts_with("--project=") => {
-                gflags.project = Some(s["--project=".len()..].to_string());
-            }
-            s if s.starts_with("--account=") => {
-                gflags.account = Some(s["--account=".len()..].to_string());
-            }
-            s if s.starts_with("--configuration=") => {
-                gflags.configuration = Some(s["--configuration=".len()..].to_string());
-            }
-            s if s.starts_with("--access-token-file=") => {
-                gflags.access_token_file = Some(s["--access-token-file=".len()..].to_string());
-            }
-            s if s.starts_with("--impersonate-service-account=") => {
-                gflags.impersonate_service_account =
-                    Some(s["--impersonate-service-account=".len()..].to_string());
-            }
-            s if s.starts_with("--verbosity=") => {
-                gflags.verbosity = Some(s["--verbosity=".len()..].to_string());
-            }
-            s if s.starts_with('-') => {
-                eprintln!("ERROR: (gcloud.auth.git-helper) unrecognized arguments: {s}");
-                return 2;
-            }
-            s => {
-                if action.is_none() {
-                    action = Some(s);
-                } else {
-                    extra_pos.push(s);
-                }
-            }
-        }
-        i += 1;
+    // all standard gcloud global flags are accepted anywhere on the command line.
+    let parsed = match crate::parse_gcloud_wide_helper_args(args, "gcloud.auth.git-helper", true) {
+        Ok(p) => p,
+        Err(code) => return code,
+    };
+    if parsed.show_help {
+        println!("Usage: gcloud auth git-helper METHOD [--ignore-unknown]");
+        return 0;
     }
-    if !extra_pos.is_empty() {
-        eprintln!(
-            "ERROR: (gcloud.auth.git-helper) unrecognized arguments: {}",
-            extra_pos.join(" ")
-        );
-        return 2;
-    }
-    let Some(action) = action else {
+    let gflags = parsed.gflags;
+    let ignore_unknown = parsed.ignore_unknown;
+    let Some(action_owned) = parsed.action else {
         eprintln!("ERROR: (gcloud.auth.git-helper) argument METHOD: Must be specified.");
         return 2;
     };
+    let action = action_owned.as_str();
     if !matches!(action, "get" | "store") {
         if ignore_unknown {
             return 0;
@@ -125,7 +53,7 @@ pub fn run_git_credential(args: &[String]) -> i32 {
         // Upstream `git_helper.py:_ParseInput` preserves leading/trailing whitespace on key names
         // (only strips `\r\n` from the line), so `"  protocol=https"` is NOT `"protocol"`.
         let v = v.trim();
-        if k.trim().is_empty() {
+        if k.is_empty() {
             eprintln!("ERROR: (gcloud.auth.git-helper) Invalid input line [{line}].");
             return 1;
         }

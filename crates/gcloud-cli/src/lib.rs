@@ -276,22 +276,22 @@ fn validate_global_flags(
             });
         }
         if raw_lim != "unlimited" || custom_limit {
-            match raw_lim.parse::<i64>() {
-                Err(_) => {
+            match gcloud_core::parse_py_int(raw_lim) {
+                None => {
                     return Err(GcloudError::InvalidArgument {
                         command: dot_path.to_string(),
                         flag: "--limit".to_string(),
                         message: format!("Value must be an integer; received: {raw_lim}"),
                     });
                 }
-                Ok(n) if n < 1 && allows_limit => {
+                Some(n) if n < 1 && allows_limit => {
                     return Err(GcloudError::InvalidArgument {
                         command: dot_path.to_string(),
                         flag: "--limit".to_string(),
                         message: format!("Value must be greater than or equal to 1; received: {n}"),
                     });
                 }
-                Ok(_) => {}
+                Some(_) => {}
             }
         }
     }
@@ -304,22 +304,22 @@ fn validate_global_flags(
             });
         }
         if raw_ps != "unlimited" || custom_ps {
-            match raw_ps.parse::<i64>() {
-                Err(_) => {
+            match gcloud_core::parse_py_int(raw_ps) {
+                None => {
                     return Err(GcloudError::InvalidArgument {
                         command: dot_path.to_string(),
                         flag: "--page-size".to_string(),
                         message: format!("Value must be an integer; received: {raw_ps}"),
                     });
                 }
-                Ok(n) if n < 1 && allows_page_size => {
+                Some(n) if n < 1 && allows_page_size => {
                     return Err(GcloudError::InvalidArgument {
                         command: dot_path.to_string(),
                         flag: "--page-size".to_string(),
                         message: format!("Value must be greater than or equal to 1; received: {n}"),
                     });
                 }
-                Ok(_) => {}
+                Some(_) => {}
             }
         }
     }
@@ -2262,7 +2262,8 @@ fn parse_argv(
                     meta.cmd_flag_positions
                         .push((cmd_tokens.len(), "limit".to_string()));
                     meta.raw_limits.push(v.clone());
-                    global.limit = v.parse().ok();
+                    global.limit =
+                        gcloud_core::parse_py_int(&v).and_then(|n| usize::try_from(n).ok());
                     i += 1;
                     continue;
                 }
@@ -2271,7 +2272,8 @@ fn parse_argv(
                     meta.cmd_flag_positions
                         .push((cmd_tokens.len(), "page-size".to_string()));
                     meta.raw_page_sizes.push(v.clone());
-                    global.page_size = v.parse().ok();
+                    global.page_size =
+                        gcloud_core::parse_py_int(&v).and_then(|n| usize::try_from(n).ok());
                     i += 1;
                     continue;
                 }
@@ -3100,10 +3102,7 @@ fn lookup_native_flag_is_bool(
     let max_end = refs.len().min(6);
     for split in (1..=max_end).rev() {
         if let Some(meta) = native_cli_meta::lookup_native_meta(&refs[..split]) {
-            if let Some(f) = meta
-                .find_flag(flag_name, track_bit)
-                .or_else(|| meta.find_flag_any_track(flag_name))
-            {
+            if let Some(f) = meta.find_flag(flag_name, track_bit) {
                 return Some(f.is_bool);
             }
             return None;
@@ -3131,7 +3130,11 @@ fn lookup_declarative_flag_is_bool(
             if let Some(entry) = reg.get_command(&candidate)
                 && let Some(spec) = &entry.declarative
             {
-                if flag_name == "async" || flag_name == "no-async" {
+                if (flag_name == "async" || flag_name == "no-async")
+                    && (spec.async_collection.is_some()
+                        || spec.track_async_collections.contains_key(&track))
+                    && spec.command_type.as_deref() != Some("WAIT")
+                {
                     return Some(true);
                 }
                 let matches_track = |p: &gcloud_registry::DeclarativeParam| {

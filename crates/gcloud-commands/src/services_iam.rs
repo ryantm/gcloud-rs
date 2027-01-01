@@ -191,12 +191,20 @@ fn sa_delete(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput
             flag: "SERVICE_ACCOUNT".into(),
             message: "Must be specified.".into(),
         })?;
+    let sa_path = sa_resource_path(ctx, email)?;
+    let msg = format!("You are about to delete service account [{email}].\n");
+    if !crate::prompt_continue_bool(ctx, Some(&msg), "Do you want to continue", true, true)? {
+        return Err(GcloudError::CommandError {
+            command: ctx.command_dot_path.clone(),
+            message: "Aborted by user.".into(),
+        });
+    }
     let _ = api_mutate(
         ctx,
         "DELETE",
         "iam",
         IAM_V1,
-        &sa_resource_path(ctx, email)?,
+        &sa_path,
         &[("alt", "json")],
         None,
     )?;
@@ -218,7 +226,7 @@ fn sa_keys_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
         })?;
     let mut query: Vec<(&str, &str)> = vec![("alt", "json")];
     if let Some(mb) = args.flag("managed-by") {
-        match mb.to_ascii_lowercase().as_str() {
+        match mb {
             "user" => query.push(("keyTypes", "USER_MANAGED")),
             "system" => query.push(("keyTypes", "SYSTEM_MANAGED")),
             "any" => {}
@@ -287,7 +295,7 @@ fn sa_keys_create(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandO
             message: "Must be specified.".into(),
         })?;
     let key_file_type = args.flag("key-file-type").unwrap_or("json");
-    let (proto_key_type, short_type) = match key_file_type.to_ascii_lowercase().as_str() {
+    let (proto_key_type, short_type) = match key_file_type {
         "json" => ("TYPE_GOOGLE_CREDENTIALS_FILE", "json"),
         "p12" => ("TYPE_PKCS12_FILE", "p12"),
         other => {
@@ -466,12 +474,20 @@ fn sa_keys_delete(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandO
         })?;
         key_raw.as_str()
     };
+    let sa_path = sa_resource_path(ctx, email)?;
+    let msg = format!("You are about to delete key [{key_id}] for service account [{email}].\n");
+    if !crate::prompt_continue_bool(ctx, Some(&msg), "Do you want to continue", true, true)? {
+        return Err(GcloudError::CommandError {
+            command: ctx.command_dot_path.clone(),
+            message: "Aborted by user.".into(),
+        });
+    }
     let _ = api_mutate(
         ctx,
         "DELETE",
         "iam",
         IAM_V1,
-        &format!("{}/keys/{key_id}", sa_resource_path(ctx, email)?),
+        &format!("{sa_path}/keys/{key_id}"),
         &[("alt", "json")],
         None,
     )?;

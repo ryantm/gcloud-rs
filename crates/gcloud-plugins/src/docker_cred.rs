@@ -140,7 +140,6 @@ fn is_supported_gcp_registry(server: &str, allow_unrecognized: bool) -> bool {
 }
 
 pub fn run_docker_credential(args: &[String], is_gcr: bool) -> i32 {
-    let sub = args.first().map(|s| s.as_str()).unwrap_or("");
     let username = if is_gcr {
         "oauth2accesstoken"
     } else {
@@ -148,73 +147,27 @@ pub fn run_docker_credential(args: &[String], is_gcr: bool) -> i32 {
     };
 
     // Upstream `bin/docker-credential-gcloud` -> `gcloud auth docker-helper METHOD [GCLOUD_WIDE_FLAG ...]`:
-    // parse gcloud global flags and reject unrecognized flags / extra positionals with exit code 2.
-    let mut gflags = GlobalFlags::default();
-    if !is_gcr && !matches!(sub, "" | "-h" | "--help") {
-        let mut extra_bad: Vec<String> = Vec::new();
-        let mut i = 1usize;
-        while i < args.len() {
-            let a = args[i].as_str();
-            if matches!(a, "-h" | "--help") {
-                println!(
-                    "NAME\n    gcloud auth docker-helper - a Docker credential helper to provide access to\n        GCR repositories\n\nSYNOPSIS\n    gcloud auth docker-helper METHOD [GCLOUD_WIDE_FLAG ...]\n"
-                );
-                return 0;
-            }
-            if let Some(v) = a.strip_prefix("--project=") {
-                gflags.project = Some(v.to_string());
-            } else if a == "--project" && i + 1 < args.len() {
-                i += 1;
-                gflags.project = Some(args[i].clone());
-            } else if let Some(v) = a.strip_prefix("--account=") {
-                gflags.account = Some(v.to_string());
-            } else if a == "--account" && i + 1 < args.len() {
-                i += 1;
-                gflags.account = Some(args[i].clone());
-            } else if let Some(v) = a.strip_prefix("--configuration=") {
-                gflags.configuration = Some(v.to_string());
-            } else if a == "--configuration" && i + 1 < args.len() {
-                i += 1;
-                gflags.configuration = Some(args[i].clone());
-            } else if let Some(v) = a.strip_prefix("--access-token-file=") {
-                gflags.access_token_file = Some(v.to_string());
-            } else if a == "--access-token-file" && i + 1 < args.len() {
-                i += 1;
-                gflags.access_token_file = Some(args[i].clone());
-            } else if let Some(v) = a.strip_prefix("--impersonate-service-account=") {
-                gflags.impersonate_service_account = Some(v.to_string());
-            } else if a == "--impersonate-service-account" && i + 1 < args.len() {
-                i += 1;
-                gflags.impersonate_service_account = Some(args[i].clone());
-            } else if let Some(v) = a.strip_prefix("--verbosity=") {
-                gflags.verbosity = Some(v.to_string());
-            } else if a == "--verbosity" && i + 1 < args.len() {
-                i += 1;
-                gflags.verbosity = Some(args[i].clone());
-            } else if matches!(
-                a,
-                "-q" | "--quiet"
-                    | "--log-http"
-                    | "--no-log-http"
-                    | "--user-output-enabled"
-                    | "--no-user-output-enabled"
-            ) {
-                if matches!(a, "-q" | "--quiet") {
-                    gflags.quiet = true;
+    // parse all gcloud global flags anywhere (before or after METHOD) and reject unrecognized flags / extra positionals with exit code 2.
+    let (sub_owned, gflags) = if !is_gcr {
+        match crate::parse_gcloud_wide_helper_args(args, "gcloud.auth.docker-helper", false) {
+            Ok(parsed) => {
+                if parsed.show_help {
+                    println!(
+                        "NAME\n    gcloud auth docker-helper - a Docker credential helper to provide access to\n        GCR repositories\n\nSYNOPSIS\n    gcloud auth docker-helper METHOD [GCLOUD_WIDE_FLAG ...]\n"
+                    );
+                    return 0;
                 }
-            } else {
-                extra_bad.push(a.to_string());
+                (parsed.action.unwrap_or_default(), parsed.gflags)
             }
-            i += 1;
+            Err(code) => return code,
         }
-        if !extra_bad.is_empty() {
-            eprintln!(
-                "ERROR: (gcloud.auth.docker-helper) unrecognized arguments: {}",
-                extra_bad.join(" ")
-            );
-            return 2;
-        }
-    }
+    } else {
+        (
+            args.first().cloned().unwrap_or_default(),
+            GlobalFlags::default(),
+        )
+    };
+    let sub = sub_owned.as_str();
 
     match sub {
         "-h" | "--help" => {

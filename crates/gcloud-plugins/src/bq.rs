@@ -58,12 +58,9 @@ pub fn run_bq(args: &[String]) -> i32 {
             i += 2;
             continue;
         }
-        if let Some(p) = a
-            .strip_prefix("--project_id=")
-            .or_else(|| a.strip_prefix("--project="))
-        {
+        if let Some(p) = a.strip_prefix("--project_id=") {
             project = Some(p.to_string());
-        } else if (a == "--project_id" || a == "--project") && i + 1 < args.len() {
+        } else if a == "--project_id" && i + 1 < args.len() {
             i += 1;
             project = Some(args[i].clone());
         } else if let Some(f) = a.strip_prefix("--format=") {
@@ -127,7 +124,7 @@ pub fn run_bq(args: &[String]) -> i32 {
         } else if a == "--version" && sub_args.is_empty() {
             println!("This is BigQuery CLI 2.1.42");
             return 0;
-        } else if !seen_sub && matches!(a.as_str(), "--help" | "-h" | "--helpshort") {
+        } else if !seen_sub && matches!(a.as_str(), "--help" | "--helpshort") {
             println!(
                 "Python script for interacting with BigQuery.\n\nUSAGE: bq [--global_flags] <command> [--command_flags] [args]\n\nCommands: ls, show, mk, rm, cp, update, head, query, load, extract, cancel, wait, version, help"
             );
@@ -145,17 +142,16 @@ pub fn run_bq(args: &[String]) -> i32 {
         i += 1;
     }
 
-    if let Some(ref fmt) = format {
-        let lower = fmt.trim().to_ascii_lowercase();
-        if !matches!(
-            lower.as_str(),
+    if let Some(ref fmt) = format
+        && !matches!(
+            fmt.as_str(),
             "none" | "json" | "prettyjson" | "csv" | "sparse" | "pretty"
-        ) {
-            eprintln!(
-                "FATAL Flags parsing error: flag --format={fmt}: value should be one of <none|json|prettyjson|csv|sparse|pretty>"
-            );
-            return 1;
-        }
+        )
+    {
+        eprintln!(
+            "FATAL Flags parsing error: flag --format={fmt}: value should be one of <none|json|prettyjson|csv|sparse|pretty>"
+        );
+        return 1;
     }
     if let Some(ref loc) = global_location
         && !sub_args.is_empty()
@@ -332,9 +328,9 @@ fn bq_flag_all_vals<'a>(args: &'a [String], name: &str, value_flags: &[&str]) ->
 }
 
 fn parse_bq_bool_str(flag_tok: &str, raw: &str) -> gcloud_core::Result<bool> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "true" | "1" | "yes" | "t" | "y" => Ok(true),
-        "false" | "0" | "no" | "f" | "n" => Ok(false),
+    match raw.to_ascii_lowercase().as_str() {
+        "true" | "1" | "t" => Ok(true),
+        "false" | "0" | "f" => Ok(false),
         _ => Err(gcloud_core::GcloudError::Message(format!(
             "FATAL Flags parsing error: flag {flag_tok}: ('Non-boolean argument to boolean flag', '{raw}')"
         ))),
@@ -754,6 +750,9 @@ fn render_bq_sparse_table_with_types(
     col_types: &[String],
     rows: &[Vec<String>],
 ) -> String {
+    if headers.is_empty() || rows.is_empty() {
+        return String::new();
+    }
     let mut widths: Vec<usize> = headers
         .iter()
         .map(|h| h.lines().map(|l| l.chars().count()).max().unwrap_or(0))
@@ -923,8 +922,8 @@ fn format_bq_list_output(
     match explicit_fmt.as_deref() {
         Some("none" | "json" | "prettyjson") => unreachable!(),
         Some("csv") => {
-            let opts = bq_display_options(ctx, "csv", csv_cols, "csv");
-            format_list(items, &opts)
+            let _ = csv_cols;
+            String::new()
         }
         Some("pretty") => {
             let col_names: Vec<String> = headers.iter().map(|s| (*s).to_string()).collect();
@@ -1193,11 +1192,70 @@ fn format_bq_show_output(ctx: &RuntimeContext, val: &Value) -> String {
                 format_single(val, &opts)
             }
         }
+        Some("csv") => render_bq_show_csv(val),
         _ => {
             let opts = bq_display_options(ctx, "json", "", "json");
             format_single(val, &opts)
         }
     }
+}
+
+fn bq_py_repr(v: &Value) -> String {
+    match v {
+        Value::Null => "None".to_string(),
+        Value::Bool(b) => if *b { "True" } else { "False" }.to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => {
+            let escaped = s.replace('\\', "\\\\").replace('\'', "\\'");
+            format!("'{escaped}'")
+        }
+        Value::Array(arr) => {
+            let parts: Vec<String> = arr.iter().map(bq_py_repr).collect();
+            format!("[{}]", parts.join(", "))
+        }
+        Value::Object(map) => {
+            let parts: Vec<String> = map
+                .iter()
+                .map(|(k, mv)| {
+                    let ek = k.replace('\\', "\\\\").replace('\'', "\\'");
+                    format!("'{ek}': {}", bq_py_repr(mv))
+                })
+                .collect();
+            format!("{{{}}}", parts.join(", "))
+        }
+    }
+}
+
+fn bq_csv_escape(cell: &str) -> String {
+    if cell.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", cell.replace('"', "\"\""))
+    } else {
+        cell.to_string()
+    }
+}
+
+fn render_bq_show_csv(val: &Value) -> String {
+    let Some(map) = val.as_object() else {
+        return String::new();
+    };
+    if map.is_empty() {
+        return String::new();
+    }
+    let headers: Vec<String> = map.keys().map(|k| bq_csv_escape(k)).collect();
+    let cells: Vec<String> = map
+        .values()
+        .map(|v| {
+            let s = match v {
+                Value::Null => String::new(),
+                Value::Bool(b) => if *b { "True" } else { "False" }.to_string(),
+                Value::Number(n) => n.to_string(),
+                Value::String(st) => st.clone(),
+                other => bq_py_repr(other),
+            };
+            bq_csv_escape(&s)
+        })
+        .collect();
+    format!("{}\n{}\n", headers.join(","), cells.join(","))
 }
 
 fn bq_bool_flag(

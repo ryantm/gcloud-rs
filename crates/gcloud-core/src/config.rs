@@ -899,7 +899,6 @@ impl ConfigStore {
             || section.contains('\r')
             || name.contains('\n')
             || name.contains('\r')
-            || value.contains('\r')
         {
             return Err(GcloudError::CommandError {
                 command: "gcloud.config.set".into(),
@@ -932,8 +931,7 @@ impl ConfigStore {
                 value,
             )?;
         }
-        if section == "core" && name == "universe_domain" && !is_valid_universe_domain(value.trim())
-        {
+        if section == "core" && name == "universe_domain" && !is_valid_universe_domain(value) {
             return Err(GcloudError::CommandError {
                 command: "gcloud.config.set".into(),
                 message: format!(
@@ -998,14 +996,14 @@ impl ConfigStore {
                 }
             }
             PV::AccessPolicy => {
-                if value.is_empty() || !value.chars().all(|c| c.is_ascii_digit()) {
+                if value.is_empty() || !value.chars().all(|c| unicode_decimal_digit(c).is_some()) {
                     return Err(err(
                         "The access_context_manager.policy property must be set to the policy number, not a string.".into(),
                     ));
                 }
             }
             PV::AccessContextManagerOrganization => {
-                if value.is_empty() || !value.chars().all(|c| c.is_ascii_digit()) {
+                if value.is_empty() || !value.chars().all(|c| unicode_decimal_digit(c).is_some()) {
                     return Err(err(
                         "The access_context_manager.organization property must be set to the organization ID number, not a string.".into(),
                     ));
@@ -1795,11 +1793,10 @@ impl RuntimeContext {
         {
             None => Ok("googleapis.com".to_string()),
             Some(raw) => {
-                let s = raw.trim().to_string();
-                if s.is_empty() {
+                if raw.is_empty() {
                     Ok("googleapis.com".to_string())
-                } else if is_valid_universe_domain(&s) {
-                    Ok(s)
+                } else if is_valid_universe_domain(&raw) {
+                    Ok(raw)
                 } else {
                     Err(GcloudError::CommandError {
                         command: self.command_dot_path.clone(),
@@ -2323,40 +2320,137 @@ fn split_host_and_optional_port(authority: &str) -> Option<(&str, Option<&str>)>
     Some((authority, None))
 }
 
-/// Parse a base-10 integer matching Python `int(s)` (strips surrounding whitespace and accepts
-/// PEP-515 single underscores strictly between ASCII digits, e.g. `" 1_000 "`).
-pub fn parse_py_int(raw: &str) -> Option<i64> {
+/// Map any Unicode General Category `Nd` decimal digit character to its 0..=9 digit value,
+/// matching Python 3 `int()`, `str.isdigit()`, and `\d` regex semantics.
+pub fn unicode_decimal_digit(c: char) -> Option<u8> {
+    if c.is_ascii_digit() {
+        return Some((c as u32 - '0' as u32) as u8);
+    }
+    let cp = c as u32;
+    const ND_RANGES: &[(u32, u32)] = &[
+        (0x0660, 0x0669),   // Arabic-Indic
+        (0x06F0, 0x06F9),   // Extended Arabic-Indic
+        (0x07C0, 0x07C9),   // NKo
+        (0x0966, 0x096F),   // Devanagari
+        (0x09E6, 0x09EF),   // Bengali
+        (0x0A66, 0x0A6F),   // Gurmukhi
+        (0x0AE6, 0x0AEF),   // Gujarati
+        (0x0B66, 0x0B6F),   // Oriya
+        (0x0BE6, 0x0BEF),   // Tamil
+        (0x0C66, 0x0C6F),   // Telugu
+        (0x0CE6, 0x0CEF),   // Kannada
+        (0x0D66, 0x0D6F),   // Malayalam
+        (0x0DE6, 0x0DEF),   // Sinhala Lith
+        (0x0E50, 0x0E59),   // Thai
+        (0x0ED0, 0x0ED9),   // Lao
+        (0x0F20, 0x0F29),   // Tibetan
+        (0x1040, 0x1049),   // Myanmar
+        (0x1090, 0x1099),   // Myanmar Shan
+        (0x17E0, 0x17E9),   // Khmer
+        (0x1810, 0x1819),   // Mongolian
+        (0x1946, 0x194F),   // Limbu
+        (0x19D0, 0x19D9),   // New Tai Lue
+        (0x1A80, 0x1A89),   // Tai Tham Hora
+        (0x1A90, 0x1A99),   // Tai Tham Tham
+        (0x1B50, 0x1B59),   // Balinese
+        (0x1BB0, 0x1BB9),   // Sundanese
+        (0x1C40, 0x1C49),   // Lepcha
+        (0x1C50, 0x1C59),   // Ol Chiki
+        (0xA620, 0xA629),   // Vai
+        (0xA8D0, 0xA8D9),   // Saurashtra
+        (0xA900, 0xA909),   // Kayah Li
+        (0xA9D0, 0xA9D9),   // Javanese
+        (0xA9F0, 0xA9F9),   // Myanmar Tai Laing
+        (0xAA50, 0xAA59),   // Cham
+        (0xABF0, 0xABF9),   // Meetei Mayek
+        (0xFF10, 0xFF19),   // Fullwidth
+        (0x104A0, 0x104A9), // Osmanya
+        (0x11066, 0x1106F), // Brahmi
+        (0x110F0, 0x110F9), // Sora Sompeng
+        (0x11136, 0x1113F), // Chakma
+        (0x111D0, 0x111D9), // Sharada
+        (0x112F0, 0x112F9), // Khudawadi
+        (0x11450, 0x11459), // Newa
+        (0x114D0, 0x114D9), // Tirhuta
+        (0x11650, 0x11659), // Modi
+        (0x116C0, 0x116C9), // Takri
+        (0x11730, 0x11739), // Ahom
+        (0x118E0, 0x118E9), // Warang Citi
+        (0x11C50, 0x11C59), // Bhaiksuki
+        (0x11D50, 0x11D59), // Masaram Gondi
+        (0x11DA0, 0x11DA9), // Gunjala Gondi
+        (0x16A60, 0x16A69), // Mro
+        (0x16B50, 0x16B59), // Pahawh Hmong
+        (0x1D7CE, 0x1D7D7), // Mathematical Bold
+        (0x1D7D8, 0x1D7E1), // Mathematical Double-Struck
+        (0x1D7E2, 0x1D7EB), // Mathematical Sans-Serif
+        (0x1D7EC, 0x1D7F5), // Mathematical Sans-Serif Bold
+        (0x1D7F6, 0x1D7FF), // Mathematical Monospace
+        (0x1E950, 0x1E959), // Adlam
+    ];
+    for &(lo, hi) in ND_RANGES {
+        if cp >= lo && cp <= hi {
+            return Some((cp - lo) as u8);
+        }
+    }
+    None
+}
+
+/// Normalize a Python `int(s)` literal to canonical ASCII digits (with optional leading `-`),
+/// stripping surrounding whitespace and accepting PEP-515 single underscores and Unicode `Nd` digits.
+pub fn parse_py_int_str(raw: &str) -> Option<String> {
     let s = raw.trim();
     if s.is_empty() {
         return None;
     }
-    let (sign, body) = if let Some(rest) = s.strip_prefix('-') {
-        ("-", rest)
+    let (neg, body) = if let Some(rest) = s.strip_prefix('-') {
+        (true, rest)
     } else if let Some(rest) = s.strip_prefix('+') {
-        ("", rest)
+        (false, rest)
     } else {
-        ("", s)
+        (false, s)
     };
     if body.is_empty() || body.starts_with('_') || body.ends_with('_') {
         return None;
     }
-    let mut cleaned = String::with_capacity(sign.len() + body.len());
-    cleaned.push_str(sign);
+    let mut cleaned = String::with_capacity(body.len() + 1);
+    if neg {
+        cleaned.push('-');
+    }
     let mut prev_underscore = false;
-    for b in body.bytes() {
-        if b == b'_' {
+    let mut saw_digit = false;
+    for ch in body.chars() {
+        if ch == '_' {
             if prev_underscore {
                 return None;
             }
             prev_underscore = true;
-        } else if b.is_ascii_digit() {
-            prev_underscore = false;
-            cleaned.push(b as char);
         } else {
-            return None;
+            let d = unicode_decimal_digit(ch)?;
+            prev_underscore = false;
+            saw_digit = true;
+            cleaned.push((b'0' + d) as char);
         }
     }
-    cleaned.parse::<i64>().ok()
+    if !saw_digit {
+        return None;
+    }
+    Some(cleaned)
+}
+
+/// Parse a base-10 integer matching Python `int(s)` (strips surrounding whitespace, accepts
+/// PEP-515 underscores, Unicode `Nd` digits, and arbitrary-precision integers saturating to
+/// `i64::MAX`/`i64::MIN` so validators like `core/max_log_days` match Python's unbounded `int`).
+pub fn parse_py_int(raw: &str) -> Option<i64> {
+    let cleaned = parse_py_int_str(raw)?;
+    match cleaned.parse::<i64>() {
+        Ok(n) => Some(n),
+        Err(e) => match e.kind() {
+            std::num::IntErrorKind::PosOverflow => Some(i64::MAX),
+            std::num::IntErrorKind::NegOverflow => Some(i64::MIN),
+            _ => None,
+        },
+    }
 }
 
 fn is_valid_endpoint_override(value: &str) -> bool {
@@ -2399,10 +2493,12 @@ fn is_valid_storage_grpc_endpoint_override(value: &str) -> bool {
             Some(idx) => (&orig_rest[..idx], Some(&orig_rest[idx..])),
             None => (orig_rest, None),
         };
-        if let Some(t) = tail
-            && (!t.ends_with('/') || t.chars().any(char::is_whitespace))
-        {
-            return false;
+        if let Some(t) = tail {
+            let valid_tail = t == "/"
+                || (t.len() >= 3 && t.ends_with('/') && !t.chars().any(char::is_whitespace));
+            if !valid_tail {
+                return false;
+            }
         }
         if let Some((host, _)) = split_host_and_optional_port(authority) {
             return is_valid_netloc_host(host);
@@ -2429,22 +2525,13 @@ pub fn parse_duration_seconds(raw: &str, default_suffix: &str) -> std::result::R
     if trimmed.is_empty() {
         return Err("Duration cannot be empty.".into());
     }
-    {
-        let (int_sign, int_digits) = if let Some(rest) = trimmed.strip_prefix('-') {
-            (-1.0f64, rest)
-        } else if let Some(rest) = trimmed.strip_prefix('+') {
-            (1.0f64, rest)
-        } else {
-            (1.0f64, trimmed)
-        };
-        if !int_digits.is_empty() && int_digits.chars().all(|c| c.is_ascii_digit()) {
-            let val: f64 = int_digits
-                .parse()
-                .map_err(|_| format!("Invalid duration [{raw}]."))?;
-            let scaled = scale_duration_unit(val, default_suffix)
-                .ok_or_else(|| format!("Invalid default suffix [{default_suffix}]."))?;
-            return Ok(int_sign * scaled);
-        }
+    if let Some(cleaned) = parse_py_int_str(trimmed) {
+        let val: f64 = cleaned
+            .parse()
+            .map_err(|_| format!("Invalid duration [{raw}]."))?;
+        let scaled = scale_duration_unit(val, default_suffix)
+            .ok_or_else(|| format!("Invalid default suffix [{default_suffix}]."))?;
+        return Ok(scaled);
     }
     if raw != trimmed {
         return Err(format!("Invalid duration [{raw}]."));
@@ -2762,7 +2849,9 @@ fn is_valid_human_readable_byte_amount(raw: &str) -> bool {
     if raw.is_empty() {
         return false;
     }
-    let idx = raw.find(|c: char| !c.is_ascii_digit()).unwrap_or(raw.len());
+    let idx = raw
+        .find(|c: char| unicode_decimal_digit(c).is_none())
+        .unwrap_or(raw.len());
     if idx == 0 {
         return false;
     }

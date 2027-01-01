@@ -61,16 +61,20 @@ impl CommandOutput {
 /// `core/disable_prompts` is set, reads stdin before TTY checks so piped responses work,
 /// loops on invalid input printing `Please enter 'y' or 'n':  `, and accepts `default_yes`
 /// on empty line (or EOF when `!throw_if_unattended`).
-pub(crate) fn prompt_continue(
+pub(crate) fn prompt_continue_bool(
     ctx: &RuntimeContext,
+    message: Option<&str>,
     prompt_str: &str,
     default_yes: bool,
     throw_if_unattended: bool,
-) -> Result<()> {
+) -> Result<bool> {
     if ctx.flags.quiet || ctx.config.get_bool("core", "disable_prompts", &ctx.flags) {
-        return Ok(());
+        return Ok(true);
     }
     use std::io::{IsTerminal, Write};
+    if let Some(msg) = message {
+        let _ = writeln!(std::io::stderr(), "{msg}");
+    }
     let suffix = if default_yes { "(Y/n)" } else { "(y/N)" };
     let _ = write!(std::io::stderr(), "{prompt_str} {suffix}?  ");
     let _ = std::io::stderr().flush();
@@ -84,37 +88,36 @@ pub(crate) fn prompt_continue(
                     message: "This prompt could not be answered because you are not in an interactive session. You can re-run the command with the --quiet flag to accept default answers for all prompts.".into(),
                 });
             }
-            if default_yes {
-                return Ok(());
-            }
-            return Err(GcloudError::CommandError {
-                command: ctx.command_dot_path.clone(),
-                message: "Aborted by user.".into(),
-            });
+            return Ok(default_yes);
         }
         let low = answer.trim().to_ascii_lowercase();
         if low.is_empty() {
-            if default_yes {
-                return Ok(());
-            }
-            return Err(GcloudError::CommandError {
-                command: ctx.command_dot_path.clone(),
-                message: "Aborted by user.".into(),
-            });
+            return Ok(default_yes);
         }
         match low.as_str() {
-            "y" | "yes" => return Ok(()),
-            "n" | "no" => {
-                return Err(GcloudError::CommandError {
-                    command: ctx.command_dot_path.clone(),
-                    message: "Aborted by user.".into(),
-                });
-            }
+            "y" | "yes" => return Ok(true),
+            "n" | "no" => return Ok(false),
             _ => {
                 let _ = write!(std::io::stderr(), "Please enter 'y' or 'n':  ");
                 let _ = std::io::stderr().flush();
             }
         }
+    }
+}
+
+pub(crate) fn prompt_continue(
+    ctx: &RuntimeContext,
+    prompt_str: &str,
+    default_yes: bool,
+    throw_if_unattended: bool,
+) -> Result<()> {
+    if prompt_continue_bool(ctx, None, prompt_str, default_yes, throw_if_unattended)? {
+        Ok(())
+    } else {
+        Err(GcloudError::CommandError {
+            command: ctx.command_dot_path.clone(),
+            message: "Aborted by user.".into(),
+        })
     }
 }
 

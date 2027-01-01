@@ -186,7 +186,7 @@ pub fn execute_declarative(
             spec.api_version.as_deref()
         });
 
-    let api = registry
+    let mut api = registry
         .get_api(api_name, effective_api_version)
         .ok_or_else(|| GcloudError::CommandError {
             command: ctx.command_dot_path.clone(),
@@ -195,6 +195,15 @@ pub fn execute_declarative(
                 api_name, effective_api_version
             ),
         })?;
+    if is_non_decl_track
+        && effective_api_version.is_none()
+        && find_method(&api, effective_collection, coll_rest, &spec.method).is_none()
+        && let Some(fallback_ver) = spec.api_version.as_deref()
+        && let Some(fallback_api) = registry.get_api(api_name, Some(fallback_ver))
+        && find_method(&fallback_api, effective_collection, coll_rest, &spec.method).is_some()
+    {
+        api = fallback_api;
+    }
 
     let method =
         find_method(&api, effective_collection, coll_rest, &spec.method).ok_or_else(|| {
@@ -702,45 +711,58 @@ pub fn execute_declarative(
                             });
                         };
                         seen_keys.insert(sf.arg_name.clone());
-                        if !sf.choices.is_empty() {
-                            let low = val_t.to_ascii_lowercase();
-                            let up = val_t.to_ascii_uppercase().replace('-', "_");
-                            let valid_enum = sf.choices.contains_key(val_t)
-                                || sf.choices.contains_key(&low)
-                                || sf.choices.values().any(|ev| ev == val_t || ev == &up);
-                            if !valid_enum {
-                                let allowed: Vec<&str> =
-                                    sf.choices.keys().map(|k| k.as_str()).collect();
+                        let elems_to_check: Vec<&str> = if sf.repeated {
+                            let d = sf.list_delim.unwrap_or(',');
+                            val_t.split(d).map(|x| x.trim()).collect()
+                        } else {
+                            vec![val_t]
+                        };
+                        for item_val in elems_to_check {
+                            if !sf.choices.is_empty() {
+                                let low = item_val.to_ascii_lowercase();
+                                let up = item_val.to_ascii_uppercase().replace('-', "_");
+                                let valid_enum = sf.choices.contains_key(item_val)
+                                    || sf.choices.contains_key(&low)
+                                    || sf.choices.values().any(|ev| ev == item_val || ev == &up);
+                                if !valid_enum {
+                                    let allowed: Vec<&str> =
+                                        sf.choices.keys().map(|k| k.as_str()).collect();
+                                    return Err(GcloudError::InvalidArgument {
+                                        command: ctx.command_dot_path.clone(),
+                                        flag: format!("--{}", param.arg_name),
+                                        message: format!(
+                                            "Invalid value for key [{}]: [{item_val}] must be one of [{}].",
+                                            sf.arg_name,
+                                            allowed.join(", ")
+                                        ),
+                                    });
+                                }
+                            }
+                            let type_ok = match sf.param_type.as_str() {
+                                "int" | "long" | "int32" | "int64" => {
+                                    gcloud_core::parse_py_int_str(item_val).is_some()
+                                }
+                                "uint32" | "uint64" => gcloud_core::parse_py_int_str(item_val)
+                                    .is_some_and(|s| !s.starts_with('-')),
+                                "float" | "double" => {
+                                    item_val.parse::<f64>().is_ok_and(|f| f.is_finite())
+                                }
+                                "bool" => matches!(
+                                    item_val.to_ascii_lowercase().as_str(),
+                                    "true" | "false" | "1" | "0" | "yes" | "no" | "on" | "off"
+                                ),
+                                _ => true,
+                            };
+                            if !type_ok {
                                 return Err(GcloudError::InvalidArgument {
                                     command: ctx.command_dot_path.clone(),
                                     flag: format!("--{}", param.arg_name),
                                     message: format!(
-                                        "Invalid value for key [{}]: [{val_t}] must be one of [{}].",
-                                        sf.arg_name,
-                                        allowed.join(", ")
+                                        "Invalid value for key [{}]: invalid {} value: '{item_val}'",
+                                        sf.arg_name, sf.param_type
                                     ),
                                 });
                             }
-                        }
-                        let type_ok = match sf.param_type.as_str() {
-                            "int" | "long" | "int32" | "int64" => val_t.parse::<i64>().is_ok(),
-                            "uint32" | "uint64" => val_t.parse::<u64>().is_ok(),
-                            "float" | "double" => val_t.parse::<f64>().is_ok_and(|f| f.is_finite()),
-                            "bool" => matches!(
-                                val_t.to_ascii_lowercase().as_str(),
-                                "true" | "false" | "1" | "0" | "yes" | "no" | "on" | "off"
-                            ),
-                            _ => true,
-                        };
-                        if !type_ok {
-                            return Err(GcloudError::InvalidArgument {
-                                command: ctx.command_dot_path.clone(),
-                                flag: format!("--{}", param.arg_name),
-                                message: format!(
-                                    "Invalid value for key [{}]: invalid {} value: '{val_t}'",
-                                    sf.arg_name, sf.param_type
-                                ),
-                            });
                         }
                     }
                 }
@@ -768,6 +790,9 @@ pub fn execute_declarative(
             && !pos_vals.is_empty()
         {
             for raw in &pos_vals {
+                if param.arg_name == "condition" && raw == "None" {
+                    continue;
+                }
                 validate_dict_arg_value(&ctx.command_dot_path, &param.arg_name, raw)?;
             }
         }
@@ -794,8 +819,12 @@ pub fn execute_declarative(
             };
             for raw in vals_to_check {
                 let ok = match param.param_type.as_str() {
-                    "int" | "long" | "int32" | "int64" => raw.parse::<i64>().is_ok(),
-                    "uint32" | "uint64" => raw.parse::<u64>().is_ok(),
+                    "int" | "long" | "int32" | "int64" => {
+                        gcloud_core::parse_py_int_str(&raw).is_some()
+                    }
+                    "uint32" | "uint64" => {
+                        gcloud_core::parse_py_int_str(&raw).is_some_and(|s| !s.starts_with('-'))
+                    }
                     "float" | "double" => raw.parse::<f64>().is_ok_and(|f| f.is_finite()),
                     _ => true,
                 };
@@ -895,19 +924,31 @@ pub fn execute_declarative(
             precomputed_param_values.insert(param.arg_name.clone(), out_v);
         } else if is_arg_object_param(&param.param_type) {
             let obj_schema = spec.arg_object_schemas.get(&param.arg_name);
+            let is_map_obj = obj_schema.is_some_and(|s| s.len() == 1 && s[0].is_map_values);
             let mut vals = Vec::new();
             for raw in &all_vals {
-                let parsed = parse_gcloud_arg_object(raw, param.repeated).map_err(|msg| {
-                    GcloudError::InvalidArgument {
-                        command: ctx.command_dot_path.clone(),
-                        flag: flag_label.clone(),
-                        message: msg,
-                    }
-                })?;
+                let parsed =
+                    parse_gcloud_arg_object(raw, param.repeated && !is_map_obj).map_err(|msg| {
+                        GcloudError::InvalidArgument {
+                            command: ctx.command_dot_path.clone(),
+                            flag: flag_label.clone(),
+                            message: msg,
+                        }
+                    })?;
                 if !param.append && !param.repeated {
                     vals.clear();
                 }
-                if param.repeated {
+                if is_map_obj {
+                    let schema = obj_schema.unwrap();
+                    let coerced = coerce_arg_object_with_schema(parsed, schema).map_err(|msg| {
+                        GcloudError::InvalidArgument {
+                            command: ctx.command_dot_path.clone(),
+                            flag: flag_label.clone(),
+                            message: msg,
+                        }
+                    })?;
+                    vals.push(coerced);
+                } else if param.repeated {
                     match parsed {
                         Value::Array(arr) => {
                             for item in arr {
@@ -955,7 +996,17 @@ pub fn execute_declarative(
                     vals.push(coerced);
                 }
             }
-            let out_v = if param.repeated {
+            let out_v = if is_map_obj {
+                let mut merged = Map::new();
+                for v in vals {
+                    if let Value::Object(m) = v {
+                        for (k, mv) in m {
+                            merged.insert(k, mv);
+                        }
+                    }
+                }
+                Value::Object(merged)
+            } else if param.repeated {
                 Value::Array(vals)
             } else {
                 vals.into_iter().last().unwrap_or(Value::Null)
@@ -1324,7 +1375,9 @@ pub fn execute_declarative(
                         .into(),
             });
         }
-        if let Some(raw) = cond_raw {
+        if let Some(raw) = cond_raw
+            && raw != "None"
+        {
             let mut has_expr = false;
             let mut has_title = false;
             for pair in split_gcloud_list_value(raw) {
@@ -1744,7 +1797,12 @@ pub fn execute_declarative(
                     .map(|m| m.keys().cloned().collect())
                     .unwrap_or_default();
                 mask_fields.sort();
-                if let Some(ver) = spec.iam_policy_version
+                let eff_policy_ver = spec
+                    .track_iam_policy_versions
+                    .get(&active_track)
+                    .copied()
+                    .or(spec.iam_policy_version);
+                if let Some(ver) = eff_policy_ver
                     && let Some(obj) = parsed.as_object_mut()
                 {
                     obj.insert("version".into(), Value::Number(ver.into()));
@@ -1877,22 +1935,9 @@ pub fn execute_declarative(
                 pos_vals.last().into_iter().collect()
             };
             for raw in src_vals {
-                if raw.trim_start().starts_with('{')
-                    && let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(raw)
-                {
-                    for (k, v) in obj {
-                        let s = match v {
-                            Value::String(st) => st,
-                            Value::Null => String::new(),
-                            other => other.to_string(),
-                        };
-                        map_obj.insert(k, Value::String(s));
-                    }
-                    continue;
-                }
                 for entry in split_gcloud_list_value(raw) {
                     if let Some((k, v)) = entry.split_once('=') {
-                        map_obj.insert(k.trim().to_string(), Value::String(v.trim().to_string()));
+                        map_obj.insert(k.trim().to_string(), Value::String(v.to_string()));
                     }
                 }
             }
@@ -2001,12 +2046,7 @@ pub fn execute_declarative(
             let vals = args.flag_values(&param.arg_name);
             if !vals.is_empty() {
                 let entry = map_patches.entry(target).or_default();
-                let src: Vec<&String> = if param.append {
-                    vals.iter().collect()
-                } else {
-                    vals.last().into_iter().collect()
-                };
-                for raw in src {
+                for raw in &vals {
                     for k in split_gcloud_list_value(raw) {
                         let kt = k.trim();
                         if !kt.is_empty() {
@@ -2019,30 +2059,12 @@ pub fn execute_declarative(
             let vals = args.flag_values(&param.arg_name);
             if !vals.is_empty() {
                 let entry = map_patches.entry(target).or_default();
-                let src: Vec<&String> = if param.append {
-                    vals.iter().collect()
-                } else {
-                    vals.last().into_iter().collect()
-                };
-                for raw in src {
-                    if raw.trim_start().starts_with('{')
-                        && let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(raw)
-                    {
-                        for (k, v) in obj {
-                            let s = match v {
-                                Value::String(st) => st,
-                                Value::Null => String::new(),
-                                other => other.to_string(),
-                            };
-                            entry.update_pairs.push((k, s));
-                        }
-                        continue;
-                    }
+                for raw in &vals {
                     for pair in split_gcloud_list_value(raw) {
                         if let Some((k, v)) = pair.split_once('=') {
                             entry
                                 .update_pairs
-                                .push((k.trim().to_string(), v.trim().to_string()));
+                                .push((k.trim().to_string(), v.to_string()));
                         }
                     }
                 }
@@ -2491,7 +2513,6 @@ pub fn execute_declarative(
                     if method.http_method == "POST"
                         && let Some(lid) = leaf_id
                         && !lid.is_empty()
-                        && !rel.ends_with(&format!("/{lid}"))
                     {
                         Some(format!("{rel}/{lid}"))
                     } else {
@@ -2736,7 +2757,9 @@ pub fn execute_declarative(
                         .into(),
             });
         }
-        let condition: Option<Value> = if let Some(raw) = cond_raw {
+        let condition: Option<Value> = if let Some(raw) = cond_raw
+            && raw != "None"
+        {
             let mut cmap = Map::new();
             for pair in split_gcloud_list_value(raw) {
                 if let Some((k, v)) = pair.split_once('=') {
@@ -2865,7 +2888,7 @@ pub fn execute_declarative(
                     command: ctx.command_dot_path.clone(),
                     message: "Unexpected non-object IAM policy response".into(),
                 })?;
-            if let Some(v) = spec.iam_policy_version {
+            if let Some(v) = eff_policy_ver {
                 obj.insert("version".into(), Value::Number(v.into()));
             } else if condition.is_some() {
                 obj.insert("version".into(), Value::Number(3.into()));
@@ -2927,11 +2950,15 @@ pub fn execute_declarative(
                         .and_then(|m| m.as_array())
                         .is_none_or(|a| !a.is_empty())
                 });
+                let bindings_empty = bindings.is_empty();
                 if !found {
                     return Err(GcloudError::CommandError {
                         command: ctx.command_dot_path.clone(),
                         message: "Policy binding with the specified role, member, and/or condition not found!".into(),
                     });
+                }
+                if bindings_empty {
+                    obj.remove("bindings");
                 }
             }
             let set_body = if let Some(ref p) = spec.iam_set_policy_request_path {
@@ -2989,6 +3016,26 @@ pub fn execute_declarative(
         for _page in 0..MAX_LIST_PAGES {
             let mut page_q = query_pairs.clone();
             let mut page_body = body_to_send.clone();
+            // Upstream `list_pager.py:YieldFromList`: clamp wire `pageSize`/`maxResults` to
+            // `min(page_size, limit - fetched)` when no client-side filter/sort/flatten is active.
+            if let Some(lim) = ctx.flags.limit
+                && disp.filter.is_none()
+                && disp.sort_by.is_empty()
+                && disp.flatten.is_empty()
+            {
+                let remaining = lim.saturating_sub(all_items.len());
+                if remaining == 0 {
+                    break;
+                }
+                for (k, v) in &mut page_q {
+                    if (k == "pageSize" || k == "maxResults")
+                        && let Ok(ps) = v.parse::<usize>()
+                        && ps > remaining
+                    {
+                        *v = remaining.to_string();
+                    }
+                }
+            }
             if let Some(ref pt) = page_token {
                 if post_body_page_token {
                     let obj = page_body
@@ -3440,11 +3487,6 @@ fn validate_dict_arg_value(command: &str, flag_name: &str, raw: &str) -> Result<
     if raw.is_empty() {
         return Ok(());
     }
-    if raw.trim_start().starts_with('{')
-        && let Ok(Value::Object(_)) = serde_json::from_str::<Value>(raw)
-    {
-        return Ok(());
-    }
     let mut parts = split_gcloud_list_value(raw);
     if parts.len() > 1 && parts.last().is_some_and(|s| s.is_empty()) {
         parts.pop();
@@ -3487,7 +3529,7 @@ fn split_gcloud_list_value(raw: &str) -> Vec<String> {
         let body = &rest[end + 1..];
         return body.split(delim).map(|s| s.to_string()).collect();
     }
-    raw.split(',').map(|s| s.trim().to_string()).collect()
+    raw.split(',').map(|s| s.to_string()).collect()
 }
 
 fn lookup_path_var<'a>(vars: &'a BTreeMap<String, String>, var_name: &str) -> Option<&'a str> {
@@ -3733,7 +3775,8 @@ fn format_protobuf_duration(secs: f64) -> String {
 }
 
 /// Recursive parser for gcloud `arg_object` values:
-/// accepts JSON objects/arrays OR gcloud `key=val,nested={a=1,b=[x,y]}` syntax.
+/// accepts `.json`/`.yaml` file paths, JSON/YAML objects/arrays, `^<delim>^` custom delimiters,
+/// or gcloud `key=val,nested={a=1,b=[x,y]}` syntax.
 fn parse_gcloud_arg_object(raw: &str, repeated: bool) -> std::result::Result<Value, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -3743,6 +3786,18 @@ fn parse_gcloud_arg_object(raw: &str, repeated: bool) -> std::result::Result<Val
             Value::Object(Map::new())
         });
     }
+    // Upstream `ArgObject._file_path_pattern = r'^\S*\.(yaml|json)$'`
+    if !trimmed.chars().any(char::is_whitespace)
+        && !trimmed.contains('=')
+        && (trimmed.ends_with(".json") || trimmed.ends_with(".yaml") || trimmed.ends_with(".yml"))
+    {
+        let content = std::fs::read_to_string(trimmed)
+            .map_err(|e| format!("Unable to read file [{trimmed}]: {e}"))?;
+        let parsed: Value = serde_json::from_str(&content)
+            .or_else(|_| serde_yaml_ng::from_str(&content))
+            .map_err(|e| format!("Failed to parse file [{trimmed}]: {e}"))?;
+        return Ok(parsed);
+    }
     if trimmed.starts_with('{') || trimmed.starts_with('[') {
         if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
             return Ok(v);
@@ -3751,8 +3806,15 @@ fn parse_gcloud_arg_object(raw: &str, repeated: bool) -> std::result::Result<Val
         let parsed = parse_gcloud_obj_expr(trimmed)?;
         return Ok(parsed);
     }
-    // Check if the top-level value contains `=` (object kv pairs)
-    let parts = split_top_level(trimmed, ',');
+    let (delim, body) = if let Some(rest) = trimmed.strip_prefix('^')
+        && let Some(end) = rest.find('^')
+        && end > 0
+    {
+        (&rest[..end], &rest[end + 1..])
+    } else {
+        (",", trimmed)
+    };
+    let parts = split_top_level_str(body, delim);
     let mut obj = Map::new();
     for part in parts {
         let p = part.trim();
@@ -3779,6 +3841,78 @@ fn parse_gcloud_arg_object(raw: &str, repeated: bool) -> std::result::Result<Val
     } else {
         Ok(val)
     }
+}
+
+fn split_top_level_str(s: &str, delim: &str) -> Vec<String> {
+    if delim.len() == 1
+        && let Some(dc) = delim.chars().next()
+    {
+        return split_top_level(s, dc);
+    }
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut depth_brace = 0usize;
+    let mut depth_brack = 0usize;
+    let mut quote: Option<char> = None;
+    let mut escape = false;
+    let bytes = s.as_bytes();
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        let rest = &s[idx..];
+        if quote.is_none()
+            && depth_brace == 0
+            && depth_brack == 0
+            && !delim.is_empty()
+            && rest.starts_with(delim)
+        {
+            out.push(std::mem::take(&mut cur));
+            idx += delim.len();
+            continue;
+        }
+        let ch = rest.chars().next().unwrap();
+        idx += ch.len_utf8();
+        if escape {
+            cur.push(ch);
+            escape = false;
+            continue;
+        }
+        if let Some(q) = quote {
+            cur.push(ch);
+            if ch == '\\' && q == '"' {
+                escape = true;
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => {
+                quote = Some(ch);
+                cur.push(ch);
+            }
+            '{' => {
+                depth_brace += 1;
+                cur.push(ch);
+            }
+            '}' => {
+                depth_brace = depth_brace.saturating_sub(1);
+                cur.push(ch);
+            }
+            '[' => {
+                depth_brack += 1;
+                cur.push(ch);
+            }
+            ']' => {
+                depth_brack = depth_brack.saturating_sub(1);
+                cur.push(ch);
+            }
+            _ => cur.push(ch),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
 }
 
 fn parse_gcloud_obj_expr(raw: &str) -> std::result::Result<Value, String> {
@@ -3956,6 +4090,141 @@ fn remove_dotted_json(root: &mut Value, path: &str) {
     }
 }
 
+fn coerce_arg_object_single(
+    sv: Value,
+    field: &gcloud_registry::ArgObjectFieldSchema,
+) -> std::result::Result<Value, String> {
+    let preview = |v: &Value| match v {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    };
+    match field.kind.as_str() {
+        "any" => Ok(sv),
+        "str" => match sv {
+            Value::String(s) => Ok(Value::String(s)),
+            Value::Bool(b) => Ok(Value::String(if b { "true" } else { "false" }.to_string())),
+            Value::Number(n) => Ok(Value::String(n.to_string())),
+            Value::Null => Ok(Value::Null),
+            other => Err(format!(
+                "Invalid string value for '{}': '{}'",
+                field.name,
+                preview(&other)
+            )),
+        },
+        "bool" => match sv {
+            Value::Bool(b) => Ok(Value::Bool(b)),
+            Value::String(ref s)
+                if matches!(
+                    s.trim().to_ascii_lowercase().as_str(),
+                    "true" | "1" | "yes" | "on"
+                ) =>
+            {
+                Ok(Value::Bool(true))
+            }
+            Value::String(ref s)
+                if matches!(
+                    s.trim().to_ascii_lowercase().as_str(),
+                    "false" | "0" | "no" | "off"
+                ) =>
+            {
+                Ok(Value::Bool(false))
+            }
+            Value::Number(ref n) if n.as_i64() == Some(1) => Ok(Value::Bool(true)),
+            Value::Number(ref n) if n.as_i64() == Some(0) => Ok(Value::Bool(false)),
+            other => Err(format!(
+                "Invalid boolean value for '{}': '{}'",
+                field.name,
+                preview(&other)
+            )),
+        },
+        "int32" => match sv {
+            Value::Number(ref n) if n.as_i64().is_some_and(|v| i32::try_from(v).is_ok()) => Ok(sv),
+            Value::String(ref s) => match gcloud_core::parse_py_int(s) {
+                Some(n) if i32::try_from(n).is_ok() => Ok(Value::Number(n.into())),
+                _ => Err(format!("Invalid int32 value for '{}': '{s}'", field.name)),
+            },
+            other => Err(format!(
+                "Invalid int32 value for '{}': '{}'",
+                field.name,
+                preview(&other)
+            )),
+        },
+        "int64" => match sv {
+            Value::Number(ref n) if n.is_i64() || n.is_u64() => Ok(Value::String(n.to_string())),
+            Value::String(ref s) => match gcloud_core::parse_py_int_str(s) {
+                Some(cleaned) => Ok(Value::String(cleaned)),
+                None => Err(format!("Invalid int64 value for '{}': '{s}'", field.name)),
+            },
+            other => Err(format!(
+                "Invalid int64 value for '{}': '{}'",
+                field.name,
+                preview(&other)
+            )),
+        },
+        "float" => match sv {
+            Value::Number(n) => Ok(Value::Number(n)),
+            Value::String(ref s) => s
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|f| f.is_finite())
+                .and_then(serde_json::Number::from_f64)
+                .map(Value::Number)
+                .ok_or_else(|| format!("Invalid float value for '{}': '{s}'", field.name)),
+            other => Err(format!(
+                "Invalid float value for '{}': '{}'",
+                field.name,
+                preview(&other)
+            )),
+        },
+        "enum" => {
+            let s = match &sv {
+                Value::String(s) => s.clone(),
+                Value::Bool(b) => if *b { "true" } else { "false" }.to_string(),
+                Value::Number(n) => n.to_string(),
+                other => {
+                    return Err(format!(
+                        "Invalid choice '{}' for '{}'",
+                        preview(other),
+                        field.name
+                    ));
+                }
+            };
+            if field.choices.is_empty() {
+                return Ok(Value::String(s));
+            }
+            let low = s.to_ascii_lowercase();
+            let up = s.to_ascii_uppercase().replace('-', "_");
+            if let Some(ev) = field.choices.get(&s).or_else(|| field.choices.get(&low)) {
+                Ok(Value::String(ev.clone()))
+            } else if let Some(ev) = field.choices.values().find(|ev| *ev == &s || *ev == &up) {
+                Ok(Value::String(ev.clone()))
+            } else {
+                let allowed: Vec<&str> = field.choices.keys().map(|k| k.as_str()).collect();
+                Err(format!(
+                    "Invalid choice: {}. Valid choices are: [{}].",
+                    s.to_ascii_lowercase().replace('_', "-"),
+                    allowed.join(", ")
+                ))
+            }
+        }
+        "message" => {
+            if !field.subfields.is_empty() {
+                coerce_arg_object_with_schema(sv, &field.subfields)
+            } else if matches!(sv, Value::Object(_) | Value::Null) {
+                Ok(sv)
+            } else {
+                Err(format!(
+                    "Expected object for '{}'; received: {}",
+                    field.name,
+                    preview(&sv)
+                ))
+            }
+        }
+        _ => Ok(sv),
+    }
+}
+
 fn coerce_arg_object_with_schema(
     val: Value,
     schema: &[gcloud_registry::ArgObjectFieldSchema],
@@ -3963,12 +4232,31 @@ fn coerce_arg_object_with_schema(
     if schema.is_empty() {
         return Ok(val);
     }
-    let Value::Object(map) = val else {
-        return Ok(val);
-    };
+    if schema.len() == 1 && schema[0].is_map_values {
+        let Value::Object(map) = val else {
+            return Err(format!("Expected object/map value; received: {val}"));
+        };
+        let mut out = Map::new();
+        for (k, v) in map {
+            let cv = coerce_arg_object_single(v, &schema[0])?;
+            out.insert(k, cv);
+        }
+        return Ok(Value::Object(out));
+    }
     let mut valid_keys: Vec<&str> = schema.iter().map(|f| f.name.as_str()).collect();
     valid_keys.sort();
-    let mut out = Map::new();
+    let Value::Object(map) = val else {
+        let recv = match &val {
+            Value::String(s) => s.clone(),
+            other => other.to_string(),
+        };
+        return Err(format!(
+            "valid keys are [{}]; received: {recv}",
+            valid_keys.join(", ")
+        ));
+    };
+    let mut out_val = Value::Object(Map::new());
+    let mut seen_names: std::collections::HashSet<String> = std::collections::HashSet::new();
     for (k, v) in map {
         let Some(field) = schema.iter().find(|f| f.name == k || f.api_field == k) else {
             return Err(format!(
@@ -3976,81 +4264,7 @@ fn coerce_arg_object_with_schema(
                 valid_keys.join(", ")
             ));
         };
-        let coerce_single = |sv: Value| -> std::result::Result<Value, String> {
-            match field.kind.as_str() {
-                "str" => Ok(match sv {
-                    Value::String(s) => Value::String(s),
-                    Value::Bool(b) => Value::String(if b { "true" } else { "false" }.to_string()),
-                    Value::Number(n) => Value::String(n.to_string()),
-                    other => other,
-                }),
-                "bool" => Ok(match sv {
-                    Value::Bool(b) => Value::Bool(b),
-                    Value::String(ref s) if s.eq_ignore_ascii_case("true") => Value::Bool(true),
-                    Value::String(ref s) if s.eq_ignore_ascii_case("false") => Value::Bool(false),
-                    other => other,
-                }),
-                "int32" => Ok(match sv {
-                    Value::Number(n) => Value::Number(n),
-                    Value::String(ref s) => s
-                        .parse::<i64>()
-                        .map(|n| Value::Number(n.into()))
-                        .unwrap_or(sv),
-                    other => other,
-                }),
-                "int64" => Ok(match sv {
-                    Value::Number(n) => Value::String(n.to_string()),
-                    Value::String(s) => Value::String(s),
-                    other => other,
-                }),
-                "float" => Ok(match sv {
-                    Value::Number(n) => Value::Number(n),
-                    Value::String(ref s) => s
-                        .parse::<f64>()
-                        .ok()
-                        .filter(|f| f.is_finite())
-                        .and_then(serde_json::Number::from_f64)
-                        .map(Value::Number)
-                        .unwrap_or(sv),
-                    other => other,
-                }),
-                "enum" => {
-                    let s = match &sv {
-                        Value::String(s) => s.clone(),
-                        Value::Bool(b) => if *b { "true" } else { "false" }.to_string(),
-                        Value::Number(n) => n.to_string(),
-                        _ => return Ok(sv),
-                    };
-                    if field.choices.is_empty() {
-                        return Ok(Value::String(s));
-                    }
-                    let low = s.to_ascii_lowercase();
-                    let up = s.to_ascii_uppercase().replace('-', "_");
-                    if let Some(ev) = field.choices.get(&s).or_else(|| field.choices.get(&low)) {
-                        Ok(Value::String(ev.clone()))
-                    } else if let Some(ev) =
-                        field.choices.values().find(|ev| *ev == &s || *ev == &up)
-                    {
-                        Ok(Value::String(ev.clone()))
-                    } else {
-                        let allowed: Vec<&str> = field.choices.keys().map(|k| k.as_str()).collect();
-                        Err(format!(
-                            "Invalid choice '{s}' for '{}': must be one of [{}].",
-                            field.name,
-                            allowed.join(", ")
-                        ))
-                    }
-                }
-                "message" => {
-                    if !field.subfields.is_empty() {
-                        coerce_arg_object_with_schema(sv, &field.subfields)
-                    } else {
-                        Ok(sv)
-                    }
-                }
-                _ => Ok(sv),
-            }
-        };
+        seen_names.insert(field.name.clone());
         let coerced = if field.repeated {
             let items = match v {
                 Value::Array(arr) => arr,
@@ -4058,15 +4272,36 @@ fn coerce_arg_object_with_schema(
             };
             let mut arr_out = Vec::with_capacity(items.len());
             for item in items {
-                arr_out.push(coerce_single(item)?);
+                arr_out.push(coerce_arg_object_single(item, field)?);
             }
             Value::Array(arr_out)
         } else {
-            coerce_single(v)?
+            if matches!(v, Value::Array(_)) && field.kind != "any" {
+                return Err(format!(
+                    "Field '{}' is not repeated; received list: {v}",
+                    field.name
+                ));
+            }
+            coerce_arg_object_single(v, field)?
         };
-        out.insert(field.api_field.clone(), coerced);
+        insert_dotted_json_raw(&mut out_val, &field.api_field, coerced, &[]);
     }
-    Ok(Value::Object(out))
+    for f in schema {
+        if !seen_names.contains(&f.name) {
+            if f.required {
+                return Err(format!(
+                    "Key [{}] required in dict arg but not provided",
+                    f.name
+                ));
+            }
+            if let Some(ref def) = f.default_value
+                && let Ok(cv) = coerce_arg_object_single(Value::String(def.clone()), f)
+            {
+                insert_dotted_json_raw(&mut out_val, &f.api_field, cv, &[]);
+            }
+        }
+    }
+    Ok(out_val)
 }
 
 fn build_arg_dict_object(raw: &str, spec_fields: &[gcloud_registry::ArgDictSpecField]) -> Value {
@@ -4074,33 +4309,42 @@ fn build_arg_dict_object(raw: &str, spec_fields: &[gcloud_registry::ArgDictSpecF
     for entry in split_gcloud_list_value(raw) {
         if let Some((k, v)) = entry.split_once('=') {
             let key_t = k.trim();
-            let val_t = v.trim();
             if let Some(sf) = spec_fields.iter().find(|f| f.arg_name == key_t) {
-                let mapped = if !sf.choices.is_empty() {
-                    let low = val_t.to_ascii_lowercase();
-                    let up = val_t.to_ascii_uppercase().replace('-', "_");
-                    sf.choices
-                        .get(val_t)
-                        .or_else(|| sf.choices.get(&low))
-                        .cloned()
-                        .or_else(|| {
-                            sf.choices
-                                .values()
-                                .find(|ev| *ev == val_t || *ev == &up)
-                                .cloned()
-                        })
-                        .unwrap_or_else(|| val_t.to_string())
-                } else {
-                    val_t.to_string()
+                let convert_one = |raw_item: &str| -> Value {
+                    let val_eff = if sf.param_type == "str" && sf.choices.is_empty() {
+                        raw_item
+                    } else {
+                        raw_item.trim()
+                    };
+                    let mapped = if !sf.choices.is_empty() {
+                        let low = val_eff.to_ascii_lowercase();
+                        let up = val_eff.to_ascii_uppercase().replace('-', "_");
+                        sf.choices
+                            .get(val_eff)
+                            .or_else(|| sf.choices.get(&low))
+                            .cloned()
+                            .or_else(|| {
+                                sf.choices
+                                    .values()
+                                    .find(|ev| *ev == val_eff || *ev == &up)
+                                    .cloned()
+                            })
+                            .unwrap_or_else(|| val_eff.to_string())
+                    } else {
+                        val_eff.to_string()
+                    };
+                    parse_typed_value(&mapped, &sf.param_type)
                 };
-                insert_dotted_json_raw(
-                    &mut obj,
-                    &sf.api_field,
-                    parse_typed_value(&mapped, &sf.param_type),
-                    &[],
-                );
+                let val_out = if sf.repeated {
+                    let d = sf.list_delim.unwrap_or(',');
+                    let arr: Vec<Value> = v.split(d).map(convert_one).collect();
+                    Value::Array(arr)
+                } else {
+                    convert_one(v)
+                };
+                insert_dotted_json_raw(&mut obj, &sf.api_field, val_out, &[]);
             } else {
-                insert_dotted_json_raw(&mut obj, key_t, Value::String(val_t.to_string()), &[]);
+                insert_dotted_json_raw(&mut obj, key_t, Value::String(v.to_string()), &[]);
             }
         }
     }
@@ -4109,13 +4353,15 @@ fn build_arg_dict_object(raw: &str, spec_fields: &[gcloud_registry::ArgDictSpecF
 
 fn parse_typed_value(s: &str, param_type: &str) -> Value {
     match param_type {
-        "int" | "int32" | "uint32" => s
-            .parse::<i64>()
+        "int" | "int32" | "uint32" => gcloud_core::parse_py_int(s)
             .map(|n| Value::Number(n.into()))
-            .unwrap_or_else(|_| Value::String(s.to_string())),
+            .unwrap_or_else(|| Value::String(s.to_string())),
         // Proto3 JSON encodes 64-bit integers (`int64`, `uint64`, `long`) as JSON strings
-        "long" | "int64" | "uint64" => Value::String(s.to_string()),
+        "long" | "int64" | "uint64" => {
+            Value::String(gcloud_core::parse_py_int_str(s).unwrap_or_else(|| s.to_string()))
+        }
         "float" | "double" => s
+            .trim()
             .parse::<f64>()
             .ok()
             .filter(|f| f.is_finite())
@@ -4123,7 +4369,7 @@ fn parse_typed_value(s: &str, param_type: &str) -> Value {
             .map(Value::Number)
             .unwrap_or_else(|| Value::String(s.to_string())),
         "bool" => Value::Bool(matches!(
-            s.to_ascii_lowercase().as_str(),
+            s.trim().to_ascii_lowercase().as_str(),
             "true" | "1" | "yes"
         )),
         _ => Value::String(s.to_string()),

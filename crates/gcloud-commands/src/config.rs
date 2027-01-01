@@ -349,7 +349,9 @@ fn cmd_set(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> 
         if def.is_nonneg_int
             && !val.is_empty()
             && !val.eq_ignore_ascii_case("none")
-            && val.parse::<i64>().map(|n| n < 0).unwrap_or(true)
+            && gcloud_core::parse_py_int(val)
+                .map(|n| n < 0)
+                .unwrap_or(true)
         {
             return Err(GcloudError::CommandError {
                 command: ctx.command_dot_path.clone(),
@@ -361,7 +363,9 @@ fn cmd_set(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> 
         if def.is_pos_int
             && !val.is_empty()
             && !val.eq_ignore_ascii_case("none")
-            && val.parse::<i64>().map(|n| n < 1).unwrap_or(true)
+            && gcloud_core::parse_py_int(val)
+                .map(|n| n < 1)
+                .unwrap_or(true)
         {
             return Err(GcloudError::CommandError {
                 command: ctx.command_dot_path.clone(),
@@ -498,9 +502,18 @@ fn cmd_configs_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
                     .insert(spec.name.to_string(), serde_json::Value::Null);
             }
             for (sec, sec_map) in &c.properties {
-                let entry = full_props.entry(sec.clone()).or_default();
                 for (k, v) in sec_map {
-                    entry.insert(k.clone(), json!(v));
+                    // Upstream `properties.VALUES.AllValues()` only exposes registered upstream
+                    // sections/properties, ignoring unknown INI sections or keys.
+                    let is_known = gcloud_core::UPSTREAM_ALL_PROPERTIES
+                        .iter()
+                        .any(|s| s.section == sec && s.name == k);
+                    if is_known {
+                        full_props
+                            .entry(sec.clone())
+                            .or_default()
+                            .insert(k.clone(), json!(v));
+                    }
                 }
             }
             let mut m = serde_json::Map::new();
@@ -650,9 +663,16 @@ fn cmd_configs_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Co
                 .insert(spec.name.to_string(), serde_json::Value::Null);
         }
         for (sec, sec_map) in &found.properties {
-            let entry = full_props.entry(sec.clone()).or_default();
             for (k, v) in sec_map {
-                entry.insert(k.clone(), json!(v));
+                let is_known = gcloud_core::UPSTREAM_ALL_PROPERTIES
+                    .iter()
+                    .any(|s| s.section == sec && s.name == k);
+                if is_known {
+                    full_props
+                        .entry(sec.clone())
+                        .or_default()
+                        .insert(k.clone(), json!(v));
+                }
             }
         }
         json!({
@@ -661,7 +681,28 @@ fn cmd_configs_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Co
             "properties": full_props,
         })
     } else {
-        serde_json::to_value(&found).unwrap()
+        let mut known_props: std::collections::BTreeMap<
+            String,
+            std::collections::BTreeMap<String, String>,
+        > = std::collections::BTreeMap::new();
+        for (sec, sec_map) in &found.properties {
+            for (k, v) in sec_map {
+                let is_known = gcloud_core::UPSTREAM_ALL_PROPERTIES
+                    .iter()
+                    .any(|s| s.section == sec && s.name == k);
+                if is_known {
+                    known_props
+                        .entry(sec.clone())
+                        .or_default()
+                        .insert(k.clone(), v.clone());
+                }
+            }
+        }
+        json!({
+            "is_active": found.is_active,
+            "name": found.name,
+            "properties": known_props,
+        })
     };
     let opts = make_display_options(ctx, "yaml");
     Ok(CommandOutput::ok(format_single(&val, &opts)))

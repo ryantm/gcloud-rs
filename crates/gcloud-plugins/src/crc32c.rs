@@ -44,9 +44,9 @@ pub fn crc32c_base64(hash: u32) -> String {
 }
 
 fn parse_go_int64(raw: &str) -> std::result::Result<i64, ()> {
-    // Match Go 1.13+ `strconv.ParseInt(s, 0, 64)`: optional sign, base prefix (`0x`/`0o`/`0b`/`0`),
-    // single `_` digit separators, and full `i64::MIN` (`-9223372036854775808`) range.
-    let s = raw.trim();
+    // Match Go 1.13+ `strconv.ParseInt(s, 0, 64)`: no whitespace trimming, optional sign,
+    // base prefix (`0x`/`0o`/`0b`/`0`), single `_` digit separators, and full `i64::MIN` range.
+    let s = raw;
     if s.is_empty() {
         return Err(());
     }
@@ -120,7 +120,9 @@ fn parse_go_bool(raw: &str) -> std::result::Result<bool, ()> {
 pub fn run_cli(args: &[String]) -> i32 {
     let mut encode_b64 = false;
     let mut offset: u64 = 0;
+    let mut raw_offset: i64 = 0;
     let mut length: Option<u64> = None;
+    let mut raw_length: i64 = 0;
     let mut inline_data: Option<String> = None;
     let mut positionals: Vec<String> = Vec::new();
 
@@ -163,7 +165,10 @@ pub fn run_cli(args: &[String]) -> i32 {
             "-o" => {
                 i += 1;
                 match parse_go_int64(&args[i]) {
-                    Ok(v) => offset = v.max(0) as u64,
+                    Ok(v) => {
+                        raw_offset = v;
+                        offset = v.max(0) as u64;
+                    }
                     Err(_) => {
                         eprintln!("invalid value {:?} for flag -o: parse error", args[i]);
                         return 2;
@@ -173,7 +178,10 @@ pub fn run_cli(args: &[String]) -> i32 {
             other if other.starts_with("-o=") => {
                 let raw = &other[3..];
                 match parse_go_int64(raw) {
-                    Ok(v) => offset = v.max(0) as u64,
+                    Ok(v) => {
+                        raw_offset = v;
+                        offset = v.max(0) as u64;
+                    }
                     Err(_) => {
                         eprintln!("invalid value {:?} for flag -o: parse error", raw);
                         return 2;
@@ -183,8 +191,14 @@ pub fn run_cli(args: &[String]) -> i32 {
             "-l" if i + 1 < args.len() => {
                 i += 1;
                 match parse_go_int64(&args[i]) {
-                    Ok(v) if v <= 0 => length = None,
-                    Ok(v) => length = Some(v as u64),
+                    Ok(v) if v <= 0 => {
+                        raw_length = v;
+                        length = None;
+                    }
+                    Ok(v) => {
+                        raw_length = v;
+                        length = Some(v as u64);
+                    }
                     Err(_) => {
                         eprintln!("invalid value {:?} for flag -l: parse error", args[i]);
                         return 2;
@@ -194,8 +208,14 @@ pub fn run_cli(args: &[String]) -> i32 {
             other if other.starts_with("-l=") => {
                 let raw = &other[3..];
                 match parse_go_int64(raw) {
-                    Ok(v) if v <= 0 => length = None,
-                    Ok(v) => length = Some(v as u64),
+                    Ok(v) if v <= 0 => {
+                        raw_length = v;
+                        length = None;
+                    }
+                    Ok(v) => {
+                        raw_length = v;
+                        length = Some(v as u64);
+                    }
                     Err(_) => {
                         eprintln!("invalid value {:?} for flag -l: parse error", raw);
                         return 2;
@@ -243,6 +263,10 @@ pub fn run_cli(args: &[String]) -> i32 {
         let mut remaining = length;
         let mut buf = [0u8; 65536];
         if path == "-" {
+            if raw_offset != 0 || raw_length != 0 {
+                eprintln!("Offset and length flags are not supported when reading from stdin");
+                return 1;
+            }
             let stdin = std::io::stdin();
             let mut reader = stdin.lock();
             if offset > 0 {

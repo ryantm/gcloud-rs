@@ -129,6 +129,14 @@ fn validate_format_depth(fmt: &str, depth: usize) -> Result<(), String> {
             }
             continue;
         }
+        if c == '\\' {
+            if let Some(&nc) = chars.peek()
+                && matches!(nc, '\\' | '"' | '\'')
+            {
+                let _ = chars.next();
+            }
+            continue;
+        }
         match c {
             '"' | '\'' => in_quote = Some(c),
             '(' => {
@@ -231,15 +239,10 @@ fn validate_format_depth(fmt: &str, depth: usize) -> Result<(), String> {
             }
             if parsed_name == "yaml" && kt == "version" {
                 let ver = projection::unquote(vt);
-                let valid = ver.split_once('.').is_some_and(|(maj, min)| {
-                    !maj.is_empty()
-                        && !min.is_empty()
-                        && maj.bytes().all(|b| b.is_ascii_digit())
-                        && min.bytes().all(|b| b.is_ascii_digit())
-                });
-                if !valid {
+                // Upstream vendored `ruamel.yaml` only supports YAML 1.1 and 1.2.
+                if !matches!(ver, "1.1" | "1.2") {
                     return Err(format!(
-                        "Invalid YAML version [{ver}] in format [{trimmed}]: expected MAJOR.MINOR."
+                        "Invalid YAML version [{ver}] in format [{trimmed}]: supported versions are 1.1 and 1.2."
                     ));
                 }
             }
@@ -700,6 +703,31 @@ fn expand_aliases_in_format(
                         mapped.expr.clone()
                     }
                 };
+                let expand_arg_expr =
+                    |arg_expr: &str,
+                     aliases_map: &std::collections::HashMap<String, DefaultAlias>|
+                     -> String {
+                        let t = arg_expr.trim();
+                        if let Some(mapped) = aliases_map.get(t) {
+                            if is_structured_fmt && !mapped.expr.contains(".always()") {
+                                mapped.key.clone()
+                            } else {
+                                mapped.expr.clone()
+                            }
+                        } else if let Some((head, tail)) = t.split_once('.')
+                            && let Some(mapped) = aliases_map.get(head)
+                        {
+                            let base = if is_structured_fmt && !mapped.expr.contains(".always()") {
+                                mapped.key.as_str()
+                            } else {
+                                mapped.expr.as_str()
+                            };
+                            format!("{base}.{tail}")
+                        } else {
+                            t.to_string()
+                        }
+                    };
+                // Also expand aliases inside top-level `format("...", key1, key2)` and `firstof(k1, k2)`.
                 let (rebuilt_expr, inherited_label, expanded_any) =
                     if let Some(mapped) = local_aliases.get(trimmed_first) {
                         (pick_alias_expr(mapped), mapped.label.clone(), true)
@@ -707,6 +735,35 @@ fn expand_aliases_in_format(
                         && let Some(mapped) = local_aliases.get(head)
                     {
                         (format!("{}.{tail}", pick_alias_expr(mapped)), None, true)
+                    } else if trimmed_first.starts_with("format(")
+                        && trimmed_first.ends_with(')')
+                        && !local_aliases.is_empty()
+                    {
+                        let open = trimmed_first.find('(').unwrap();
+                        let fname = &trimmed_first[..open];
+                        let inner_args = &trimmed_first[open + 1..trimmed_first.len() - 1];
+                        let parts = projection::split_top_level(inner_args, ',');
+                        let mut changed = false;
+                        let new_parts: Vec<String> = parts
+                            .into_iter()
+                            .enumerate()
+                            .map(|(pi, p)| {
+                                if pi == 0 {
+                                    p
+                                } else {
+                                    let exp = expand_arg_expr(&p, &local_aliases);
+                                    if exp != p.trim() {
+                                        changed = true;
+                                    }
+                                    exp
+                                }
+                            })
+                            .collect();
+                        if changed {
+                            (format!("{fname}({})", new_parts.join(", ")), None, true)
+                        } else {
+                            (trimmed_first.to_string(), None, false)
+                        }
                     } else {
                         (trimmed_first.to_string(), None, false)
                     };
@@ -1501,7 +1558,7 @@ fn render_items_depth(
             } else {
                 eff_items
                     .iter()
-                    .map(|it| project_object(it, &inner))
+                    .map(|it| project_object_ctx(it, &inner, is_list))
                     .collect()
             };
             let transformed = apply_json_yaml_attrs(base_items, &attrs, true, has_proj);
@@ -1514,7 +1571,7 @@ fn render_items_depth(
             } else {
                 eff_items
                     .iter()
-                    .map(|it| project_object(it, &inner))
+                    .map(|it| project_object_ctx(it, &inner, is_list))
                     .collect()
             };
             let transformed = apply_json_yaml_attrs(base_items, &attrs, false, has_proj);
@@ -1620,6 +1677,10 @@ fn apply_json_yaml_attrs(
 /// Project a resource JSON object down to only the keys requested in `json(...)` / `yaml(...)`,
 /// applying any projection transforms (e.g. `.lower()`, `.yesno(...)`).
 fn project_object(item: &Value, inner: &str) -> Value {
+    project_object_ctx(item, inner, false)
+}
+
+fn project_object_ctx(item: &Value, inner: &str, is_list: bool) -> Value {
     let cols: Vec<projection::ColumnSpec> = projection::parse_columns(inner)
         .into_iter()
         .filter(projection::column_enabled_by_if)
@@ -1629,7 +1690,13 @@ fn project_object(item: &Value, inner: &str) -> Value {
     }
     if cols.len() == 1 && (cols[0].key == "." || cols[0].key.is_empty()) {
         return if cols[0].transforms.is_empty() {
-            item.clone()
+            // Upstream `ResourceProjector`: on list commands, `json(.)` / `yaml(.)` produces `null`
+            // per element, whereas on single-resource commands (`config list`) it returns the object.
+            if is_list && inner.trim() == "." {
+                Value::Null
+            } else {
+                item.clone()
+            }
         } else if cols[0].key == "." {
             projection::eval_column_value(item, &cols[0])
         } else {
@@ -2633,6 +2700,10 @@ fn render_diff(items: &[Value], attrs: &[String], inner: &str, depth: usize) -> 
                     projection::scalar_to_string(v)
                 };
                 format!(": {s}\n")
+            } else if sub_fmt == "yaml" && !matches!(v, Value::Object(_) | Value::Array(_)) {
+                let raw_y = format_yaml_single(v);
+                let line = raw_y.trim_end_matches('\n');
+                format!("\n  {line}\n")
             } else {
                 render_items_depth(std::slice::from_ref(v), &sub_fmt, false, &[], depth + 1)
             }
@@ -3383,11 +3454,7 @@ fn eval_cell_csv_or_value(
         Value::Object(map) => map
             .iter()
             .map(|(k, v)| {
-                let vs = if v.is_null() {
-                    "None".to_string()
-                } else {
-                    projection::scalar_to_string(v)
-                };
+                let vs = py_str_value(v);
                 q(format!("{k}={vs}"))
             })
             .collect::<Vec<_>>()

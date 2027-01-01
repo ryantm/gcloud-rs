@@ -443,6 +443,16 @@ fn projects_delete(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Command
             message: "Must be specified.".into(),
         })?;
     gcloud_http::validate_path_segment(project_id, "PROJECT_ID")?;
+    let prompt_msg = format!("Your project will be deleted: [{project_id}]\n");
+    if !crate::prompt_continue_bool(
+        ctx,
+        Some(&prompt_msg),
+        "Do you want to continue",
+        true,
+        false,
+    )? {
+        return Ok(CommandOutput::with_stderr(String::new(), "\n".to_string()));
+    }
     let _ = api_mutate(
         ctx,
         "DELETE",

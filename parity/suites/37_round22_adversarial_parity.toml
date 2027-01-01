@@ -84,13 +84,13 @@ extra_env = { HTTPS_PROXY = "https://proxy.example:8443" }
 name = "r22_emulators_spanner_env_init_requires_env_yaml"
 args = ["emulators", "spanner", "env-init"]
 check_stderr = false
-check_wire = false
+check_wire_bytes = false
 
 [[cases]]
 name = "r22_emulators_bigtable_env_init_requires_env_yaml"
 args = ["beta", "emulators", "bigtable", "env-init"]
 check_stderr = false
-check_wire = false
+check_wire_bytes = false
 
 [[cases]]
 name = "r22_secrets_list_location_injection_rejected"

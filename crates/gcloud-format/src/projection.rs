@@ -110,7 +110,7 @@ pub enum Transform {
         undefined: String,
     },
     Synthesize(Vec<Vec<SynthItem>>),
-    Color,
+    Color(Vec<String>),
     Always,
     If(String),
     Error(Option<String>),
@@ -122,7 +122,7 @@ pub enum Transform {
     Sub {
         pattern: String,
         replacement: String,
-        count: usize,
+        count: isize,
         ignorecase: bool,
         invalid_count: bool,
         missing_args: bool,
@@ -267,21 +267,14 @@ pub(crate) fn validate_transform_calls_in_expr(expr: &str) -> Result<(), String>
                 if !fn_name.is_empty() && !is_known_transform_name(fn_name) {
                     return Err(format!("Unknown transform function [{fn_name}]"));
                 }
-                if fn_name == "filter"
+                if !fn_name.is_empty()
                     && let Some(close_rel) = find_matching_paren(&trimmed[i + 1..])
                 {
-                    let inner = unquote(trimmed[i + 1..i + 1 + close_rel].trim());
-                    crate::filter::validate_filter(inner)?;
-                }
-                if fn_name == "notnull"
-                    && let Some(close_rel) = find_matching_paren(&trimmed[i + 1..])
-                {
-                    let inner = trimmed[i + 1..i + 1 + close_rel].trim();
-                    if !inner.is_empty() {
-                        return Err(
-                            "TypeError: TransformNotNull() takes 1 positional argument but 2 were given."
-                                .to_string(),
-                        );
+                    let raw_inner = trimmed[i + 1..i + 1 + close_rel].trim();
+                    validate_builtin_transform_args(fn_name, raw_inner)?;
+                    if fn_name == "filter" {
+                        let inner = unquote_unescape(raw_inner);
+                        crate::filter::validate_filter(&inner)?;
                     }
                 }
             }
@@ -295,6 +288,114 @@ pub(crate) fn validate_transform_calls_in_expr(expr: &str) -> Result<(), String>
             continue;
         }
         i += 1;
+    }
+    Ok(())
+}
+
+/// Validate positional arity and keyword argument names for all builtin gcloud transforms,
+/// matching upstream `googlecloudsdk/core/resource/resource_transform.py`.
+fn validate_builtin_transform_args(fn_name: &str, raw_inner: &str) -> Result<(), String> {
+    let clean = fn_name.trim_start_matches('*');
+    let (min_args, max_args, allowed_kwargs, eq_is_pos): (usize, usize, &[&str], bool) = match clean
+    {
+        "len" | "upper" | "lower" | "count" | "always" | "quota" | "notnull" => (0, 0, &[], false),
+        "basename" | "iso" | "uri" | "collection" => (0, 1, &["undefined"], false),
+        "segment" => (0, 2, &["index", "undefined"], false),
+        "scope" => (0, usize::MAX, &[], false),
+        "yesno" => (0, 2, &["yes", "no"], false),
+        "list" => (0, 3, &["show", "undefined", "separator", "always"], false),
+        "date" => (
+            0,
+            5,
+            &["format", "unit", "undefined", "tz", "tz_default"],
+            false,
+        ),
+        "slice" => (0, 2, &["op", "undefined"], false),
+        "encode" | "decode" => (1, 2, &["encoding", "undefined"], false),
+        "sub" => (
+            2,
+            4,
+            &["pattern", "replacement", "count", "ignorecase"],
+            false,
+        ),
+        "split" | "join" => (0, 2, &["sep", "undefined"], false),
+        "sort" => (0, 1, &["attr"], false),
+        "size" => (
+            0,
+            5,
+            &["zero", "precision", "units_in", "units_out", "min"],
+            false,
+        ),
+        "duration" => (
+            0,
+            7,
+            &[
+                "start",
+                "end",
+                "parts",
+                "precision",
+                "calendar",
+                "unit",
+                "undefined",
+            ],
+            false,
+        ),
+        "float" => (0, 3, &["precision", "spec", "undefined"], false),
+        "format" => (1, usize::MAX, &[], true),
+        "firstof" | "extract" | "group" | "synthesize" => (0, usize::MAX, &[], true),
+        "flatten" => (0, 3, &["show", "undefined", "separator"], false),
+        "map" => (0, 1, &["depth"], false),
+        "regex" => (
+            1,
+            3,
+            &["expression", "pattern", "does_match", "match", "nomatch"],
+            false,
+        ),
+        "trailoff" => (1, 2, &["character_limit", "length", "undefined"], false),
+        "filter" => (1, 1, &["expression"], true),
+        "resolution" => (0, 2, &["undefined", "transpose"], false),
+        "color" => (0, 4, &["red", "yellow", "green", "blue"], false),
+        "if" => (1, 1, &[], true),
+        "error" | "fatal" => (0, 1, &["message"], false),
+        "enum" => (1, 3, &["translations", "inverse", "undefined"], false),
+        _ => return Ok(()),
+    };
+    let args: Vec<String> = if raw_inner.is_empty() {
+        Vec::new()
+    } else {
+        split_top_level(raw_inner, ',')
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    };
+    let mut total_args = 0usize;
+    for arg in &args {
+        if let Some((lhs, _)) = arg.split_once('=') {
+            let kt = lhs.trim();
+            if !kt.is_empty()
+                && !kt.starts_with('"')
+                && !kt.starts_with('\'')
+                && kt.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                && !allowed_kwargs.contains(&kt)
+                && !eq_is_pos
+            {
+                return Err(format!(
+                    "TypeError: Transform {clean}() got an unexpected keyword argument '{kt}'"
+                ));
+            }
+        }
+        total_args += 1;
+    }
+    if total_args < min_args {
+        return Err(format!(
+            "TypeError: Transform {clean}() missing required positional arguments (expected at least {min_args}, got {total_args})"
+        ));
+    }
+    if total_args > max_args {
+        return Err(format!(
+            "TypeError: Transform {clean}() takes at most {max_args} arguments ({total_args} given)"
+        ));
     }
     Ok(())
 }
@@ -1020,7 +1121,7 @@ fn parse_transform(s: &str) -> Option<Transform> {
             let mut replacement = String::new();
             let mut saw_pattern = false;
             let mut saw_replacement = false;
-            let mut count = 0usize;
+            let mut count = 0isize;
             let mut ignorecase = true;
             let mut invalid_count = false;
             let mut pos_idx = 0usize;
@@ -1038,7 +1139,7 @@ fn parse_transform(s: &str) -> Option<Transform> {
                 } else if let Some(v) = kv.strip_prefix("count=") {
                     let uq = unquote_unescape(v);
                     if !uq.is_empty() {
-                        match uq.trim().parse::<usize>() {
+                        match uq.trim().parse::<isize>() {
                             Ok(n) => count = n,
                             Err(_) => invalid_count = true,
                         }
@@ -1058,7 +1159,7 @@ fn parse_transform(s: &str) -> Option<Transform> {
                         2 => {
                             let uq = unquote_unescape(kv);
                             if !uq.is_empty() {
-                                match uq.trim().parse::<usize>() {
+                                match uq.trim().parse::<isize>() {
                                     Ok(n) => count = n,
                                     Err(_) => invalid_count = true,
                                 }
@@ -1565,25 +1666,44 @@ fn parse_transform(s: &str) -> Option<Transform> {
             for kv in split_top_level(args_str, ',') {
                 let kv = kv.trim();
                 if let Some(v) = kv.strip_prefix("undefined=") {
-                    undefined = unquote(v).to_string();
+                    undefined = unquote_unescape(v);
                 } else if !kv.is_empty() && !kv.contains('=') {
-                    undefined = unquote(kv).to_string();
+                    undefined = unquote_unescape(kv);
                 }
             }
             Some(Transform::Collection { undefined })
         }
         "synthesize" => Some(Transform::Synthesize(parse_synthesize_schemas(args_str))),
-        "color" => Some(Transform::Color),
+        "color" => {
+            let mut patterns = Vec::new();
+            for kv in split_top_level(args_str, ',') {
+                let kv = kv.trim();
+                if kv.is_empty() {
+                    continue;
+                }
+                let pat = kv
+                    .strip_prefix("red=")
+                    .or_else(|| kv.strip_prefix("yellow="))
+                    .or_else(|| kv.strip_prefix("green="))
+                    .or_else(|| kv.strip_prefix("blue="))
+                    .unwrap_or(kv);
+                let uq = unquote_unescape(pat);
+                if !uq.is_empty() {
+                    patterns.push(uq);
+                }
+            }
+            Some(Transform::Color(patterns))
+        }
         "always" => Some(Transform::Always),
-        "if" => Some(Transform::If(unquote(args_str.trim()).to_string())),
+        "if" => Some(Transform::If(unquote_unescape(args_str.trim()))),
         "error" => {
             let mut msg: Option<String> = None;
             for kv in split_top_level(args_str, ',') {
                 let kv = kv.trim();
                 if let Some(v) = kv.strip_prefix("message=") {
-                    msg = Some(unquote(v).to_string());
+                    msg = Some(unquote_unescape(v));
                 } else if !kv.is_empty() && msg.is_none() && !kv.contains('=') {
-                    msg = Some(unquote(kv).to_string());
+                    msg = Some(unquote_unescape(kv));
                 }
             }
             Some(Transform::Error(msg))
@@ -1593,9 +1713,9 @@ fn parse_transform(s: &str) -> Option<Transform> {
             for kv in split_top_level(args_str, ',') {
                 let kv = kv.trim();
                 if let Some(v) = kv.strip_prefix("message=") {
-                    msg = Some(unquote(v).to_string());
+                    msg = Some(unquote_unescape(v));
                 } else if !kv.is_empty() && msg.is_none() && !kv.contains('=') {
-                    msg = Some(unquote(kv).to_string());
+                    msg = Some(unquote_unescape(kv));
                 }
             }
             Some(Transform::Fatal(msg))
@@ -1606,11 +1726,11 @@ fn parse_transform(s: &str) -> Option<Transform> {
             for kv in split_top_level(args_str, ',') {
                 let kv = kv.trim();
                 if let Some(v) = kv.strip_prefix("undefined=") {
-                    undefined = unquote(v).to_string();
+                    undefined = unquote_unescape(v);
                 } else if !kv.is_empty() && !kv.contains('=') {
                     // Upstream `TransformEnum(r, translations, inverse=False, undefined='')`
                     if pos_idx == 2 {
-                        undefined = unquote(kv).to_string();
+                        undefined = unquote_unescape(kv);
                     }
                     pos_idx += 1;
                 }
@@ -1757,9 +1877,11 @@ fn format_py_value_with_spec(val: &Value, fmt_spec: &str) -> String {
         align = Some(chars[0]);
         pos = 1;
     }
+    let mut sign_explicit = false;
     let mut sign_plus = false;
     let mut sign_space = false;
     if pos < chars.len() && matches!(chars[pos], '+' | '-' | ' ') {
+        sign_explicit = true;
         sign_plus = chars[pos] == '+';
         sign_space = chars[pos] == ' ';
         pos += 1;
@@ -1803,16 +1925,22 @@ fn format_py_value_with_spec(val: &Value, fmt_spec: &str) -> String {
         while pos < chars.len() && chars[pos].is_ascii_digit() {
             pos += 1;
         }
-        if pos > p_start {
-            precision = chars[p_start..pos]
-                .iter()
-                .collect::<String>()
-                .parse()
-                .ok()
-                .map(|p: usize| p.min(20));
+        if pos == p_start {
+            record_transform_error(false, "Format specifier missing precision".to_string());
+            return raw_str;
         }
+        precision = chars[p_start..pos]
+            .iter()
+            .collect::<String>()
+            .parse()
+            .ok()
+            .map(|p: usize| p.min(20));
     }
     let ty = chars.get(pos).copied();
+    if ty.is_some() && pos + 1 < chars.len() {
+        record_transform_error(false, format!("Invalid format specifier '{fmt_spec}'"));
+        return raw_str;
+    }
 
     let as_f64 = match val {
         Value::Number(n) => n.as_f64(),
@@ -1864,15 +1992,32 @@ fn format_py_value_with_spec(val: &Value, fmt_spec: &str) -> String {
     let mut is_numeric_rendered = false;
     let mut rendered = match ty {
         Some('d') => {
+            if precision.is_some() {
+                record_transform_error(
+                    false,
+                    "Precision not allowed in integer format specifier".to_string(),
+                );
+                return raw_str;
+            }
             if let Some(n) = as_i64 {
                 is_numeric_rendered = true;
+                let pfx = sign_prefix(n < 0);
                 let digits = n.unsigned_abs().to_string();
-                let s = if let Some(gc) = grouping_char {
-                    format_digits_with_sep(&digits, gc, 3)
+                if let Some(gc) = grouping_char {
+                    format_int_with_grouping_and_zero_pad(
+                        &digits,
+                        pfx,
+                        gc,
+                        3,
+                        if zero_pad && align.is_none() {
+                            width
+                        } else {
+                            0
+                        },
+                    )
                 } else {
-                    digits
-                };
-                format!("{}{s}", sign_prefix(n < 0))
+                    format!("{pfx}{digits}")
+                }
             } else {
                 record_transform_error(
                     false,
@@ -1881,7 +2026,36 @@ fn format_py_value_with_spec(val: &Value, fmt_spec: &str) -> String {
                 raw_str
             }
         }
+        Some('c') => {
+            if precision.is_some() || sign_explicit || alt_form || grouping_char.is_some() {
+                record_transform_error(
+                    false,
+                    format!("Invalid format specifier '{fmt_spec}' for 'c'"),
+                );
+                return raw_str;
+            }
+            if let Some(n) = as_i64
+                && n >= 0
+                && let Ok(u) = u32::try_from(n)
+                && let Some(ch) = char::from_u32(u)
+            {
+                ch.to_string()
+            } else {
+                record_transform_error(
+                    false,
+                    format!("Unknown format code 'c' for object of type '{py_type_name}'"),
+                );
+                raw_str
+            }
+        }
         Some('x') | Some('X') | Some('o') | Some('b') => {
+            if precision.is_some() {
+                record_transform_error(
+                    false,
+                    "Precision not allowed in integer format specifier".to_string(),
+                );
+                return raw_str;
+            }
             if let Some(n) = as_i64 {
                 is_numeric_rendered = true;
                 let mag = n.unsigned_abs();
@@ -1891,13 +2065,26 @@ fn format_py_value_with_spec(val: &Value, fmt_spec: &str) -> String {
                     Some('o') => (format!("{mag:o}"), "0o"),
                     _ => (format!("{mag:b}"), "0b"),
                 };
-                let digits = if grouping_char == Some('_') {
-                    format_digits_with_sep(&base_digits, '_', 4)
+                let pfx = format!(
+                    "{}{}",
+                    sign_prefix(n < 0),
+                    if alt_form { alt_pfx } else { "" }
+                );
+                if grouping_char == Some('_') {
+                    format_int_with_grouping_and_zero_pad(
+                        &base_digits,
+                        &pfx,
+                        '_',
+                        4,
+                        if zero_pad && align.is_none() {
+                            width
+                        } else {
+                            0
+                        },
+                    )
                 } else {
-                    base_digits
-                };
-                let pfx = if alt_form { alt_pfx } else { "" };
-                format!("{}{pfx}{digits}", sign_prefix(n < 0))
+                    format!("{pfx}{base_digits}")
+                }
             } else {
                 record_transform_error(
                     false,
@@ -2046,6 +2233,17 @@ fn format_py_value_with_spec(val: &Value, fmt_spec: &str) -> String {
                     format!("Unknown format code 's' for object of type '{py_type_name}'"),
                 );
                 raw_str
+            } else if sign_explicit
+                || alt_form
+                || zero_pad
+                || align == Some('=')
+                || grouping_char.is_some()
+            {
+                record_transform_error(
+                    false,
+                    format!("Invalid format specifier '{fmt_spec}' for object of type 'str'"),
+                );
+                raw_str
             } else if let Some(p) = precision {
                 raw_str.chars().take(p).collect()
             } else {
@@ -2083,13 +2281,23 @@ fn format_py_value_with_spec(val: &Value, fmt_spec: &str) -> String {
                         );
                         raw_str
                     } else {
+                        let pfx = sign_prefix(iv < 0);
                         let digits = iv.unsigned_abs().to_string();
-                        let s = if let Some(gc) = grouping_char {
-                            format_digits_with_sep(&digits, gc, 3)
+                        if let Some(gc) = grouping_char {
+                            format_int_with_grouping_and_zero_pad(
+                                &digits,
+                                pfx,
+                                gc,
+                                3,
+                                if zero_pad && align.is_none() {
+                                    width
+                                } else {
+                                    0
+                                },
+                            )
                         } else {
-                            digits
-                        };
-                        format!("{}{s}", sign_prefix(iv < 0))
+                            format!("{pfx}{digits}")
+                        }
                     }
                 } else if let Some(uv) = n.as_u64() {
                     if precision.is_some() {
@@ -2099,13 +2307,23 @@ fn format_py_value_with_spec(val: &Value, fmt_spec: &str) -> String {
                         );
                         raw_str
                     } else {
+                        let pfx = sign_prefix(false);
                         let digits = uv.to_string();
-                        let s = if let Some(gc) = grouping_char {
-                            format_digits_with_sep(&digits, gc, 3)
+                        if let Some(gc) = grouping_char {
+                            format_int_with_grouping_and_zero_pad(
+                                &digits,
+                                pfx,
+                                gc,
+                                3,
+                                if zero_pad && align.is_none() {
+                                    width
+                                } else {
+                                    0
+                                },
+                            )
                         } else {
-                            digits
-                        };
-                        format!("{}{s}", sign_prefix(false))
+                            format!("{pfx}{digits}")
+                        }
                     }
                 } else if let Some(f) = n.as_f64() {
                     let s = if let Some(p) = precision {
@@ -2120,7 +2338,18 @@ fn format_py_value_with_spec(val: &Value, fmt_spec: &str) -> String {
                 }
             }
             Value::String(_) => {
-                if let Some(p) = precision {
+                if sign_explicit
+                    || alt_form
+                    || zero_pad
+                    || align == Some('=')
+                    || grouping_char.is_some()
+                {
+                    record_transform_error(
+                        false,
+                        format!("Invalid format specifier '{fmt_spec}' for object of type 'str'"),
+                    );
+                    raw_str
+                } else if let Some(p) = precision {
                     raw_str.chars().take(p).collect()
                 } else {
                     raw_str
@@ -2213,6 +2442,79 @@ fn format_digits_with_sep(digits: &str, sep: char, group: usize) -> String {
     out.chars().rev().collect()
 }
 
+fn format_int_with_grouping_and_zero_pad(
+    digits: &str,
+    pfx: &str,
+    sep: char,
+    group: usize,
+    width: usize,
+) -> String {
+    let grouped = format_digits_with_sep(digits, sep, group);
+    if width <= pfx.len() + grouped.len() {
+        return format!("{pfx}{grouped}");
+    }
+    let mut cur_digits = digits.to_string();
+    loop {
+        let g = format_digits_with_sep(&cur_digits, sep, group);
+        if pfx.len() + g.len() >= width {
+            return format!("{pfx}{g}");
+        }
+        cur_digits.insert(0, '0');
+    }
+}
+
+fn resolve_py_format_field_suffix(base: &Value, suffix: &str) -> Result<Value, String> {
+    let mut cur = base.clone();
+    let mut rem = suffix;
+    while !rem.is_empty() {
+        if let Some(after_b) = rem.strip_prefix('[') {
+            let Some(end_b) = after_b.find(']') else {
+                return Err(format!("Missing ']' in format field [{suffix}]"));
+            };
+            let key = &after_b[..end_b];
+            rem = &after_b[end_b + 1..];
+            cur = match cur {
+                Value::Array(arr) => {
+                    let idx: usize = key
+                        .parse()
+                        .map_err(|_| format!("list indices must be integers, not '{key}'"))?;
+                    arr.get(idx)
+                        .cloned()
+                        .ok_or_else(|| format!("list index {idx} out of range"))?
+                }
+                Value::String(s) => {
+                    let idx: usize = key
+                        .parse()
+                        .map_err(|_| format!("string indices must be integers, not '{key}'"))?;
+                    s.chars()
+                        .nth(idx)
+                        .map(|c| Value::String(c.to_string()))
+                        .ok_or_else(|| format!("string index {idx} out of range"))?
+                }
+                Value::Object(map) => map
+                    .get(key)
+                    .cloned()
+                    .ok_or_else(|| format!("KeyError: '{key}'"))?,
+                _ => return Err(format!("object is not subscriptable with [{key}]")),
+            };
+        } else if let Some(after_dot) = rem.strip_prefix('.') {
+            let end_a = after_dot.find(['.', '[']).unwrap_or(after_dot.len());
+            let attr = &after_dot[..end_a];
+            rem = &after_dot[end_a..];
+            cur = match cur {
+                Value::Object(map) => map
+                    .get(attr)
+                    .cloned()
+                    .ok_or_else(|| format!("AttributeError: '{attr}'"))?,
+                _ => return Err(format!("AttributeError: '{attr}'")),
+            };
+        } else {
+            return Err(format!("Invalid format field suffix [{rem}]"));
+        }
+    }
+    Ok(cur)
+}
+
 fn apply_format_transform(root: &Value, fmt: &str, args: &[String], depth: usize) -> Value {
     let vals: Vec<Value> = if args.is_empty() {
         match root {
@@ -2268,7 +2570,12 @@ fn apply_format_transform(root: &Value, fmt: &str, args: &[String], depth: usize
                 Some((a, c)) => (a.trim(), Some(c.trim())),
                 None => (idx_and_conv, None),
             };
-            let idx = if idx_part.is_empty() {
+            let (base_part, suffix_part) = if let Some(pos) = idx_part.find(['[', '.']) {
+                (&idx_part[..pos], &idx_part[pos..])
+            } else {
+                (idx_part, "")
+            };
+            let idx = if base_part.is_empty() {
                 if used_manual {
                     record_transform_error(
                         false,
@@ -2291,18 +2598,33 @@ fn apply_format_transform(root: &Value, fmt: &str, args: &[String], depth: usize
                     return Value::String(out);
                 }
                 used_manual = true;
-                idx_part.parse::<usize>().ok()
+                base_part.parse::<usize>().ok()
             };
             let Some(i) = idx else {
                 record_transform_error(false, format!("Invalid format field [{idx_part}]"));
                 return Value::String(out);
             };
-            let Some(v) = vals.get(i) else {
+            let Some(base_v) = vals.get(i) else {
                 record_transform_error(
                     false,
                     format!("Replacement index {i} out of range for positional args tuple"),
                 );
                 return Value::String(out);
+            };
+            let resolved_owned;
+            let v = if suffix_part.is_empty() {
+                base_v
+            } else {
+                match resolve_py_format_field_suffix(base_v, suffix_part) {
+                    Ok(rv) => {
+                        resolved_owned = rv;
+                        &resolved_owned
+                    }
+                    Err(e) => {
+                        record_transform_error(false, e);
+                        return Value::String(out);
+                    }
+                }
             };
             let converted_val;
             let target_v = match conv {
@@ -2738,8 +3060,7 @@ fn apply_transform(val: Value, t: &Transform, depth: usize) -> Value {
             let Value::String(s) = val else {
                 return val;
             };
-            if *invalid_count {
-                record_transform_error(false, "invalid literal for int() in sub()".to_string());
+            if *invalid_count || *count < 0 {
                 return Value::String(s);
             }
             match regex::RegexBuilder::new(pattern)
@@ -2751,16 +3072,14 @@ fn apply_transform(val: Value, t: &Transform, depth: usize) -> Value {
                 Ok(re) => {
                     let rust_rep = translate_py_re_replacement(replacement);
                     let out = if *count > 0 {
-                        re.replacen(&s, *count, rust_rep.as_str()).into_owned()
+                        re.replacen(&s, *count as usize, rust_rep.as_str())
+                            .into_owned()
                     } else {
                         re.replace_all(&s, rust_rep.as_str()).into_owned()
                     };
                     Value::String(out)
                 }
-                Err(e) => {
-                    record_transform_error(false, format!("re.error: {e}"));
-                    Value::String(s)
-                }
+                Err(_) => Value::String(s),
             }
         }
         Transform::Split { sep, undefined } => {
@@ -2936,9 +3255,12 @@ fn apply_transform(val: Value, t: &Transform, depth: usize) -> Value {
             let units = ["bytes", "KiB", "MiB", "GiB", "TiB", "PiB"];
             let mut v = bytes;
             let mut u = 0;
-            while v >= 1024.0 && u + 1 < units.len() {
+            for idx in 0..units.len() {
+                u = idx;
+                if v < 1024.0 {
+                    break;
+                }
                 v /= 1024.0;
-                u += 1;
             }
             // Upstream `TransformSize`: exact integers omit decimals when auto-scaling
             let num_s = if (v - v.trunc()).abs() < 1e-9 {
@@ -3010,7 +3332,7 @@ fn apply_transform(val: Value, t: &Transform, depth: usize) -> Value {
                 let diff = end_dt.signed_duration_since(start_dt);
                 let secs = diff.num_milliseconds() as f64 / 1000.0;
                 return Value::String(
-                    format_iso_duration(&secs.to_string(), *parts, *precision, *calendar, 1.0)
+                    format_iso_duration(&secs.to_string(), *parts, *precision, *calendar, None)
                         .unwrap_or_else(|| undefined.clone()),
                 );
             }
@@ -3022,16 +3344,39 @@ fn apply_transform(val: Value, t: &Transform, depth: usize) -> Value {
                 record_transform_error(false, "division by zero".to_string());
                 return Value::String(undefined.clone());
             }
-            if let Some(formatted) = format_iso_duration(&s, *parts, *precision, *calendar, *unit) {
+            if let Some(formatted) =
+                format_iso_duration(&s, *parts, *precision, *calendar, Some(*unit))
+            {
                 return Value::String(formatted);
             }
-            // Fallback: RFC3339 datetime string -> `Utc::now() - start_dt` (upstream `resource_transform.py:422-432`)
-            if let Ok(start_dt) = chrono::DateTime::parse_from_rfc3339(s.trim()) {
-                let diff =
-                    chrono::Utc::now().signed_duration_since(start_dt.with_timezone(&chrono::Utc));
+            // Fallback: datetime string -> `Utc::now() - start_dt` (upstream `resource_transform.py:422-432`)
+            let parsed_start_dt = chrono::DateTime::parse_from_rfc3339(s.trim())
+                .map(|dt| dt.with_timezone(&chrono::Utc))
+                .ok()
+                .or_else(|| {
+                    // Match `dateutil.parser.parse` with `times.GetDateTimeDefaults` (Jan 1 00:00:00)
+                    // on bare 4-digit years like `"1024"`.
+                    let st = s.trim();
+                    if st.len() == 4
+                        && st.bytes().all(|b| b.is_ascii_digit())
+                        && let Ok(yr) = st.parse::<i32>()
+                        && yr >= 1
+                        && let Some(nd) = chrono::NaiveDate::from_ymd_opt(yr, 1, 1)
+                        && let Some(ndt) = nd.and_hms_opt(0, 0, 0)
+                    {
+                        Some(chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(
+                            ndt,
+                            chrono::Utc,
+                        ))
+                    } else {
+                        None
+                    }
+                });
+            if let Some(start_dt) = parsed_start_dt {
+                let diff = chrono::Utc::now().signed_duration_since(start_dt);
                 let secs = diff.num_milliseconds() as f64 / 1000.0;
                 if let Some(formatted) =
-                    format_iso_duration(&secs.to_string(), *parts, *precision, *calendar, 1.0)
+                    format_iso_duration(&secs.to_string(), *parts, *precision, *calendar, None)
                 {
                     return Value::String(formatted);
                 }
@@ -3185,10 +3530,6 @@ fn apply_transform(val: Value, t: &Transform, depth: usize) -> Value {
                     Ok(decoded) => Value::String(String::from_utf8_lossy(&decoded).into_owned()),
                     Err(_) => Value::String(undefined.clone()),
                 }
-            } else if encoding.eq_ignore_ascii_case("utf8")
-                || encoding.eq_ignore_ascii_case("utf-8")
-            {
-                Value::String(s)
             } else {
                 Value::String(undefined.clone())
             }
@@ -3384,10 +3725,6 @@ fn apply_transform(val: Value, t: &Transform, depth: usize) -> Value {
                 return Value::String(undefined.clone());
             }
             if *invalid_limit {
-                record_transform_error(
-                    false,
-                    "invalid literal for int() in trailoff()".to_string(),
-                );
                 return Value::String(undefined.clone());
             }
             match limit {
@@ -3469,12 +3806,14 @@ fn apply_transform(val: Value, t: &Transform, depth: usize) -> Value {
         }
         Transform::Collection { undefined } => Value::String(undefined.clone()),
         Transform::Synthesize(schemas) => apply_synthesize_transform(&val, schemas),
-        Transform::Color => {
-            if val.is_null() {
-                Value::String("None".to_string())
-            } else {
-                val
+        Transform::Color(patterns) => {
+            for pat in patterns {
+                if let Err(e) = regex::Regex::new(pat) {
+                    record_transform_error(false, format!("re.error: {e}"));
+                    break;
+                }
             }
+            Value::String(crate::py_str_value(&val))
         }
         Transform::Always | Transform::If(_) => val,
         Transform::Error(msg) => {
@@ -3938,7 +4277,8 @@ pub fn split_top_level(input: &str, delim: char) -> Vec<String> {
     let mut in_quote: Option<char> = None;
     let mut escaped = false;
 
-    for ch in input.chars() {
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
         if let Some(q) = in_quote {
             cur.push(ch);
             if escaped {
@@ -3950,14 +4290,13 @@ pub fn split_top_level(input: &str, delim: char) -> Vec<String> {
             }
             continue;
         }
-        if escaped {
-            cur.push(ch);
-            escaped = false;
-            continue;
-        }
         if ch == '\\' {
             cur.push(ch);
-            escaped = true;
+            if let Some(&nc) = chars.peek()
+                && matches!(nc, '\\' | '"' | '\'')
+            {
+                cur.push(chars.next().unwrap());
+            }
             continue;
         }
         match ch {
@@ -3997,28 +4336,37 @@ pub(crate) fn unquote(s: &str) -> &str {
     }
 }
 
-/// Strip matching surrounding quotes and unescape `\\` and the active quote `\"`/`\'`
+/// Strip quotes (including mid-token/adjacent quotes like `a"b"c`) and unescape `\\`, `\"`, `\'`
 /// while preserving regex backreferences (`\1`, `\2`, `\d`) verbatim, matching upstream
-/// `resource_lex.py:440-448`.
+/// `resource_lex.py:440-459`.
 pub(crate) fn unquote_unescape(s: &str) -> String {
     let s = s.trim();
-    let quote = if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
-        Some('"')
-    } else if s.len() >= 2 && s.starts_with('\'') && s.ends_with('\'') {
-        Some('\'')
-    } else {
-        None
-    };
-    let Some(q) = quote else {
-        return s.to_string();
-    };
-    let inner = &s[1..s.len() - 1];
-    let mut out = String::with_capacity(inner.len());
-    let mut chars = inner.chars();
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    let mut in_quote: Option<char> = None;
     while let Some(c) = chars.next() {
-        if c == '\\' {
+        if let Some(q) = in_quote {
+            if c == '\\' {
+                if let Some(next_c) = chars.next() {
+                    if next_c == q || next_c == '\\' {
+                        out.push(next_c);
+                    } else {
+                        out.push('\\');
+                        out.push(next_c);
+                    }
+                } else {
+                    out.push('\\');
+                }
+            } else if c == q {
+                in_quote = None;
+            } else {
+                out.push(c);
+            }
+        } else if c == '"' || c == '\'' {
+            in_quote = Some(c);
+        } else if c == '\\' {
             if let Some(next_c) = chars.next() {
-                if next_c == q || next_c == '\\' {
+                if matches!(next_c, '\\' | '"' | '\'') {
                     out.push(next_c);
                 } else {
                     out.push('\\');
@@ -4384,6 +4732,16 @@ fn format_date_value(
                 parsed_tz_abbr = Some("UTC".to_string());
             }
             (Some(dt), false)
+        } else if let Some(dt) = [
+            "%Y-%m-%dT%H:%M:%S%.f%z",
+            "%Y-%m-%d %H:%M:%S%.f%z",
+            "%Y-%m-%dT%H:%M:%S%z",
+            "%Y-%m-%d %H:%M:%S%z",
+        ]
+        .iter()
+        .find_map(|f| chrono::DateTime::parse_from_str(s.trim(), f).ok())
+        {
+            (Some(dt), false)
         } else if let Some(ndt) = [
             "%Y-%m-%dT%H:%M:%S%.f",
             "%Y-%m-%d %H:%M:%S%.f",
@@ -4571,7 +4929,7 @@ fn format_iso_duration(
     max_parts: usize,
     precision: usize,
     calendar: bool,
-    unit_divisor: f64,
+    unit_divisor: Option<f64>,
 ) -> Option<String> {
     let t = raw.trim();
     if t.is_empty() {
@@ -4593,15 +4951,26 @@ fn format_iso_duration(
         && v.is_finite()
         && v >= 0.0
     {
-        if unit_divisor == 0.0 {
-            return None;
+        match unit_divisor {
+            None => (v, true, true),
+            Some(u) => {
+                if u == 0.0 {
+                    return None;
+                }
+                // Match upstream `resource_transform.py:404-420`:
+                // `seconds = float(r) / float(unit)`; then `ParseDuration(f'PT{seconds}S', calendar=calendar)`.
+                // Negative `seconds` fails `PT-..S`, and `ParseDuration(r, default_suffix=None)`
+                // rejects bare numbers, so return `None` to fall through to `ParseDateTime(r)`.
+                let signed_v = if neg { -v } else { v };
+                let scaled = signed_v / u;
+                if scaled >= 0.0 {
+                    neg = false;
+                    (scaled, true, true)
+                } else {
+                    return None;
+                }
+            }
         }
-        let mut scaled = v / unit_divisor;
-        if scaled < 0.0 {
-            neg = !neg;
-            scaled = -scaled;
-        }
-        (scaled, true, true)
     } else {
         let s_up = body.to_ascii_uppercase();
         let mut rem = s_up.as_str();
@@ -4724,28 +5093,19 @@ fn format_iso_duration(
         {
             return Some("P0".to_string());
         }
-        // Perform half-unit rounding when truncating to `max_parts` (matching `iso_duration.py:Format`).
+        // Match `iso_duration.py:340-405`: once any component is shown, EVERY subsequent slot
+        // in `[years, months, days, hours, mins, secs]` increments `count` (even if 0).
         if max_parts > 0 {
-            let counts: [bool; 6] = [
+            let present_flags: [bool; 6] = [
                 yrs > 0,
                 mos > 0,
                 days > 0,
                 hours > 0,
                 mins > 0,
-                secs > 0 || frac > 1e-9,
+                secs > 0 || (precision > 0 && frac > 1e-9),
             ];
-            let mut seen = 0usize;
-            let mut last_kept: Option<usize> = None;
-            for (idx, &present) in counts.iter().enumerate() {
-                if present {
-                    seen += 1;
-                    if seen == max_parts {
-                        last_kept = Some(idx);
-                        break;
-                    }
-                }
-            }
-            if let Some(last_idx) = last_kept {
+            if let Some(first_nz) = present_flags.iter().position(|&p| p) {
+                let last_idx = (first_nz + max_parts - 1).min(5);
                 let tail_secs = |from: usize| -> f64 {
                     let mut s = 0.0;
                     if from <= 1 {
@@ -4778,7 +5138,7 @@ fn format_iso_duration(
                         frac = 0.0;
                     }
                     1 => {
-                        if tail_secs(2) >= 0.5 * 30.43685 * 86_400.0 {
+                        if mos > 0 && tail_secs(2) >= 0.5 * 30.43685 * 86_400.0 {
                             mos += 1;
                             if mos >= 12 {
                                 yrs += mos / 12;
@@ -4792,7 +5152,7 @@ fn format_iso_duration(
                         frac = 0.0;
                     }
                     2 => {
-                        if tail_secs(3) >= 43_200.0 {
+                        if days > 0 && tail_secs(3) >= 43_200.0 {
                             days += 1;
                         }
                         hours = 0;
@@ -4801,7 +5161,7 @@ fn format_iso_duration(
                         frac = 0.0;
                     }
                     3 => {
-                        if tail_secs(4) >= 1800.0 {
+                        if hours > 0 && tail_secs(4) >= 1800.0 {
                             hours += 1;
                             if hours >= 24 {
                                 days += hours / 24;
@@ -4813,7 +5173,7 @@ fn format_iso_duration(
                         frac = 0.0;
                     }
                     4 => {
-                        if tail_secs(5) >= 30.0 {
+                        if mins > 0 && tail_secs(5) >= 30.0 {
                             mins += 1;
                             if mins >= 60 {
                                 hours += mins / 60;
@@ -4891,16 +5251,17 @@ fn format_iso_duration(
     let whole = rounded_total.floor() as u64;
     let frac = rounded_total - (whole as f64);
     let (mut years, mut days, rem_d) = if has_calendar_days {
-        let total_days = whole / 86_400;
+        let mut total_days = whole / 86_400;
         let rem_s = whole % 86_400;
-        if calendar && total_days >= 365 {
-            // Upstream `times.FormatDuration` NEVER synthesizes months from days/seconds
-            // (e.g. `400d` -> `P1Y34D`).
-            let yrs = ((total_days as f64) / 365.2422).floor() as u64;
-            let rem_after_y = ((total_days as f64) - (yrs as f64) * 365.2422)
-                .floor()
-                .max(0.0) as u64;
-            (yrs, rem_after_y, rem_s)
+        let eff_calendar = if is_numeric_input { calendar } else { true };
+        if eff_calendar && total_days >= 366 {
+            let mut yrs = 1u64;
+            total_days -= 366;
+            let carry = ((total_days as f64) / 365.2422).floor() as u64;
+            let sub = ((carry as f64) * 365.2422).floor() as u64;
+            total_days = total_days.saturating_sub(sub);
+            yrs += carry;
+            (yrs, total_days, rem_s)
         } else {
             (0, total_days, rem_s)
         }
@@ -4913,47 +5274,39 @@ fn format_iso_duration(
     let mut secs = rem_h % 60;
     let mut eff_frac = frac;
 
-    // When `max_parts > 0`, round the last retained part based on the dropped remainder
-    // (e.g. `-90s` with `parts=1` -> `mins=1, secs=30` -> `-PT2M`).
+    // Match `iso_duration.py:340-405`: once any component is shown, EVERY subsequent slot in
+    // `[years, months(=0), days, hours, mins, secs]` increments `count` (even when 0).
     if max_parts > 0 {
         let unit_vals = [
             years as f64,
+            0.0, // months slot
             days as f64,
             hours as f64,
             mins as f64,
             (secs as f64) + eff_frac,
         ];
         if let Some(first_nz) = unit_vals.iter().position(|&v| v > 0.0) {
-            let mut count = 0usize;
-            let mut last_idx = first_nz;
-            for (idx, &v) in unit_vals.iter().enumerate().skip(first_nz) {
-                if v > 0.0 {
-                    count += 1;
-                    last_idx = idx;
-                    if count == max_parts {
-                        break;
-                    }
-                }
-            }
-            if count == max_parts && last_idx < 4 {
+            let last_idx = (first_nz + max_parts - 1).min(5);
+            if last_idx < 5 {
                 let rem_secs: f64 = match last_idx {
-                    0 => {
+                    0 | 1 => {
                         (days as f64) * 86_400.0
                             + (hours as f64) * 3600.0
                             + (mins as f64) * 60.0
                             + (secs as f64)
                             + eff_frac
                     }
-                    1 => (hours as f64) * 3600.0 + (mins as f64) * 60.0 + (secs as f64) + eff_frac,
-                    2 => (mins as f64) * 60.0 + (secs as f64) + eff_frac,
-                    3 => (secs as f64) + eff_frac,
+                    2 => (hours as f64) * 3600.0 + (mins as f64) * 60.0 + (secs as f64) + eff_frac,
+                    3 => (mins as f64) * 60.0 + (secs as f64) + eff_frac,
+                    4 => (secs as f64) + eff_frac,
                     _ => 0.0,
                 };
                 let half_unit: f64 = match last_idx {
                     0 => 0.5 * 365.2422 * 86_400.0,
-                    1 => 43_200.0,
-                    2 => 1800.0,
-                    3 => 30.0,
+                    1 => f64::INFINITY,
+                    2 => 43_200.0,
+                    3 => 1800.0,
+                    4 => 30.0,
                     _ => f64::INFINITY,
                 };
                 let round_up = rem_secs >= half_unit;
@@ -4969,7 +5322,14 @@ fn format_iso_duration(
                         eff_frac = 0.0;
                     }
                     1 => {
-                        if round_up {
+                        days = 0;
+                        hours = 0;
+                        mins = 0;
+                        secs = 0;
+                        eff_frac = 0.0;
+                    }
+                    2 => {
+                        if days > 0 && round_up {
                             days += 1;
                         }
                         hours = 0;
@@ -4977,8 +5337,8 @@ fn format_iso_duration(
                         secs = 0;
                         eff_frac = 0.0;
                     }
-                    2 => {
-                        if round_up {
+                    3 => {
+                        if hours > 0 && round_up {
                             hours += 1;
                             if has_calendar_days && hours >= 24 {
                                 days += hours / 24;
@@ -4989,8 +5349,8 @@ fn format_iso_duration(
                         secs = 0;
                         eff_frac = 0.0;
                     }
-                    3 => {
-                        if round_up {
+                    4 => {
+                        if mins > 0 && round_up {
                             mins += 1;
                             if mins >= 60 {
                                 hours += mins / 60;
@@ -5015,29 +5375,43 @@ fn format_iso_duration(
         out.push('-');
     }
     out.push('P');
-    let mut remaining_parts = if max_parts == 0 {
-        usize::MAX
-    } else {
-        max_parts
-    };
-    if years > 0 && remaining_parts > 0 {
+    let eff_parts = if max_parts == 0 { 7 } else { max_parts };
+    let mut count = 0usize;
+    let mut shown = false;
+    if count < eff_parts && years > 0 {
         out.push_str(&format!("{years}Y"));
-        remaining_parts -= 1;
+        shown = true;
     }
-    if days > 0 && remaining_parts > 0 {
+    if shown {
+        count += 1;
+    }
+    // Months slot (0) still advances count once years was shown
+    if shown {
+        count += 1;
+    }
+    if count < eff_parts && days > 0 {
         out.push_str(&format!("{days}D"));
-        remaining_parts -= 1;
+        shown = true;
+    }
+    if shown {
+        count += 1;
     }
     let mut time_str = String::new();
-    if hours > 0 && remaining_parts > 0 {
+    if count < eff_parts && hours > 0 {
         time_str.push_str(&format!("{hours}H"));
-        remaining_parts -= 1;
+        shown = true;
     }
-    if mins > 0 && remaining_parts > 0 {
+    if shown {
+        count += 1;
+    }
+    if count < eff_parts && mins > 0 {
         time_str.push_str(&format!("{mins}M"));
-        remaining_parts -= 1;
+        shown = true;
     }
-    if remaining_parts > 0 {
+    if shown {
+        count += 1;
+    }
+    if count < eff_parts {
         if precision > 0 && eff_frac > 1e-9 {
             let s_val = (secs as f64) + eff_frac;
             let formatted = format!("{s_val:.precision$}");

@@ -71,3 +71,181 @@ pub fn install_multicall_links(
     }
     Ok(created)
 }
+
+pub(crate) struct ParsedHelperArgs {
+    pub action: Option<String>,
+    pub gflags: gcloud_core::GlobalFlags,
+    pub ignore_unknown: bool,
+    pub show_help: bool,
+}
+
+/// Shared parser for `gcloud auth docker-helper` / `gcloud auth git-helper` accepting
+/// all `GCLOUD_WIDE_FLAG`s anywhere on the command line (before or after `METHOD`).
+pub(crate) fn parse_gcloud_wide_helper_args(
+    args: &[String],
+    cmd_dot: &str,
+    allow_ignore_unknown: bool,
+) -> Result<ParsedHelperArgs, i32> {
+    let mut action: Option<String> = None;
+    let mut extra_pos: Vec<String> = Vec::new();
+    let mut extra_bad: Vec<String> = Vec::new();
+    let mut gflags = gcloud_core::GlobalFlags::default();
+    let mut ignore_unknown = true;
+    let mut show_help = false;
+    let mut after_dd = false;
+    let mut i = 0usize;
+
+    const VALUE_FLAGS: &[&str] = &[
+        "--project",
+        "--account",
+        "--configuration",
+        "--access-token-file",
+        "--impersonate-service-account",
+        "--verbosity",
+        "--billing-project",
+        "--format",
+        "--filter",
+        "--flatten",
+        "--limit",
+        "--page-size",
+        "--sort-by",
+        "--trace-token",
+        "--flags-file",
+        "--universe-domain",
+        "--http-timeout",
+        "--authority-selector",
+        "--authorization-token-file",
+        "--credential-file-override",
+        "--show-structured-logs",
+        "--log-http-redact-token",
+    ];
+
+    let apply_value_flag =
+        |gflags: &mut gcloud_core::GlobalFlags, name: &str, val: String| match name {
+            "--project" => gflags.project = Some(val),
+            "--account" => gflags.account = Some(val),
+            "--configuration" => gflags.configuration = Some(val),
+            "--access-token-file" => gflags.access_token_file = Some(val),
+            "--impersonate-service-account" => gflags.impersonate_service_account = Some(val),
+            "--verbosity" => gflags.verbosity = Some(val),
+            "--billing-project" => gflags.billing_project = Some(val),
+            "--format" => gflags.format = Some(val),
+            "--filter" => gflags.filter = Some(val),
+            "--trace-token" => gflags.trace_token = Some(val),
+            "--universe-domain" => gflags.universe_domain = Some(val),
+            "--http-timeout" => gflags.http_timeout = Some(val),
+            "--authority-selector" => gflags.authority_selector = Some(val),
+            "--authorization-token-file" => gflags.authorization_token_file = Some(val),
+            "--credential-file-override" => gflags.credential_file_override = Some(val),
+            _ => {}
+        };
+
+    while i < args.len() {
+        let a = args[i].as_str();
+        if !after_dd && a == "--" {
+            after_dd = true;
+            i += 1;
+            continue;
+        }
+        if !after_dd {
+            if matches!(a, "-h" | "--help") {
+                show_help = true;
+                i += 1;
+                continue;
+            }
+            if allow_ignore_unknown && a == "--ignore-unknown" {
+                ignore_unknown = true;
+                i += 1;
+                continue;
+            }
+            if allow_ignore_unknown && a == "--no-ignore-unknown" {
+                ignore_unknown = false;
+                i += 1;
+                continue;
+            }
+            if matches!(
+                a,
+                "-q" | "--quiet"
+                    | "--no-quiet"
+                    | "--log-http"
+                    | "--no-log-http"
+                    | "--user-output-enabled"
+                    | "--no-user-output-enabled"
+                    | "--uri"
+                    | "--no-uri"
+            ) {
+                if matches!(a, "-q" | "--quiet") {
+                    gflags.quiet = true;
+                } else if a == "--no-quiet" {
+                    gflags.quiet = false;
+                } else if a == "--log-http" {
+                    gflags.log_http = Some(true);
+                } else if a == "--no-log-http" {
+                    gflags.log_http = Some(false);
+                } else if a == "--user-output-enabled" {
+                    gflags.user_output_enabled = Some(true);
+                } else if a == "--no-user-output-enabled" {
+                    gflags.user_output_enabled = Some(false);
+                }
+                i += 1;
+                continue;
+            }
+            if let Some((flag_name, flag_val)) = a.split_once('=')
+                && VALUE_FLAGS.contains(&flag_name)
+            {
+                apply_value_flag(&mut gflags, flag_name, flag_val.to_string());
+                i += 1;
+                continue;
+            }
+            if VALUE_FLAGS.contains(&a) {
+                if i + 1 >= args.len() {
+                    eprintln!("ERROR: ({cmd_dot}) argument {a}: expected one argument");
+                    return Err(2);
+                }
+                apply_value_flag(&mut gflags, a, args[i + 1].clone());
+                i += 2;
+                continue;
+            }
+            if a.starts_with('-') && a != "-" {
+                extra_bad.push(a.to_string());
+                i += 1;
+                continue;
+            }
+        }
+        if action.is_none() {
+            action = Some(a.to_string());
+        } else {
+            extra_pos.push(a.to_string());
+        }
+        i += 1;
+    }
+
+    if show_help {
+        return Ok(ParsedHelperArgs {
+            action,
+            gflags,
+            ignore_unknown,
+            show_help: true,
+        });
+    }
+    if !extra_bad.is_empty() {
+        eprintln!(
+            "ERROR: ({cmd_dot}) unrecognized arguments: {}",
+            extra_bad.join(" ")
+        );
+        return Err(2);
+    }
+    if !extra_pos.is_empty() {
+        eprintln!(
+            "ERROR: ({cmd_dot}) unrecognized arguments: {}",
+            extra_pos.join(" ")
+        );
+        return Err(2);
+    }
+    Ok(ParsedHelperArgs {
+        action,
+        gflags,
+        ignore_unknown,
+        show_help: false,
+    })
+}

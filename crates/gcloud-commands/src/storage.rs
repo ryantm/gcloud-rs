@@ -1263,6 +1263,15 @@ fn buckets_create(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandO
                     message: msg,
                 }
             })?;
+            if !secs.is_finite() || secs < 0.0 {
+                return Err(GcloudError::InvalidArgument {
+                    command: ctx.command_dot_path.clone(),
+                    flag: "--soft-delete-duration".into(),
+                    message: format!(
+                        "value must be greater than or equal to 0; received: {sd_raw}"
+                    ),
+                });
+            }
             body.insert(
                 "softDeletePolicy".into(),
                 json!({ "retentionDurationSeconds": (secs.round() as i64).to_string() }),

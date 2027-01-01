@@ -601,6 +601,29 @@ pub fn dispatch_pubsub(
             let kms_key = args.flag("topic-encryption-key");
             let schema_raw = args.flag("schema");
             let msg_encoding = args.flag("message-encoding");
+            if let Some(enc) = msg_encoding
+                && !matches!(enc, "json" | "binary")
+            {
+                return Err(GcloudError::InvalidArgument {
+                    command: ctx.command_dot_path.clone(),
+                    flag: "--message-encoding".into(),
+                    message: format!("{enc} must be one of [json, binary]"),
+                });
+            }
+            if schema_raw.is_some() && msg_encoding.is_none() {
+                return Err(GcloudError::InvalidArgument {
+                    command: ctx.command_dot_path.clone(),
+                    flag: "(--schema : --schema-project)".into(),
+                    message: "--message-encoding must be specified.".into(),
+                });
+            }
+            if msg_encoding.is_some() && schema_raw.is_none() {
+                return Err(GcloudError::InvalidArgument {
+                    command: ctx.command_dot_path.clone(),
+                    flag: "--message-encoding".into(),
+                    message: "(--schema : --schema-project) must be specified.".into(),
+                });
+            }
             let allowed_regions: Vec<String> = args
                 .flag_values("message-storage-policy-allowed-regions")
                 .iter()
@@ -847,7 +870,7 @@ pub fn dispatch_pubsub(
                 None
             };
             let parsed_expiration = if let Some(exp) = args.flag("expiration-period") {
-                if exp.eq_ignore_ascii_case("never") {
+                if exp == "never" {
                     Some(None)
                 } else {
                     Some(Some(parse_duration_to_proto_seconds_checked(
@@ -1169,13 +1192,14 @@ pub fn dispatch_secrets(
         }
         ["versions", "access"] => {
             let ver = req_pos(ctx, args, "VERSION")?;
-            let loc_flag = args
-                .flag("location")
-                .filter(|l| !l.is_empty() && *l != "global");
-            if let Some(loc) = loc_flag {
+            let loc_flag = args.flag("location").filter(|l| !l.is_empty());
+            if let Some(loc) = loc_flag
+                && loc != "global"
+            {
                 crate::validate_region_label(&ctx.command_dot_path, "--location", loc)?;
             }
-            let mut regional_loc: Option<String> = loc_flag.map(|s| s.to_string());
+            let mut regional_loc: Option<String> =
+                loc_flag.filter(|l| *l != "global").map(|s| s.to_string());
             let path = if ver.starts_with("projects/") {
                 let parts: Vec<&str> = ver.split('/').collect();
                 if parts.len() == 6
@@ -1258,7 +1282,7 @@ pub fn dispatch_secrets(
                     let project = ctx.require_project()?;
                     gcloud_http::validate_path_segment(&project, "project")?;
                     crate::validate_resource_id(secret, "--secret")?;
-                    if let Some(ref loc) = regional_loc {
+                    if let Some(loc) = loc_flag {
                         format!("projects/{project}/locations/{loc}/secrets/{secret}")
                     } else {
                         format!("projects/{project}/secrets/{secret}")
@@ -2419,11 +2443,16 @@ fn parse_secret_resource_path_with_loc(
     let project = ctx.require_project()?;
     gcloud_http::validate_path_segment(&project, "project")?;
     crate::validate_resource_id(name, "SECRET")?;
-    if let Some(loc) = loc_flag.filter(|l| !l.is_empty() && *l != "global") {
-        crate::validate_region_label(&ctx.command_dot_path, "--location", loc)?;
+    if let Some(loc) = loc_flag.filter(|l| !l.is_empty()) {
+        let rep_loc = if loc != "global" {
+            crate::validate_region_label(&ctx.command_dot_path, "--location", loc)?;
+            Some(loc.to_string())
+        } else {
+            None
+        };
         Ok((
             format!("projects/{project}/locations/{loc}/secrets/{name}"),
-            Some(loc.to_string()),
+            rep_loc,
         ))
     } else {
         Ok((format!("projects/{project}/secrets/{name}"), None))

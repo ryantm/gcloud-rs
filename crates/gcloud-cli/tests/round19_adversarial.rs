@@ -545,9 +545,9 @@ fn r19_s4_commands_and_plugins() {
     let git_out = child.wait_with_output().unwrap();
     assert_eq!(git_out.status.code(), Some(1));
 
-    // 5. `gcloud-crc32c` hashes stdin on `-` and errors on dangling `-o`
+    // 5. `gcloud-crc32c` hashes stdin on `-`, rejects `-o`/`-l` on stdin (rc=1), and errors on dangling `-o` (rc=2)
     let mut crc_child = Command::new(gcloud_bin())
-        .args(["--multicall", "gcloud-crc32c", "-o", "6", "-l", "6", "-"])
+        .args(["--multicall", "gcloud-crc32c", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -563,8 +563,23 @@ fn r19_s4_commands_and_plugins() {
     assert_eq!(crc_out.status.code(), Some(0));
     assert_eq!(
         String::from_utf8_lossy(&crc_out.stdout).trim(),
-        gcloud_plugins::crc32c::crc32c(b"gcloud").to_string()
+        gcloud_plugins::crc32c::crc32c(b"hello gcloud!").to_string()
     );
+    let mut crc_stdin_off = Command::new(gcloud_bin())
+        .args(["--multicall", "gcloud-crc32c", "-o", "6", "-l", "6", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    crc_stdin_off
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"hello gcloud!")
+        .unwrap();
+    let crc_stdin_off_out = crc_stdin_off.wait_with_output().unwrap();
+    assert_eq!(crc_stdin_off_out.status.code(), Some(1));
 
     let crc_bad = Command::new(gcloud_bin())
         .args(["--multicall", "gcloud-crc32c", "-o"])
