@@ -104,6 +104,7 @@ pub(crate) fn parse_gcloud_wide_helper_args(
         "--verbosity",
         "--billing-project",
         "--format",
+        "--flatten",
         "--trace-token",
         "--flags-file",
         "--universe-domain",
@@ -123,7 +124,11 @@ pub(crate) fn parse_gcloud_wide_helper_args(
             "--verbosity" => gflags.verbosity = Some(val),
             "--billing-project" => gflags.billing_project = Some(val),
             "--format" => gflags.format = Some(val),
-            "--filter" => gflags.filter = Some(val),
+            "--flatten" => {
+                for key in val.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                    gflags.flatten.push(key.to_string());
+                }
+            }
             "--trace-token" => gflags.trace_token = Some(val),
             "--universe-domain" => gflags.universe_domain = Some(val),
             "--http-timeout" => gflags.http_timeout = Some(val),

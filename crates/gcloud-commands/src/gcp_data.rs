@@ -308,12 +308,16 @@ pub fn dispatch_spanner(
                     message: "Aborted by user.".into(),
                 });
             }
+            // Upstream `surface/spanner/databases/delete.py:69-76`: check database existence via
+            // GET before DELETE because Spanner's DELETE endpoint returns HTTP 200 on missing DBs.
+            let db_path = format!("v1/projects/{project}/instances/{inst}/databases/{db}");
+            let _ = api_get(ctx, "spanner", SPANNER_V1, &db_path, &[("alt", "json")])?;
             let _ = api_mutate(
                 ctx,
                 "DELETE",
                 "spanner",
                 SPANNER_V1,
-                &format!("v1/projects/{project}/instances/{inst}/databases/{db}"),
+                &db_path,
                 &[("alt", "json")],
                 None,
             )?;
@@ -550,6 +554,7 @@ pub fn dispatch_alloydb(
     sub: &[&str],
     args: &ParsedCmdArgs,
 ) -> Result<Option<CommandOutput>> {
+    let api_ver = crate::api_version_for_track(ctx, "v1", "v1beta", "v1alpha");
     match sub {
         ["clusters", "list"] => {
             let project = ctx.require_project()?;
@@ -562,7 +567,7 @@ pub fn dispatch_alloydb(
                 ctx,
                 "alloydb",
                 ALLOYDB_V1,
-                &format!("v1/projects/{project}/locations/{region}/clusters"),
+                &format!("{api_ver}/projects/{project}/locations/{region}/clusters"),
                 &[("alt", "json")],
                 "clusters",
                 "pageToken",
@@ -586,7 +591,7 @@ pub fn dispatch_alloydb(
                 ctx,
                 "alloydb",
                 ALLOYDB_V1,
-                &format!("v1/projects/{project}/locations/{region}/clusters/{cluster}"),
+                &format!("{api_ver}/projects/{project}/locations/{region}/clusters/{cluster}"),
                 &[("alt", "json")],
             )?;
             let opts = make_display_options(ctx, "yaml");
@@ -607,7 +612,9 @@ pub fn dispatch_alloydb(
                 ctx,
                 "alloydb",
                 ALLOYDB_V1,
-                &format!("v1/projects/{project}/locations/{region}/clusters/{cluster}/instances"),
+                &format!(
+                    "{api_ver}/projects/{project}/locations/{region}/clusters/{cluster}/instances"
+                ),
                 &[("alt", "json")],
                 "instances",
                 "pageToken",
@@ -1023,6 +1030,7 @@ pub fn dispatch_composer(
     sub: &[&str],
     args: &ParsedCmdArgs,
 ) -> Result<Option<CommandOutput>> {
+    let api_ver = crate::api_version_for_track(ctx, "v1", "v1beta1", "v1beta1");
     match sub {
         ["environments", "list"] => {
             let locs_raw = args
@@ -1056,7 +1064,7 @@ pub fn dispatch_composer(
                     ctx,
                     "composer",
                     COMPOSER_V1,
-                    &format!("v1/projects/{project}/locations/{loc}/environments"),
+                    &format!("{api_ver}/projects/{project}/locations/{loc}/environments"),
                     &[("alt", "json"), ("pageSize", "30")],
                     "environments",
                     "pageToken",
@@ -1083,7 +1091,7 @@ pub fn dispatch_composer(
                 ctx,
                 "composer",
                 COMPOSER_V1,
-                &format!("v1/projects/{project}/locations/{loc}/environments/{env}"),
+                &format!("{api_ver}/projects/{project}/locations/{loc}/environments/{env}"),
                 &[("alt", "json")],
             )?;
             let opts = make_display_options(ctx, "yaml");
@@ -1215,8 +1223,18 @@ pub fn dispatch_scheduler(
                 &[("alt", "json")],
                 Some(&json!({})),
             )?;
-            let opts = make_display_options(ctx, "yaml");
-            Ok(Some(CommandOutput::ok(format_single(&val, &opts))))
+            let opts = make_display_options(ctx, "none");
+            let stdout = format_single(&val, &opts);
+            let stderr = if ctx.user_output_enabled() {
+                if action == "pause" {
+                    "Job has been paused.\n".to_string()
+                } else {
+                    "Job has been resumed.\n".to_string()
+                }
+            } else {
+                String::new()
+            };
+            Ok(Some(CommandOutput::with_stderr(stdout, stderr)))
         }
         _ => Ok(None),
     }

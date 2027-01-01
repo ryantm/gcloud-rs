@@ -257,6 +257,18 @@ fn resolve_bq_base(ctx: &RuntimeContext, api_override: Option<&str>) -> String {
     }
 }
 
+/// Normalize an `absl.flags` single-dash long flag (`-all`, `-max_results=5`, `-nouse_cache`)
+/// into its canonical `--` form when its flag head has length > 2.
+fn norm_bq_long_tok<'a>(raw: &'a str) -> std::borrow::Cow<'a, str> {
+    if raw.starts_with('-') && !raw.starts_with("--") {
+        let head = raw.split_once('=').map(|(h, _)| h).unwrap_or(raw);
+        if head.len() > 2 {
+            return std::borrow::Cow::Owned(format!("-{raw}"));
+        }
+    }
+    std::borrow::Cow::Borrowed(raw)
+}
+
 fn bq_positionals<'a>(args: &'a [String], value_flags: &[&str]) -> Vec<&'a str> {
     let mut out = Vec::new();
     let mut i = 1;
@@ -268,7 +280,8 @@ fn bq_positionals<'a>(args: &'a [String], value_flags: &[&str]) -> Vec<&'a str> 
             }
             break;
         }
-        if value_flags.contains(&a) {
+        let a_norm = norm_bq_long_tok(a);
+        if value_flags.contains(&a) || value_flags.contains(&a_norm.as_ref()) {
             i += 2;
             continue;
         }
@@ -312,15 +325,25 @@ fn bq_flag_val<'a>(args: &'a [String], names: &[&str], value_flags: &[&str]) -> 
         if a == "--" {
             break;
         }
+        let a_norm = norm_bq_long_tok(a);
+        let a_cmp = a_norm.as_ref();
         let mut matched_eq = false;
         let mut matched_sep = false;
         for &n in names {
-            if let Some(v) = a.strip_prefix(&format!("{n}=")) {
+            let prefix = format!("{n}=");
+            if let Some(v) = a.strip_prefix(&prefix) {
                 last = Some(v);
                 matched_eq = true;
                 break;
             }
-            if a == n {
+            if a_cmp.starts_with(&prefix)
+                && let Some((_, v)) = a.split_once('=')
+            {
+                last = Some(v);
+                matched_eq = true;
+                break;
+            }
+            if a == n || a_cmp == n {
                 if i + 1 < args.len() {
                     last = Some(args[i + 1].as_str());
                 }
@@ -336,7 +359,7 @@ fn bq_flag_val<'a>(args: &'a [String], names: &[&str], value_flags: &[&str]) -> 
             i += 1;
             continue;
         }
-        if value_flags.contains(&a) {
+        if value_flags.contains(&a) || value_flags.contains(&a_cmp) {
             i += 2;
             continue;
         }
@@ -348,20 +371,28 @@ fn bq_flag_val<'a>(args: &'a [String], names: &[&str], value_flags: &[&str]) -> 
 fn bq_flag_all_vals<'a>(args: &'a [String], name: &str, value_flags: &[&str]) -> Vec<&'a str> {
     let mut out = Vec::new();
     let mut i = 1;
+    let prefix = format!("{name}=");
     while i < args.len() {
         let a = args[i].as_str();
         if a == "--" {
             break;
         }
-        if let Some(v) = a.strip_prefix(&format!("{name}=")) {
+        let a_norm = norm_bq_long_tok(a);
+        let a_cmp = a_norm.as_ref();
+        if let Some(v) = a.strip_prefix(&prefix) {
             out.push(v);
             i += 1;
-        } else if a == name {
+        } else if a_cmp.starts_with(&prefix)
+            && let Some((_, v)) = a.split_once('=')
+        {
+            out.push(v);
+            i += 1;
+        } else if a == name || a_cmp == name {
             if i + 1 < args.len() {
                 out.push(args[i + 1].as_str());
             }
             i += 2;
-        } else if value_flags.contains(&a) {
+        } else if value_flags.contains(&a) || value_flags.contains(&a_cmp) {
             i += 2;
         } else {
             i += 1;
@@ -392,7 +423,9 @@ fn validate_bq_subcmd_flags(
         if a == "--" {
             break;
         }
-        if value_flags.contains(&a) {
+        let a_norm = norm_bq_long_tok(a);
+        let a_cmp = a_norm.as_ref();
+        if value_flags.contains(&a) || value_flags.contains(&a_cmp) {
             if i + 1 >= args.len() {
                 return Err(gcloud_core::GcloudError::Message(format!(
                     "FATAL Flags parsing error: flag {a} requires a value."
@@ -401,8 +434,9 @@ fn validate_bq_subcmd_flags(
             i += 2;
             continue;
         }
-        if let Some((flag_name, val)) = a.split_once('=') {
-            if value_flags.contains(&flag_name) {
+        if let Some((flag_name, val)) = a_cmp.split_once('=') {
+            let raw_head = a.split_once('=').map(|(h, _)| h).unwrap_or(a);
+            if value_flags.contains(&flag_name) || value_flags.contains(&raw_head) {
                 i += 1;
                 continue;
             }
@@ -413,16 +447,16 @@ fn validate_bq_subcmd_flags(
             }
             if a.starts_with('-') {
                 return Err(gcloud_core::GcloudError::Message(format!(
-                    "FATAL Flags parsing error: Unknown command line flag '{flag_name}'"
+                    "FATAL Flags parsing error: Unknown command line flag '{raw_head}'"
                 )));
             }
         }
-        let is_neg_bool = a.strip_prefix("--no").is_some_and(|rest| {
+        let is_neg_bool = a_cmp.strip_prefix("--no").is_some_and(|rest| {
             bool_flags
                 .iter()
                 .any(|bf| bf.strip_prefix("--") == Some(rest))
         });
-        if bool_flags.contains(&a) || is_neg_bool {
+        if bool_flags.contains(&a) || bool_flags.contains(&a_cmp) || is_neg_bool {
             i += 1;
             continue;
         }
@@ -1313,21 +1347,23 @@ fn bq_bool_flag(
         if a == "--" {
             break;
         }
-        if value_flags.contains(&a) {
+        if value_flags.contains(&a) || value_flags.contains(&norm_bq_long_tok(a).as_ref()) {
             i += 2;
             continue;
         }
+        let a_norm = norm_bq_long_tok(a);
+        let a_cmp = a_norm.as_ref();
         for &name in names {
-            if a == name {
+            if a == name || a_cmp == name {
                 last = Some(true);
                 break;
             }
-            if let Some(v) = a.strip_prefix(&format!("{name}=")) {
+            if let Some(v) = a_cmp.strip_prefix(&format!("{name}=")) {
                 last = Some(parse_bq_bool_str(a, v)?);
                 break;
             }
             if let Some(rest) = name.strip_prefix("--")
-                && a == format!("--no{rest}")
+                && a_cmp == format!("--no{rest}")
             {
                 last = Some(false);
                 break;
@@ -2600,15 +2636,41 @@ fn execute_bq(
                 "--destination_table",
                 "--parameter",
                 "--maximum_bytes_billed",
+                "--maximum_billing_tier",
+                "--dataset_id",
+                "--label",
+                "--priority",
+                "--write_disposition",
                 "--project_id",
                 "--format",
             ];
-            let query_bool_flags = ["--use_legacy_sql", "--dry_run"];
+            let query_bool_flags = [
+                "--use_legacy_sql",
+                "--dry_run",
+                "--use_cache",
+                "--batch",
+                "--allow_large_results",
+                "--replace",
+                "--append_table",
+                "--flatten_results",
+            ];
             validate_bq_subcmd_flags(args, &query_value_flags, &query_bool_flags, &[])?;
             let dry_run =
                 bq_bool_flag(args, &["--dry_run"], &query_value_flags)?.unwrap_or(false);
             let use_legacy_sql_opt =
                 bq_bool_flag(args, &["--use_legacy_sql"], &query_value_flags)?;
+            let use_cache_opt = bq_bool_flag(args, &["--use_cache"], &query_value_flags)?;
+            let batch_opt = bq_bool_flag(args, &["--batch"], &query_value_flags)?;
+            let allow_large_opt =
+                bq_bool_flag(args, &["--allow_large_results"], &query_value_flags)?;
+            let replace_opt = bq_bool_flag(args, &["--replace"], &query_value_flags)?;
+            let append_opt = bq_bool_flag(args, &["--append_table"], &query_value_flags)?;
+            let flatten_opt = bq_bool_flag(args, &["--flatten_results"], &query_value_flags)?;
+            let default_dataset = bq_flag_val(args, &["--dataset_id"], &query_value_flags);
+            let priority_flag = bq_flag_val(args, &["--priority"], &query_value_flags);
+            let write_disp_flag = bq_flag_val(args, &["--write_disposition"], &query_value_flags);
+            let max_billing_tier = bq_flag_val(args, &["--maximum_billing_tier"], &query_value_flags);
+            let labels_raw = bq_flag_all_vals(args, "--label", &query_value_flags);
             let proj = ctx.require_project()?;
             let enc_proj = encode_bq_seg(&proj, "bq.query", "PROJECT_ID")?;
             let pos = bq_positionals(args, &query_value_flags);
@@ -2744,10 +2806,54 @@ fn execute_bq(
             if let Some(mbb) = max_bytes_billed {
                 qcfg.insert("maximumBytesBilled".into(), json!(mbb.to_string()));
             }
+            if let Some(uc) = use_cache_opt {
+                qcfg.insert("useQueryCache".into(), json!(uc));
+            }
+            if batch_opt == Some(true) {
+                qcfg.insert("priority".into(), json!("BATCH"));
+            } else if let Some(pr) = priority_flag {
+                qcfg.insert("priority".into(), json!(pr.to_ascii_uppercase()));
+            }
+            if let Some(alr) = allow_large_opt {
+                qcfg.insert("allowLargeResults".into(), json!(alr));
+            }
+            if let Some(fr) = flatten_opt {
+                qcfg.insert("flattenResults".into(), json!(fr));
+            }
+            if replace_opt == Some(true) {
+                qcfg.insert("writeDisposition".into(), json!("WRITE_TRUNCATE"));
+            } else if append_opt == Some(true) {
+                qcfg.insert("writeDisposition".into(), json!("WRITE_APPEND"));
+            } else if let Some(wd) = write_disp_flag {
+                qcfg.insert("writeDisposition".into(), json!(wd.to_ascii_uppercase()));
+            }
+            if let Some(mbt) = max_billing_tier
+                && let Ok(n) = mbt.trim().parse::<i64>()
+            {
+                qcfg.insert("maximumBillingTier".into(), json!(n));
+            }
+            if let Some(ds) = default_dataset {
+                let (dp, dds) = split_bq_project_resource(ds, &proj);
+                qcfg.insert(
+                    "defaultDataset".into(),
+                    json!({"projectId": dp, "datasetId": dds}),
+                );
+            }
             let mut cfg_obj = serde_json::Map::new();
             cfg_obj.insert("query".into(), Value::Object(qcfg));
             if dry_run {
                 cfg_obj.insert("dryRun".into(), json!(true));
+            }
+            if !labels_raw.is_empty() {
+                let mut lmap = serde_json::Map::new();
+                for lr in labels_raw {
+                    if let Some((k, v)) = lr.split_once(':') {
+                        lmap.insert(k.to_string(), json!(v));
+                    }
+                }
+                if !lmap.is_empty() {
+                    cfg_obj.insert("labels".into(), Value::Object(lmap));
+                }
             }
             let mut job_body = serde_json::Map::new();
             job_body.insert("configuration".into(), Value::Object(cfg_obj));
@@ -3687,11 +3793,7 @@ fn execute_bq(
             }
             let resp_val = resp.json().unwrap_or_else(|_| json!({}));
             let job_val = resp_val.get("job").unwrap_or(&resp_val);
-            Ok(format_bq_job_output(
-                ctx,
-                job_val,
-                format!("Job '{target_proj}:{jid}' cancelled.\n"),
-            ))
+            Ok(format_bq_show_output(ctx, job_val))
         }
         "wait" => {
             let wait_value_flags = ["--location", "--project_id", "--format"];
@@ -3716,7 +3818,7 @@ fn execute_bq(
             let base = resolve_bq_base(ctx, api_override);
             let done_val =
                 poll_bq_job_done(ctx, &http, &tok, &base, target_proj, jid, loc, "bq.wait")?;
-            Ok(format_bq_job_output(ctx, &done_val, String::new()))
+            Ok(format_bq_show_output(ctx, &done_val))
         }
         other => Err(gcloud_core::GcloudError::Message(format!(
             "Unknown bq command: {other}"

@@ -538,7 +538,16 @@ pub fn cmd_info(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
                     })
                     .map(|p| json!(scrub_str(&p.to_string_lossy())))
                     .unwrap_or_else(|| json!([])),
-                "on_path": true,
+                "on_path": sdk_root_str.as_deref().is_some_and(|root| {
+                    let bin_dir = std::path::Path::new(root).join("bin");
+                    let canon_bin = std::fs::canonicalize(&bin_dir).unwrap_or(bin_dir);
+                    std::env::var_os("PATH").is_some_and(|paths| {
+                        std::env::split_paths(&paths).any(|p| {
+                            let cp = std::fs::canonicalize(&p).unwrap_or(p);
+                            cp == canon_bin
+                        })
+                    })
+                }),
                 "other_tool_paths": [],
                 "path": path_list,
                 "python_path": python_path_list,
@@ -635,6 +644,13 @@ pub fn cmd_info(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
         }
     }
     stdout.push_str(&format!("\nLogs Directory: [{}]\n", scrub_str(&logs_dir)));
+    let last_log_str = collect_log_files()
+        .last()
+        .map(|p| scrub_str(&p.display().to_string()));
+    stdout.push_str(&format!(
+        "Last Log File: [{}]\n",
+        last_log_str.as_deref().unwrap_or("None")
+    ));
     Ok(CommandOutput::ok(stdout))
 }
 

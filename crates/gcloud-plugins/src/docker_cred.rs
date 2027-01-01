@@ -280,15 +280,24 @@ pub fn run_docker_credential(args: &[String], is_gcr: bool) -> i32 {
                 map.insert((*reg).to_string(), json!(username));
             }
             let out = Value::Object(map);
-            if let Some(ref fmt) = ctx.flags.format
-                && !fmt.trim().is_empty()
-            {
+            let has_fmt = ctx
+                .flags
+                .format
+                .as_deref()
+                .map(|s| s.trim())
+                .is_some_and(|s| !s.is_empty());
+            if has_fmt || !ctx.flags.flatten.is_empty() {
                 let opts = gcloud_format::DisplayOptions {
-                    format: Some(fmt.clone()),
+                    format: ctx.flags.format.clone(),
                     default_format: "json".to_string(),
+                    flatten: ctx.flags.flatten.clone(),
                     ..Default::default()
                 };
-                print!("{}", gcloud_format::format_single(&out, &opts));
+                if !ctx.flags.flatten.is_empty() {
+                    print!("{}", gcloud_format::format_list(vec![out], &opts));
+                } else {
+                    print!("{}", gcloud_format::format_single(&out, &opts));
+                }
             } else {
                 println!("{}", serde_json::to_string_pretty(&out).unwrap());
             }

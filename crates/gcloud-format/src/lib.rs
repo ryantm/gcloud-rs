@@ -485,19 +485,12 @@ fn resolve_effective_format(fmt: &str, default_format: &str) -> String {
     if f.is_empty() {
         return default_format.trim().to_string();
     }
-    // Upstream `resource_printer.py:231-237`: `--format=default` (or `default[...]` / `default(...)`)
-    // substitutes `core/default_format` when configured (defaulting to YAML otherwise).
-    if (f == "default"
-        || f.starts_with("default[")
-        || f.starts_with("default(")
-        || f.starts_with("default:"))
+    // Upstream `resource_printer.py:231-237`: `if print_format.endswith('default') and default_format_property:`
+    // Only bare `default` (not `default[...]` or `default(...)`) substitutes `core/default_format`.
+    if f == "default"
         && let Some(core_def) = active_core_default_format()
     {
-        let suffix = &f["default".len()..];
-        if suffix.is_empty() {
-            return core_def;
-        }
-        return resolve_effective_format(suffix, &core_def);
+        return core_def;
     }
     // In upstream Python gcloud, `--format=default` explicitly selects YAML (not the command's
     // table/config default); `[...]`, `(...)`, and `:(...)` modifier expressions merge onto `default_format`.
@@ -669,14 +662,20 @@ fn expand_aliases_in_filter(
         while i < bytes.len() {
             let b = bytes[i];
             if let Some(q) = in_quote {
-                rebuilt.push(b as char);
                 if b == b'\\' && i + 1 < bytes.len() {
+                    rebuilt.push('\\');
                     i += 1;
-                    rebuilt.push(bytes[i] as char);
-                } else if b == q {
+                    let ch = out[i..].chars().next().unwrap();
+                    rebuilt.push(ch);
+                    i += ch.len_utf8();
+                    continue;
+                }
+                let ch = out[i..].chars().next().unwrap();
+                rebuilt.push(ch);
+                if b == q {
                     in_quote = None;
                 }
-                i += 1;
+                i += ch.len_utf8();
                 continue;
             }
             if b == b'"' || b == b'\'' {
@@ -2781,6 +2780,64 @@ fn parse_format_expr_with_key_only(fmt: &str) -> (String, Vec<String>, String, S
     name.push_str(rest[..split_idx].trim());
     rest = rest[split_idx..].trim_start();
 
+    let mut accumulated_aliases: std::collections::HashMap<String, DefaultAlias> =
+        std::collections::HashMap::new();
+    let expand_col_aliases =
+        |raw_cols: &str, aliases: &mut std::collections::HashMap<String, DefaultAlias>| -> String {
+            let mut expanded_parts: Vec<String> = Vec::new();
+            for part in projection::split_top_level(raw_cols, ',') {
+                let trimmed = part.trim();
+                if trimmed.is_empty() {
+                    expanded_parts.push(String::new());
+                    continue;
+                }
+                let replaced = if !aliases.is_empty() {
+                    let segs = projection::split_top_level(trimmed, ':');
+                    if let Some(first) = segs.first() {
+                        let fk = first.trim();
+                        if let Some(entry) = aliases.get(fk) {
+                            let mut rebuilt = entry.key.clone();
+                            for s in &segs[1..] {
+                                rebuilt.push(':');
+                                rebuilt.push_str(s);
+                            }
+                            rebuilt
+                        } else {
+                            trimmed.to_string()
+                        }
+                    } else {
+                        trimmed.to_string()
+                    }
+                } else {
+                    trimmed.to_string()
+                };
+                // Harvest any `:alias=NAME` defined in this column for subsequent blocks
+                let segs = projection::split_top_level(&replaced, ':');
+                if let Some(expr_part) = segs.first() {
+                    for seg in &segs[1..] {
+                        if let Some(a) = seg.trim().strip_prefix("alias=") {
+                            let a_clean = a.trim().trim_matches(|c| c == '\'' || c == '"');
+                            if !a_clean.is_empty() {
+                                aliases.insert(
+                                    a_clean.to_string(),
+                                    DefaultAlias {
+                                        expr: expr_part.trim().to_string(),
+                                        key: expr_part.trim().to_string(),
+                                        label: None,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+                expanded_parts.push(replaced);
+            }
+            if raw_cols.trim_end().ends_with(',') {
+                expanded_parts.push(String::new());
+            }
+            expanded_parts.join(", ")
+        };
+
     loop {
         if rest.starts_with('[')
             && let Some(close) = find_matching_bracket(rest)
@@ -2795,16 +2852,26 @@ fn parse_format_expr_with_key_only(fmt: &str) -> (String, Vec<String>, String, S
             rest = rest[close + 1..].trim();
         } else if let Some(after_colon) = rest.strip_prefix(':')
             && after_colon.starts_with('(')
-            && key_only.is_empty()
             && let Some(close) = find_matching_paren_delim(after_colon)
         {
-            key_only = after_colon[1..close].to_string();
+            let chunk = expand_col_aliases(&after_colon[1..close], &mut accumulated_aliases);
+            if !chunk.is_empty() {
+                if !key_only.is_empty() {
+                    key_only.push_str(", ");
+                }
+                key_only.push_str(&chunk);
+            }
             rest = after_colon[close + 1..].trim();
         } else if rest.starts_with('(')
-            && inner.is_empty()
             && let Some(close) = find_matching_paren_delim(rest)
         {
-            inner = rest[1..close].to_string();
+            if !inner.is_empty() {
+                if !key_only.is_empty() {
+                    key_only.push_str(", ");
+                }
+                key_only.push_str(&inner);
+            }
+            inner = expand_col_aliases(&rest[1..close], &mut accumulated_aliases);
             rest = rest[close + 1..].trim();
         } else {
             break;
@@ -3281,7 +3348,8 @@ fn render_table(
                 let target = share.max(min_w.min(widths[i])).max(1);
                 if target < widths[i] {
                     widths[i] = target;
-                    if !no_heading && char_width(&cols[i].label) > target {
+                    // Upstream `table_printer.py:592-603`: boxed tables do NOT wrap column headings.
+                    if !no_heading && !boxed && char_width(&cols[i].label) > target {
                         cols[i].label = wrap_table_cell(&cols[i].label, target);
                     }
                     for (_, row) in &mut rows {
@@ -3379,7 +3447,7 @@ fn render_table(
                 .collect::<Vec<_>>()
                 .join(tee_u)
         );
-        let has_title = title.is_some();
+        let has_title = title.as_deref().is_some_and(|t| !t.is_empty());
         if let Some(t) = title {
             let title_lines = split_cell_lines(&t);
             let max_t_w = title_lines
@@ -3402,7 +3470,11 @@ fn render_table(
                     " ".repeat(pad_right)
                 ));
             }
-            out.push_str(&title_sep);
+            out.push_str(if t.is_empty() {
+                &top_no_title
+            } else {
+                &title_sep
+            });
         } else {
             out.push_str(&top_no_title);
         }

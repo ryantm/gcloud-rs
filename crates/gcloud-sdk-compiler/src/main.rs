@@ -290,8 +290,10 @@ fn compile_sdk(sdk_root: &Path) -> Result<SdkRegistry> {
         &hidden_ga_groups,
         &regional_ep_groups,
         &not_regional_paths,
+        &msg_types,
         &mut reg,
     );
+    infer_synthesized_global_location_defaults(&mut reg);
 
     // 5. Compute stats
     let unique_apis: BTreeSet<&str> = reg.apis.values().map(|a| a.name.as_str()).collect();
@@ -1431,6 +1433,9 @@ fn parse_surface(
                             for (t, coll) in secondary.track_collections {
                                 primary.track_collections.entry(t).or_insert(coll);
                             }
+                            for (t, fmt) in secondary.track_output_formats {
+                                primary.track_output_formats.entry(t).or_insert(fmt);
+                            }
                             for (t, rref) in secondary.track_resource_refs {
                                 primary.track_resource_refs.entry(t).or_insert(rref);
                             }
@@ -2134,7 +2139,8 @@ fn extract_declarative(
         }
         if let Some(pseq) = args.get("params").and_then(|v| v.as_sequence()) {
             // Check for autogen primary resource (or parent resource_spec) inside params
-            for p in pseq {
+            let mut primary_param_idx: Option<usize> = None;
+            for (pidx, p) in pseq.iter().enumerate() {
                 if let Some(pmap) = p.as_mapping() {
                     let is_primary = pmap
                         .get("is_primary_resource")
@@ -2144,6 +2150,7 @@ fn extract_declarative(
                     if is_primary
                         || (has_res_spec && resource_ref.is_none() && resource_inline.is_none())
                     {
+                        primary_param_idx = Some(pidx);
                         if let Some(pos) = pmap.get("is_positional").and_then(|v| v.as_bool()) {
                             resource_is_positional = pos;
                             explicit_is_positional = true;
@@ -2195,9 +2202,10 @@ fn extract_declarative(
                     push_or_merge_param(&mut params, ap);
                 }
             }
-            // R25-S2-4: Upstream `ConceptParser` (`concepts.py:576-605`) demotes a primary
-            // resource's anchor from positional to `--<anchor>` whenever a secondary resource param
-            // shares that same anchor attribute (e.g. `apihub apis update --api=... --selected-version=...`).
+            // R25-S2-4 + R27-S2-1: Upstream `ConceptParser` (`concepts.py:576-605`) demotes a
+            // primary resource's anchor from positional to `--<anchor>` whenever a *secondary*
+            // resource param shares that same anchor attribute. Skip `pidx == primary_param_idx`
+            // so primary resources that omit `is_primary_resource: true` never self-demote!
             if resource_is_positional {
                 let primary_rs = resource_inline.clone().or_else(|| {
                     resource_ref
@@ -2212,7 +2220,10 @@ fn extract_declarative(
                         .or_else(|| prs.attributes.last().map(|a| a.attribute_name.as_str()))
                 {
                     let mut shared_anchor = false;
-                    for p in pseq {
+                    for (pidx, p) in pseq.iter().enumerate() {
+                        if Some(pidx) == primary_param_idx {
+                            continue;
+                        }
                         if let Some(pmap) = p.as_mapping()
                             && !pmap
                                 .get("is_primary_resource")
@@ -2506,11 +2517,24 @@ fn extract_declarative(
     };
     let output_map = lookup_top_section_map("output");
     let output_format = output_map
-        .and_then(|m| m.get("format"))
+        .and_then(|m| lookup_req_track_or_top(m, tracks, "format"))
         .and_then(|v| v.as_str())
         .map(|s| s.trim().to_string());
+    let mut track_output_formats: BTreeMap<ReleaseTrack, String> = BTreeMap::new();
+    if let Some(om) = output_map {
+        for &t in tracks {
+            if let Some(tf) = om
+                .get(track_key_str(t))
+                .and_then(|v| v.as_mapping())
+                .and_then(|tm| tm.get("format"))
+                .and_then(|v| v.as_str())
+            {
+                track_output_formats.insert(t, tf.trim().to_string());
+            }
+        }
+    }
     let output_flatten: Vec<String> = output_map
-        .and_then(|m| m.get("flatten"))
+        .and_then(|m| lookup_req_track_or_top(m, tracks, "flatten"))
         .and_then(|v| v.as_sequence())
         .map(|seq| {
             seq.iter()
@@ -2522,11 +2546,11 @@ fn extract_declarative(
 
     let input_map = lookup_top_section_map("input");
     let default_continue = input_map
-        .and_then(|m| m.get("default_continue"))
+        .and_then(|m| lookup_req_track_or_top(m, tracks, "default_continue"))
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
     let confirmation_prompt = input_map
-        .and_then(|m| m.get("confirmation_prompt"))
+        .and_then(|m| lookup_req_track_or_top(m, tracks, "confirmation_prompt"))
         .and_then(|v| v.as_str())
         .map(|s| s.to_string())
         .or_else(|| {
@@ -2537,17 +2561,17 @@ fn extract_declarative(
             }
         });
 
-    let response_map = map.get("response").and_then(|v| v.as_mapping());
+    let response_map = lookup_top_section_map("response");
     let response_id_field = response_map
-        .and_then(|m| m.get("id_field"))
+        .and_then(|m| lookup_req_track_or_top(m, tracks, "id_field"))
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
     let response_result_attribute = response_map
-        .and_then(|m| m.get("result_attribute"))
+        .and_then(|m| lookup_req_track_or_top(m, tracks, "result_attribute"))
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
     let response_error_map = response_map
-        .and_then(|m| m.get("error"))
+        .and_then(|m| lookup_req_track_or_top(m, tracks, "error"))
         .and_then(|v| v.as_mapping());
     let response_error_field = response_error_map
         .and_then(|m| m.get("field"))
@@ -2860,6 +2884,7 @@ fn extract_declarative(
         resource_is_positional,
         params,
         output_format,
+        track_output_formats,
         response_id_field,
         response_result_attribute,
         async_collection,
@@ -3668,6 +3693,10 @@ fn collect_params(
                 "bool".to_string()
             } else if is_arg_object_raw || has_nested_spec {
                 "arg_object".to_string()
+            } else if spec_is_kv_map {
+                // R27-S2-3: Autogenerated `spec: [{api_field: key}, {api_field: value}]` map fields
+                // are backed by `ArgObject(allow_key_only=True, enable_file_upload=True)` upstream.
+                "arg_object_map".to_string()
             } else if type_is_dict {
                 "dict".to_string()
             } else if !raw_type.is_empty() {
@@ -3822,6 +3851,8 @@ fn collect_params(
                         arg_object_schemas.insert(format!("update-{norm_arg_name}"), base_schema);
                     }
                     "arg_object".to_string()
+                } else if spec_is_kv_map {
+                    "arg_object_map".to_string()
                 } else {
                     "dict".to_string()
                 };
@@ -4256,6 +4287,7 @@ fn parse_static_completion_cli_tree(
     hidden_ga_groups: &BTreeSet<String>,
     regional_ep_groups: &BTreeSet<String>,
     not_regional_paths: &BTreeSet<String>,
+    msg_types: &ApiMessageTypes,
     reg: &mut SdkRegistry,
 ) {
     let comp_path = sdk_root.join("data/cli/gcloud_completions.py");
@@ -4710,14 +4742,22 @@ fn parse_static_completion_cli_tree(
                     .filter(|t| !covered_tracks.contains(t))
                     .collect();
                 if !uncovered.is_empty() {
+                    let res_path_flags =
+                        collect_resource_and_path_flags(decl, &reg.apis, &reg.resource_specs);
+                    let api_field = if res_path_flags.contains(&flag_name) {
+                        String::new()
+                    } else {
+                        to_camel_case(&flag_name)
+                    };
                     let mut choices = BTreeMap::new();
                     for c in cset {
-                        let mapped = c.to_ascii_uppercase().replace('-', "_");
+                        let mapped =
+                            resolve_choice_enum_value(decl, &api_field, &c, &reg.apis, msg_types);
                         choices.insert(c, mapped);
                     }
                     decl.params.push(DeclarativeParam {
                         arg_name: flag_name.clone(),
-                        api_field: String::new(),
+                        api_field,
                         param_type: "string".to_string(),
                         required: false,
                         repeated: false,
@@ -4865,10 +4905,15 @@ fn parse_static_completion_cli_tree(
                 decl.response_id_field = Some("name".to_string());
             }
             if any_tree {
-                // Keep synthesized params only if they exist in the completion tree (or are positional),
-                // and add all completion-tree flags with exact bool/value arity and per-track visibility.
+                let res_path_flags =
+                    collect_resource_and_path_flags(decl, &reg.apis, &reg.resource_specs);
+                // Keep synthesized params only if they exist in the completion tree (or are
+                // positional, or `--version` which STATIC_COMPLETION_CLI_TREE deduplicates out
+                // because root also defines `--version`), and add all completion-tree flags with
+                // exact bool/value arity and per-track visibility.
                 decl.params.retain(|p| {
                     p.is_positional
+                        || p.arg_name == "version"
                         || tree_allowed_by_name.contains_key(&p.arg_name.replace('_', "-"))
                 });
                 for (fname, (is_bool, tracks_for_flag)) in tree_allowed_by_name {
@@ -4880,6 +4925,12 @@ fn parse_static_completion_cli_tree(
                         existing.release_tracks = tracks_for_flag;
                         if is_bool {
                             existing.param_type = "bool".to_string();
+                        }
+                        if existing.api_field.is_empty()
+                            && !existing.choices.is_empty()
+                            && !res_path_flags.contains(&fname)
+                        {
+                            existing.api_field = to_camel_case(&fname);
                         }
                     } else {
                         let (backfilled_api_field, bf_ptype, bf_rep, bf_app) = match fname.as_str()
@@ -4903,6 +4954,12 @@ fn parse_static_completion_cli_tree(
                                 false,
                             ),
                             "location" | "zone" | "region" | "async" => (
+                                String::new(),
+                                if is_bool { "bool" } else { "str" }.to_string(),
+                                false,
+                                false,
+                            ),
+                            _ if res_path_flags.contains(&fname) => (
                                 String::new(),
                                 if is_bool { "bool" } else { "str" }.to_string(),
                                 false,
@@ -4942,6 +4999,7 @@ fn parse_static_completion_cli_tree(
         if decl.declarative_tracks.is_empty() && !backfill_all {
             continue;
         }
+        let res_path_flags = collect_resource_and_path_flags(decl, &reg.apis, &reg.resource_specs);
         for &t in &entry.release_tracks {
             if !backfill_all && decl.declarative_tracks.contains(&t) {
                 continue;
@@ -4975,6 +5033,12 @@ fn parse_static_completion_cli_tree(
                                 false,
                             ),
                             "location" | "zone" | "region" | "async" => (
+                                String::new(),
+                                if *is_bool { "bool" } else { "str" }.to_string(),
+                                false,
+                                false,
+                            ),
+                            _ if res_path_flags.contains(fname) => (
                                 String::new(),
                                 if *is_bool { "bool" } else { "str" }.to_string(),
                                 false,
@@ -5162,6 +5226,8 @@ fn compile_help_archive(
             if let Ok(content) = fs::read_to_string(entry.path()) {
                 if is_group {
                     harvest_briefs_from_group_help(&key, &content, reg);
+                } else {
+                    harvest_version_flag_from_cmd_help(&key, &content, reg);
                 }
                 pages.insert(key, content);
             }
@@ -5257,12 +5323,14 @@ fn synthesize_python_command(
         .map(|c| c[1].trim().to_string())
         .unwrap_or_default();
 
-    // 2. Extract AddFormat(...) string
-    let fmt_re = Regex::new(r#"AddFormat\(\s*['"]([^'"]{3,300})['"]"#).unwrap();
-    let output_format = fmt_re.captures(py_src).map(|c| c[1].trim().to_string());
+    // 2. Extract AddFormat(...) string (handles multi-line adjacent literals, triple quotes,
+    //    embedded quotes, >300-char strings, and module-level constants)
+    let output_format = extract_python_add_format(py_src);
 
-    // 3. Extract --flag arguments
-    let arg_re = Regex::new(r#"AddArgument\(\s*['"]--([a-z0-9-]+)['"]"#).unwrap();
+    // 3. Extract --flag arguments (matches both AddArgument and argparse add_argument, incl. short+long)
+    let arg_re =
+        Regex::new(r#"(?:AddArgument|add_argument)\(\s*(?:['"]-[a-zA-Z0-9]['"]\s*,\s*)?['"]--([a-z0-9-]+)['"]"#)
+            .unwrap();
     let mut params = Vec::new();
     let mut seen_flags = BTreeSet::new();
     for cap in arg_re.captures_iter(py_src) {
@@ -5467,6 +5535,7 @@ fn synthesize_python_command(
             resource_is_positional: !is_list,
             params: synth_params,
             output_format: output_format.clone(),
+            track_output_formats: BTreeMap::new(),
             response_id_field: None,
             response_result_attribute: None,
             async_collection: None,
@@ -5719,7 +5788,7 @@ fn parse_all_message_types(apis_dir: &Path) -> ApiMessageTypes {
     let mut out: ApiMessageTypes = BTreeMap::new();
     let class_re = Regex::new(r"^(\s*)class\s+([A-Za-z0-9_]+)\(_messages\.Message\):").unwrap();
     let enum_class_re = Regex::new(r"^(\s*)class\s+([A-Za-z0-9_]+)\(_messages\.Enum\):").unwrap();
-    let enum_val_re = Regex::new(r"^\s+([A-Z][A-Z0-9_]*)\s*=\s*\d+").unwrap();
+    let enum_val_re = Regex::new(r"^\s+([A-Za-z][A-Za-z0-9_]*)\s*=\s*\d+").unwrap();
     let enum_field_re = Regex::new(
         r#"^\s+([A-Za-z0-9_]+)\s*=\s*_messages\.EnumField\(\s*['"]([A-Za-z0-9_.]+)['"]"#,
     )
@@ -6028,64 +6097,6 @@ fn infer_implicit_param_types(
                 }
             }
         }
-        // R25-S2-17: For SynthesizedPython commands whose resolved method path contains
-        // `{locationsId}` (e.g. `domains registrations operations wait`) yet the command exposes
-        // no `--location`/`--region`/`--zone` flag, attach a `locationsId = "global"` default.
-        if entry.kind == CommandKind::SynthesizedPython
-            && spec.resource_inline.is_none()
-            && spec.resource_ref.is_none()
-            && let Some(ref ver) = default_ver
-            && let Some(api) = reg.apis.get(&format!("{resolved_api_name}/{ver}"))
-            && let Some(method) = api.methods.get(&method_id)
-        {
-            let path_tpl = method.flat_path.as_deref().unwrap_or(&method.relative_path);
-            let has_loc_param = spec.params.iter().any(|p| {
-                matches!(
-                    p.arg_name.as_str(),
-                    "location" | "locations" | "region" | "zone"
-                )
-            });
-            if path_tpl.contains("{locationsId}") && !has_loc_param {
-                let mut attrs = vec![ResourceAttribute {
-                    parameter_name: "locationsId".to_string(),
-                    attribute_name: "location".to_string(),
-                    property: None,
-                    help: None,
-                    default_value: Some("global".to_string()),
-                    fallthrough_properties: Vec::new(),
-                }];
-                if let Some(last_ph) = path_tpl
-                    .rsplit('{')
-                    .next()
-                    .and_then(|s| s.split('}').next())
-                    .map(|s| s.trim_start_matches('+'))
-                    && !last_ph.is_empty()
-                    && last_ph != "locationsId"
-                    && last_ph != "projectsId"
-                {
-                    let attr_name = last_ph
-                        .strip_suffix("Id")
-                        .unwrap_or(last_ph)
-                        .trim_end_matches('s')
-                        .to_ascii_lowercase();
-                    attrs.push(ResourceAttribute {
-                        parameter_name: last_ph.to_string(),
-                        attribute_name: attr_name,
-                        property: None,
-                        help: None,
-                        default_value: None,
-                        fallthrough_properties: Vec::new(),
-                    });
-                }
-                spec.resource_inline = Some(ResourceSpec {
-                    name: "operation".to_string(),
-                    collection: spec.collection.clone(),
-                    attributes: attrs,
-                    request_id_field: None,
-                    leaf_attribute: None,
-                });
-            }
-        }
         // R18-S2-12: Infer whether `SET_IAM_POLICY`'s SetIamPolicyRequest message has `updateMask`
         if spec.command_type.as_deref() == Some("SET_IAM_POLICY")
             && let Some(ref ver) = default_ver
@@ -6160,9 +6171,9 @@ fn infer_implicit_param_types(
                 }
             }
         }
-        // R19-S2-6 + R21-S2-13: Mark paginated `command_type: GENERIC` commands as `is_list = true`
-        // ONLY when their API method BOTH accepts `pageToken` AND its response message has a
-        // repeated list-item field (matching upstream `HasTokenizedRequest` + `ListItemField`).
+        // R19-S2-6 + R21-S2-13 + R27-S2-12: Mark paginated `command_type: GENERIC` commands as
+        // `is_list = true` ONLY when their API method accepts `pageToken` AND its response message
+        // has EXACTLY ONE repeated MessageField (matching upstream `registry.py:269-274`).
         if !spec.disable_paging_flags
             && !spec.is_list
             && spec.command_type.as_deref() == Some("GENERIC")
@@ -6172,9 +6183,12 @@ fn infer_implicit_param_types(
             && method.query_params.iter().any(|q| q == "pageToken")
             && let Some(resp_type) = method.response_type_name.as_deref()
             && let Some(api_msgs) = msg_types.get(&(resolved_api_name.to_string(), ver.clone()))
-            && api_msgs
-                .get(resp_type)
-                .is_some_and(|m| m.values().any(|fi| fi.repeated))
+            && api_msgs.get(resp_type).is_some_and(|m| {
+                m.values()
+                    .filter(|fi| fi.repeated && matches!(fi.kind, MsgFieldKind::Message(_)))
+                    .count()
+                    == 1
+            })
         {
             spec.is_list = true;
         }
@@ -6784,6 +6798,7 @@ fn infer_implicit_param_types(
                 if resolved_repeated
                     && !param.repeated
                     && param.param_type != "dict"
+                    && param.param_type != "arg_object_map"
                     && !explicit_no_repeat.contains(&(cmd_path.clone(), param.arg_name.clone()))
                 {
                     param.repeated = true;
@@ -6818,4 +6833,496 @@ fn infer_implicit_param_types(
             }
         }
     }
+}
+
+/// R27-S2-6: Collect flag names (kebab-case and compact lowercase) that correspond to resource
+/// concept attributes or API path placeholders, so backfilled completion-tree flags never get
+/// assigned body `api_field` values or pollute `updateMask`.
+fn collect_resource_and_path_flags(
+    decl: &DeclarativeCommandSpec,
+    apis: &BTreeMap<String, ApiSpec>,
+    resource_specs: &BTreeMap<String, ResourceSpec>,
+) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for fixed in ["location", "zone", "region", "async", "project"] {
+        out.insert(fixed.to_string());
+    }
+    let mut add_attr_variants = |raw: &str| {
+        let base = raw.strip_suffix("Id").unwrap_or(raw);
+        let singular = if let Some(stem) = base.strip_suffix("ies") {
+            format!("{stem}y")
+        } else if base.ends_with("ses")
+            || base.ends_with("shes")
+            || base.ends_with("ches")
+            || base.ends_with("xes")
+            || base.ends_with("zes")
+        {
+            base[..base.len() - 2].to_string()
+        } else {
+            base.strip_suffix('s').unwrap_or(base).to_string()
+        };
+        for cand in [base.to_string(), singular] {
+            if cand.is_empty() {
+                continue;
+            }
+            let mut kebab = String::new();
+            for (idx, ch) in cand.chars().enumerate() {
+                if ch == '_' {
+                    kebab.push('-');
+                } else if ch.is_ascii_uppercase() {
+                    if idx > 0 {
+                        kebab.push('-');
+                    }
+                    kebab.push(ch.to_ascii_lowercase());
+                } else {
+                    kebab.push(ch.to_ascii_lowercase());
+                }
+            }
+            let compact = kebab.replace('-', "");
+            out.insert(kebab);
+            if !compact.is_empty() {
+                out.insert(compact);
+            }
+        }
+    };
+    let mut add_rs = |rs: &ResourceSpec| {
+        for attr in &rs.attributes {
+            add_attr_variants(&attr.attribute_name);
+            add_attr_variants(&attr.parameter_name);
+        }
+    };
+    if let Some(ref rs) = decl.resource_inline {
+        add_rs(rs);
+    }
+    if let Some(ref rref) = decl.resource_ref
+        && let Some(rs) = resource_specs.get(rref)
+    {
+        add_rs(rs);
+    }
+    for rs in decl.track_resource_inlines.values() {
+        add_rs(rs);
+    }
+    for rref in decl.track_resource_refs.values() {
+        if let Some(rs) = resource_specs.get(rref) {
+            add_rs(rs);
+        }
+    }
+    let mut colls: Vec<&str> = vec![decl.collection.as_str()];
+    for c in decl.track_collections.values() {
+        colls.push(c.as_str());
+    }
+    for coll in colls {
+        let Some((raw_api, _)) = coll.split_once('.') else {
+            continue;
+        };
+        let api_name = match raw_api {
+            "sql" => "sqladmin",
+            "transfer" => "storagetransfer",
+            other => other,
+        };
+        let method_id = format!("{coll}.{}", decl.method);
+        let ver = decl.api_version.clone().or_else(|| {
+            apis.keys()
+                .filter_map(|k| k.strip_prefix(&format!("{api_name}/")))
+                .find(|v| {
+                    apis.get(&format!("{api_name}/{v}"))
+                        .is_some_and(|a| a.methods.contains_key(&method_id))
+                })
+                .map(|s| s.to_string())
+        });
+        if let Some(v) = ver
+            && let Some(api) = apis.get(&format!("{api_name}/{v}"))
+            && let Some(m) = api.methods.get(&method_id)
+        {
+            for path_tpl in m.flat_path.iter().chain(std::iter::once(&m.relative_path)) {
+                let mut rest_tpl = path_tpl.as_str();
+                while let Some(open) = rest_tpl.find('{') {
+                    let after = &rest_tpl[open + 1..];
+                    if let Some(close) = after.find('}') {
+                        let ph = after[..close].trim_start_matches('+');
+                        add_attr_variants(ph);
+                        rest_tpl = &after[close + 1..];
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// R27-S2-10: Map completion-tree choice values using the protobuf message schema when known so
+/// lowercase enum values (e.g. DNS `visibility: private`) and plain string fields keep exact wire casing.
+fn resolve_choice_enum_value(
+    decl: &DeclarativeCommandSpec,
+    api_field: &str,
+    choice: &str,
+    apis: &BTreeMap<String, ApiSpec>,
+    msg_types: &ApiMessageTypes,
+) -> String {
+    if !api_field.is_empty()
+        && let Some((raw_api, _)) = decl.collection.split_once('.')
+    {
+        let api_name = match raw_api {
+            "sql" => "sqladmin",
+            "transfer" => "storagetransfer",
+            other => other,
+        };
+        let method_id = format!("{}.{}", decl.collection, decl.method);
+        let ver = decl.api_version.clone().or_else(|| {
+            apis.keys()
+                .filter_map(|k| k.strip_prefix(&format!("{api_name}/")))
+                .find(|v| {
+                    apis.get(&format!("{api_name}/{v}"))
+                        .is_some_and(|a| a.methods.contains_key(&method_id))
+                })
+                .map(|s| s.to_string())
+        });
+        if let Some(v) = ver
+            && let Some(api) = apis.get(&format!("{api_name}/{v}"))
+            && let Some(method) = api.methods.get(&method_id)
+            && let Some(req_type) = method.request_type_name.as_deref()
+            && let Some(api_msgs) = msg_types.get(&(api_name.to_string(), v))
+        {
+            let target_msg = method
+                .request_field
+                .as_deref()
+                .and_then(|rf| api_msgs.get(req_type).and_then(|m| m.get(rf)))
+                .and_then(|fi| match &fi.kind {
+                    MsgFieldKind::Message(m) => Some(m.as_str()),
+                    _ => None,
+                })
+                .unwrap_or(req_type);
+            let field_info = api_msgs
+                .get(target_msg)
+                .and_then(|m| m.get(api_field))
+                .or_else(|| api_msgs.get(req_type).and_then(|m| m.get(api_field)));
+            if let Some(fi) = field_info {
+                match &fi.kind {
+                    MsgFieldKind::Enum(variants) => {
+                        let norm = choice.to_ascii_uppercase().replace('-', "_");
+                        if let Some(exact) =
+                            variants.iter().find(|var| var.to_ascii_uppercase() == norm)
+                        {
+                            return exact.clone();
+                        }
+                        return norm;
+                    }
+                    MsgFieldKind::Other => return choice.to_string(),
+                    _ => {}
+                }
+            }
+        }
+    }
+    choice.to_ascii_uppercase().replace('-', "_")
+}
+
+/// R25-S2-17 + R27-S2-8: Run AFTER `parse_static_completion_cli_tree` has populated all
+/// `SynthesizedPython` flags (including helper-defined `--region`/`--location`/`--zone`) so
+/// `locationsId = "global"` is ONLY attached when the command genuinely exposes no location flag.
+fn infer_synthesized_global_location_defaults(reg: &mut SdkRegistry) {
+    let apis = reg.apis.clone();
+    for entry in reg.commands.values_mut() {
+        if entry.kind != CommandKind::SynthesizedPython {
+            continue;
+        }
+        let Some(ref mut spec) = entry.declarative else {
+            continue;
+        };
+        if spec.resource_inline.is_some() || spec.resource_ref.is_some() {
+            continue;
+        }
+        let Some((raw_api, _)) = spec.collection.split_once('.') else {
+            continue;
+        };
+        let api_name = match raw_api {
+            "sql" => "sqladmin",
+            "transfer" => "storagetransfer",
+            other => other,
+        };
+        let method_id = format!("{}.{}", spec.collection, spec.method);
+        let default_ver = spec
+            .api_version
+            .clone()
+            .or_else(|| reg.default_api_versions.get(api_name).cloned())
+            .or_else(|| {
+                apis.keys()
+                    .filter_map(|k| k.strip_prefix(&format!("{api_name}/")))
+                    .find(|v| {
+                        apis.get(&format!("{api_name}/{v}"))
+                            .is_some_and(|a| a.methods.contains_key(&method_id))
+                    })
+                    .map(|s| s.to_string())
+            });
+        let Some(ver) = default_ver else {
+            continue;
+        };
+        let Some(api) = apis.get(&format!("{api_name}/{ver}")) else {
+            continue;
+        };
+        let Some(method) = api.methods.get(&method_id) else {
+            continue;
+        };
+        let path_tpl = method.flat_path.as_deref().unwrap_or(&method.relative_path);
+        let has_loc_param = spec.params.iter().any(|p| {
+            matches!(
+                p.arg_name.as_str(),
+                "location" | "locations" | "region" | "regions" | "zone" | "zones"
+            )
+        });
+        if path_tpl.contains("{locationsId}") && !has_loc_param {
+            let mut attrs = vec![ResourceAttribute {
+                parameter_name: "locationsId".to_string(),
+                attribute_name: "location".to_string(),
+                property: None,
+                help: None,
+                default_value: Some("global".to_string()),
+                fallthrough_properties: Vec::new(),
+            }];
+            if let Some(last_ph) = path_tpl
+                .rsplit('{')
+                .next()
+                .and_then(|s| s.split('}').next())
+                .map(|s| s.trim_start_matches('+'))
+                && !last_ph.is_empty()
+                && last_ph != "locationsId"
+                && last_ph != "projectsId"
+            {
+                let attr_name = last_ph
+                    .strip_suffix("Id")
+                    .unwrap_or(last_ph)
+                    .trim_end_matches('s')
+                    .to_ascii_lowercase();
+                attrs.push(ResourceAttribute {
+                    parameter_name: last_ph.to_string(),
+                    attribute_name: attr_name,
+                    property: None,
+                    help: None,
+                    default_value: None,
+                    fallthrough_properties: Vec::new(),
+                });
+            }
+            spec.resource_inline = Some(ResourceSpec {
+                name: "operation".to_string(),
+                collection: spec.collection.clone(),
+                attributes: attrs,
+                request_id_field: None,
+                leaf_attribute: None,
+            });
+        }
+    }
+}
+
+/// R27-S2-11: `STATIC_COMPLETION_CLI_TREE` deduplicates root `--version` out of leaf command flag
+/// tables. Inspect each leaf command's exact upstream help SYNOPSIS so commands declaring their
+/// own `--version` flag (e.g. `app instances list`, `app deploy`, `app browse`, `app logs read`)
+/// retain `--version` in `decl.params`.
+fn harvest_version_flag_from_cmd_help(cmd_key: &str, help_text: &str, reg: &mut SdkRegistry) {
+    let syn_start = help_text.find("SYNOPSIS\n").unwrap_or(0);
+    let syn_rest = &help_text[syn_start..];
+    let syn_end = syn_rest
+        .find("\n\nDESCRIPTION\n")
+        .or_else(|| syn_rest.find("\n\nPOSITIONAL ARGUMENTS\n"))
+        .or_else(|| syn_rest.find("\n\nFLAGS\n"))
+        .or_else(|| syn_rest.find("\n\nREQUIRED FLAGS\n"))
+        .unwrap_or(syn_rest.len().min(2048));
+    let synopsis = &syn_rest[..syn_end];
+    let has_version_value = synopsis.contains("--version=");
+    let has_version_bool = !has_version_value
+        && (synopsis.contains("[--version]")
+            || synopsis.contains("--version |")
+            || synopsis.contains("--version,")
+            || synopsis.contains("--version\n"));
+    if !has_version_value && !has_version_bool {
+        return;
+    }
+    let Some(entry) = reg.commands.get_mut(cmd_key) else {
+        return;
+    };
+    let Some(ref mut decl) = entry.declarative else {
+        return;
+    };
+    if decl.params.iter().any(|p| p.arg_name == "version") {
+        return;
+    }
+    decl.params.push(DeclarativeParam {
+        arg_name: "version".to_string(),
+        api_field: "version".to_string(),
+        required: false,
+        repeated: false,
+        append: false,
+        param_type: if has_version_bool { "bool" } else { "str" }.to_string(),
+        default_value: None,
+        help_text: String::new(),
+        choices: BTreeMap::new(),
+        is_positional: false,
+        hidden: false,
+        secondary_collection: None,
+        secondary_resource_method_param: None,
+        processor: None,
+        release_tracks: Vec::new(),
+    });
+}
+
+/// R27-S2-7: Parse Python `AddFormat(...)` arguments including multi-line adjacent string
+/// literals, triple-quoted strings, embedded opposite quotes, >300-char format strings, and
+/// module-level string constants.
+fn extract_python_add_format(py_src: &str) -> Option<String> {
+    fn parse_py_string_concat(src: &str) -> Option<String> {
+        let bytes = src.as_bytes();
+        let mut i = 0usize;
+        let mut out = String::new();
+        let mut found_any = false;
+        while i < bytes.len() {
+            while i < bytes.len()
+                && matches!(
+                    bytes[i],
+                    b' ' | b'\t' | b'\r' | b'\n' | b'\\' | b'(' | b')' | b'+'
+                )
+            {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                break;
+            }
+            if bytes[i] == b'#' {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            // Optional string prefix: r, u, b, f, etc.
+            let mut raw_str = false;
+            let prefix_start = i;
+            while i < bytes.len() && matches!(bytes[i], b'r' | b'R' | b'u' | b'U') {
+                if matches!(bytes[i], b'r' | b'R') {
+                    raw_str = true;
+                }
+                i += 1;
+            }
+            if i >= bytes.len() || !matches!(bytes[i], b'\'' | b'"') {
+                if found_any {
+                    break;
+                }
+                let _ = prefix_start;
+                return None;
+            }
+            let quote = bytes[i];
+            let triple = i + 2 < bytes.len() && bytes[i + 1] == quote && bytes[i + 2] == quote;
+            i += if triple { 3 } else { 1 };
+            found_any = true;
+            while i < bytes.len() {
+                if triple {
+                    if i + 2 < bytes.len()
+                        && bytes[i] == quote
+                        && bytes[i + 1] == quote
+                        && bytes[i + 2] == quote
+                    {
+                        i += 3;
+                        break;
+                    }
+                } else if bytes[i] == quote {
+                    i += 1;
+                    break;
+                }
+                if !raw_str && bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 1;
+                    match bytes[i] {
+                        b'n' => out.push('\n'),
+                        b't' => out.push('\t'),
+                        b'r' => out.push('\r'),
+                        b'\\' => out.push('\\'),
+                        b'\'' => out.push('\''),
+                        b'"' => out.push('"'),
+                        b'\n' => {}
+                        other => {
+                            out.push('\\');
+                            out.push(other as char);
+                        }
+                    }
+                    i += 1;
+                } else {
+                    let ch = src[i..].chars().next()?;
+                    out.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+        }
+        let trimmed = out.trim().to_string();
+        if found_any && trimmed.len() >= 3 {
+            Some(trimmed)
+        } else {
+            None
+        }
+    }
+
+    let call_idx = py_src.find("AddFormat(")?;
+    let arg_start = call_idx + "AddFormat(".len();
+    let rest = &py_src[arg_start..];
+    // Find matching closing `)` outside quotes/comments
+    let bytes = rest.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 1i32;
+    let mut quote: Option<(u8, bool)> = None;
+    let mut arg_end = rest.len();
+    while i < bytes.len() {
+        if let Some((q, triple)) = quote {
+            if bytes[i] == b'\\' && !triple {
+                i += 2;
+                continue;
+            }
+            if triple {
+                if i + 2 < bytes.len() && bytes[i] == q && bytes[i + 1] == q && bytes[i + 2] == q {
+                    quote = None;
+                    i += 3;
+                    continue;
+                }
+            } else if bytes[i] == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match bytes[i] {
+            b'#' => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'\'' | b'"' => {
+                let q = bytes[i];
+                let triple = i + 2 < bytes.len() && bytes[i + 1] == q && bytes[i + 2] == q;
+                quote = Some((q, triple));
+                i += if triple { 3 } else { 1 };
+                continue;
+            }
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    arg_end = i;
+                    break;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let arg_expr = rest[..arg_end].trim();
+    if let Some(s) = parse_py_string_concat(arg_expr) {
+        return Some(s);
+    }
+    // Check module-level constant identifier (e.g. `AddFormat(LIST_FORMAT)` or `AddFormat(_FORMAT)`)
+    let ident = arg_expr.split('.').next_back().unwrap_or(arg_expr).trim();
+    if !ident.is_empty()
+        && ident.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && let Ok(re) = Regex::new(&format!(r"(?m)^{}\s*=\s*", regex::escape(ident)))
+        && let Some(m) = re.find(py_src)
+    {
+        let rhs = &py_src[m.end()..];
+        let rhs_slice = &rhs[..rhs.len().min(4096)];
+        return parse_py_string_concat(rhs_slice);
+    }
+    None
 }

@@ -380,10 +380,10 @@ fn validate_builtin_transform_args(fn_name: &str, raw_inner: &str) -> Result<(),
         "trailoff" => (1, 2, &["character_limit", "undefined"], false),
         "filter" => (1, 1, &["expression"], true),
         "resolution" => (0, 2, &["undefined", "transpose"], false),
-        "color" => (0, 4, &["red", "yellow", "green", "blue"], false),
+        "color" => (0, usize::MAX, &[], true),
         "if" => (1, 1, &[], true),
         "error" | "fatal" => (0, 1, &["message"], false),
-        "enum" => (1, 3, &["translations", "inverse", "undefined"], false),
+        "enum" => (1, 3, &["enums", "inverse", "undefined"], false),
         _ => return Ok(()),
     };
     let args: Vec<String> = if raw_inner.is_empty() {
@@ -852,7 +852,8 @@ fn parse_single_column(raw: &str) -> ColumnSpec {
         } else if attr == "no-wrap" {
             wrap = None;
         } else if let Some(w) = attr.strip_prefix("wrap=") {
-            wrap = unquote(w).parse::<usize>().ok();
+            // Upstream `table_printer.py:509`: `if col.attribute.wrap:` treats `:wrap=0` as disabled.
+            wrap = unquote(w).parse::<usize>().ok().filter(|&n| n > 0);
         }
     }
     let explicit_label = label.is_some();
@@ -1325,6 +1326,8 @@ fn parse_transform(s: &str) -> Option<Transform> {
                 } else if !saw_slice_arg {
                     slice_arg = unquote_unescape(kv);
                     saw_slice_arg = true;
+                } else {
+                    undefined = unquote_unescape(kv);
                 }
             }
             if !slice_arg.contains(':') {
@@ -3834,7 +3837,10 @@ fn apply_transform(val: Value, t: &Transform, depth: usize) -> Value {
                                 format_sig_figs(f, 1)
                             }
                         } else {
-                            let repr = format_sig_figs(f, p);
+                            // Upstream `TransformFloat`: Python empty type spec `'{:.{p}}'`
+                            // switches to scientific notation at `exp >= p - 1` (unlike `g` at
+                            // `exp >= p`), then formats any `e+` with `exp < 9` as `'{:.1f}'`.
+                            let repr = format_py_empty_float(f, p);
                             if let Some(idx) = repr.find("e+")
                                 && let Ok(exp) = repr[idx + 2..].parse::<i32>()
                                 && exp < 9
@@ -4931,6 +4937,47 @@ fn translate_py_re_replacement(rep: &str) -> String {
 /// Format a finite float using Python's exact `%.<p>g` general significant-figures notation
 /// (rounding to `p` sig-figs BEFORE selecting fixed vs scientific notation so exponent-boundary
 /// rounding like `999999.9` and `0.00009999999` matches C/Python `printf("%.6g")` identically).
+/// Python empty float format spec `'{:.{sig}}'` (used by `TransformFloat`): switches to
+/// scientific notation at `exp >= sig - 1` or `exp < -4` (whereas `g` switches at `exp >= sig`).
+fn format_py_empty_float(f: f64, sig: usize) -> String {
+    if f == 0.0 {
+        return if f.is_sign_negative() {
+            "-0.0".to_string()
+        } else {
+            "0.0".to_string()
+        };
+    }
+    let p = sig.max(1);
+    let frac_sci = p - 1;
+    let raw_sci = format!("{f:.frac_sci$e}");
+    let Some((mant, epart)) = raw_sci.split_once('e') else {
+        return raw_sci;
+    };
+    let e_num: i32 = epart.parse().unwrap_or(0);
+    if e_num >= -4 && e_num < (p as i32) - 1 {
+        let frac = ((p as i32) - 1 - e_num).max(0) as usize;
+        let s = format!("{f:.frac$}");
+        if s.contains('.') {
+            let trimmed = s.trim_end_matches('0');
+            if trimmed.ends_with('.') {
+                format!("{trimmed}0")
+            } else {
+                trimmed.to_string()
+            }
+        } else {
+            format!("{s}.0")
+        }
+    } else {
+        let clean_mant = if mant.contains('.') {
+            mant.trim_end_matches('0').trim_end_matches('.')
+        } else {
+            mant
+        };
+        let sign = if e_num < 0 { '-' } else { '+' };
+        format!("{clean_mant}e{sign}{:02}", e_num.abs())
+    }
+}
+
 fn format_sig_figs(f: f64, sig: usize) -> String {
     if f == 0.0 {
         return if f.is_sign_negative() {
@@ -5037,6 +5084,32 @@ fn url_unquote_simple(s: &str) -> String {
 
 /// Resolve an IANA timezone name (e.g. `America/New_York`) at a given Unix timestamp
 /// by parsing the standard TZif file under `$TZDIR`, `/etc/zoneinfo`, or `/usr/share/zoneinfo`.
+fn resolve_local_tz_abbr(unix_secs: i64) -> Option<String> {
+    if let Ok(tz_env) = std::env::var("TZ") {
+        let tz_clean = tz_env.trim().trim_start_matches(':');
+        if !tz_clean.is_empty() {
+            if tz_clean.eq_ignore_ascii_case("UTC") || tz_clean.eq_ignore_ascii_case("GMT") {
+                return Some(tz_clean.to_ascii_uppercase());
+            }
+            if tz_clean.starts_with('/') {
+                if let Ok(data) = std::fs::read(tz_clean)
+                    && let Some((_, abbr)) = parse_tzif_offset_and_abbr(&data, unix_secs)
+                {
+                    return abbr;
+                }
+            } else if let Some((_, abbr)) = resolve_iana_tz_offset_and_abbr(tz_clean, unix_secs) {
+                return abbr;
+            }
+        }
+    }
+    if let Ok(data) = std::fs::read("/etc/localtime")
+        && let Some((_, abbr)) = parse_tzif_offset_and_abbr(&data, unix_secs)
+    {
+        return abbr;
+    }
+    None
+}
+
 fn resolve_iana_tz_offset_and_abbr(
     tz_name: &str,
     unix_secs: i64,
@@ -5304,11 +5377,15 @@ fn format_date_value(
                         })
                         .or_else(|| Some(ndt.and_utc().fixed_offset()))
                 }
-                _ => chrono::Local
-                    .from_local_datetime(&ndt)
-                    .earliest()
-                    .map(|l| l.fixed_offset())
-                    .or_else(|| Some(ndt.and_utc().fixed_offset())),
+                _ => {
+                    let loc = chrono::Local.from_local_datetime(&ndt).earliest();
+                    if let Some(l) = loc {
+                        parsed_tz_abbr = resolve_local_tz_abbr(l.timestamp());
+                        Some(l.fixed_offset())
+                    } else {
+                        Some(ndt.and_utc().fixed_offset())
+                    }
+                }
             };
             (dt, false)
         } else if let Some(raw_num) = s.trim().parse::<f64>().ok().filter(|x| x.is_finite()) {
@@ -5353,7 +5430,8 @@ fn format_date_value(
             }
             Some(z) if z.eq_ignore_ascii_case("LOCAL") => {
                 let loc = dt.with_timezone(&chrono::Local);
-                tz_abbr = Some(loc.format("%Z").to_string());
+                tz_abbr = resolve_local_tz_abbr(loc.timestamp())
+                    .or_else(|| Some(loc.format("%Z").to_string()));
                 loc.fixed_offset()
             }
             Some(z) if z.starts_with('+') || z.starts_with('-') => {
@@ -5641,10 +5719,8 @@ fn format_iso_duration(
         }
     };
     if use_iso_calendar {
-        let scale = 10f64.powi(precision as i32);
-        let rounded_time = (total_secs * scale).round() / scale;
-        let whole_t = rounded_time.floor() as u64;
-        let frac_t = rounded_time - (whole_t as f64);
+        let whole_t = total_secs.floor() as u64;
+        let frac_t = total_secs - (whole_t as f64);
         let mut yrs = iso_direct_years;
         let mut mos = iso_direct_months;
         let mut days = iso_direct_days + (whole_t / 86_400);
@@ -5654,12 +5730,19 @@ fn format_iso_duration(
         let mut mins = rem_h / 60;
         let mut secs = rem_h % 60;
         let mut frac = frac_t;
-        if yrs == 0 && mos == 0 && days == 0 && hours == 0 && mins == 0 && secs == 0 && frac <= 1e-9
-        {
+        let zero_rounded_secs = {
+            let s_val = (secs as f64) + frac;
+            let f_str = format!("{s_val:.precision$}");
+            let t = f_str.trim_end_matches('0').trim_end_matches('.');
+            t.is_empty() || t == "0"
+        };
+        if yrs == 0 && mos == 0 && days == 0 && hours == 0 && mins == 0 && zero_rounded_secs {
             return Some("P0".to_string());
         }
-        // Match `iso_duration.py:340-405`: once any component is shown, EVERY subsequent slot
+        // Match `iso_duration.py:340-409`: once any component is shown, EVERY subsequent slot
         // in `[years, months, days, hours, mins, secs]` increments `count` (even if 0).
+        // Upstream adds remaining fractional time into the last shown unit and formats with
+        // IEEE-754 round-half-to-even WITHOUT carrying into higher units.
         if max_parts > 0 {
             let present_flags: [bool; 6] = [
                 yrs > 0,
@@ -5667,7 +5750,7 @@ fn format_iso_duration(
                 days > 0,
                 hours > 0,
                 mins > 0,
-                secs > 0 || (precision > 0 && frac > 1e-9),
+                !zero_rounded_secs,
             ];
             if let Some(first_nz) = present_flags.iter().position(|&p| p) {
                 let last_idx = (first_nz + max_parts - 1).min(5);
@@ -5690,11 +5773,13 @@ fn format_iso_duration(
                     }
                     s
                 };
+                let round_half_even_add = |cur: u64, rem: f64, unit_s: f64| -> u64 {
+                    let v = (cur as f64) + rem / unit_s;
+                    format!("{v:.0}").parse::<u64>().unwrap_or(cur)
+                };
                 match last_idx {
                     0 => {
-                        if tail_secs(1) >= 0.5 * 365.2422 * 86_400.0 {
-                            yrs += 1;
-                        }
+                        yrs = round_half_even_add(yrs, tail_secs(1), 365.2422 * 86_400.0);
                         mos = 0;
                         days = 0;
                         hours = 0;
@@ -5703,12 +5788,8 @@ fn format_iso_duration(
                         frac = 0.0;
                     }
                     1 => {
-                        if mos > 0 && tail_secs(2) >= 0.5 * 30.43685 * 86_400.0 {
-                            mos += 1;
-                            if mos >= 12 {
-                                yrs += mos / 12;
-                                mos %= 12;
-                            }
+                        if mos > 0 {
+                            mos = round_half_even_add(mos, tail_secs(2), 30.43685 * 86_400.0);
                         }
                         days = 0;
                         hours = 0;
@@ -5717,8 +5798,8 @@ fn format_iso_duration(
                         frac = 0.0;
                     }
                     2 => {
-                        if days > 0 && tail_secs(3) >= 43_200.0 {
-                            days += 1;
+                        if days > 0 {
+                            days = round_half_even_add(days, tail_secs(3), 86_400.0);
                         }
                         hours = 0;
                         mins = 0;
@@ -5726,24 +5807,16 @@ fn format_iso_duration(
                         frac = 0.0;
                     }
                     3 => {
-                        if hours > 0 && tail_secs(4) >= 1800.0 {
-                            hours += 1;
-                            if hours >= 24 {
-                                days += hours / 24;
-                                hours %= 24;
-                            }
+                        if hours > 0 {
+                            hours = round_half_even_add(hours, tail_secs(4), 3600.0);
                         }
                         mins = 0;
                         secs = 0;
                         frac = 0.0;
                     }
                     4 => {
-                        if mins > 0 && tail_secs(5) >= 30.0 {
-                            mins += 1;
-                            if mins >= 60 {
-                                hours += mins / 60;
-                                mins %= 60;
-                            }
+                        if mins > 0 {
+                            mins = round_half_even_add(mins, tail_secs(5), 60.0);
                         }
                         secs = 0;
                         frac = 0.0;
@@ -5784,13 +5857,11 @@ fn format_iso_duration(
             remaining_parts -= 1;
         }
         if remaining_parts > 0 {
-            if precision > 0 && frac > 1e-9 {
-                let s_val = (secs as f64) + frac;
-                let formatted = format!("{s_val:.precision$}");
-                let trimmed = formatted.trim_end_matches('0').trim_end_matches('.');
+            let s_val = (secs as f64) + frac;
+            let formatted = format!("{s_val:.precision$}");
+            let trimmed = formatted.trim_end_matches('0').trim_end_matches('.');
+            if !trimmed.is_empty() && trimmed != "0" {
                 time_str.push_str(&format!("{trimmed}S"));
-            } else if secs > 0 {
-                time_str.push_str(&format!("{secs}S"));
             }
         }
         if !time_str.is_empty() {
@@ -5808,13 +5879,15 @@ fn format_iso_duration(
     if !total_secs.is_finite() || total_secs > u64::MAX as f64 {
         return None;
     }
-    let scale = 10f64.powi(precision as i32);
-    let rounded_total = (total_secs * scale).round() / scale;
-    if rounded_total == 0.0 {
-        return Some("P0".to_string());
+    {
+        let f_str = format!("{total_secs:.precision$}");
+        let t = f_str.trim_end_matches('0').trim_end_matches('.');
+        if t.is_empty() || t == "0" {
+            return Some("P0".to_string());
+        }
     }
-    let whole = rounded_total.floor() as u64;
-    let frac = rounded_total - (whole as f64);
+    let whole = total_secs.floor() as u64;
+    let frac = total_secs - (whole as f64);
     let (mut years, mut days, rem_d) = if has_calendar_days {
         let mut total_days = whole / 86_400;
         let rem_s = whole % 86_400;
@@ -5839,8 +5912,9 @@ fn format_iso_duration(
     let mut secs = rem_h % 60;
     let mut eff_frac = frac;
 
-    // Match `iso_duration.py:340-405`: once any component is shown, EVERY subsequent slot in
+    // Match `iso_duration.py:340-409`: once any component is shown, EVERY subsequent slot in
     // `[years, months(=0), days, hours, mins, secs]` increments `count` (even when 0).
+    // Round the last displayed unit independently with IEEE-754 half-to-even (no carry upward).
     if max_parts > 0 {
         let unit_vals = [
             years as f64,
@@ -5866,20 +5940,13 @@ fn format_iso_duration(
                     4 => (secs as f64) + eff_frac,
                     _ => 0.0,
                 };
-                let half_unit: f64 = match last_idx {
-                    0 => 0.5 * 365.2422 * 86_400.0,
-                    1 => f64::INFINITY,
-                    2 => 43_200.0,
-                    3 => 1800.0,
-                    4 => 30.0,
-                    _ => f64::INFINITY,
+                let round_half_even_add = |cur: u64, rem: f64, unit_s: f64| -> u64 {
+                    let v = (cur as f64) + rem / unit_s;
+                    format!("{v:.0}").parse::<u64>().unwrap_or(cur)
                 };
-                let round_up = rem_secs >= half_unit;
                 match last_idx {
                     0 => {
-                        if round_up {
-                            years += 1;
-                        }
+                        years = round_half_even_add(years, rem_secs, 365.2422 * 86_400.0);
                         days = 0;
                         hours = 0;
                         mins = 0;
@@ -5894,8 +5961,8 @@ fn format_iso_duration(
                         eff_frac = 0.0;
                     }
                     2 => {
-                        if days > 0 && round_up {
-                            days += 1;
+                        if days > 0 {
+                            days = round_half_even_add(days, rem_secs, 86_400.0);
                         }
                         hours = 0;
                         mins = 0;
@@ -5903,28 +5970,16 @@ fn format_iso_duration(
                         eff_frac = 0.0;
                     }
                     3 => {
-                        if hours > 0 && round_up {
-                            hours += 1;
-                            if has_calendar_days && hours >= 24 {
-                                days += hours / 24;
-                                hours %= 24;
-                            }
+                        if hours > 0 {
+                            hours = round_half_even_add(hours, rem_secs, 3600.0);
                         }
                         mins = 0;
                         secs = 0;
                         eff_frac = 0.0;
                     }
                     4 => {
-                        if mins > 0 && round_up {
-                            mins += 1;
-                            if mins >= 60 {
-                                hours += mins / 60;
-                                mins %= 60;
-                                if has_calendar_days && hours >= 24 {
-                                    days += hours / 24;
-                                    hours %= 24;
-                                }
-                            }
+                        if mins > 0 {
+                            mins = round_half_even_add(mins, rem_secs, 60.0);
                         }
                         secs = 0;
                         eff_frac = 0.0;
@@ -5977,13 +6032,11 @@ fn format_iso_duration(
         count += 1;
     }
     if count < eff_parts {
-        if precision > 0 && eff_frac > 1e-9 {
-            let s_val = (secs as f64) + eff_frac;
-            let formatted = format!("{s_val:.precision$}");
-            let trimmed = formatted.trim_end_matches('0').trim_end_matches('.');
+        let s_val = (secs as f64) + eff_frac;
+        let formatted = format!("{s_val:.precision$}");
+        let trimmed = formatted.trim_end_matches('0').trim_end_matches('.');
+        if !trimmed.is_empty() && trimmed != "0" {
             time_str.push_str(&format!("{trimmed}S"));
-        } else if secs > 0 {
-            time_str.push_str(&format!("{secs}S"));
         }
     }
     if !time_str.is_empty() {

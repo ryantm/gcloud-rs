@@ -20,6 +20,8 @@ pub fn dispatch_components(
         ["install-links"] => Ok(Some(components_install_links(args)?)),
         ["remove"] => Ok(Some(components_remove(ctx, args)?)),
         ["update"] => Ok(Some(components_update(ctx)?)),
+        ["repositories", "add"] => Ok(Some(components_repositories_add(ctx, args)?)),
+        ["repositories", "remove"] => Ok(Some(components_repositories_remove(ctx, args)?)),
         ["repositories", "list"] => {
             let repos: Vec<String> = ctx
                 .config
@@ -570,4 +572,145 @@ fn components_install_links(args: &ParsedCmdArgs) -> Result<CommandOutput> {
             dest.display()
         ),
     ))
+}
+
+fn read_registered_repositories(ctx: &RuntimeContext) -> Vec<String> {
+    ctx.config
+        .get_property("component_manager", "additional_repositories", &ctx.flags)
+        .map(|raw| {
+            raw.split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn components_repositories_add(
+    ctx: &RuntimeContext,
+    args: &ParsedCmdArgs,
+) -> Result<CommandOutput> {
+    if args.positionals.is_empty() {
+        return Err(GcloudError::MissingRequiredArg {
+            command: ctx.command_dot_path.clone(),
+            arg: "URL [URL ...]".into(),
+            usage: "Usage: gcloud components repositories add URL [URL ...] [optional flags]\n  optional flags may be  --help\n\nFor detailed information on this command and its flags, run:\n  gcloud components repositories add --help".into(),
+        });
+    }
+    let client = gcloud_http::HttpClient::from_context(ctx)?;
+    for repo in &args.positionals {
+        let valid_url = repo.starts_with("http://") || repo.starts_with("https://");
+        let fetched = if valid_url {
+            client
+                .execute(&gcloud_http::HttpRequest {
+                    method: "GET".into(),
+                    url: repo.clone(),
+                    headers: indexmap::IndexMap::new(),
+                    body: Vec::new(),
+                })
+                .ok()
+                .is_some_and(|r| r.is_success() && r.json().is_ok())
+        } else {
+            false
+        };
+        if !fetched {
+            return Err(GcloudError::InvalidArgument {
+                command: ctx.command_dot_path.clone(),
+                flag: "url".into(),
+                message: format!(
+                    "The given repository [{repo}] could not be fetched. Check your network settings and ensure that you have entered a valid repository URL."
+                ),
+            });
+        }
+    }
+    let mut repos = read_registered_repositories(ctx);
+    let mut added = Vec::new();
+    let mut existing = Vec::new();
+    for url in &args.positionals {
+        if repos.contains(url) {
+            existing.push(url.clone());
+        } else {
+            repos.push(url.clone());
+            added.push(url.clone());
+        }
+    }
+    ctx.config.set_property(
+        "component_manager",
+        "additional_repositories",
+        &repos.join(","),
+    )?;
+    let mut stderr = String::new();
+    if ctx.user_output_enabled() {
+        for url in &added {
+            stderr.push_str(&format!("Added repository: [{url}]\n"));
+        }
+        for url in &existing {
+            stderr.push_str(&format!("Repository already added, skipping: [{url}]\n"));
+        }
+    }
+    Ok(CommandOutput::with_stderr(String::new(), stderr))
+}
+
+fn components_repositories_remove(
+    ctx: &RuntimeContext,
+    args: &ParsedCmdArgs,
+) -> Result<CommandOutput> {
+    let mut repos = read_registered_repositories(ctx);
+    let mut removed = Vec::new();
+    if args.bool_flag("all") {
+        removed.append(&mut repos);
+    } else if !args.positionals.is_empty() {
+        if repos.is_empty() {
+            return Err(GcloudError::CommandError {
+                command: ctx.command_dot_path.clone(),
+                message: "You have no registered repositories.".into(),
+            });
+        }
+        for url in &args.positionals {
+            if !repos.contains(url) {
+                return Err(GcloudError::InvalidArgument {
+                    command: ctx.command_dot_path.clone(),
+                    flag: "url".into(),
+                    message: format!("URL [{url}] was not a known registered repository."),
+                });
+            }
+        }
+        for url in &args.positionals {
+            repos.retain(|r| r != url);
+            removed.push(url.clone());
+        }
+    } else {
+        if repos.is_empty() {
+            return Err(GcloudError::CommandError {
+                command: ctx.command_dot_path.clone(),
+                message: "You have no registered repositories.".into(),
+            });
+        }
+        let stderr = if ctx.user_output_enabled() {
+            "No repository was removed.\n".to_string()
+        } else {
+            String::new()
+        };
+        return Ok(CommandOutput::with_stderr(String::new(), stderr));
+    }
+    if !removed.is_empty() {
+        if repos.is_empty() {
+            let _ = ctx
+                .config
+                .unset_property("component_manager", "additional_repositories");
+        } else {
+            ctx.config.set_property(
+                "component_manager",
+                "additional_repositories",
+                &repos.join(","),
+            )?;
+        }
+    }
+    let mut stderr = String::new();
+    if ctx.user_output_enabled() {
+        for url in &removed {
+            stderr.push_str(&format!("Removed repository: [{url}]\n"));
+        }
+    }
+    Ok(CommandOutput::with_stderr(String::new(), stderr))
 }

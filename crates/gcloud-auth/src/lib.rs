@@ -1976,9 +1976,9 @@ impl AuthManager {
             let _ = Self::write_cached_token_for_db_key(ctx, &db_key, &tok, exp, None);
         }
 
-        // Set active account (and update core/universe_domain when specified OR on conflict,
-        // matching upstream `HandleUniverseDomainConflict` default-yes behavior).
-        if cred_universe.is_some() || configured_universe != effective_universe {
+        // Set active account (and update core/universe_domain only on conflict,
+        // matching upstream `HandleUniverseDomainConflict`: if current == new: return).
+        if configured_universe != effective_universe {
             ctx.config
                 .set_property("core", "universe_domain", &effective_universe)?;
         }
@@ -2035,13 +2035,22 @@ impl AuthManager {
         active_universe: &str,
     ) -> Result<Vec<AccountEntry>> {
         // Also include GCE metadata service accounts when running on GCE (or mock GCE metadata)
-        // and `core/check_gce_metadata` is enabled.
-        if ctx.config.check_gce_metadata_enabled(&ctx.flags)
+        // and `core/check_gce_metadata` is enabled (strictly validated like upstream `GetBool`).
+        if ctx
+            .config
+            .check_gce_metadata_enabled_strict(&ctx.flags, &ctx.command_dot_path)?
             && let Some(sa_list) = gcloud_core::config::query_gce_metadata(
                 &ctx.config.config_dir,
                 "/computeMetadata/v1/instance/service-accounts/",
             )
         {
+            let gce_univ = gcloud_core::config::query_gce_metadata(
+                &ctx.config.config_dir,
+                "/computeMetadata/v1/universe/universe-domain",
+            )
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "googleapis.com".to_string());
             let mut gce_accts: Vec<String> = Vec::new();
             for line in sa_list.lines() {
                 let name = line.trim().trim_end_matches('/');
@@ -2065,11 +2074,17 @@ impl AuthManager {
             {
                 gce_accts.push(def_email);
             }
+            let gce_univ_opt = if gce_univ == "googleapis.com" {
+                None
+            } else {
+                Some(gce_univ.clone())
+            };
             for ga in gce_accts {
-                if !raw_entries.iter().any(|(a, u)| {
-                    a == &ga && u.as_deref().unwrap_or("googleapis.com") == "googleapis.com"
-                }) {
-                    raw_entries.push((ga, None));
+                if !raw_entries
+                    .iter()
+                    .any(|(a, u)| a == &ga && u.as_deref().unwrap_or("googleapis.com") == gce_univ)
+                {
+                    raw_entries.push((ga, gce_univ_opt.clone()));
                 }
             }
         }
@@ -2739,7 +2754,17 @@ impl AuthManager {
                         "Executable returned unsuccessful response: code: {code}, message: {msg}."
                     )));
                 }
-                let exp_opt = out_json.get("expiration_time").and_then(|v| v.as_f64());
+                let exp_opt: Option<f64> = match out_json.get("expiration_time") {
+                    Some(exp_val) if !exp_val.is_null() => {
+                        let Some(exp) = exp_val.as_f64() else {
+                            return Err(ExecParseErr::Fatal(
+                                "The expiration_time field in the executable response must be a numeric timestamp.".into(),
+                            ));
+                        };
+                        Some(exp)
+                    }
+                    _ => None,
+                };
                 if let Some(exp) = exp_opt
                     && exp <= (Utc::now().timestamp_millis() as f64 / 1000.0)
                 {

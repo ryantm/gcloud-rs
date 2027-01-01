@@ -193,6 +193,7 @@ pub fn dispatch_container(
     sub: &[&str],
     args: &ParsedCmdArgs,
 ) -> Result<Option<CommandOutput>> {
+    let api_ver = crate::api_version_for_track(ctx, "v1", "v1beta1", "v1alpha1");
     match sub {
         ["clusters", "list"] => {
             crate::reject_mutex_flags(
@@ -217,7 +218,7 @@ pub fn dispatch_container(
                 ctx,
                 "container",
                 CONTAINER_V1,
-                &format!("v1/projects/{project}/locations/{loc}/clusters"),
+                &format!("{api_ver}/projects/{project}/locations/{loc}/clusters"),
                 &[("alt", "json")],
             )?;
             let mut items = val
@@ -301,7 +302,7 @@ pub fn dispatch_container(
                 ctx,
                 "container",
                 CONTAINER_V1,
-                &format!("v1/projects/{project}/locations/{loc}/clusters/{name}"),
+                &format!("{api_ver}/projects/{project}/locations/{loc}/clusters/{name}"),
                 &[("alt", "json")],
             )?;
             let opts = make_display_options(ctx, "yaml");
@@ -337,7 +338,7 @@ pub fn dispatch_container(
                 ctx,
                 "container",
                 CONTAINER_V1,
-                &format!("v1/projects/{project}/locations/{loc}/clusters/{name}"),
+                &format!("{api_ver}/projects/{project}/locations/{loc}/clusters/{name}"),
                 &[("alt", "json")],
             )?;
             let use_dns_endpoint = args.bool_flag("dns-endpoint");
@@ -1148,6 +1149,7 @@ pub fn dispatch_secrets(
     sub: &[&str],
     args: &ParsedCmdArgs,
 ) -> Result<Option<CommandOutput>> {
+    let api_ver = crate::api_version_for_track(ctx, "v1", "v1beta2", "v1beta2");
     match sub {
         ["list"] => {
             let project = ctx.require_project()?;
@@ -1167,18 +1169,18 @@ pub fn dispatch_secrets(
                         })?;
                     (
                         format!("https://secretmanager.{loc}.rep.googleapis.com/"),
-                        format!("v1/projects/{project}/locations/{loc}/secrets"),
+                        format!("{api_ver}/projects/{project}/locations/{loc}/secrets"),
                     )
                 } else {
                     (
                         SECRETS_V1.to_string(),
-                        format!("v1/projects/{project}/locations/global/secrets"),
+                        format!("{api_ver}/projects/{project}/locations/global/secrets"),
                     )
                 }
             } else {
                 (
                     SECRETS_V1.to_string(),
-                    format!("v1/projects/{project}/secrets"),
+                    format!("{api_ver}/projects/{project}/secrets"),
                 )
             };
             let items = api_list_paginated(
@@ -1211,7 +1213,7 @@ pub fn dispatch_secrets(
                 ctx,
                 "secretmanager",
                 &base_url,
-                &format!("v1/{secret_path}"),
+                &format!("{api_ver}/{secret_path}"),
                 &[("alt", "json")],
             )?;
             let opts = make_display_options(ctx, "yaml");
@@ -1229,7 +1231,7 @@ pub fn dispatch_secrets(
                 ctx,
                 "secretmanager",
                 &base_url,
-                &format!("v1/{secret_path}/versions"),
+                &format!("{api_ver}/{secret_path}/versions"),
                 &[("alt", "json"), ("pageSize", "0")],
                 "versions",
                 "pageToken",
@@ -1260,7 +1262,7 @@ pub fn dispatch_secrets(
                     gcloud_http::validate_path_segment(parts[1], "project")?;
                     crate::validate_resource_id(parts[3], "secret")?;
                     crate::validate_resource_id(parts[5], "VERSION")?;
-                    format!("v1/{ver}:access")
+                    format!("{api_ver}/{ver}:access")
                 } else if parts.len() == 8
                     && parts[0] == "projects"
                     && parts[2] == "locations"
@@ -1276,7 +1278,7 @@ pub fn dispatch_secrets(
                     }
                     crate::validate_resource_id(parts[5], "secret")?;
                     crate::validate_resource_id(parts[7], "VERSION")?;
-                    format!("v1/{ver}:access")
+                    format!("{api_ver}/{ver}:access")
                 } else {
                     return Err(GcloudError::InvalidArgument {
                         command: ctx.command_dot_path.clone(),
@@ -1338,7 +1340,7 @@ pub fn dispatch_secrets(
                         format!("projects/{project}/secrets/{secret}")
                     }
                 };
-                format!("v1/{secret_path}/versions/{ver}:access")
+                format!("{api_ver}/{secret_path}/versions/{ver}:access")
             };
             let secrets_base = if let Some(ref loc) = regional_loc {
                 format!("https://secretmanager.{loc}.rep.googleapis.com/")
@@ -1647,17 +1649,53 @@ pub fn dispatch_logging(
             Ok(Some(CommandOutput::ok(format_list(items, &opts))))
         }
         ["sinks", "list"] => {
-            let project = ctx.require_project()?;
-            gcloud_http::validate_path_segment(&project, "project")?;
-            let items = api_list_paginated(
+            crate::reject_mutex_flags(
+                ctx,
+                &[
+                    ("--organization", args.flag("organization").is_some()),
+                    ("--folder", args.flag("folder").is_some()),
+                    ("--billing-account", args.flag("billing-account").is_some()),
+                ],
+            )?;
+            let parent = if let Some(org) = args.flag("organization") {
+                gcloud_http::validate_path_segment(org, "--organization")?;
+                format!("organizations/{org}")
+            } else if let Some(folder) = args.flag("folder") {
+                gcloud_http::validate_path_segment(folder, "--folder")?;
+                format!("folders/{folder}")
+            } else if let Some(ba) = args.flag("billing-account") {
+                gcloud_http::validate_path_segment(ba, "--billing-account")?;
+                format!("billingAccounts/{ba}")
+            } else {
+                let project = ctx.require_project()?;
+                gcloud_http::validate_path_segment(&project, "project")?;
+                format!("projects/{project}")
+            };
+            let mut q = vec![("alt", "json")];
+            if let Some(sf) = args.flag("sink-filter").filter(|s| !s.is_empty()) {
+                q.push(("filter", sf));
+            }
+            let mut items = api_list_paginated(
                 ctx,
                 "logging",
                 LOGGING_V2,
-                &format!("v2/projects/{project}/sinks"),
-                &[("alt", "json")],
+                &format!("v2/{parent}/sinks"),
+                &q,
                 "sinks",
                 "pageToken",
             )?;
+            // Upstream `surface/logging/sinks/list.py:70-71`: default missing/empty `filter` to `"(empty filter)"`.
+            for item in &mut items {
+                if let Some(obj) = item.as_object_mut() {
+                    let is_empty_filter = obj
+                        .get("filter")
+                        .and_then(|v| v.as_str())
+                        .is_none_or(|s| s.is_empty());
+                    if is_empty_filter {
+                        obj.insert("filter".into(), json!("(empty filter)"));
+                    }
+                }
+            }
             let opts = make_display_options(ctx, "table(name, destination, filter)");
             Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
@@ -1670,6 +1708,7 @@ pub fn dispatch_dns(
     sub: &[&str],
     args: &ParsedCmdArgs,
 ) -> Result<Option<CommandOutput>> {
+    let dns_ver = crate::api_version_for_track(ctx, "dns/v1", "dns/v1beta2", "dns/v1beta2");
     match sub {
         ["managed-zones", "list"] => {
             let project = ctx.require_project()?;
@@ -1678,7 +1717,7 @@ pub fn dispatch_dns(
                 ctx,
                 "dns",
                 DNS_V1,
-                &format!("dns/v1/projects/{project}/managedZones"),
+                &format!("{dns_ver}/projects/{project}/managedZones"),
                 &[("alt", "json"), ("maxResults", "100")],
                 "managedZones",
                 "pageToken",
@@ -1695,7 +1734,7 @@ pub fn dispatch_dns(
                 ctx,
                 "dns",
                 DNS_V1,
-                &format!("dns/v1/projects/{project}/managedZones/{zone}"),
+                &format!("{dns_ver}/projects/{project}/managedZones/{zone}"),
                 &[("alt", "json")],
             )?;
             let opts = make_display_options(ctx, "yaml");
@@ -1738,7 +1777,7 @@ pub fn dispatch_dns(
                 ctx,
                 "dns",
                 DNS_V1,
-                &format!("dns/v1/projects/{project}/managedZones/{zone}/rrsets"),
+                &format!("{dns_ver}/projects/{project}/managedZones/{zone}/rrsets"),
                 &q,
                 "rrsets",
                 "pageToken",

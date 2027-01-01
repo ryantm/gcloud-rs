@@ -46,7 +46,9 @@ pub fn run_git_credential(args: &[String]) -> i32 {
         if line.bytes().all(|b| b == b' ') {
             continue;
         }
-        let Some((k, v)) = line.split_once('=') else {
+        // Upstream `git_helper.py:52`: `_KEYVAL_RE = re.compile(r'(.+)=(.*)')` is greedy on key,
+        // so it splits on the LAST `=` (`rsplit_once('=')`).
+        let Some((k, v)) = line.rsplit_once('=') else {
             eprintln!("ERROR: (gcloud.auth.git-helper) Invalid input line format: [{line}].");
             return 1;
         };
@@ -64,19 +66,19 @@ pub fn run_git_credential(args: &[String]) -> i32 {
         }
     }
     let Some(proto) = protocol.as_deref() else {
-        eprintln!("ERROR: (gcloud.auth.git-helper) Required key [protocol] missing.");
+        eprintln!("ERROR: (gcloud.auth.git-helper) Required key \"protocol\" missing.");
+        return 1;
+    };
+    // Upstream `git_helper.py:254-280`: validate missing `protocol`, then missing `host`,
+    // then `protocol != 'https'`.
+    let Some(raw_host) = host.as_deref() else {
+        eprintln!("ERROR: (gcloud.auth.git-helper) Required key \"host\" missing.");
         return 1;
     };
     if proto != "https" {
         eprintln!("ERROR: (gcloud.auth.git-helper) Invalid protocol [{proto}].");
         return 1;
     }
-    // Upstream `git_helper.py`: check `'host' not in info` (empty `host=` proceeds to
-    // `_ValidateHost("")`, which exits 0 with `--ignore-unknown` and 1 with `--no-ignore-unknown`).
-    let Some(raw_host) = host.as_deref() else {
-        eprintln!("ERROR: (gcloud.auth.git-helper) Required key [host] missing.");
-        return 1;
-    };
     if raw_host.is_empty() {
         if !ignore_unknown {
             eprintln!("ERROR: (gcloud.auth.git-helper) Unknown host [].");

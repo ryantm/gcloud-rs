@@ -179,7 +179,6 @@ pub fn validate_filter(expr: &str) -> Result<(), String> {
                 let mut j = start;
                 let mut depth = 1usize;
                 let mut prev_ended_comma = false;
-                let mut any_word = false;
                 while j < raw_tokens.len() && depth > 0 {
                     if raw_tokens[j] == Token::LParen {
                         depth += 1;
@@ -192,7 +191,6 @@ pub fn validate_filter(expr: &str) -> Result<(), String> {
                         if depth == 0 {
                             break;
                         }
-                        any_word = true;
                         prev_ended_comma = false;
                         j += 1;
                         continue;
@@ -235,8 +233,10 @@ pub fn validate_filter(expr: &str) -> Result<(), String> {
                         }
                         parts.push(cur);
                         if parts.len() > 1 {
-                            // Leading comma with nothing before it, or double comma
-                            if parts[0].trim().is_empty() && (!any_word || prev_ended_comma) {
+                            // Upstream `Lexer.Args(separators=' \t\n,')`: any token starting with
+                            // an unquoted comma after whitespace (or double comma) has an empty
+                            // leading argument and raises `ExpressionSyntaxError("Argument expected")`.
+                            if parts[0].trim().is_empty() {
                                 return Err(format!("Argument expected in filter [{trimmed}]."));
                             }
                             for p in &parts[1..parts.len() - 1] {
@@ -247,12 +247,8 @@ pub fn validate_filter(expr: &str) -> Result<(), String> {
                                 }
                             }
                             prev_ended_comma = parts.last().is_some_and(|p| p.trim().is_empty());
-                            if parts.iter().any(|p| !p.trim().is_empty()) {
-                                any_word = true;
-                            }
                         } else {
                             prev_ended_comma = false;
-                            any_word = true;
                         }
                     }
                     j += 1;
@@ -729,12 +725,21 @@ fn merge_spaced_operators(tokens: Vec<Token>) -> Vec<Token> {
 }
 
 /// True when `tok` starts with a valid binary comparison operator immediately followed by a
-/// non-empty RHS (e.g. `=val`, `!=val`, `:val`, `~^foo`, `>=5`), excluding malformed double ops (`==`, `<<`, `>>`, `<>`, `::`, `~~`).
+/// non-empty RHS (e.g. `=val`, `!=val`, `:val`, `~^foo`, `>=5`), rejecting any malformed 2-char
+/// operator combination where both bytes are in `:=!<>~` except `!=`, `!~`, `<=`, `>=`.
 fn starts_with_valid_op_and_rhs(tok: &str) -> bool {
-    for bad in ["==", "<<", ">>", "<>", "~~", "::", "!==", "<==", ">=="] {
-        if tok.starts_with(bad) {
+    let bytes = tok.as_bytes();
+    let is_op_byte = |b: u8| matches!(b, b':' | b'=' | b'!' | b'<' | b'>' | b'~');
+    if bytes.len() >= 2 && is_op_byte(bytes[0]) && is_op_byte(bytes[1]) {
+        let pair = &tok[..2];
+        if !matches!(pair, "!=" | "!~" | "<=" | ">=") {
             return false;
         }
+        // Reject 3-char malformed operator like `!==`, `<==`, `>==`
+        if bytes.len() >= 3 && is_op_byte(bytes[2]) {
+            return false;
+        }
+        return bytes.len() > 2;
     }
     for op in ["!=", "<=", ">=", "!~", "=", ":", "~", "<", ">"] {
         if let Some(rest) = tok.strip_prefix(op) {
@@ -1181,7 +1186,7 @@ fn eval_comparison(res: &Value, path: &str, op: &str, rhs: &str) -> bool {
         false
     };
     let matches_has_with_scope = |v: &Value| -> bool {
-        if value_matches_has(v, rhs) {
+        if value_matches_has_opts(v, rhs, allow_dt_norm) {
             return true;
         }
         if match_uri_basename
@@ -1189,7 +1194,7 @@ fn eval_comparison(res: &Value, path: &str, op: &str, rhs: &str) -> bool {
             && s.contains('/')
             && let Some(base) = s.rsplit('/').next()
         {
-            return value_matches_has(&Value::String(base.to_string()), rhs);
+            return value_matches_has_opts(&Value::String(base.to_string()), rhs, allow_dt_norm);
         }
         false
     };
@@ -1273,6 +1278,10 @@ fn format_py_numeric_for_has(f: f64) -> String {
 }
 
 fn value_matches_has(val: &Value, rhs: &str) -> bool {
+    value_matches_has_opts(val, rhs, true)
+}
+
+fn value_matches_has_opts(val: &Value, rhs: &str, allow_dt_norm: bool) -> bool {
     match val {
         Value::Null => {
             if rhs.is_empty() {
@@ -1298,7 +1307,7 @@ fn value_matches_has(val: &Value, rhs: &str) -> bool {
                             let r = crate::py_str_value(v);
                             str_matches_has(&r, rhs)
                         }
-                        _ => value_matches_has(v, rhs),
+                        _ => value_matches_has_opts(v, rhs, allow_dt_norm),
                     }
                 })
             }
@@ -1307,7 +1316,8 @@ fn value_matches_has(val: &Value, rhs: &str) -> bool {
             if rhs == "*" {
                 !arr.is_empty()
             } else {
-                arr.iter().any(|item| value_matches_has(item, rhs))
+                arr.iter()
+                    .any(|item| value_matches_has_opts(item, rhs, allow_dt_norm))
             }
         }
         _ => {
@@ -1319,6 +1329,16 @@ fn value_matches_has(val: &Value, rhs: &str) -> bool {
                 return stripped.chars().any(|c| c != '\n');
             }
             if !rhs.contains('*') {
+                // Upstream `resource_expr.py:135-141, 520-531`: normalize ISO datetimes on HAS too.
+                if allow_dt_norm
+                    && let Value::String(s) = val
+                    && let (Some(a), Some(b)) = (
+                        parse_filter_resource_datetime(s),
+                        parse_filter_datetime(rhs),
+                    )
+                {
+                    return a == b;
+                }
                 // Upstream `resource_expr.py:115-126, 581-588`: when RHS is a non-boolean numeric
                 // operand and `val` parses numerically, HAS matches against the canonicalized
                 // number (trailing `.0*` stripped) WITHOUT falling back to raw `"5.0"` / `"05"`.

@@ -515,6 +515,12 @@ pub static NATIVE_CMD_META: &[NativeCmdMeta] = &[
         ],
     },
     NativeCmdMeta {
+        path: "cheat-sheet",
+        max_positionals: Some(0),
+        list_flags: 0,
+        flags: &[],
+    },
+    NativeCmdMeta {
         path: "components install",
         max_positionals: None,
         list_flags: 0,
@@ -567,10 +573,28 @@ pub static NATIVE_CMD_META: &[NativeCmdMeta] = &[
         flags: &[],
     },
     NativeCmdMeta {
+        path: "components repositories add",
+        max_positionals: None,
+        list_flags: 0,
+        flags: &[],
+    },
+    NativeCmdMeta {
         path: "components repositories list",
         max_positionals: Some(0),
         list_flags: 25,
         flags: &[],
+    },
+    NativeCmdMeta {
+        path: "components repositories remove",
+        max_positionals: None,
+        list_flags: 0,
+        flags: &[NativeFlagSpec {
+            name: "all",
+            tracks: 1,
+            is_bool: true,
+            negatable: true,
+            choices: &[],
+        }],
     },
     NativeCmdMeta {
         path: "components update",

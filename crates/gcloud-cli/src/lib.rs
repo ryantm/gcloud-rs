@@ -171,6 +171,15 @@ fn validate_global_flags(
             args: meta.unknown_short_flags.join(" "),
         });
     }
+    // R27-S2-15: Upstream `StoreProperty(properties.VALUES.core.project)` validates non-empty
+    // `--project` values at startup before executing any command (empty `--project=` is allowed
+    // through startup and validated later by `config list` Epilog / commands requiring a project).
+    if let Some(ref proj) = global.project
+        && !proj.is_empty()
+    {
+        let store = gcloud_core::ConfigStore::open(global.configuration.as_deref());
+        store.validate_property_value("core", "project", proj, "gcloud")?;
+    }
     if global.version && cmd_leaf.is_some() {
         return Err(GcloudError::UnrecognizedArguments {
             command: dot_path.to_string(),
@@ -397,8 +406,12 @@ fn execute_parsed(
             });
         }
         // Bare `gcloud --version` (or `gcloud --version beta` / `-v alpha`) short-circuits in
-        // Python gcloud before track/flag validation.
-        let ctx = RuntimeContext::new(global_flags, "gcloud.version".into());
+        // Python gcloud (`FunctionExitAction`) before track/flag validation and ignores `--format`.
+        let mut ver_flags = global_flags;
+        ver_flags.format = None;
+        ver_flags.filter = None;
+        ver_flags.flatten.clear();
+        let ctx = RuntimeContext::new(ver_flags, "gcloud.version".into());
         return gcloud_commands::meta::cmd_version(&ctx);
     }
 
@@ -649,6 +662,9 @@ fn execute_parsed(
             &ctx.flags,
         ));
         gcloud_format::set_active_flag_symbols(build_flag_symbols(&global_flags, &full_args));
+        if token_refs[..native_len] == ["cheat-sheet"] {
+            return Ok(render_help(&["cheat-sheet".to_string()], track));
+        }
         match dispatch_native(&ctx, &token_refs[..native_len], &full_args) {
             Ok(Some(out)) => {
                 if let Some((is_fatal, msg)) = gcloud_format::take_transform_error() {
@@ -973,6 +989,7 @@ fn match_native_prefix(tokens: &[&str], track: ReleaseTrack) -> Option<(usize, S
     const NATIVE_PATHS: &[&[&str]] = &[
         &["version"],
         &["info"],
+        &["cheat-sheet"],
         &["topic", "formats"],
         &["topic", "filters"],
         &["topic", "projections"],
@@ -999,7 +1016,9 @@ fn match_native_prefix(tokens: &[&str], track: ReleaseTrack) -> Option<(usize, S
         &["auth", "activate-service-account"],
         &["auth", "configure-docker"],
         &["auth", "revoke"],
+        &["components", "repositories", "add"],
         &["components", "repositories", "list"],
+        &["components", "repositories", "remove"],
         &["components", "install-links"],
         &["components", "list"],
         &["components", "install"],
@@ -1925,6 +1944,9 @@ fn lookup_non_storage_short_flag(
             Some(("force", true))
         }
         ("run", 'd') if accepts_flag("debug") => Some(("debug", true)),
+        (_, 'v') if lookup_declarative_flag_is_bool(cmd, track, "version") == Some(false) => {
+            Some(("version", false))
+        }
         _ => None,
     }
 }
@@ -1969,8 +1991,8 @@ fn prescan_cmd_tokens(args: &[String]) -> Vec<String> {
                                 | "credential-file-override"
                                 | "authority-selector"
                                 | "authorization-token-file"
-                        ) || is_known_value_flag(rest)
-                            || is_group_level_value_flag(&out, rest)
+                        ) || (!out.is_empty()
+                            && (is_known_value_flag(rest) || is_group_level_value_flag(&out, rest)))
                     }
                 };
                 if takes_val {
@@ -2354,15 +2376,8 @@ fn parse_argv(
                 }
                 "version"
                     if inline_val.is_some()
-                        && lookup_declarative_flag_is_bool(
-                            if cmd_tokens.is_empty() {
-                                &prescanned
-                            } else {
-                                &cmd_tokens
-                            },
-                            track,
-                            "version",
-                        ) != Some(false) =>
+                        && cmd_tokens.is_empty()
+                        && track == ReleaseTrack::Ga =>
                 {
                     let v = inline_val.unwrap();
                     return Err(GcloudError::InvalidArgument {
@@ -2372,16 +2387,32 @@ fn parse_argv(
                     });
                 }
                 "uri"
-                    if inline_val.is_some()
-                        && lookup_declarative_flag_is_bool(
-                            if cmd_tokens.is_empty() {
-                                &prescanned
+                    if inline_val.is_some() && {
+                        let eff_ref = if cmd_tokens.is_empty() {
+                            &prescanned
+                        } else {
+                            &cmd_tokens
+                        };
+                        if eff_ref.is_empty()
+                            || lookup_declarative_flag_is_bool(eff_ref, track, "uri") == Some(false)
+                        {
+                            false
+                        } else {
+                            let ga_dot = format!("gcloud.{}", eff_ref.join("."));
+                            if let Some(nm) = native_cli_meta::lookup_native_meta_by_dot(&ga_dot) {
+                                (nm.list_flags & native_cli_meta::LF_URI) != 0
                             } else {
-                                &cmd_tokens
-                            },
-                            track,
-                            "uri",
-                        ) != Some(false) =>
+                                let reg = get_registry();
+                                reg.get_command(&eff_ref.join(" "))
+                                    .and_then(|c| c.declarative)
+                                    .is_some_and(|s| {
+                                        !s.disable_paging_flags
+                                            && s.is_list
+                                            && s.response_id_field.is_some()
+                                    })
+                            }
+                        }
+                    } =>
                 {
                     let v = inline_val.unwrap();
                     return Err(GcloudError::InvalidArgument {
@@ -2409,6 +2440,36 @@ fn parse_argv(
                         lookup_declarative_flag_is_bool(&prescanned, track, name)
                     };
                     let known_cmd_bool = native_is_bool.or(decl_is_bool);
+                    let has_validated_schema = !eff_cmd_ref.is_empty() && {
+                        let ga_dot = format!("gcloud.{}", eff_cmd_ref.join("."));
+                        native_cli_meta::lookup_native_meta_by_dot(&ga_dot).is_some()
+                            || get_registry()
+                                .get_command(&eff_cmd_ref.join(" "))
+                                .is_some_and(|c| {
+                                    c.kind == gcloud_registry::CommandKind::DeclarativeYaml
+                                        || c.declarative
+                                            .as_ref()
+                                            .is_some_and(|d| d.tree_flags_validated)
+                                })
+                    };
+                    let next_is_structural = i + 1 < args.len() && {
+                        let nxt = &args[i + 1];
+                        if cmd_tokens.is_empty()
+                            || matches!(
+                                nxt.as_str(),
+                                "alpha" | "beta" | "preview" | "help" | "topic"
+                            )
+                        {
+                            true
+                        } else {
+                            let reg = get_registry();
+                            let prefix = cmd_tokens.join(" ");
+                            reg.get_group(&prefix).is_some_and(|g| {
+                                g.subgroups.iter().any(|s| s == nxt)
+                                    || g.subcommands.iter().any(|s| s == nxt)
+                            })
+                        }
+                    };
                     let is_bool = match known_cmd_bool {
                         Some(b) => b,
                         None => is_known_bool_flag(name),
@@ -2424,9 +2485,12 @@ fn parse_argv(
                         v
                     } else if is_bool {
                         "true".to_string()
-                    } else if decl_is_bool == Some(false)
-                        || is_known_value_flag(name)
+                    } else if known_cmd_bool == Some(false)
                         || is_group_level_value_flag(&cmd_tokens, name)
+                        || (!cmd_tokens.is_empty()
+                            && !has_validated_schema
+                            && !next_is_structural
+                            && is_known_value_flag(name))
                     {
                         if i + 1 < args.len() && is_flag_value_token(&args[i + 1]) {
                             i += 1;
@@ -2439,25 +2503,8 @@ fn parse_argv(
                             });
                         }
                     } else {
-                        let next_is_structural = i + 1 < args.len() && {
-                            let nxt = &args[i + 1];
-                            if cmd_tokens.is_empty()
-                                || matches!(
-                                    nxt.as_str(),
-                                    "alpha" | "beta" | "preview" | "help" | "topic"
-                                )
-                            {
-                                true
-                            } else {
-                                let reg = get_registry();
-                                let prefix = cmd_tokens.join(" ");
-                                reg.get_group(&prefix).is_some_and(|g| {
-                                    g.subgroups.iter().any(|s| s == nxt)
-                                        || g.subcommands.iter().any(|s| s == nxt)
-                                })
-                            }
-                        };
                         if !next_is_structural
+                            && !has_validated_schema
                             && i + 1 < args.len()
                             && is_flag_value_token(&args[i + 1])
                         {
@@ -4226,9 +4273,14 @@ fn render_short_help(cmd_tokens: &[String], track: ReleaseTrack) -> CommandOutpu
                 if tok.contains("--") {
                     let is_required_flag =
                         !hit_opt_flag_section && !tok.starts_with('[') && !tok.contains('(');
+                    let is_required_concept_group =
+                        !hit_opt_flag_section && tok.starts_with('(') && tok.ends_with(')');
                     if is_required_flag {
                         req_tokens.push(tok.trim_end_matches(',').to_string());
                     } else {
+                        if is_required_concept_group {
+                            req_tokens.push(tok.to_string());
+                        }
                         for sub in tok.split_whitespace() {
                             let clean = sub
                                 .trim_matches(|c| matches!(c, '[' | ']' | '(' | ')' | ',' | ':'));
@@ -4350,7 +4402,10 @@ fn render_short_help(cmd_tokens: &[String], track: ReleaseTrack) -> CommandOutpu
                 }
             }
         }
-        if spec.async_collection.is_some() || spec.track_async_collections.contains_key(&track) {
+        if spec.command_type.as_deref() != Some("WAIT")
+            && (spec.async_collection.is_some()
+                || spec.track_async_collections.contains_key(&track))
+        {
             opt_flags.insert("--async".to_string());
         }
         if spec.is_list && !spec.disable_paging_flags {
@@ -4544,8 +4599,9 @@ fn render_help(cmd_tokens: &[String], track: ReleaseTrack) -> CommandOutput {
                         p.arg_name.to_uppercase().replace('-', "_")
                     ));
                 }
-                if spec.async_collection.is_some()
-                    || spec.track_async_collections.contains_key(&track)
+                if spec.command_type.as_deref() != Some("WAIT")
+                    && (spec.async_collection.is_some()
+                        || spec.track_async_collections.contains_key(&track))
                 {
                     out.push_str(" [--async]");
                 }
@@ -4595,8 +4651,9 @@ fn render_help(cmd_tokens: &[String], track: ReleaseTrack) -> CommandOutput {
                     out.push('\n');
                 }
             }
-            let has_async = spec.async_collection.is_some()
-                || spec.track_async_collections.contains_key(&track);
+            let has_async = spec.command_type.as_deref() != Some("WAIT")
+                && (spec.async_collection.is_some()
+                    || spec.track_async_collections.contains_key(&track));
             if !flag_params.is_empty() || has_async {
                 out.push_str("FLAGS\n");
                 if has_async {

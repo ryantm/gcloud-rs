@@ -699,6 +699,42 @@ pub fn api_list_paginated_eager(
     )
 }
 
+/// Select the API version string for a native command based on the active release track
+/// (`gcloud.alpha.*` / `gcloud.beta.*` / GA).
+pub fn api_version_for_track<'a>(
+    ctx: &RuntimeContext,
+    ga: &'a str,
+    beta: &'a str,
+    alpha: &'a str,
+) -> &'a str {
+    if ctx.command_dot_path.starts_with("gcloud.alpha.") {
+        alpha
+    } else if ctx.command_dot_path.starts_with("gcloud.beta.") {
+        beta
+    } else {
+        ga
+    }
+}
+
+/// Extract the leading API version prefix from a relative path (e.g. `"v1/projects/..."` -> `"v1"`,
+/// `"dns/v1beta2/projects/..."` -> `"dns/v1beta2"`).
+fn extract_api_version_prefix(path: &str) -> Option<&str> {
+    let trimmed = path.trim_start_matches('/');
+    let mut end = 0usize;
+    for seg in trimmed.split('/') {
+        let next_end = if end == 0 {
+            seg.len()
+        } else {
+            end + 1 + seg.len()
+        };
+        if seg.starts_with('v') && seg.len() >= 2 && seg.as_bytes()[1].is_ascii_digit() {
+            return Some(&trimmed[..next_end]);
+        }
+        end = next_end;
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 fn api_list_paginated_inner(
     ctx: &RuntimeContext,
@@ -764,7 +800,7 @@ fn api_list_paginated_inner(
         let qs = build_query_string(&q);
         let joined = join_api_url(&base, path);
         let url = if qs.is_empty() {
-            joined
+            joined.clone()
         } else {
             format!("{joined}?{qs}")
         };
@@ -782,7 +818,37 @@ fn api_list_paginated_inner(
         }
         let json = resp.json()?;
         if let Some(arr) = json.get(items_field).and_then(|v| v.as_array()) {
-            all_items.extend(arr.iter().cloned());
+            let ver_pfx = ctx
+                .flags
+                .uri
+                .then(|| extract_api_version_prefix(path))
+                .flatten();
+            let base_slash = if base.ends_with('/') {
+                base.clone()
+            } else {
+                format!("{base}/")
+            };
+            for item in arr {
+                let mut cloned = item.clone();
+                if ctx.flags.uri
+                    && let Some(obj) = cloned.as_object_mut()
+                    && !obj.contains_key("uri")
+                    && !obj.contains_key("selfLink")
+                    && let Some(name_str) = obj.get("name").and_then(|v| v.as_str())
+                    && !name_str.is_empty()
+                    && name_str.contains('/')
+                    && !name_str.starts_with("http://")
+                    && !name_str.starts_with("https://")
+                {
+                    let synth_uri = if let Some(vp) = ver_pfx {
+                        format!("{base_slash}{vp}/{}", name_str.trim_start_matches('/'))
+                    } else {
+                        format!("{base_slash}{}", name_str.trim_start_matches('/'))
+                    };
+                    obj.insert("uri".into(), Value::String(synth_uri));
+                }
+                all_items.push(cloned);
+            }
         }
         // Match Python `list_pager.YieldFromList(..., limit=args.limit)`: stop paginating once
         // `limit` items are collected (even with `--sort-by`, since Python sorts the yielded page).

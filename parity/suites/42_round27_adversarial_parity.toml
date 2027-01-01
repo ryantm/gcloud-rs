@@ -1,0 +1,153 @@
+suite = "round27_adversarial_parity"
+
+# Slice 1: Core / Auth / HTTP
+[[cases]]
+name = "r27_s1_check_gce_metadata_bogus_rejected"
+args = ["config", "list"]
+extra_env = { CLOUDSDK_CORE_CHECK_GCE_METADATA = "bogus" }
+check_stderr = false
+
+[[cases]]
+name = "r27_s1_check_gce_metadata_padded_rejected"
+args = ["config", "list"]
+extra_env = { CLOUDSDK_CORE_CHECK_GCE_METADATA = " false " }
+check_stderr = false
+
+[[cases]]
+name = "r27_s1_choice_property_error_exact"
+args = ["config", "set", "proxy/type", "bogus"]
+
+# Slice 2: CLI / Declarative / SDK Compiler
+[[cases]]
+name = "r27_s2_vector_search_wait_short_help_no_async"
+args = ["vector-search", "operations", "wait", "-h"]
+
+[[cases]]
+name = "r27_s2_vector_search_wait_rejects_operation_flag"
+args = ["vector-search", "operations", "wait", "--operation=op1", "--location=us-central1", "--project=p1"]
+check_stderr = false
+
+[[cases]]
+name = "r27_s2_arg_object_map_accepts_key_only_rejects_upper_label"
+args = ["beta", "workspace-key-access", "endpoints", "update", "ep1", "--location=us-central1", "--project=p1", "--update-labels=UPPER=1"]
+check_stderr = false
+
+[[cases]]
+name = "r27_s2_workflows_deploy_rejects_upper_label"
+args = ["workflows", "deploy", "wf1", "--location=us-central1", "--project=p1", "--labels=UPPER=1"]
+check_stderr = false
+
+[[cases]]
+name = "r27_s2_generic_non_message_repeated_rejects_page_size"
+args = ["agent-identity", "auth-providers", "query", "--location=global", "--page-size=5"]
+check_stderr = false
+
+[[cases]]
+name = "r27_s2_global_project_invalid_rejected_at_startup"
+args = ["--project=-foo", "version"]
+check_stderr = false
+
+[[cases]]
+name = "r27_s2_global_version_ignores_format_json"
+args = ["--format=json", "--version"]
+
+[[cases]]
+name = "r27_s2_unknown_flag_before_group_not_swallowed"
+args = ["--zone", "config", "list"]
+check_stderr = false
+
+[[cases]]
+name = "r27_s2_unknown_flag_after_config_list_unrecognized"
+args = ["config", "list", "--zone"]
+check_stderr = false
+
+[[cases]]
+name = "r27_s2_config_list_uri_eq_unrecognized"
+args = ["config", "list", "--uri=1"]
+check_stderr = false
+
+# Slice 3: Format / Filter / Local Commands
+[[cases]]
+name = "r27_s3_filter_utf8_quoted_value"
+args = ["config", "configurations", "list", "--format=value(name)", "--filter=name=\"café\""]
+
+[[cases]]
+name = "r27_s3_filter_spaced_malformed_op_rejected"
+args = ["config", "configurations", "list", "--format=value(name)", "--filter=name =:foo"]
+check_stderr = false
+
+[[cases]]
+name = "r27_s3_filter_spaced_lt_tilde_rejected"
+args = ["config", "configurations", "list", "--format=value(name)", "--filter=name <~foo"]
+check_stderr = false
+
+[[cases]]
+name = "r27_s3_filter_in_list_space_before_comma_rejected"
+args = ["config", "configurations", "list", "--format=value(name)", "--filter=name=(default ,other)"]
+check_stderr = false
+
+[[cases]]
+name = "r27_s3_slice_second_positional_undefined"
+args = ["config", "configurations", "list", "--format=value(name.slice(10:20, \"NONE\"))"]
+
+[[cases]]
+name = "r27_s3_enum_kwarg_accepted"
+args = ["config", "configurations", "list", "--format=value(name.enum(enums=foo))"]
+
+[[cases]]
+name = "r27_s3_color_arbitrary_kwarg_accepted"
+args = ["config", "configurations", "list", "--format=value(name.color(cyan=default))"]
+
+[[cases]]
+name = "r27_s3_float_p_minus_1_threshold"
+args = ["config", "configurations", "list", "--format=value(name.sub('default','123456.789').float())"]
+
+[[cases]]
+name = "r27_s3_duration_no_carry_24h"
+args = ["config", "configurations", "list", "--format=value(name.sub('default','85200').duration(parts=1))"]
+
+[[cases]]
+name = "r27_s3_duration_no_carry_60m"
+args = ["config", "configurations", "list", "--format=value(name.sub('default','3580').duration(parts=1))"]
+
+[[cases]]
+name = "r27_s3_duration_half_to_even_ms"
+args = ["config", "configurations", "list", "--format=value(name.sub('default','90061.5').duration(unit=1000))"]
+
+[[cases]]
+name = "r27_s3_date_local_tz_abbr"
+args = ["config", "configurations", "list", "--format=value(name.sub('default','2025-01-02T10:20:30Z').date(tz=LOCAL, format='%Y-%m-%dT%H:%M:%S %Z'))"]
+extra_env = { TZ = "America/New_York" }
+
+[[cases]]
+name = "r27_s3_table_wrap_zero_disabled"
+args = ["config", "configurations", "list", "--format=table[width=12](name, is_active:wrap=0)"]
+
+[[cases]]
+name = "r27_s3_table_box_empty_title_separator"
+args = ["config", "configurations", "list", "--format=table[box,title=\"\"](name)"]
+
+[[cases]]
+name = "r27_s3_repeated_projection_blocks"
+args = ["config", "configurations", "list", "--format=table(name)(is_active)"]
+
+[[cases]]
+name = "r27_s3_repeated_projection_with_alias"
+args = ["config", "configurations", "list", "--format=table:(name:alias=n):(n:label=CFG)(n)"]
+
+[[cases]]
+name = "r27_s3_default_bracket_no_core_default_sub"
+args = ["config", "configurations", "list", "--format=default[box]"]
+extra_env = { CLOUDSDK_CORE_DEFAULT_FORMAT = "json" }
+
+[[cases]]
+name = "r27_s3_config_configurations_create_universe_domain"
+args = ["config", "configurations", "create", "ucfg", "--universe-domain=googleapis.com", "--no-activate"]
+
+[[cases]]
+name = "r27_s3_cheat_sheet_exact"
+args = ["cheat-sheet"]
+
+[[cases]]
+name = "r27_s3_components_repositories_remove_empty"
+args = ["components", "repositories", "remove", "https://example.com/components-2.json"]

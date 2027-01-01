@@ -224,6 +224,8 @@ pub struct DeclarativeCommandSpec {
     pub resource_is_positional: bool,
     pub params: Vec<DeclarativeParam>,
     pub output_format: Option<String>,
+    #[serde(default)]
+    pub track_output_formats: BTreeMap<ReleaseTrack, String>,
     pub response_id_field: Option<String>,
     #[serde(default)]
     pub response_result_attribute: Option<String>,

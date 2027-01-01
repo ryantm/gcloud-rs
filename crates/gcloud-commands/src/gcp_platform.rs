@@ -25,6 +25,7 @@ pub fn dispatch_tasks(
     sub: &[&str],
     args: &ParsedCmdArgs,
 ) -> Result<Option<CommandOutput>> {
+    let api_ver = crate::api_version_for_track(ctx, "v2", "v2beta3", "v2beta2");
     match sub {
         ["queues", "list"] => {
             let project = ctx.require_project()?;
@@ -38,7 +39,7 @@ pub fn dispatch_tasks(
                     ctx,
                     "cloudtasks",
                     TASKS_V2,
-                    &format!("v2/projects/{project}/locations"),
+                    &format!("{api_ver}/projects/{project}/locations"),
                     &[("alt", "json"), ("pageSize", "100")],
                 )?;
                 let locs = locs_resp
@@ -69,7 +70,7 @@ pub fn dispatch_tasks(
                 ctx,
                 "cloudtasks",
                 TASKS_V2,
-                &format!("v2/projects/{project}/locations/{loc}/queues"),
+                &format!("{api_ver}/projects/{project}/locations/{loc}/queues"),
                 &q,
                 "queues",
                 "pageToken",
@@ -101,7 +102,7 @@ pub fn dispatch_tasks(
                         ctx,
                         "cloudtasks",
                         TASKS_V2,
-                        &format!("v2/projects/{project}/locations"),
+                        &format!("{api_ver}/projects/{project}/locations"),
                         &[("alt", "json"), ("pageSize", "100")],
                     )?;
                     let locs = locs_resp
@@ -127,7 +128,7 @@ pub fn dispatch_tasks(
                 ctx,
                 "cloudtasks",
                 TASKS_V2,
-                &format!("v2/projects/{project}/locations/{loc}/queues/{q}"),
+                &format!("{api_ver}/projects/{project}/locations/{loc}/queues/{q}"),
                 &[("alt", "json")],
             )?;
             let opts = make_display_options(ctx, "yaml");
@@ -501,6 +502,7 @@ pub fn dispatch_filestore(
     sub: &[&str],
     args: &ParsedCmdArgs,
 ) -> Result<Option<CommandOutput>> {
+    let api_ver = crate::api_version_for_track(ctx, "v1", "v1beta1", "v1p1alpha1");
     match sub {
         ["instances", "list"] => {
             let project = ctx.require_project()?;
@@ -521,7 +523,7 @@ pub fn dispatch_filestore(
                 ctx,
                 "file",
                 FILE_V1,
-                &format!("v1/projects/{project}/locations/{loc}/instances"),
+                &format!("{api_ver}/projects/{project}/locations/{loc}/instances"),
                 &[("alt", "json"), ("pageSize", "100")],
                 "instances",
                 "pageToken",
@@ -568,7 +570,7 @@ pub fn dispatch_filestore(
                 ctx,
                 "file",
                 FILE_V1,
-                &format!("v1/projects/{project}/locations/{loc}/instances/{name}"),
+                &format!("{api_ver}/projects/{project}/locations/{loc}/instances/{name}"),
                 &[("alt", "json")],
             )?;
             let opts = make_display_options(ctx, "yaml");
@@ -783,13 +785,14 @@ pub fn dispatch_ai(
     } else {
         String::new()
     };
+    let ai_ver = crate::api_version_for_track(ctx, "v1", "v1beta1", "v1beta1");
     match sub {
         ["models", "list"] => {
             let items = api_list_paginated(
                 ctx,
                 "aiplatform",
                 &regional_base,
-                &format!("v1/projects/{project}/locations/{region}/models"),
+                &format!("{ai_ver}/projects/{project}/locations/{region}/models"),
                 &[("alt", "json"), ("pageSize", "100")],
                 "models",
                 "pageToken",
@@ -805,7 +808,7 @@ pub fn dispatch_ai(
                 ctx,
                 "aiplatform",
                 &regional_base,
-                &format!("v1/projects/{project}/locations/{region}/endpoints"),
+                &format!("{ai_ver}/projects/{project}/locations/{region}/endpoints"),
                 &[("alt", "json"), ("pageSize", "100")],
                 "endpoints",
                 "pageToken",
@@ -821,7 +824,7 @@ pub fn dispatch_ai(
                 ctx,
                 "aiplatform",
                 &regional_base,
-                &format!("v1/projects/{project}/locations/{region}/datasets"),
+                &format!("{ai_ver}/projects/{project}/locations/{region}/datasets"),
                 &[("alt", "json"), ("pageSize", "100")],
                 "datasets",
                 "pageToken",
@@ -837,7 +840,7 @@ pub fn dispatch_ai(
                 ctx,
                 "aiplatform",
                 &regional_base,
-                &format!("v1/projects/{project}/locations/{region}/customJobs"),
+                &format!("{ai_ver}/projects/{project}/locations/{region}/customJobs"),
                 &[("alt", "json"), ("pageSize", "100")],
                 "customJobs",
                 "pageToken",

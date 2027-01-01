@@ -316,7 +316,7 @@ pub fn execute_declarative(
         path_vars.insert("location".into(), "global".to_string());
         path_vars.insert("locationsId".into(), "global".to_string());
     }
-    // Map any --<flag> to both <flag> and <flag>sId / camelCaseId for synthesized Python commands
+    // Map any --<flag> to both <flag> and pluralized <flag>sId / -iesId / -esId for synthesized Python commands
     for (k, vals) in &args.flags {
         if let Some(v) = vals.last() {
             let camel = kebab_to_camel(k);
@@ -324,6 +324,9 @@ pub fn execute_declarative(
             path_vars.insert(camel.clone(), v.clone());
             path_vars.insert(format!("{camel}Id"), v.clone());
             path_vars.insert(format!("{camel}sId"), v.clone());
+            if let Some(plural_id) = english_plural_id(&camel) {
+                path_vars.insert(plural_id, v.clone());
+            }
         }
     }
     // Only default location when the command explicitly removes `--location` (e.g. edge-cache)
@@ -406,9 +409,18 @@ pub fn execute_declarative(
                 .as_deref()
                 .map(|l| l == attr.attribute_name)
                 .unwrap_or(idx + 1 == rs.attributes.len());
-            let val = if let Some(v) = args.flag(&flag_name) {
+            let coll_is_locations = rs
+                .collection
+                .rsplit('.')
+                .next()
+                .is_some_and(|leaf| leaf.eq_ignore_ascii_case("locations"));
+            let can_bind_pos = is_leaf
+                && spec.resource_is_positional
+                && !args.positionals.is_empty()
+                && (attr.parameter_name != "locationsId" || coll_is_locations);
+            let explicit_val = if let Some(v) = args.flag(&flag_name) {
                 Some(v.to_string())
-            } else if is_leaf && spec.resource_is_positional && !args.positionals.is_empty() {
+            } else if can_bind_pos {
                 Some(args.positionals[0].clone())
             } else if let Some(prop) = &attr.property {
                 let (psec, pname) = gcloud_core::PropertyRegistry::parse_property_name(prop);
@@ -423,8 +435,12 @@ pub fn execute_declarative(
                         return Some(v);
                     }
                 }
-                attr.default_value.clone()
+                None
             });
+            let (val, is_default_fallback) = match explicit_val {
+                Some(v) => (Some(v), false),
+                None => (attr.default_value.clone(), true),
+            };
             if let Some(v) = val {
                 // R19-S2-10: Parse full self-link URIs or relative resource names on ALL resource
                 // flags (both positional and non-positional like `--location=projects/p/locations/l`).
@@ -436,6 +452,13 @@ pub fn execute_declarative(
                         || norm_v.starts_with("billingAccounts/"))
                 {
                     extract_full_resource_segments(&norm_v, &mut path_vars);
+                } else if is_default_fallback {
+                    // R27-S2-8: Never let a default value (e.g. `locationsId = "global"`) overwrite
+                    // an already-populated explicit `--region` / `--zone` / `--location`.
+                    path_vars
+                        .entry(attr.parameter_name.clone())
+                        .or_insert_with(|| v.clone());
+                    path_vars.entry(attr.attribute_name.clone()).or_insert(v);
                 } else {
                     path_vars.insert(attr.parameter_name.clone(), v.clone());
                     path_vars.insert(attr.attribute_name.clone(), v);
@@ -568,6 +591,9 @@ pub fn execute_declarative(
                 path_vars
                     .entry(format!("{}sId", p.arg_name))
                     .or_insert_with(|| val.clone());
+                if let Some(plural_id) = english_plural_id(&kebab_to_camel(&p.arg_name)) {
+                    path_vars.entry(plural_id).or_insert_with(|| val.clone());
+                }
                 if !p.api_field.is_empty() {
                     path_vars
                         .entry(p.api_field.clone())
@@ -809,18 +835,32 @@ pub fn execute_declarative(
                 }
             }
         }
-        // Validate dict / `__update_map__` `KEY=VALUE` syntax BEFORE auth / network I/O
-        if (param.param_type == "dict"
+        // Validate dict / `arg_object_map` / `__update_map__` syntax (and GCP label key/value
+        // constraints on `labels`/`update-labels`) BEFORE auth / network I/O.
+        let is_arg_object_map = param.param_type == "arg_object_map";
+        let is_label_map_flag = matches!(param.arg_name.as_str(), "labels" | "update-labels");
+        if (is_arg_object_map
+            || param.param_type == "dict"
             || param.api_field.starts_with("__update_map__")
             || param.api_field.ends_with(".additionalProperties")
-            || matches!(param.arg_name.as_str(), "labels" | "update-labels"))
+            || is_label_map_flag)
             && !pos_vals.is_empty()
         {
             for raw in &pos_vals {
                 if param.arg_name == "condition" && raw == "None" {
                     continue;
                 }
-                validate_dict_arg_value(&ctx.command_dot_path, &param.arg_name, raw)?;
+                let parsed_entries = if is_arg_object_map {
+                    parse_arg_object_map_entries(&ctx.command_dot_path, &param.arg_name, raw)?
+                } else {
+                    validate_dict_arg_value(&ctx.command_dot_path, &param.arg_name, raw)?;
+                    parse_dict_entries_raw(raw)
+                };
+                if is_label_map_flag {
+                    for (k, v) in &parsed_entries {
+                        validate_gcp_label_kv(&ctx.command_dot_path, &param.arg_name, k, v)?;
+                    }
+                }
             }
         }
         // Validate numeric (`int`/`long`/`uint`/`float`/`double`) params BEFORE auth / network I/O
@@ -884,20 +924,30 @@ pub fn execute_declarative(
             format!("--{}", param.arg_name)
         };
         let all_vals: Vec<&str> = pos_vals.iter().map(|s| s.as_str()).collect();
-        // R26-S2-10: Enforce `arg_parsers:RegexpValidator:pattern=...,description=...` pre-auth.
+        // R26-S2-10 + R27-S2-5: Enforce `arg_parsers:RegexpValidator:pattern=...,description=...`
+        // pre-auth (handling multiline YAML specs, already-anchored patterns, and repeated params).
         if let Some(rv_rest) = param
             .param_type
             .split_once("RegexpValidator:")
             .map(|(_, r)| r)
             && let Some((pat, desc)) = parse_regexp_validator_spec(rv_rest)
         {
-            let anchored = if pat.starts_with('^') {
-                format!("{pat}$")
-            } else {
-                format!("^(?:{pat})$")
-            };
+            let inner_pat = pat
+                .strip_prefix('^')
+                .unwrap_or(&pat)
+                .strip_suffix('$')
+                .unwrap_or_else(|| pat.strip_prefix('^').unwrap_or(&pat));
+            let anchored = format!("^(?:{inner_pat})$");
             if let Ok(re) = regex::Regex::new(&anchored) {
-                for raw in &all_vals {
+                let to_check: Vec<String> = if param.repeated {
+                    all_vals
+                        .iter()
+                        .flat_map(|v| split_gcloud_list_value(v))
+                        .collect()
+                } else {
+                    all_vals.iter().map(|s| s.to_string()).collect()
+                };
+                for raw in &to_check {
                     if !re.is_match(raw) {
                         return Err(GcloudError::InvalidArgument {
                             command: ctx.command_dot_path.clone(),
@@ -1570,52 +1620,72 @@ pub fn execute_declarative(
 
     // R20-S2-4 + R25-S2-13: Read, parse & schema-validate declarative `IMPORT` `--source` BEFORE
     // auth/network I/O so missing/malformed/incomplete source files fail closed locally.
-    let preloaded_import_obj: Option<Map<String, Value>> =
-        if spec.command_type.as_deref() == Some("IMPORT") {
-            let raw_import = if let Some(src_path) = args.flag("source").filter(|s| *s != "-") {
-                std::fs::read_to_string(src_path).map_err(|e| GcloudError::CommandError {
-                    command: ctx.command_dot_path.clone(),
-                    message: format!("Unable to read file [{src_path}]: {e}"),
-                })?
-            } else {
-                use std::io::Read;
-                let mut buf = String::new();
-                std::io::stdin().read_to_string(&mut buf).map_err(|e| {
-                    GcloudError::CommandError {
-                        command: ctx.command_dot_path.clone(),
-                        message: format!("Unable to read source from stdin: {e}"),
-                    }
-                })?;
-                buf
-            };
-            let parsed_import: Value = serde_json::from_str(&raw_import)
-                .or_else(|_| serde_yaml_ng::from_str(&raw_import))
+    let preloaded_import_obj: Option<Map<String, Value>> = if spec.command_type.as_deref()
+        == Some("IMPORT")
+    {
+        let raw_import = if let Some(src_path) = args.flag("source").filter(|s| *s != "-") {
+            std::fs::read_to_string(src_path).map_err(|e| GcloudError::CommandError {
+                command: ctx.command_dot_path.clone(),
+                message: format!("Unable to read file [{src_path}]: {e}"),
+            })?
+        } else {
+            use std::io::Read;
+            let mut buf = String::new();
+            std::io::stdin()
+                .read_to_string(&mut buf)
                 .map_err(|e| GcloudError::CommandError {
                     command: ctx.command_dot_path.clone(),
-                    message: format!("Failed to parse import source: {e}"),
+                    message: format!("Unable to read source from stdin: {e}"),
                 })?;
-            match parsed_import {
-                Value::Object(map) => {
-                    for req_field in &spec.import_required_fields {
-                        if !map.contains_key(req_field) {
+            buf
+        };
+        let parsed_import: Value = serde_json::from_str(&raw_import)
+            .or_else(|_| serde_yaml_ng::from_str(&raw_import))
+            .map_err(|e| GcloudError::CommandError {
+                command: ctx.command_dot_path.clone(),
+                message: format!("Failed to parse import source: {e}"),
+            })?;
+        match parsed_import {
+            Value::Object(mut map) => {
+                for req_field in &spec.import_required_fields {
+                    if !map.contains_key(req_field) {
+                        return Err(GcloudError::CommandError {
+                            command: ctx.command_dot_path.clone(),
+                            message: format!("'{req_field}' is a required property"),
+                        });
+                    }
+                }
+                // R27-S2-13: Upstream `yaml_validator.Validator(schema_path)` enforces JSON
+                // schema `additionalProperties: false` (permitting/stripping `COMMENT`/`UNKNOWN`).
+                if !spec.export_schema_fields.is_empty() {
+                    for key in map.keys() {
+                        if key != "COMMENT"
+                            && key != "UNKNOWN"
+                            && !spec.export_schema_fields.iter().any(|f| f == key)
+                        {
                             return Err(GcloudError::CommandError {
                                 command: ctx.command_dot_path.clone(),
-                                message: format!("'{req_field}' is a required property"),
+                                message: format!(
+                                    "Additional properties are not allowed ('{key}' was unexpected)"
+                                ),
                             });
                         }
                     }
-                    Some(map)
+                    map.remove("COMMENT");
+                    map.remove("UNKNOWN");
                 }
-                _ => {
-                    return Err(GcloudError::CommandError {
-                        command: ctx.command_dot_path.clone(),
-                        message: "Import source must be a YAML or JSON object.".into(),
-                    });
-                }
+                Some(map)
             }
-        } else {
-            None
-        };
+            _ => {
+                return Err(GcloudError::CommandError {
+                    command: ctx.command_dot_path.clone(),
+                    message: "Import source must be a YAML or JSON object.".into(),
+                });
+            }
+        }
+    } else {
+        None
+    };
 
     // R20-S2-1: Interactive confirmation prompt (`input.confirmation_prompt` & `DELETE` default)
     // MUST run BEFORE auth/network I/O, reject unattended non-TTY stdin (`UnattendedPromptError`),
@@ -2046,6 +2116,7 @@ pub fn execute_declarative(
             continue;
         }
         let is_dict_field = param.param_type == "dict"
+            || param.param_type == "arg_object_map"
             || param.api_field.ends_with(".additionalProperties")
             || matches!(param.arg_name.as_str(), "labels" | "update-labels");
         if is_dict_field {
@@ -2060,9 +2131,19 @@ pub fn execute_declarative(
                 pos_vals.last().into_iter().collect()
             };
             for raw in src_vals {
-                for entry in split_gcloud_list_value(raw) {
-                    if let Some((k, v)) = entry.split_once('=') {
-                        map_obj.insert(k.trim().to_string(), Value::String(v.to_string()));
+                if param.param_type == "arg_object_map" {
+                    if let Ok(entries) =
+                        parse_arg_object_map_entries(&ctx.command_dot_path, &param.arg_name, raw)
+                    {
+                        for (k, v) in entries {
+                            map_obj.insert(k, Value::String(v));
+                        }
+                    }
+                } else {
+                    for entry in split_gcloud_list_value(raw) {
+                        if let Some((k, v)) = entry.split_once('=') {
+                            map_obj.insert(k.trim().to_string(), Value::String(v.to_string()));
+                        }
                     }
                 }
             }
@@ -2164,6 +2245,12 @@ pub fn execute_declarative(
         {
             if is_bool_active(&param.arg_name) {
                 map_patches.entry(target).or_default().clear = true;
+            } else if spec.update_read_modify_update
+                && args.has_flag(&format!("no-{}", param.arg_name))
+            {
+                // R27-S2-14: `--no-clear-<map>` on `read_modify_update` marks the field dirty in
+                // `updateMask` while preserving existing map entries.
+                map_patches.entry(target).or_default();
             }
         } else if let Some(target) = strip_pseudo(&param.api_field, "__remove_map__", "labels")
             .or_else(|| strip_pseudo(&param.api_field, "__remove_labels__", "labels"))
@@ -2193,10 +2280,22 @@ pub fn execute_declarative(
                 if !vals.is_empty() {
                     let mut parsed_pairs: Vec<(String, Value)> = Vec::new();
                     for raw in &vals {
-                        for pair in split_gcloud_list_value(raw) {
-                            if let Some((k, v)) = pair.split_once('=') {
-                                parsed_pairs
-                                    .push((k.trim().to_string(), Value::String(v.to_string())));
+                        if param.param_type == "arg_object_map" {
+                            if let Ok(entries) = parse_arg_object_map_entries(
+                                &ctx.command_dot_path,
+                                &param.arg_name,
+                                raw,
+                            ) {
+                                for (k, v) in entries {
+                                    parsed_pairs.push((k, Value::String(v)));
+                                }
+                            }
+                        } else {
+                            for pair in split_gcloud_list_value(raw) {
+                                if let Some((k, v)) = pair.split_once('=') {
+                                    parsed_pairs
+                                        .push((k.trim().to_string(), Value::String(v.to_string())));
+                                }
                             }
                         }
                     }
@@ -2808,7 +2907,9 @@ pub fn execute_declarative(
                     .first()
                     .map(|s| s.as_str())
                     .unwrap_or("resource");
-                eprintln!("Request not sent for [{res_label}]: No changes detected.");
+                if ctx.user_output_enabled() {
+                    eprintln!("Request not sent for [{res_label}]: No changes detected.");
+                }
                 return Ok(String::new());
             } else if !get_resp.is_success() {
                 // Upstream `yaml_command_translator.py:1685-1691`: propagate non-404 GET errors
@@ -2858,13 +2959,18 @@ pub fn execute_declarative(
     };
 
     let has_server_filter_param = active_params.iter().any(|p| p.arg_name == "filter");
-    let default_fmt = spec.output_format.clone().unwrap_or_else(|| {
-        if matches!(spec.command_type.as_deref(), Some("CREATE" | "DELETE")) {
-            "none".to_string()
-        } else {
-            "yaml".to_string()
-        }
-    });
+    let default_fmt = spec
+        .track_output_formats
+        .get(&active_track)
+        .cloned()
+        .or_else(|| spec.output_format.clone())
+        .unwrap_or_else(|| {
+            if matches!(spec.command_type.as_deref(), Some("CREATE" | "DELETE")) {
+                "none".to_string()
+            } else {
+                "yaml".to_string()
+            }
+        });
     let disp = DisplayOptions {
         format: ctx.flags.format.clone(),
         default_format: default_fmt,
@@ -3677,21 +3783,227 @@ fn find_method<'a>(
         .find(|m| m.method_id.ends_with(&suffix) && m.method_id.contains(coll_rest))
 }
 
-/// Parse `pattern=<regex>,description=<desc>` from YAML `arg_parsers:RegexpValidator:...`.
+/// Parse `pattern=<regex>,description=<desc>` from YAML `arg_parsers:RegexpValidator:...`,
+/// tolerating arbitrary whitespace/newlines around `,` (e.g. multi-line `type: |` YAML blocks).
 fn parse_regexp_validator_spec(spec: &str) -> Option<(String, String)> {
     let rest = spec.trim();
+    let normalize_desc = |d: &str| -> String { d.split_whitespace().collect::<Vec<_>>().join(" ") };
     if let Some(after_pat) = rest.strip_prefix("pattern=") {
-        if let Some((pat, desc)) = after_pat.split_once(",description=") {
-            return Some((pat.trim().to_string(), desc.trim().to_string()));
+        if let Ok(re) = regex::Regex::new(r",\s*description=")
+            && let Some(m) = re.find(after_pat)
+        {
+            let pat = after_pat[..m.start()].trim().to_string();
+            let desc = normalize_desc(&after_pat[m.end()..]);
+            return Some((pat, desc));
         }
         return Some((after_pat.trim().to_string(), "Invalid value.".to_string()));
     }
     if let Some(after_desc) = rest.strip_prefix("description=")
-        && let Some((desc, pat)) = after_desc.split_once(",pattern=")
+        && let Ok(re) = regex::Regex::new(r",\s*pattern=")
+        && let Some(m) = re.find(after_desc)
     {
-        return Some((pat.trim().to_string(), desc.trim().to_string()));
+        let desc = normalize_desc(&after_desc[..m.start()]);
+        let pat = after_desc[m.end()..].trim().to_string();
+        return Some((pat, desc));
     }
     None
+}
+
+/// R27-S2-9: English pluralization to `*Id` path placeholders (`repository` -> `repositoriesId`,
+/// `address` -> `addressesId`, `batch` -> `batchesId`, etc.).
+fn english_plural_id(camel: &str) -> Option<String> {
+    let bytes = camel.as_bytes();
+    if bytes.len() >= 2
+        && bytes[bytes.len() - 1] == b'y'
+        && !matches!(bytes[bytes.len() - 2], b'a' | b'e' | b'i' | b'o' | b'u')
+    {
+        return Some(format!("{}iesId", &camel[..camel.len() - 1]));
+    }
+    if camel.ends_with('s')
+        || camel.ends_with("sh")
+        || camel.ends_with("ch")
+        || camel.ends_with('x')
+        || camel.ends_with('z')
+    {
+        return Some(format!("{camel}esId"));
+    }
+    None
+}
+
+fn english_singularize_flag(var_name: &str) -> String {
+    let base = var_name.strip_suffix("Id").unwrap_or(var_name);
+    let sing = if let Some(stem) = base.strip_suffix("ies") {
+        format!("{stem}y")
+    } else if base.ends_with("ses")
+        || base.ends_with("shes")
+        || base.ends_with("ches")
+        || base.ends_with("xes")
+        || base.ends_with("zes")
+    {
+        base[..base.len() - 2].to_string()
+    } else {
+        base.strip_suffix('s').unwrap_or(base).to_string()
+    };
+    let mut kebab = String::new();
+    for (idx, ch) in sing.chars().enumerate() {
+        if ch == '_' {
+            kebab.push('-');
+        } else if ch.is_ascii_uppercase() {
+            if idx > 0 {
+                kebab.push('-');
+            }
+            kebab.push(ch.to_ascii_lowercase());
+        } else {
+            kebab.push(ch.to_ascii_lowercase());
+        }
+    }
+    kebab
+}
+
+/// R27-S2-3: Parse an `ArgObject(allow_key_only=True, enable_file_upload=True)` map parameter
+/// (`spec: [{api_field: key}, {api_field: value}]`), accepting inline JSON objects, YAML/JSON
+/// file paths, `k=v` pairs, and key-only entries (`k` -> `k: ""`).
+fn parse_arg_object_map_entries(
+    command: &str,
+    flag_name: &str,
+    raw: &str,
+) -> Result<Vec<(String, String)>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    if trimmed.starts_with('{') {
+        let val: Value = serde_json::from_str(trimmed)
+            .or_else(|_| serde_yaml_ng::from_str(trimmed))
+            .map_err(|e| GcloudError::InvalidArgument {
+                command: command.to_string(),
+                flag: format!("--{flag_name}"),
+                message: format!("Bad syntax for dict arg: [{raw}]: {e}"),
+            })?;
+        let Some(obj) = val.as_object() else {
+            return Err(GcloudError::InvalidArgument {
+                command: command.to_string(),
+                flag: format!("--{flag_name}"),
+                message: format!("Bad syntax for dict arg: [{raw}]."),
+            });
+        };
+        return Ok(obj
+            .iter()
+            .map(|(k, v)| {
+                let s = match v {
+                    Value::String(s) => s.clone(),
+                    Value::Null => String::new(),
+                    other => other.to_string(),
+                };
+                (k.clone(), s)
+            })
+            .collect());
+    }
+    if !trimmed.contains('=')
+        && (trimmed.ends_with(".json") || trimmed.ends_with(".yaml") || trimmed.ends_with(".yml"))
+        && std::path::Path::new(trimmed).is_file()
+    {
+        let contents =
+            std::fs::read_to_string(trimmed).map_err(|e| GcloudError::InvalidArgument {
+                command: command.to_string(),
+                flag: format!("--{flag_name}"),
+                message: format!("Unable to read file [{trimmed}]: {e}"),
+            })?;
+        let val: Value = serde_json::from_str(&contents)
+            .or_else(|_| serde_yaml_ng::from_str(&contents))
+            .map_err(|e| GcloudError::InvalidArgument {
+                command: command.to_string(),
+                flag: format!("--{flag_name}"),
+                message: format!("Failed to parse [{trimmed}]: {e}"),
+            })?;
+        let Some(obj) = val.as_object() else {
+            return Err(GcloudError::InvalidArgument {
+                command: command.to_string(),
+                flag: format!("--{flag_name}"),
+                message: format!("Expected mapping object in [{trimmed}]."),
+            });
+        };
+        return Ok(obj
+            .iter()
+            .map(|(k, v)| {
+                let s = match v {
+                    Value::String(s) => s.clone(),
+                    Value::Null => String::new(),
+                    other => other.to_string(),
+                };
+                (k.clone(), s)
+            })
+            .collect());
+    }
+    let mut parts = split_gcloud_list_value(raw);
+    if parts.len() > 1 && parts.last().is_some_and(|s| s.is_empty()) {
+        parts.pop();
+    }
+    let mut out = Vec::new();
+    for pair in parts {
+        if pair.is_empty() {
+            return Err(GcloudError::InvalidArgument {
+                command: command.to_string(),
+                flag: format!("--{flag_name}"),
+                message: "Invalid flag value []".into(),
+            });
+        }
+        match pair.split_once('=') {
+            Some((k, v)) => {
+                if k.trim().is_empty() {
+                    return Err(GcloudError::InvalidArgument {
+                        command: command.to_string(),
+                        flag: format!("--{flag_name}"),
+                        message: format!("Invalid flag value [{pair}]"),
+                    });
+                }
+                out.push((k.trim().to_string(), v.to_string()));
+            }
+            None => {
+                out.push((pair.trim().to_string(), String::new()));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn parse_dict_entries_raw(raw: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for pair in split_gcloud_list_value(raw) {
+        if let Some((k, v)) = pair.split_once('=') {
+            out.push((k.trim().to_string(), v.to_string()));
+        }
+    }
+    out
+}
+
+/// R27-S2-4: Upstream `labels_util.IsValidLabelKey` & `IsValidLabelValue` pre-auth validation.
+fn validate_gcp_label_kv(command: &str, flag_name: &str, key: &str, val: &str) -> Result<()> {
+    let is_valid_char = |c: char| c == '-' || c == '_' || c.is_lowercase() || c.is_numeric();
+    let key_ok = !key.is_empty()
+        && key.chars().count() <= 63
+        && key.chars().next().is_some_and(|c| c.is_lowercase())
+        && key.chars().all(is_valid_char);
+    if !key_ok {
+        return Err(GcloudError::InvalidArgument {
+            command: command.to_string(),
+            flag: format!("--{flag_name}"),
+            message: format!(
+                "Bad value [{key}]: Only hyphens (-), underscores (_), lowercase characters, and numbers are allowed. Keys must start with a lowercase character. International characters are allowed. Key length must not exceed 63 characters."
+            ),
+        });
+    }
+    let val_ok = val.chars().count() <= 63 && val.chars().all(is_valid_char);
+    if !val_ok {
+        return Err(GcloudError::InvalidArgument {
+            command: command.to_string(),
+            flag: format!("--{flag_name}"),
+            message: format!(
+                "Bad value [{val}]: Only hyphens (-), underscores (_), lowercase characters, and numbers are allowed. International characters are allowed. Value length must not exceed 63 characters."
+            ),
+        });
+    }
+    Ok(())
 }
 
 fn validate_region_label(command: &str, flag: &str, val: &str) -> Result<()> {
@@ -3915,12 +4227,7 @@ fn substitute_path_template(
                         })
                         .map(|a| a.attribute_name.replace('_', "-"))
                 })
-                .unwrap_or_else(|| {
-                    var_name
-                        .trim_end_matches("Id")
-                        .trim_end_matches('s')
-                        .replace('_', "-")
-                });
+                .unwrap_or_else(|| english_singularize_flag(var_name));
             // Upstream raises `concepts.ResourceParseError` / `RequiredPropertyError` (exit 1)
             // when the `project` attribute is missing (not argparse exit 2).
             if matches!(var_name, "project" | "projectId" | "projectsId") || flag_hint == "project"

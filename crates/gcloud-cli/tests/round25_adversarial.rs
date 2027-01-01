@@ -1175,7 +1175,10 @@ fn test_r25_slice4_commands_and_plugins() {
         None,
     );
     assert_eq!(rc, 0, "err={err}");
-    assert!(out.contains("cancelled"), "got: {out}");
+    assert!(
+        out.contains("Job ") && out.contains("Job Type"),
+        "got: {out}"
+    );
     let _ = bq_h.join();
     assert_eq!(
         bq_recs.lock().unwrap().len(),

@@ -45,11 +45,18 @@ pub fn run_gke_auth_plugin(args: &[String]) -> i32 {
                     }
                 }
             }
-            Some("impersonate-service-account") if i + 1 < args.len() => {
+            Some("impersonate_service_account" | "impersonate-service-account") => {
+                if i + 1 >= args.len() {
+                    eprintln!("flag needs an argument: {a}");
+                    return 2;
+                }
                 i += 1;
                 impersonate = Some(args[i].clone());
             }
-            Some(s) if s.starts_with("impersonate-service-account=") => {
+            Some(s)
+                if s.starts_with("impersonate_service_account=")
+                    || s.starts_with("impersonate-service-account=") =>
+            {
                 impersonate = s.split_once('=').map(|x| x.1.to_string());
             }
             _ => {

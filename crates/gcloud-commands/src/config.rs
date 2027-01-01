@@ -77,6 +77,11 @@ fn cmd_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput>
     ctx.config
         .validate_active_config_ini()
         .map_err(|e| wrap_config_err(ctx, e))?;
+    // Upstream `AllValues()` invokes GCE metadata property callbacks which validate
+    // `core/check_gce_metadata` via `GetBool(validate=True)` before querying metadata.
+    let _ = ctx
+        .config
+        .check_gce_metadata_enabled_strict(&ctx.flags, &ctx.command_dot_path)?;
     let props = ctx
         .config
         .list_effective_properties_opt(&ctx.flags, include_all);
@@ -411,11 +416,16 @@ fn cmd_set(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> 
             });
         }
         if !def.is_bool && !def.choices.is_empty() && !def.choices.contains(&val.as_str()) {
+            let choices_str = def
+                .choices
+                .iter()
+                .map(|c| format!("'{c}'"))
+                .collect::<Vec<_>>()
+                .join(", ");
             return Err(GcloudError::CommandError {
                 command: ctx.command_dot_path.clone(),
                 message: format!(
-                    "Invalid value for property [{sec}/{prop}]: The [{prop}] value [{val}] is not valid. Possible values: [{}].",
-                    def.choices.join(", ")
+                    "Invalid value for property [{sec}/{prop}]: [{val}] is not one of [{choices_str}]."
                 ),
             });
         }
@@ -598,9 +608,26 @@ fn cmd_configs_create(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comm
     } else {
         true
     };
+    let universe_domain = ctx
+        .flags
+        .universe_domain
+        .as_deref()
+        .or_else(|| args.flag("universe-domain"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if let Some(ref ud) = universe_domain {
+        ctx.config
+            .validate_property_value("core", "universe_domain", ud, &ctx.command_dot_path)?;
+    }
     ctx.config
         .create_configuration(name, activate)
         .map_err(|e| wrap_config_err(ctx, e))?;
+    if let Some(ref ud) = universe_domain {
+        let created_store = gcloud_core::ConfigStore::open(Some(name));
+        created_store
+            .set_property("core", "universe_domain", ud)
+            .map_err(|e| wrap_config_err(ctx, e))?;
+    }
     let mut stderr = String::new();
     if ctx.user_output_enabled() {
         stderr.push_str(&format!("Created [{name}].\n"));
@@ -610,6 +637,9 @@ fn cmd_configs_create(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comm
             stderr.push_str(&format!(
                 "To use this configuration, activate it by running:\n  $ gcloud config configurations activate {name}\n\n\n"
             ));
+        }
+        if universe_domain.is_some() {
+            stderr.push_str("Updated property [core/universe_domain].\n");
         }
     }
     let stdout = if ctx

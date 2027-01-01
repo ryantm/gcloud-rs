@@ -70,7 +70,10 @@ pub type TokenRefresher =
     Arc<dyn Fn(&RuntimeContext, &HttpClient) -> Result<Option<String>> + Send + Sync>;
 
 pub struct HttpClient {
-    tls_config: Arc<ClientConfig>,
+    tls_config: Mutex<Option<Arc<ClientConfig>>>,
+    custom_ca: Option<String>,
+    disable_ssl_validation: bool,
+    trust_env: bool,
     gcloud_proxy: Option<ProxyConfig>,
     log_http: bool,
     log_http_redact_token: bool,
@@ -116,11 +119,21 @@ impl HttpClient {
         let disable_ssl_validation =
             ctx.config
                 .get_validated_bool("auth", "disable_ssl_validation", &ctx.flags, false)?;
-        let tls_config = build_tls_config(
-            custom_ca.as_deref(),
-            disable_ssl_validation,
-            gcloud_proxy.is_none(),
-        )?;
+        let trust_env = gcloud_proxy.is_none();
+        // Eagerly validate explicit `core/custom_ca_certs_file` (matching upstream
+        // `ExistingAbsoluteFilepathValidator`), but defer `REQUESTS_CA_BUNDLE`/`CURL_CA_BUNDLE`
+        // loading until an actual `https://` connection is opened so plain `http://` endpoints
+        // and `CLOUDSDK_CORE_DRY_RUN=1` are not broken by an invalid env bundle path.
+        let eager_tls =
+            if custom_ca.as_deref().is_some_and(|s| !s.is_empty()) || disable_ssl_validation {
+                Some(Arc::new(build_tls_config(
+                    custom_ca.as_deref(),
+                    disable_ssl_validation,
+                    false,
+                )?))
+            } else {
+                None
+            };
         let log_http = ctx
             .config
             .get_validated_bool("core", "log_http", &ctx.flags, false)?;
@@ -161,7 +174,10 @@ impl HttpClient {
             None => 300.0,
         };
         Ok(Self {
-            tls_config: Arc::new(tls_config),
+            tls_config: Mutex::new(eager_tls),
+            custom_ca,
+            disable_ssl_validation,
+            trust_env,
             gcloud_proxy,
             log_http,
             log_http_redact_token,
@@ -171,6 +187,20 @@ impl HttpClient {
             tls_pool: Mutex::new(HashMap::new()),
             token_refresher: Mutex::new(None),
         })
+    }
+
+    fn get_or_init_tls_config(&self) -> Result<Arc<ClientConfig>> {
+        let mut guard = self.tls_config.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref cfg) = *guard {
+            return Ok(cfg.clone());
+        }
+        let cfg = Arc::new(build_tls_config(
+            self.custom_ca.as_deref(),
+            self.disable_ssl_validation,
+            self.trust_env,
+        )?);
+        *guard = Some(cfg.clone());
+        Ok(cfg)
     }
 
     pub fn set_token_refresher(&self, refresher: TokenRefresher) {
@@ -347,7 +377,9 @@ impl HttpClient {
             );
             eprintln!("method: {}", req.method);
             eprintln!("== headers start ==");
-            for (k, v) in &req.headers {
+            let mut req_hdrs_sorted: Vec<(&String, &String)> = req.headers.iter().collect();
+            req_hdrs_sorted.sort_by(|a, b| a.0.cmp(b.0));
+            for (k, v) in req_hdrs_sorted {
                 if self.log_http_redact_token && is_sensitive_header(k) {
                     eprintln!("{k}: --- Token Redacted ---");
                 } else if self.log_http_redact_token
@@ -361,8 +393,12 @@ impl HttpClient {
             eprintln!("== headers end ==");
             eprintln!("== body start ==");
             if !req.body.is_empty() {
-                if !self.log_http_show_request_body && self.log_http_redact_token && token_uri {
-                    eprintln!("--- Token Redacted ---");
+                if self.log_http_redact_token && token_uri {
+                    // Upstream `core/transport.py:479-489`: `log_http_redact_token` on token URIs
+                    // takes strict precedence over `log_http_show_request_body`.
+                    eprintln!(
+                        "Body redacted: Contains oauth token. Set log_http_redact_token property to false to print the body of this request."
+                    );
                 } else if !self.log_http_show_request_body && self.log_http_redact_token {
                     eprintln!(
                         "{}",
@@ -387,9 +423,15 @@ impl HttpClient {
                 && v.split(',').any(|t| t.trim().eq_ignore_ascii_case("close"))
         });
         let resp = match scheme {
-            "https" => {
-                self.send_https(host, host_raw, port, &req.method, &wire_bytes, req_closes)?
-            }
+            "https" => self.send_https(
+                host,
+                host_raw,
+                port,
+                parsed.port(),
+                &req.method,
+                &wire_bytes,
+                req_closes,
+            )?,
             "http" => self.send_http(
                 host,
                 &host_header,
@@ -411,7 +453,9 @@ impl HttpClient {
             eprintln!("---- response start ----");
             eprintln!("status: {}", resp.status);
             eprintln!("-- headers start --");
-            for (k, v) in &resp.headers {
+            let mut resp_hdrs_sorted: Vec<(&String, &String)> = resp.headers.iter().collect();
+            resp_hdrs_sorted.sort_by(|a, b| a.0.cmp(b.0));
+            for (k, v) in resp_hdrs_sorted {
                 if self.log_http_redact_token && is_sensitive_header(k) {
                     eprintln!("{k}: --- Token Redacted ---");
                 } else if self.log_http_redact_token
@@ -532,7 +576,27 @@ impl HttpClient {
             Vec::new()
         };
 
-        let final_url = url.to_string();
+        let mut final_url = url.to_string();
+        // Upstream `api_lib/util/apis_internal.py:222-224`: forward `core/api_key` as global `key` query param.
+        if let Some(api_key) = ctx
+            .config
+            .get_property("core", "api_key", &ctx.flags)
+            .filter(|s| !s.is_empty())
+        {
+            let has_key_param = Url::parse(&final_url)
+                .ok()
+                .is_some_and(|u| u.query_pairs().any(|(k, _)| k == "key"));
+            if !has_key_param {
+                let encoded_key: String =
+                    url::form_urlencoded::byte_serialize(api_key.as_bytes()).collect();
+                if final_url.contains('?') {
+                    final_url.push_str("&key=");
+                } else {
+                    final_url.push_str("?key=");
+                }
+                final_url.push_str(&encoded_key);
+            }
+        }
         let _ = ctx.validated_universe_domain()?;
         let mut headers = IndexMap::new();
         headers.insert("user-agent".to_string(), ctx.build_user_agent());
@@ -630,6 +694,24 @@ impl HttpClient {
                 "authorization".to_string(),
                 format!("Bearer {tok}"),
             );
+            if !creds_disabled && let Some(metric) = resolve_cred_metric_header(ctx) {
+                if let Some(existing_key) = headers
+                    .keys()
+                    .find(|k| k.eq_ignore_ascii_case("x-goog-api-client"))
+                    .cloned()
+                {
+                    if let Some(val) = headers.get_mut(&existing_key)
+                        && !val.split_whitespace().any(|t| t == metric)
+                    {
+                        if !val.is_empty() {
+                            val.push(' ');
+                        }
+                        val.push_str(metric);
+                    }
+                } else {
+                    headers.insert("x-goog-api-client".to_string(), metric.to_string());
+                }
+            }
         }
         let mut quota_fallback = false;
         if enable_resource_quota && has_auth_token && !creds_disabled {
@@ -745,7 +827,7 @@ impl HttpClient {
         let use_proxy: Option<ProxyConfig> = if let Some(ref p) = self.gcloud_proxy {
             // Explicit gcloud `proxy/*` properties ignore NO_PROXY (`trust_env = False` upstream).
             Some(p.clone())
-        } else if !should_bypass_proxy(host, port) {
+        } else if !should_bypass_proxy(host, parsed.port()) {
             resolve_env_proxy_for_scheme(false)?
         } else {
             None
@@ -812,15 +894,18 @@ impl HttpClient {
         Ok(resp)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn send_https(
         &self,
         host: &str,
         host_raw: &str,
         port: u16,
+        explicit_port: Option<u16>,
         method: &str,
         wire_bytes: &[u8],
         req_closes: bool,
     ) -> Result<HttpResponse> {
+        let tls_config = self.get_or_init_tls_config()?;
         let key = (host.to_string(), port);
         let is_idempotent = matches!(method, "GET" | "HEAD" | "PUT" | "DELETE" | "OPTIONS");
         // Reuse existing HTTP/1.1 keep-alive TLS tunnel when available (matches Python urllib3 pool).
@@ -852,7 +937,7 @@ impl HttpClient {
 
         let use_proxy: Option<ProxyConfig> = if let Some(ref p) = self.gcloud_proxy {
             Some(p.clone())
-        } else if !should_bypass_proxy(host, port) {
+        } else if !should_bypass_proxy(host, explicit_port) {
             resolve_env_proxy_for_scheme(true)?
         } else {
             None
@@ -925,7 +1010,7 @@ impl HttpClient {
 
         let server_name = ServerName::try_from(host.to_string())
             .map_err(|e| GcloudError::Message(format!("Invalid TLS server name '{host}': {e}")))?;
-        let conn = ClientConnection::new(self.tls_config.clone(), server_name)
+        let conn = ClientConnection::new(tls_config, server_name)
             .map_err(|e| GcloudError::Message(format!("TLS init failed: {e}")))?;
         let mut tls = StreamOwned::new(conn, tcp);
         tls.write_all(wire_bytes)?;
@@ -2342,6 +2427,124 @@ fn is_user_account_credential_json(val: &Value) -> bool {
     }
 }
 
+/// Upstream `google.auth.metrics._metric_header_for_usage`: emit `cred-type/{u,sa,jwt,mds,imp}`
+/// on `x-goog-api-client` for credential classes that define a usage metric (static access tokens
+/// from `CLOUDSDK_AUTH_ACCESS_TOKEN` / `--access-token-file` omit it, matching upstream).
+fn resolve_cred_metric_header(ctx: &RuntimeContext) -> Option<&'static str> {
+    if std::env::var("CLOUDSDK_AUTH_ACCESS_TOKEN")
+        .ok()
+        .is_some_and(|s| !s.is_empty())
+    {
+        return None;
+    }
+    if ctx
+        .config
+        .get_explicit_property("auth", "access_token_file", &ctx.flags)
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return None;
+    }
+    if ctx
+        .config
+        .get_explicit_property("auth", "impersonate_service_account", &ctx.flags)
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return Some("cred-type/imp");
+    }
+    let classify_cred_json = |val: &Value| -> Option<&'static str> {
+        let ctype = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        match ctype {
+            "authorized_user" => Some("cred-type/u"),
+            "impersonated_service_account" => Some("cred-type/imp"),
+            "service_account" => {
+                let sa_univ = val
+                    .get("universe_domain")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("googleapis.com");
+                let has_subject = val
+                    .get("subject")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| !s.is_empty());
+                let use_ssj = !has_subject
+                    && (sa_univ != "googleapis.com"
+                        || ctx
+                            .config
+                            .get_validated_bool(
+                                "auth",
+                                "service_account_use_self_signed_jwt",
+                                &ctx.flags,
+                                false,
+                            )
+                            .unwrap_or(false));
+                if use_ssj {
+                    Some("cred-type/jwt")
+                } else {
+                    Some("cred-type/sa")
+                }
+            }
+            "" if val.get("refresh_token").is_some() => Some("cred-type/u"),
+            _ => None,
+        }
+    };
+    if let Some(cred_file) =
+        ctx.config
+            .get_explicit_property("auth", "credential_file_override", &ctx.flags)
+        && !cred_file.trim().is_empty()
+    {
+        if let Ok(raw) = std::fs::read_to_string(cred_file.trim())
+            && let Ok(val) = serde_json::from_str::<Value>(&raw)
+        {
+            return classify_cred_json(&val);
+        }
+        return None;
+    }
+    if let Some(acct) = ctx
+        .config
+        .get_explicit_property("core", "account", &ctx.flags)
+        && !acct.trim().is_empty()
+    {
+        let acct_trim = acct.trim();
+        let db_path = ctx.config.config_dir.join("credentials.db");
+        if db_path.exists()
+            && let Ok(conn) = rusqlite::Connection::open_with_flags(
+                &db_path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+        {
+            let universe = ctx.universe_domain();
+            let db_key = if acct_trim.contains('#') || universe == "googleapis.com" {
+                acct_trim.to_string()
+            } else {
+                format!("{acct_trim}#{universe}")
+            };
+            if let Ok(mut stmt) =
+                conn.prepare("SELECT value FROM credentials WHERE account_id = ?1")
+                && let Ok(mut rows) = stmt.query(rusqlite::params![db_key])
+                && let Ok(Some(row)) = rows.next()
+            {
+                let raw = row.get::<_, String>(0).ok().or_else(|| {
+                    row.get::<_, Vec<u8>>(0)
+                        .ok()
+                        .map(|b| String::from_utf8_lossy(&b).into_owned())
+                });
+                if let Some(raw_json) = raw
+                    && let Ok(val) = serde_json::from_str::<Value>(&raw_json)
+                {
+                    return classify_cred_json(&val);
+                }
+            }
+        }
+        return None;
+    }
+    // GCE metadata service account active when no explicit account is set.
+    if ctx.config.check_gce_metadata_enabled(&ctx.flags) && ctx.account().is_some() {
+        return Some("cred-type/mds");
+    }
+    None
+}
+
 fn is_user_account_active(ctx: &RuntimeContext) -> bool {
     if std::env::var("CLOUDSDK_AUTH_ACCESS_TOKEN")
         .ok()
@@ -2439,46 +2642,33 @@ fn is_user_project_denied_error(resp: &HttpResponse) -> bool {
     })
 }
 
-fn ip_in_cidr(ip: std::net::IpAddr, cidr: &str) -> bool {
+/// Upstream `requests.utils.is_valid_cidr` + `address_in_network`: IPv4-only with `1 <= prefix <= 32`.
+fn ipv4_in_cidr(ip: std::net::Ipv4Addr, cidr: &str) -> bool {
     let Some((net_str, prefix_str)) = cidr.split_once('/') else {
         return false;
     };
-    let clean_net = net_str
-        .trim()
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(net_str.trim());
     let Ok(prefix) = prefix_str.trim().parse::<u32>() else {
         return false;
     };
-    match (ip, clean_net.parse::<std::net::IpAddr>()) {
-        (std::net::IpAddr::V4(a), Ok(std::net::IpAddr::V4(b))) if prefix <= 32 => {
-            let mask = if prefix == 0 {
-                0u32
-            } else {
-                !0u32 << (32 - prefix)
-            };
-            (u32::from(a) & mask) == (u32::from(b) & mask)
-        }
-        (std::net::IpAddr::V6(a), Ok(std::net::IpAddr::V6(b))) if prefix <= 128 => {
-            let mask = if prefix == 0 {
-                0u128
-            } else {
-                !0u128 << (128 - prefix)
-            };
-            (u128::from(a) & mask) == (u128::from(b) & mask)
-        }
-        _ => false,
+    if !(1..=32).contains(&prefix) {
+        return false;
     }
+    let Ok(net_ip) = net_str.trim().parse::<std::net::Ipv4Addr>() else {
+        return false;
+    };
+    let mask = !0u32 << (32 - prefix);
+    (u32::from(ip) & mask) == (u32::from(net_ip) & mask)
 }
 
-fn should_bypass_proxy(host: &str, port: u16) -> bool {
+fn should_bypass_proxy(host: &str, explicit_port: Option<u16>) -> bool {
     let clean = host
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(host)
         .to_ascii_lowercase();
-    let target_ip = clean.parse::<std::net::IpAddr>().ok();
+    // Upstream `requests.utils.should_bypass_proxies`: only IPv4 addresses take the IP/CIDR
+    // branch; IPv6 addresses fall through to the hostname/host_with_port suffix branch.
+    let target_ipv4 = clean.parse::<std::net::Ipv4Addr>().ok();
     // Match Python `requests.utils.should_bypass_proxies`: `os.environ.get("no_proxy") or os.environ.get("NO_PROXY")`.
     let no_proxy = std::env::var("no_proxy")
         .ok()
@@ -2493,35 +2683,30 @@ fn should_bypass_proxy(host: &str, port: u16) -> bool {
             if e == "*" {
                 return true;
             }
-            if e.contains('/') {
-                if let Some(ip) = target_ip
-                    && ip_in_cidr(ip, e)
-                {
-                    return true;
-                }
-                continue;
-            }
-            // Upstream `requests.utils.should_bypass_proxies`:
-            // 1. For IPv4 targets, ONLY CIDR ranges or exact `parsed.hostname == entry` match
-            //    (NEVER `ip:port`, and NEVER suffix matching).
-            // 2. For hostnames, match `hostname.endswith(entry)` OR `host_with_port.endswith(entry)`
-            //    (without requiring a leading `.` boundary).
-            if let Some(tip) = target_ip {
-                if let Ok(eip) = e.parse::<std::net::IpAddr>()
+            if let Some(tip) = target_ipv4 {
+                if e.contains('/') {
+                    if ipv4_in_cidr(tip, e) {
+                        return true;
+                    }
+                } else if let Ok(eip) = e.parse::<std::net::Ipv4Addr>()
                     && tip == eip
                 {
                     return true;
                 }
                 continue;
             }
+            // Upstream `requests.utils.should_bypass_proxies`:
+            // For non-IPv4 targets (hostnames and IPv6), match `hostname.endswith(entry)` OR
+            // (when URL had an explicit port) `host_with_port.endswith(entry)`, without stripping `*`.
             let e_low = e.to_ascii_lowercase();
-            let host_with_port = format!("{clean}:{port}");
-            if clean.ends_with(&e_low) || host_with_port.ends_with(&e_low) {
+            if clean.ends_with(&e_low) {
                 return true;
             }
-            let suffix = e_low.trim_start_matches('*');
-            if !suffix.is_empty() && (clean.ends_with(suffix) || host_with_port.ends_with(suffix)) {
-                return true;
+            if let Some(p) = explicit_port {
+                let host_with_port = format!("{clean}:{p}");
+                if host_with_port.ends_with(&e_low) {
+                    return true;
+                }
             }
         }
     }

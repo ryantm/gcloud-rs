@@ -165,103 +165,114 @@ pub fn run_gsutil(args: &[String]) -> i32 {
     while i < args.len() {
         let a = &args[i];
         if !seen_sub && a.starts_with('-') && a != "--help" {
-            if a == "-i" && i + 1 < args.len() {
-                gflags.impersonate_service_account = Some(args[i + 1].clone());
-                i += 2;
-                continue;
-            }
-            if a == "-u" && i + 1 < args.len() {
-                gflags.billing_project = Some(args[i + 1].clone());
-                i += 2;
-                continue;
-            }
-            if a == "-h" && i + 1 < args.len() {
-                let raw_hdr = &args[i + 1];
-                let Some((raw_k, raw_v)) = raw_hdr.split_once(':') else {
-                    eprintln!(
-                        "CommandException: Invalid -h header '{raw_hdr}': expected 'Name:Value'."
-                    );
-                    return 1;
-                };
-                let k = raw_k.trim();
-                let v = raw_v.trim();
-                if !is_valid_http_header_name(k) || !is_valid_http_header_value(v) {
-                    eprintln!(
-                        "CommandException: Invalid HTTP header name or value in -h '{raw_hdr}'."
-                    );
-                    return 1;
-                }
-                if k.eq_ignore_ascii_case("transfer-encoding")
-                    || k.eq_ignore_ascii_case("content-length")
-                    || k.eq_ignore_ascii_case("host")
-                {
-                    eprintln!("CommandException: Disallowed HTTP framing header '{k}' in -h.");
-                    return 1;
-                }
-                global_headers.insert(k.to_string(), v.to_string());
-                i += 2;
-                continue;
-            }
-            if a == "-o" {
-                if i + 1 >= args.len() {
-                    eprintln!("CommandException: option -o requires argument");
-                    return 1;
-                }
-                let opt = &args[i + 1];
-                let Some((lhs, val)) = opt.split_once('=') else {
-                    eprintln!(
-                        "CommandException: Invalid -o option '{opt}': expected 'section:option=value'."
-                    );
-                    return 1;
-                };
-                let Some((sec, key)) = lhs.split_once(':') else {
-                    eprintln!(
-                        "CommandException: Invalid -o option '{opt}': expected 'section:option=value'."
-                    );
-                    return 1;
-                };
-                let sec_t = sec.trim();
-                let key_t = key.trim();
-                if sec_t.is_empty() || key_t.is_empty() {
-                    eprintln!(
-                        "CommandException: Invalid -o option '{opt}': expected 'section:option=value'."
-                    );
-                    return 1;
-                }
-                global_opts.insert((sec_t.to_string(), key_t.to_string()), val.to_string());
-                if sec_t.eq_ignore_ascii_case("GSUtil")
-                    && key_t.eq_ignore_ascii_case("default_project_id")
-                    && gflags.project.is_none()
-                    && !val.trim().is_empty()
-                {
-                    gflags.project = Some(val.trim().to_string());
-                }
-                i += 2;
-                continue;
-            }
-            if a == "-h" {
-                eprintln!("CommandException: option -h requires argument");
-                return 1;
-            }
-            if a == "-v" || a == "--version" {
+            if a == "--version" {
                 sub_args.push("version".to_string());
                 seen_sub = true;
                 i += 1;
                 continue;
             }
-            if a.len() >= 2
-                && a.starts_with('-')
-                && !a.starts_with("--")
-                && a[1..].chars().all(|c| matches!(c, 'q' | 'm' | 'd' | 'D'))
-            {
-                if a[1..].contains('q') {
-                    quiet = true;
-                }
-                i += 1;
-                continue;
+            if a.starts_with("--") || a.len() < 2 {
+                eprintln!("CommandException: Unrecognized global flag '{a}'.");
+                return 1;
             }
-            eprintln!("CommandException: Unrecognized global flag '{a}'.");
-            return 1;
+            // Upstream `gslib/utils/arg_helper.py:32`: `getopt.getopt(sys.argv[1:], 'dDvo:?h:i:u:mq', ...)`
+            // Supports attached values (`-oK=V`, `-hK:V`, `-uPROJ`, `-iSA`) and clusters (`-qoK=V`).
+            let rest = &a[1..];
+            let mut consumed_next = false;
+            for (pos, ch) in rest.char_indices() {
+                match ch {
+                    'q' => quiet = true,
+                    'm' | 'd' | 'D' => {}
+                    'v' => {
+                        sub_args.push("version".to_string());
+                        seen_sub = true;
+                        break;
+                    }
+                    'i' | 'u' | 'h' | 'o' => {
+                        let tail = &rest[pos + ch.len_utf8()..];
+                        let val_str: String = if !tail.is_empty() {
+                            tail.to_string()
+                        } else if i + 1 < args.len() {
+                            consumed_next = true;
+                            args[i + 1].clone()
+                        } else {
+                            eprintln!("CommandException: option -{ch} requires argument");
+                            return 1;
+                        };
+                        match ch {
+                            'i' => gflags.impersonate_service_account = Some(val_str),
+                            'u' => gflags.billing_project = Some(val_str),
+                            'h' => {
+                                let Some((raw_k, raw_v)) = val_str.split_once(':') else {
+                                    eprintln!(
+                                        "CommandException: Invalid -h header '{val_str}': expected 'Name:Value'."
+                                    );
+                                    return 1;
+                                };
+                                let k = raw_k.trim();
+                                let v = raw_v.trim();
+                                if !is_valid_http_header_name(k) || !is_valid_http_header_value(v) {
+                                    eprintln!(
+                                        "CommandException: Invalid HTTP header name or value in -h '{val_str}'."
+                                    );
+                                    return 1;
+                                }
+                                if k.eq_ignore_ascii_case("transfer-encoding")
+                                    || k.eq_ignore_ascii_case("content-length")
+                                    || k.eq_ignore_ascii_case("host")
+                                {
+                                    eprintln!(
+                                        "CommandException: Disallowed HTTP framing header '{k}' in -h."
+                                    );
+                                    return 1;
+                                }
+                                global_headers.insert(k.to_string(), v.to_string());
+                            }
+                            'o' => {
+                                let Some((lhs, val)) = val_str.split_once('=') else {
+                                    eprintln!(
+                                        "CommandException: Invalid -o option '{val_str}': expected 'section:option=value'."
+                                    );
+                                    return 1;
+                                };
+                                let Some((sec, key)) = lhs.split_once(':') else {
+                                    eprintln!(
+                                        "CommandException: Invalid -o option '{val_str}': expected 'section:option=value'."
+                                    );
+                                    return 1;
+                                };
+                                let sec_t = sec.trim();
+                                let key_t = key.trim();
+                                if sec_t.is_empty() || key_t.is_empty() {
+                                    eprintln!(
+                                        "CommandException: Invalid -o option '{val_str}': expected 'section:option=value'."
+                                    );
+                                    return 1;
+                                }
+                                global_opts.insert(
+                                    (sec_t.to_string(), key_t.to_string()),
+                                    val.to_string(),
+                                );
+                                if sec_t.eq_ignore_ascii_case("GSUtil")
+                                    && key_t.eq_ignore_ascii_case("default_project_id")
+                                    && gflags.project.is_none()
+                                    && !val.trim().is_empty()
+                                {
+                                    gflags.project = Some(val.trim().to_string());
+                                }
+                            }
+                            _ => {}
+                        }
+                        break;
+                    }
+                    _ => {
+                        eprintln!("CommandException: Unrecognized global flag '{a}'.");
+                        return 1;
+                    }
+                }
+            }
+            i += if consumed_next { 2 } else { 1 };
+            continue;
         }
         seen_sub = true;
         sub_args.push(a.clone());
@@ -2867,6 +2878,7 @@ fn execute_gsutil(
             let mut recursive = false;
             let mut all_versions = false;
             let mut force = false;
+            let mut read_stdin = false;
             for a in &pre_dash_args {
                 if !a.starts_with('-') || a.as_str() == "-" {
                     continue;
@@ -2883,6 +2895,7 @@ fn execute_gsutil(
                             all_versions = true;
                         }
                         ("rm", 'a') => all_versions = true,
+                        ("rm", 'I') => read_stdin = true,
                         ("rm" | "rb", 'f') => force = true,
                         _ => {
                             return Err(gcloud_core::GcloudError::Message(format!(
@@ -2892,7 +2905,22 @@ fn execute_gsutil(
                     }
                 }
             }
-            let targets = collect_positionals_skipping_flags(args, &[]);
+            let mut targets_owned: Vec<String> = collect_positionals_skipping_flags(args, &[])
+                .into_iter()
+                .map(|s| s.to_string())
+                .collect();
+            if read_stdin {
+                use std::io::Read;
+                let mut buf = String::new();
+                let _ = std::io::stdin().read_to_string(&mut buf);
+                for line in buf.lines() {
+                    let t = line.trim();
+                    if !t.is_empty() {
+                        targets_owned.push(t.to_string());
+                    }
+                }
+            }
+            let targets: Vec<&str> = targets_owned.iter().map(|s| s.as_str()).collect();
             if targets.is_empty() {
                 return Err(gcloud_core::GcloudError::Message(format!(
                     "CommandException: Wrong number of arguments for \"{}\".",
@@ -3648,12 +3676,17 @@ fn execute_gsutil(
                         "CommandException: setmeta requires object URLs, got '{t}'."
                     ))
                 })?;
+                let (obj_name, gen_opt) = split_obj_gen(o);
                 let enc_b = encode_gs_seg(b, "setmeta", "BUCKET")?;
-                let enc_o = encode_gs_seg(o, "setmeta", "OBJECT")?;
-                let url = format!(
+                let enc_o = encode_gs_seg(obj_name, "setmeta", "OBJECT")?;
+                let mut url = format!(
                     "{}?alt=json",
                     join_gcs_url(&base, &format!("storage/v1/b/{enc_b}/o/{enc_o}"))
                 );
+                if let Some(g) = gen_opt {
+                    url.push_str("&generation=");
+                    url.push_str(g);
+                }
                 let resp =
                     http.api_request(ctx, "PATCH", &url, Some(&tok), Some(&body_val), None)?;
                 if !resp.is_success() {
@@ -4011,21 +4044,77 @@ fn execute_gsutil(
                     let mut removes: Vec<(String, Option<String>)> = Vec::new();
                     let mut bucket_raws: Vec<String> = Vec::new();
                     let mut ii = 2usize;
+                    let canonicalize_member = |raw_member: &str,
+                                               is_grant: bool,
+                                               full_spec: &str|
+                     -> gcloud_core::Result<String> {
+                        if raw_member.eq_ignore_ascii_case("allUsers") {
+                            return Ok("allUsers".to_string());
+                        }
+                        if raw_member.eq_ignore_ascii_case("allAuthenticatedUsers") {
+                            return Ok("allAuthenticatedUsers".to_string());
+                        }
+                        let Some((mtype_raw, mid)) = raw_member.split_once(':') else {
+                            return Err(gcloud_core::GcloudError::Message(format!(
+                                "CommandException: Incorrect member type for binding {full_spec}"
+                            )));
+                        };
+                        if mid.is_empty() || mid.contains(':') {
+                            return Err(gcloud_core::GcloudError::Message(format!(
+                                "CommandException: Incorrect binding specification \"{full_spec}\"."
+                            )));
+                        }
+                        let canonical_type = match mtype_raw.to_ascii_lowercase().as_str() {
+                            "user" => "user",
+                            "group" => "group",
+                            "serviceaccount" => "serviceAccount",
+                            "domain" => "domain",
+                            "projectowner" => "projectOwner",
+                            "projecteditor" => "projectEditor",
+                            "projectviewer" => "projectViewer",
+                            _ => {
+                                return Err(gcloud_core::GcloudError::Message(format!(
+                                    "CommandException: Incorrect member type for binding {full_spec}"
+                                )));
+                            }
+                        };
+                        if is_grant
+                            && matches!(
+                                canonical_type,
+                                "projectOwner" | "projectEditor" | "projectViewer"
+                            )
+                        {
+                            return Err(gcloud_core::GcloudError::Message(format!(
+                                "CommandException: Assigning roles to {canonical_type} for project convenience groups is not supported by gsutil."
+                            )));
+                        }
+                        Ok(format!("{canonical_type}:{mid}"))
+                    };
+                    let resolve_gsutil_role = |r: &str| -> String {
+                        if r.contains("roles/") {
+                            r.to_string()
+                        } else {
+                            format!("roles/storage.{r}")
+                        }
+                    };
                     let is_bare_member = |spec: &str| -> bool {
-                        if matches!(spec, "allUsers" | "allAuthenticatedUsers") {
+                        if spec.eq_ignore_ascii_case("allUsers")
+                            || spec.eq_ignore_ascii_case("allAuthenticatedUsers")
+                        {
                             return true;
                         }
                         if let Some((pfx, rest)) = spec.split_once(':') {
                             matches!(
-                                pfx,
+                                pfx.to_ascii_lowercase().as_str(),
                                 "user"
                                     | "group"
-                                    | "serviceAccount"
+                                    | "serviceaccount"
                                     | "domain"
-                                    | "projectOwner"
-                                    | "projectEditor"
-                                    | "projectViewer"
-                            ) && !rest.contains(':')
+                                    | "projectowner"
+                                    | "projecteditor"
+                                    | "projectviewer"
+                            ) && !rest.is_empty()
+                                && !rest.contains(':')
                         } else {
                             false
                         }
@@ -4040,12 +4129,16 @@ fn execute_gsutil(
                             }
                             let spec = args[ii + 1].as_str();
                             if is_bare_member(spec) {
-                                removes.push((spec.to_string(), None));
-                            } else if let Some((m, r)) = spec.rsplit_once(':')
-                                && !m.is_empty()
-                                && !r.is_empty()
+                                let m = canonicalize_member(spec, false, spec)?;
+                                removes.push((m, None));
+                            } else if let Some((m_raw, r_raw)) = spec.rsplit_once(':')
+                                && !m_raw.is_empty()
+                                && !r_raw.is_empty()
                             {
-                                removes.push((m.to_string(), Some(r.to_string())));
+                                let m = canonicalize_member(m_raw, false, spec)?;
+                                for role_part in r_raw.split(',').filter(|s| !s.is_empty()) {
+                                    removes.push((m.clone(), Some(resolve_gsutil_role(role_part))));
+                                }
                             } else {
                                 return Err(gcloud_core::GcloudError::Message(format!(
                                     "CommandException: Incorrect binding specification \"{spec}\"."
@@ -4061,12 +4154,22 @@ fn execute_gsutil(
                         } else if a.starts_with("gs://") {
                             bucket_raws.push(a.to_string());
                             ii += 1;
-                        } else if let Some((m, r)) = a.rsplit_once(':')
-                            && !m.is_empty()
-                            && !r.is_empty()
+                        } else if let Some((m_raw, r_raw)) = a.rsplit_once(':')
+                            && !m_raw.is_empty()
+                            && !r_raw.is_empty()
                             && !is_bare_member(a)
                         {
-                            grants.push((m.to_string(), r.to_string()));
+                            let m = canonicalize_member(m_raw, true, a)?;
+                            let roles_list: Vec<&str> =
+                                r_raw.split(',').filter(|s| !s.is_empty()).collect();
+                            if roles_list.is_empty() {
+                                return Err(gcloud_core::GcloudError::Message(format!(
+                                    "CommandException: Incorrect binding specification \"{a}\"."
+                                )));
+                            }
+                            for role_part in roles_list {
+                                grants.push((m.clone(), resolve_gsutil_role(role_part)));
+                            }
                             ii += 1;
                         } else {
                             return Err(gcloud_core::GcloudError::Message(format!(
@@ -4094,6 +4197,21 @@ fn execute_gsutil(
                             return Err(format_api_error("gsutil.iam", &gresp));
                         }
                         let mut pol = gresp.json()?;
+                        // Upstream `commands/iam.py:42, 89-96`: refuse `iam ch` on resources with
+                        // conditional IAM bindings (`IamChOnResourceWithConditionsException`).
+                        let has_conditions = pol
+                            .get("bindings")
+                            .and_then(|v| v.as_array())
+                            .is_some_and(|arr| {
+                                arr.iter().any(|b_entry| {
+                                    b_entry.get("condition").is_some_and(|c| !c.is_null())
+                                })
+                            });
+                        if has_conditions {
+                            return Err(gcloud_core::GcloudError::Message(
+                                "CommandException: This resource contains IAM conditions. `gsutil iam ch` is not supported on resources with IAM conditions. Please use `gcloud storage buckets add-iam-policy-binding` or `gsutil iam set`.".into(),
+                            ));
+                        }
                         let bindings = pol
                             .as_object_mut()
                             .unwrap()
@@ -4101,12 +4219,7 @@ fn execute_gsutil(
                             .or_insert_with(|| json!([]))
                             .as_array_mut()
                             .unwrap();
-                        for (m, r) in &grants {
-                            let role = if r.starts_with("roles/") {
-                                r.clone()
-                            } else {
-                                format!("roles/storage.{r}")
-                            };
+                        for (m, role) in &grants {
                             if let Some(b_entry) = bindings.iter_mut().find(|x| {
                                 x.get("role").and_then(|v| v.as_str()) == Some(role.as_str())
                             }) {
@@ -4120,14 +4233,7 @@ fn execute_gsutil(
                                 bindings.push(json!({ "role": role, "members": [m] }));
                             }
                         }
-                        for (m, r_opt) in &removes {
-                            let target_role = r_opt.as_deref().map(|r| {
-                                if r.starts_with("roles/") {
-                                    r.to_string()
-                                } else {
-                                    format!("roles/storage.{r}")
-                                }
-                            });
+                        for (m, target_role) in &removes {
                             for b_entry in bindings.iter_mut() {
                                 let role_matches = match target_role.as_deref() {
                                     Some(tr) => {
@@ -4186,7 +4292,12 @@ fn execute_gsutil(
                         "Source '{s}' must be an object URL."
                     ))
                 })?;
-                src_objs.push(json!({ "name": so }));
+                let (so_name, gen_opt) = split_obj_gen(so);
+                if let Some(g) = gen_opt.and_then(|gs| gs.parse::<i64>().ok()) {
+                    src_objs.push(json!({ "name": so_name, "generation": g }));
+                } else {
+                    src_objs.push(json!({ "name": so_name }));
+                }
             }
             let http = HttpClient::from_context(ctx)?;
             let tok = AuthManager::get_access_token(ctx, &http)?;

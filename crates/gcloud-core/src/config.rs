@@ -599,14 +599,18 @@ impl ConfigStore {
                 .filter(|s| !s.is_empty());
             }
             ("core", "universe_domain") if self.check_gce_metadata_enabled(flags) => {
-                return query_gce_metadata(
+                if let Some(ud) = query_gce_metadata(
                     &self.config_dir,
                     "/computeMetadata/v1/universe/universe-domain",
                 )
                 .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
+                .filter(|s| !s.is_empty())
+                {
+                    return Some(ud);
+                }
             }
-            ("core", "account") | ("core", "project") | ("core", "universe_domain") => return None,
+            ("core", "account") | ("core", "project") => return None,
+            ("core", "universe_domain") => {}
             ("metrics", "agent_name") => return detect_ai_agent(),
             ("storage", "rsync_files_directory") => {
                 return Some(
@@ -798,11 +802,16 @@ impl ConfigStore {
                 });
             }
             if !def.is_bool && !def.choices.is_empty() && !def.choices.contains(&val) {
+                let choices_str = def
+                    .choices
+                    .iter()
+                    .map(|c| format!("'{c}'"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
                 return Err(GcloudError::CommandError {
                     command: command.to_string(),
                     message: format!(
-                        "Invalid value for property [{sec}/{name}]: The [{name}] value [{val}] is not valid. Possible values: [{}].",
-                        def.choices.join(", ")
+                        "Invalid value for property [{sec}/{name}]: [{val}] is not one of [{choices_str}]."
                     ),
                 });
             }
@@ -875,11 +884,9 @@ impl ConfigStore {
         if let Some(sdk_root) = Self::find_sdk_root() {
             let inst_ini = Self::read_ini(&sdk_root.join("properties"));
             if let Some(v) = inst_ini.get(section).and_then(|m| m.get(name)).cloned() {
-                return Some((
-                    v,
-                    "INSTALLATION_PROPERTY_FILE",
-                    "installation property file",
-                ));
+                // Upstream `PropertyValue.PropertySource.PROPERTY_FILE` (`exceptions.py:133`)
+                // labels both user and installation property files as `("PROPERTY_FILE", "property file")`.
+                return Some((v, "PROPERTY_FILE", "property file"));
             }
         }
         None
@@ -1443,9 +1450,11 @@ impl ConfigStore {
             });
         }
 
-        // Upstream `properties.VALUES.AllValues()` invokes property callbacks for core/account
-        // and core/project (GCE metadata) when not explicitly set and check_gce_metadata is enabled.
+        // Upstream `properties.VALUES.AllValues()` invokes property callbacks for core/account,
+        // core/project, and core/universe_domain (GCE metadata) when not explicitly set and
+        // check_gce_metadata is enabled.
         if self.check_gce_metadata_enabled(flags) {
+            let mut on_gce = false;
             if !props
                 .get("core")
                 .and_then(|m| m.get("account"))
@@ -1457,6 +1466,7 @@ impl ConfigStore {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty() && s != CLOUDTOP_COMMON_SERVICE_ACCOUNT)
             {
+                on_gce = true;
                 props
                     .entry("core".into())
                     .or_default()
@@ -1471,10 +1481,42 @@ impl ConfigStore {
                         .map(|s| s.trim().to_string())
                         .filter(|s| !s.is_empty())
             {
+                on_gce = true;
                 props
                     .entry("core".into())
                     .or_default()
                     .insert("project".into(), Some(proj));
+            }
+            if !props
+                .get("core")
+                .and_then(|m| m.get("universe_domain"))
+                .is_some_and(|v| v.as_deref().is_some_and(|s| !s.is_empty()))
+            {
+                if let Some(ud) = query_gce_metadata(
+                    &self.config_dir,
+                    "/computeMetadata/v1/universe/universe-domain",
+                )
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                {
+                    props
+                        .entry("core".into())
+                        .or_default()
+                        .insert("universe_domain".into(), Some(ud));
+                } else if on_gce
+                    || query_gce_metadata(
+                        &self.config_dir,
+                        "/computeMetadata/v1/project/numeric-project-id",
+                    )
+                    .is_some()
+                {
+                    // Upstream `gce.py:337-338`: when on GCE and the universe-domain endpoint
+                    // returns 404/empty, the callback defaults to `googleapis.com`.
+                    props
+                        .entry("core".into())
+                        .or_default()
+                        .insert("universe_domain".into(), Some("googleapis.com".to_string()));
+                }
             }
         }
 
@@ -2340,15 +2382,37 @@ pub const CLOUDTOP_COMMON_SERVICE_ACCOUNT: &str =
 
 impl ConfigStore {
     /// Returns whether `core/check_gce_metadata` is enabled (defaults to `true`, matching
-    /// upstream `gce_cache.py:288-294`). Reads explicit property sources directly so it can
-    /// safely be called from `get_property` callbacks without recursing.
+    /// upstream `gce_cache.py:288-294`). Strictly validates boolean values without trimming
+    /// whitespace (matching upstream `_BooleanValidator`), returning an error on invalid values.
+    pub fn check_gce_metadata_enabled_strict(
+        &self,
+        flags: &GlobalFlags,
+        command: &str,
+    ) -> Result<bool> {
+        let Some(raw) = self.get_explicit_property("core", "check_gce_metadata", flags) else {
+            return Ok(true);
+        };
+        match raw.to_ascii_lowercase().as_str() {
+            "true" | "1" | "on" | "yes" | "y" => Ok(true),
+            "false" | "0" | "off" | "no" | "n" | "" | "none" => Ok(false),
+            _ => Err(GcloudError::CommandError {
+                command: command.to_string(),
+                message: format!(
+                    "The [check_gce_metadata] value [{raw}] is not valid. Possible values: [true, 1, on, yes, y, false, 0, off, no, n, '', none]. (See http://yaml.org/type/bool.html)"
+                ),
+            }),
+        }
+    }
+
+    /// Non-fallible wrapper for `get_property` callbacks; strictly matches boolean values without
+    /// trimming whitespace. Callers that can return errors should use `check_gce_metadata_enabled_strict`.
     pub fn check_gce_metadata_enabled(&self, flags: &GlobalFlags) -> bool {
         let Some(raw) = self.get_explicit_property("core", "check_gce_metadata", flags) else {
             return true;
         };
-        !matches!(
-            raw.trim().to_ascii_lowercase().as_str(),
-            "false" | "0" | "off" | "no" | "n" | "" | "none"
+        matches!(
+            raw.to_ascii_lowercase().as_str(),
+            "true" | "1" | "on" | "yes" | "y"
         )
     }
 }
