@@ -515,10 +515,22 @@ pub(crate) fn parse_iam_condition(
     args: &ParsedCmdArgs,
 ) -> Result<Option<Value>> {
     if let Some(cond_file) = args.flag("condition-from-file") {
-        let raw = std::fs::read_to_string(cond_file).map_err(|e| GcloudError::CommandError {
-            command: ctx.command_dot_path.clone(),
-            message: format!("Unable to read condition file [{cond_file}]: {e}"),
-        })?;
+        let raw = if cond_file == "-" {
+            use std::io::Read;
+            let mut s = String::new();
+            std::io::stdin()
+                .read_to_string(&mut s)
+                .map_err(|e| GcloudError::CommandError {
+                    command: ctx.command_dot_path.clone(),
+                    message: format!("Unable to read condition file [-]: {e}"),
+                })?;
+            s
+        } else {
+            std::fs::read_to_string(cond_file).map_err(|e| GcloudError::CommandError {
+                command: ctx.command_dot_path.clone(),
+                message: format!("Unable to read condition file [{cond_file}]: {e}"),
+            })?
+        };
         if raw.trim().is_empty() {
             return Err(GcloudError::CommandError {
                 command: ctx.command_dot_path.clone(),
@@ -998,6 +1010,23 @@ pub(crate) fn iam_set_policy_from_file(
             command: ctx.command_dot_path.clone(),
             message: format!("Policy file [{policy_file}] must contain a valid IAM policy object."),
         });
+    }
+    if let Some(etag_val) = policy.get("etag") {
+        let valid_b64 = if let Some(s) = etag_val.as_str() {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD.decode(s).is_ok()
+                || base64::engine::general_purpose::URL_SAFE.decode(s).is_ok()
+        } else {
+            false
+        };
+        if !valid_b64 {
+            return Err(GcloudError::CommandError {
+                command: ctx.command_dot_path.clone(),
+                message: format!(
+                    "The etag of policy file [{policy_file}] is not properly formatted. Invalid base64 encoding."
+                ),
+            });
+        }
     }
     normalize_policy_etag(&mut policy);
     let has_version = policy.get("version").is_some();

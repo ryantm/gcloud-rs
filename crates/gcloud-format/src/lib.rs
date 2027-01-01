@@ -24,6 +24,28 @@ fn is_screen_reader_enabled() -> bool {
     })
 }
 
+std::thread_local! {
+    static CORE_DEFAULT_FORMAT: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Set the active `core/default_format` property for `--format=default` substitution
+/// (matching upstream `resource_printer.py:231-237`).
+pub fn set_core_default_format(fmt: Option<String>) {
+    CORE_DEFAULT_FORMAT.with(|cell| {
+        *cell.borrow_mut() = fmt.filter(|s| !s.trim().is_empty());
+    });
+}
+
+fn active_core_default_format() -> Option<String> {
+    CORE_DEFAULT_FORMAT
+        .with(|cell| cell.borrow().clone())
+        .or_else(|| {
+            std::env::var("CLOUDSDK_CORE_DEFAULT_FORMAT")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+}
+
 fn validate_key_attributes(raw_col: &str, trimmed_fmt: &str) -> Result<(), String> {
     let parts = projection::split_top_level(raw_col, ':');
     for raw_attr in parts.into_iter().skip(1) {
@@ -35,14 +57,14 @@ fn validate_key_attributes(raw_col: &str, trimmed_fmt: &str) -> Result<(), Strin
             let k = k.trim();
             let v_unq = projection::unquote(v.trim());
             match k {
-                "alias" | "format" => {
+                "alias" => {
                     if v_unq.is_empty() {
                         return Err(format!(
                             "Non-empty value expected for key attribute [{k}] in format [{trimmed_fmt}]."
                         ));
                     }
                 }
-                "label" => {}
+                "format" | "label" => {}
                 "align" => {
                     if !matches!(v_unq, "left" | "center" | "right") {
                         return Err(format!(
@@ -462,6 +484,20 @@ fn resolve_effective_format(fmt: &str, default_format: &str) -> String {
     let f = fmt.trim();
     if f.is_empty() {
         return default_format.trim().to_string();
+    }
+    // Upstream `resource_printer.py:231-237`: `--format=default` (or `default[...]` / `default(...)`)
+    // substitutes `core/default_format` when configured (defaulting to YAML otherwise).
+    if (f == "default"
+        || f.starts_with("default[")
+        || f.starts_with("default(")
+        || f.starts_with("default:"))
+        && let Some(core_def) = active_core_default_format()
+    {
+        let suffix = &f["default".len()..];
+        if suffix.is_empty() {
+            return core_def;
+        }
+        return resolve_effective_format(suffix, &core_def);
     }
     // In upstream Python gcloud, `--format=default` explicitly selects YAML (not the command's
     // table/config default); `[...]`, `(...)`, and `:(...)` modifier expressions merge onto `default_format`.
@@ -1115,6 +1151,11 @@ pub fn format_list(mut items: Vec<Value>, opts: &DisplayOptions) -> String {
 
     let fmt_owned = eff_fmt_preview;
     let fmt = fmt_owned.as_str();
+    let _headings_guard = opts
+        .format
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+        .then(|| projection::enter_default_snake_headings(&opts.default_format));
 
     if let Some(ps) = opts.page_size
         && ps > 0
@@ -1216,6 +1257,11 @@ pub fn format_single(item: &Value, opts: &DisplayOptions) -> String {
         &def_aliases,
     );
     let fmt = fmt_owned.as_str();
+    let _headings_guard = opts
+        .format
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+        .then(|| projection::enter_default_snake_headings(&opts.default_format));
     if fmt == "json" {
         return format!(
             "{}\n",
@@ -1645,6 +1691,14 @@ fn render_items_depth(
             };
             let transformed = apply_json_yaml_attrs(base_items, &attrs, false, has_proj);
             let yaml_ver = extract_attr_value(&attrs, "version");
+            // Upstream `yaml_printer.py:77-78, 149-165`: single-resource `yaml(...)` projecting to
+            // `None` emits `\n  null\n` (or `%YAML <ver>\n---\n  null\n` with `version=`).
+            if !is_list && has_proj && transformed.first() == Some(&Value::Null) {
+                if let Some(ver) = yaml_ver.filter(|s| !s.is_empty()) {
+                    return format!("%YAML {ver}\n---\n  null\n");
+                }
+                return "\n  null\n".to_string();
+            }
             let body = render_items(&transformed, "yaml", is_list, &eff_sort_by);
             if let Some(ver) = yaml_ver
                 && !ver.is_empty()
@@ -1776,19 +1830,21 @@ fn project_object_ctx(item: &Value, inner: &str, is_list: bool) -> Value {
         };
     }
     let mut root = serde_json::Map::new();
-    for c in &cols {
-        if c.transforms.is_empty() {
-            if let Some(val) = projection::lookup_single(item, &c.key) {
-                if c.key.is_empty() || c.key == "." {
-                    return val;
-                }
-                insert_projected_path(&mut root, &c.key, val, Some(item));
+    // Apply untransformed projections first, then transformed projections so a later ancestor
+    // projection (`json(properties.core.account.upper(), properties.core)`) never overwrites
+    // an earlier transformed descendant (matching upstream projection-tree evaluation).
+    for c in cols.iter().filter(|c| c.transforms.is_empty()) {
+        if let Some(val) = projection::lookup_single(item, &c.key) {
+            if c.key.is_empty() || c.key == "." {
+                return val;
             }
-        } else {
-            let val = projection::eval_column_value(item, c);
-            if !val.is_null() && !c.key.is_empty() {
-                insert_projected_path(&mut root, &c.key, val, Some(item));
-            }
+            insert_projected_path(&mut root, &c.key, val, Some(item));
+        }
+    }
+    for c in cols.iter().filter(|c| !c.transforms.is_empty()) {
+        let val = projection::eval_column_value(item, c);
+        if !val.is_null() && !c.key.is_empty() {
+            insert_projected_path(&mut root, &c.key, val, Some(item));
         }
     }
     if root.is_empty() {
@@ -1874,10 +1930,15 @@ fn render_config(items: &[Value], attrs: &[String]) -> String {
                     emit_config_map(sub, &next, is_export, is_unset, out);
                 }
                 Value::Array(sub_arr) => {
-                    let next = if section_prefix.is_empty() {
-                        format!("{idx}")
+                    let seg = if is_export || is_unset {
+                        format!("I{idx}")
                     } else {
-                        format!("{section_prefix}.{idx}")
+                        format!("{idx}")
+                    };
+                    let next = if section_prefix.is_empty() {
+                        seg
+                    } else {
+                        format!("{section_prefix}.{seg}")
                     };
                     emit_config_array(sub_arr, &next, is_export, is_unset, out);
                 }
@@ -2035,7 +2096,13 @@ fn render_config(items: &[Value], attrs: &[String]) -> String {
 
 pub(crate) fn py_str_value(v: &Value) -> String {
     match v {
-        Value::String(s) => s.clone(),
+        Value::String(s) => {
+            if let Some((_, bytes)) = projection::decode_py_bytes_sentinel(s) {
+                projection::format_py_bytes_repr(&bytes)
+            } else {
+                s.clone()
+            }
+        }
         other => py_repr_value(other),
     }
 }
@@ -2113,7 +2180,13 @@ fn py_cell_repr(v: &Value) -> String {
                 n.to_string()
             }
         }
-        Value::String(s) => s.clone(),
+        Value::String(s) => {
+            if let Some((_, bytes)) = projection::decode_py_bytes_sentinel(s) {
+                projection::format_py_bytes_repr(&bytes)
+            } else {
+                s.clone()
+            }
+        }
         Value::Array(_) | Value::Object(_) => py_repr_value(v),
     }
 }
@@ -2121,7 +2194,13 @@ fn py_cell_repr(v: &Value) -> String {
 fn render_python_object(items: &[Value], attrs: &[String], is_list: bool) -> String {
     let format_top = |v: &Value| -> String {
         match v {
-            Value::String(s) => s.clone(),
+            Value::String(s) => {
+                if let Some((_, bytes)) = projection::decode_py_bytes_sentinel(s) {
+                    projection::format_py_bytes_repr(&bytes)
+                } else {
+                    s.clone()
+                }
+            }
             other => py_repr_value(other),
         }
     };
@@ -2168,11 +2247,16 @@ fn strip_one_quote_pair(s: &str) -> &str {
 
 fn extract_attr_value(attrs: &[String], key: &str) -> Option<String> {
     let prefix = format!("{key}=");
-    attrs
-        .iter()
-        .rev()
-        .find_map(|a| a.strip_prefix(&prefix))
-        .map(unescape_format_attr)
+    let neg = format!("no-{key}");
+    for a in attrs.iter().rev() {
+        if a == &neg {
+            return None;
+        }
+        if let Some(rest) = a.strip_prefix(&prefix) {
+            return Some(unescape_format_attr(rest));
+        }
+    }
+    None
 }
 
 fn parse_multi_column(spec: &str) -> Option<(String, String)> {
@@ -2218,14 +2302,16 @@ fn render_multi(
                 out.push_str(sep);
             }
             let val = projection::eval_column_value(item, col);
-            if !is_python_falsy(&val) {
-                let rendered = if let Value::Array(arr) = val {
-                    render_items_depth(&arr, sub_fmt, true, &[], depth + 1)
-                } else {
-                    render_items_depth(&[val], sub_fmt, false, &[], depth + 1)
-                };
-                out.push_str(&rendered);
-            }
+            // Upstream `MultiPrinter._AddRecord` always invokes `printer.Print(val)`, which calls
+            // `Finish()` even when `val` is falsy (e.g. `json` emits `[]\n`).
+            let rendered = if is_python_falsy(&val) {
+                render_items_depth(&[], sub_fmt, true, &[], depth + 1)
+            } else if let Value::Array(arr) = val {
+                render_items_depth(&arr, sub_fmt, true, &[], depth + 1)
+            } else {
+                render_items_depth(&[val], sub_fmt, false, &[], depth + 1)
+            };
+            out.push_str(&rendered);
         }
         if let Some(ref term) = terminator {
             out.push_str(term);
@@ -2240,7 +2326,36 @@ fn insert_projected_path(
     val: Value,
     source_root: Option<&Value>,
 ) {
-    let raw_parts = projection::split_path_segments(path);
+    let raw_parts_initial = projection::split_path_segments(path);
+    // R26-S3-24: Expand bracket string keys (`properties['core']`, `properties[core]`) into
+    // consecutive object path segments while keeping `[]` and integer `[0]` / `[-1]` subscripts.
+    let mut raw_parts: Vec<String> = Vec::with_capacity(raw_parts_initial.len());
+    for seg in raw_parts_initial {
+        let mut rem = seg.as_str();
+        while let Some(open) = rem.find('[') {
+            if let Some(close_rel) = rem[open + 1..].find(']') {
+                let head = &rem[..open];
+                let inside = rem[open + 1..open + 1 + close_rel].trim();
+                let after = &rem[open + 1 + close_rel + 1..];
+                if inside.is_empty() || inside.parse::<isize>().is_ok() {
+                    raw_parts.push(rem[..open + 1 + close_rel + 1].to_string());
+                    rem = after;
+                } else {
+                    if !head.is_empty() {
+                        raw_parts.push(head.to_string());
+                    }
+                    let unq = projection::unquote_unescape(inside);
+                    raw_parts.push(unq);
+                    rem = after;
+                }
+            } else {
+                break;
+            }
+        }
+        if !rem.is_empty() {
+            raw_parts.push(rem.to_string());
+        }
+    }
     if raw_parts.len() > MAX_FORMAT_DEPTH {
         return;
     }
@@ -2321,6 +2436,11 @@ fn insert_projected_path(
         }
         match arr_kind {
             ArrKind::Whole => {
+                // Upstream `resource_projector.py:_ProjectDict`: `[]` only projects arrays,
+                // never dict values (e.g. `json(properties[].zone)` -> `[null]`).
+                if src_arr.is_none() {
+                    return;
+                }
                 let entry = map
                     .entry(clean_key.to_string())
                     .or_insert_with(|| Value::Array(Vec::new()));
@@ -2564,12 +2684,9 @@ fn render_flattened_projected(
                     triples.push((sort_key, display_key, "[]".to_string()));
                 }
                 Value::Object(_) | Value::Array(_) => {
-                    let prefix = if c.explicit_label {
-                        c.label.to_ascii_lowercase()
-                    } else {
-                        c.key.clone()
-                    };
-                    collect_flattened_triples(&val, &prefix, &mut triples);
+                    // Upstream `flattened_printer.py:60-64`: nested keys retain their full dotted
+                    // key path (parent dict `:label=` does not rewrite child key prefixes).
+                    collect_flattened_triples(&val, &c.key, &mut triples);
                 }
                 Value::Null => {
                     // Omit missing/undefined keys (matching upstream resource_projector + flattened_printer),
@@ -3164,6 +3281,9 @@ fn render_table(
                 let target = share.max(min_w.min(widths[i])).max(1);
                 if target < widths[i] {
                     widths[i] = target;
+                    if !no_heading && char_width(&cols[i].label) > target {
+                        cols[i].label = wrap_table_cell(&cols[i].label, target);
+                    }
                     for (_, row) in &mut rows {
                         if char_width(&row[i]) > target {
                             row[i] = wrap_table_cell(&row[i], target);
@@ -3201,6 +3321,20 @@ fn render_table(
     }
 
     if boxed {
+        let use_ascii_box = attrs
+            .iter()
+            .rev()
+            .find_map(|a| match a.as_str() {
+                "ascii" => Some(true),
+                "utf-8" | "utf8" => Some(false),
+                _ => None,
+            })
+            .unwrap_or(false);
+        let (tl, tr, bl, br, h_ch, v_ch, tee_d, tee_u, tee_r, tee_l, cross) = if use_ascii_box {
+            ("+", "+", "+", "+", "-", "|", "+", "+", "+", "+", "+")
+        } else {
+            ("┌", "┐", "└", "┘", "─", "│", "┬", "┴", "├", "┤", "┼")
+        };
         if let Some(ref t) = title {
             let sum_w: usize = widths.iter().sum();
             let tw = t.chars().count();
@@ -3214,36 +3348,36 @@ fn render_table(
         let inner_total_w =
             widths.iter().map(|w| w + 2).sum::<usize>() + widths.len().saturating_sub(1);
         let top_no_title: String = format!(
-            "┌{}┐\n",
+            "{tl}{}{tr}\n",
             widths
                 .iter()
-                .map(|w| "─".repeat(w + 2))
+                .map(|w| h_ch.repeat(w + 2))
                 .collect::<Vec<_>>()
-                .join("┬")
+                .join(tee_d)
         );
         let title_sep: String = format!(
-            "├{}┤\n",
+            "{tee_r}{}{tee_l}\n",
             widths
                 .iter()
-                .map(|w| "─".repeat(w + 2))
+                .map(|w| h_ch.repeat(w + 2))
                 .collect::<Vec<_>>()
-                .join("┬")
+                .join(tee_d)
         );
         let mid: String = format!(
-            "├{}┤\n",
+            "{tee_r}{}{tee_l}\n",
             widths
                 .iter()
-                .map(|w| "─".repeat(w + 2))
+                .map(|w| h_ch.repeat(w + 2))
                 .collect::<Vec<_>>()
-                .join("┼")
+                .join(cross)
         );
         let bot: String = format!(
-            "└{}┘\n",
+            "{bl}{}{br}\n",
             widths
                 .iter()
-                .map(|w| "─".repeat(w + 2))
+                .map(|w| h_ch.repeat(w + 2))
                 .collect::<Vec<_>>()
-                .join("┴")
+                .join(tee_u)
         );
         let has_title = title.is_some();
         if let Some(t) = title {
@@ -3253,14 +3387,18 @@ fn render_table(
                 .map(|l| l.chars().count())
                 .max()
                 .unwrap_or(0);
-            let box_inner = inner_total_w.max(max_t_w + 2);
-            out.push_str(&format!("┌{}┐\n", "─".repeat(box_inner)));
-            for tl in title_lines {
-                let (pad_left, pad_right) = py_center_pads(box_inner, tl.chars().count());
+            let box_inner = if has_any_wrap {
+                inner_total_w
+            } else {
+                inner_total_w.max(max_t_w + 2)
+            };
+            out.push_str(&format!("{tl}{}{tr}\n", h_ch.repeat(box_inner)));
+            for tl_line in title_lines {
+                let (pad_left, pad_right) = py_center_pads(box_inner, tl_line.chars().count());
                 out.push_str(&format!(
-                    "│{}{}{}│\n",
+                    "{v_ch}{}{}{}{v_ch}\n",
                     " ".repeat(pad_left),
-                    tl,
+                    tl_line,
                     " ".repeat(pad_right)
                 ));
             }
@@ -3273,13 +3411,13 @@ fn render_table(
                 cols.iter().map(|c| split_cell_lines(&c.label)).collect();
             let max_hdr = hdr_lines.iter().map(|v| v.len()).max().unwrap_or(1);
             for line_idx in 0..max_hdr {
-                out.push('│');
+                out.push_str(v_ch);
                 for (i, hl) in hdr_lines.iter().enumerate() {
                     let seg = hl.get(line_idx).map(|s| s.as_str()).unwrap_or("");
                     let w = widths[i];
                     let (pad_left, pad_right) = py_center_pads(w, seg.chars().count());
                     out.push_str(&format!(
-                        " {}{}{} │",
+                        " {}{}{} {v_ch}",
                         " ".repeat(pad_left),
                         seg,
                         " ".repeat(pad_right)
@@ -3302,7 +3440,7 @@ fn render_table(
             let split_cells: Vec<Vec<String>> = row.iter().map(|c| split_cell_lines(c)).collect();
             let max_lines = split_cells.iter().map(|v| v.len()).max().unwrap_or(1);
             for line_idx in 0..max_lines {
-                out.push('│');
+                out.push_str(v_ch);
                 for (i, cell_lines) in split_cells.iter().enumerate() {
                     let seg = cell_lines.get(line_idx).map(|s| s.as_str()).unwrap_or("");
                     let w = widths[i];
@@ -3310,11 +3448,16 @@ fn render_table(
                     let pad_total = w.saturating_sub(seg_w);
                     if cols[i].align_center {
                         let (pl, pr) = py_center_pads(w, seg_w);
-                        out.push_str(&format!(" {}{}{} │", " ".repeat(pl), seg, " ".repeat(pr)));
+                        out.push_str(&format!(
+                            " {}{}{} {v_ch}",
+                            " ".repeat(pl),
+                            seg,
+                            " ".repeat(pr)
+                        ));
                     } else if cols[i].align_right {
-                        out.push_str(&format!(" {}{} │", " ".repeat(pad_total), seg));
+                        out.push_str(&format!(" {}{} {v_ch}", " ".repeat(pad_total), seg));
                     } else {
-                        out.push_str(&format!(" {}{} │", seg, " ".repeat(pad_total)));
+                        out.push_str(&format!(" {}{} {v_ch}", seg, " ".repeat(pad_total)));
                     }
                 }
                 out.push('\n');
@@ -3743,7 +3886,13 @@ fn render_bullet_list(items: &[Value], attrs: &[String], inner: &str) -> String 
             Value::Null => "None".to_string(),
             Value::Bool(b) => if *b { "True" } else { "False" }.to_string(),
             Value::Number(n) => n.to_string(),
-            Value::String(s) => s.clone(),
+            Value::String(s) => {
+                if let Some((_, bytes)) = projection::decode_py_bytes_sentinel(s) {
+                    projection::format_py_bytes_repr(&bytes)
+                } else {
+                    s.clone()
+                }
+            }
             Value::Array(_) | Value::Object(_) => {
                 render_python_object(std::slice::from_ref(v), &[], false)
                     .trim_end_matches('\n')
@@ -3937,6 +4086,27 @@ fn format_yaml_single(item: &Value) -> String {
                 Some((indent + dash_prefix_len.saturating_sub(2)) as isize)
             };
             out.push_str(line);
+            continue;
+        }
+
+        // R26-S3-14: Render `decode(base64)` Python `bytes` sentinel as YAML `!!binary |`.
+        if let Some(marker_pos) = body.find("__GCLOUD_PY_BYTES_B64__:") {
+            let b64_raw = &body[marker_pos + "__GCLOUD_PY_BYTES_B64__:".len()..];
+            let b64 = b64_raw.trim_end_matches(['"', '\'']);
+            if let Some(colon_sp) = find_unquoted_colon_space(&body[indent..]) {
+                let key_prefix = &body[..indent + colon_sp + 2];
+                let val_indent = " ".repeat(indent + 2);
+                out.push_str(&format!("{key_prefix}!!binary |\n{val_indent}{b64}"));
+            } else {
+                let val_indent = " ".repeat(indent + 2);
+                out.push_str(&format!(
+                    "{}!!binary |\n{val_indent}{b64}",
+                    " ".repeat(indent)
+                ));
+            }
+            if has_nl {
+                out.push('\n');
+            }
             continue;
         }
 

@@ -133,6 +133,106 @@ pub(crate) fn parse_gcloud_wide_helper_args(
             _ => {}
         };
 
+    let expanded_args: Vec<String> = {
+        let mut out = Vec::with_capacity(args.len());
+        let mut idx = 0usize;
+        let mut seen_dd = false;
+        while idx < args.len() {
+            let cur = args[idx].as_str();
+            if cur == "--" {
+                seen_dd = true;
+                out.push(args[idx].clone());
+                idx += 1;
+                continue;
+            }
+            if !seen_dd {
+                let ff_path = if let Some(p) = cur.strip_prefix("--flags-file=") {
+                    idx += 1;
+                    Some(p.to_string())
+                } else if cur == "--flags-file" {
+                    if idx + 1 >= args.len() {
+                        eprintln!(
+                            "ERROR: ({cmd_dot}) argument --flags-file: expected one argument"
+                        );
+                        return Err(2);
+                    }
+                    let p = args[idx + 1].clone();
+                    idx += 2;
+                    Some(p)
+                } else {
+                    None
+                };
+                if let Some(p) = ff_path {
+                    let raw = if p == "-" {
+                        use std::io::Read;
+                        let mut s = String::new();
+                        if let Err(e) = std::io::stdin().read_to_string(&mut s) {
+                            eprintln!("ERROR: ({cmd_dot}) Unable to read flags file [-]: {e}");
+                            return Err(1);
+                        }
+                        s
+                    } else {
+                        match std::fs::read_to_string(&p) {
+                            Ok(s) => s,
+                            Err(e) => {
+                                eprintln!(
+                                    "ERROR: ({cmd_dot}) Unable to read flags file [{p}]: {e}"
+                                );
+                                return Err(1);
+                            }
+                        }
+                    };
+                    let val: serde_json::Value = match serde_yaml_ng::from_str(&raw) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            eprintln!("ERROR: ({cmd_dot}) Invalid flags file [{p}]: {e}");
+                            return Err(1);
+                        }
+                    };
+                    if let Some(map) = val.as_object() {
+                        for (k, v) in map {
+                            let flag_k = if k.starts_with('-') {
+                                k.clone()
+                            } else {
+                                format!("--{k}")
+                            };
+                            match v {
+                                serde_json::Value::Null => {}
+                                serde_json::Value::Bool(true) => out.push(flag_k),
+                                serde_json::Value::Bool(false) => {
+                                    if let Some(stripped) = flag_k.strip_prefix("--") {
+                                        out.push(format!("--no-{stripped}"));
+                                    }
+                                }
+                                serde_json::Value::String(s) => {
+                                    out.push(format!("{flag_k}={s}"));
+                                }
+                                serde_json::Value::Number(n) => {
+                                    out.push(format!("{flag_k}={n}"));
+                                }
+                                serde_json::Value::Array(arr) => {
+                                    for item in arr {
+                                        let s = item
+                                            .as_str()
+                                            .map(|x| x.to_string())
+                                            .unwrap_or_else(|| item.to_string());
+                                        out.push(format!("{flag_k}={s}"));
+                                    }
+                                }
+                                other => out.push(format!("{flag_k}={other}")),
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
+            out.push(args[idx].clone());
+            idx += 1;
+        }
+        out
+    };
+    let args = expanded_args.as_slice();
+
     while i < args.len() {
         let a = args[i].as_str();
         if !after_dd && a == "--" {

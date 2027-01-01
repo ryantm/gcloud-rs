@@ -137,6 +137,13 @@ pub fn validate_filter(expr: &str) -> Result<(), String> {
             }
             prev_was_value_pos = false;
         }
+        // Upstream `resource_filter.py:252`: `-` can only invert a key/restriction term, not `(...)`.
+        if raw_tokens[i] == Token::DashNot
+            && in_list_depth == 0
+            && raw_tokens.get(i + 1) == Some(&Token::LParen)
+        {
+            return Err(format!("Term expected after '-' in filter [{trimmed}]."));
+        }
     }
 
     // Validate IN-list syntax (reject empty comma-separated elements like `id=(,)`, `id=(a,)`, `id=(a,,b)`)
@@ -323,7 +330,7 @@ pub fn validate_filter(expr: &str) -> Result<(), String> {
                 }
                 prev_was_term = false;
             }
-            Token::Not => {
+            Token::Not | Token::DashNot => {
                 prev_was_term = false;
             }
             Token::Word(w) => {
@@ -632,7 +639,10 @@ fn merge_spaced_operators(tokens: Vec<Token>) -> Vec<Token> {
                         }
                     }
                     j += 1;
-                } else if matches!(tokens[j], Token::And | Token::Or | Token::Not) {
+                } else if matches!(
+                    tokens[j],
+                    Token::And | Token::Or | Token::Not | Token::DashNot
+                ) {
                     // Upstream resource_filter.py ignores logical keywords inside `(...)` list operands
                     j += 1;
                 } else {
@@ -741,6 +751,7 @@ enum Token {
     And,
     Or,
     Not,
+    DashNot,
     Word(String),
 }
 
@@ -793,7 +804,7 @@ fn tokenize(input: &str) -> Vec<Token> {
             );
         if chars[i] == '-' && !prev_is_value_context && !last_was_dash_not {
             if i + 1 < chars.len() {
-                out.push(Token::Not);
+                out.push(Token::DashNot);
                 last_was_dash_not = true;
                 i += 1;
                 continue;
@@ -905,7 +916,11 @@ fn eval_or(res: &Value, tokens: &[Token], pos: &mut usize, depth: usize) -> bool
         return false;
     }
     let mut left = eval_or_clause(res, tokens, pos, depth);
-    while *pos < tokens.len() && matches!(tokens[*pos], Token::Word(_) | Token::LParen | Token::Not)
+    while *pos < tokens.len()
+        && matches!(
+            tokens[*pos],
+            Token::Word(_) | Token::LParen | Token::Not | Token::DashNot
+        )
     {
         let right = eval_or_clause(res, tokens, pos, depth);
         left = left && right;
@@ -934,14 +949,22 @@ fn eval_explicit_and(res: &Value, tokens: &[Token], pos: &mut usize, depth: usiz
 }
 
 fn eval_not(res: &Value, tokens: &[Token], pos: &mut usize, depth: usize) -> bool {
-    // Iterative negation avoids stack growth on chained `NOT NOT ...` / `---...`
-    let mut negated = false;
-    while *pos < tokens.len() && tokens[*pos] == Token::Not {
+    // Upstream `resource_filter.py:252-298`: `_ParseAndTerm` consumes at most ONE `NOT` and calls
+    // `_ParseTerm`, which consumes at most ONE `-`. A second `NOT` (e.g. `NOT NOT name=alpha`)
+    // falls through to a global restriction for `"NOT"`, while `NOT -key=val` IS double negation.
+    if *pos < tokens.len() && tokens[*pos] == Token::Not {
         *pos += 1;
-        negated = !negated;
+        return !eval_dash_not(res, tokens, pos, depth);
     }
-    let val = eval_atom(res, tokens, pos, depth);
-    if negated { !val } else { val }
+    eval_dash_not(res, tokens, pos, depth)
+}
+
+fn eval_dash_not(res: &Value, tokens: &[Token], pos: &mut usize, depth: usize) -> bool {
+    if *pos < tokens.len() && tokens[*pos] == Token::DashNot {
+        *pos += 1;
+        return !eval_atom(res, tokens, pos, depth);
+    }
+    eval_atom(res, tokens, pos, depth)
 }
 
 fn eval_atom(res: &Value, tokens: &[Token], pos: &mut usize, depth: usize) -> bool {
@@ -949,6 +972,11 @@ fn eval_atom(res: &Value, tokens: &[Token], pos: &mut usize, depth: usize) -> bo
         return true;
     }
     match &tokens[*pos] {
+        Token::Not => {
+            // Bare `NOT` in term position (e.g. second `NOT` in `NOT NOT ...`): global restriction.
+            *pos += 1;
+            value_matches_has(res, "NOT")
+        }
         Token::LParen => {
             *pos += 1;
             if *pos < tokens.len() && tokens[*pos] == Token::RParen {
@@ -1166,9 +1194,21 @@ fn eval_comparison(res: &Value, path: &str, op: &str, rhs: &str) -> bool {
         false
     };
 
+    let rhs_is_bool_const =
+        rhs.trim().eq_ignore_ascii_case("true") || rhs.trim().eq_ignore_ascii_case("false");
     match op {
         "=" => values.iter().any(matches_eq_with_scope),
-        "!=" => values.iter().any(|v| !matches_eq_with_scope(v)),
+        "!=" => values.iter().any(|v| {
+            // Upstream `resource_expr.py:581-596`: when `operand.numeric_constant` is True
+            // (`true`/`false`), numeric match `False` falls through to string comparison so
+            // `"1" != true` evaluates `not _WordMatch("1", "true")` -> `True`, while real
+            // `bool` `true` stays `False`.
+            if rhs_is_bool_const && let Value::String(s) = v {
+                let norm_rhs = normalize_for_search_impl(rhs, false);
+                return !(s == rhs || normalize_for_search(s) == norm_rhs);
+            }
+            !matches_eq_with_scope(v)
+        }),
         ":" => values.iter().any(matches_has_with_scope),
         "~" => Regex::new(rhs)
             .map(|re| {
@@ -1202,18 +1242,34 @@ fn numeric_operand_matches(val: &Value, rhs: &str) -> bool {
         if t.eq_ignore_ascii_case("false") {
             return Some(0.0);
         }
-        t.parse::<f64>().ok().filter(|f| f.is_finite())
+        t.parse::<f64>().ok().filter(|f| !f.is_nan())
     };
     let val_num: Option<f64> = match val {
         Value::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
-        Value::Number(n) => n.as_f64().filter(|f| f.is_finite()),
-        Value::String(s) => s.trim().parse::<f64>().ok().filter(|f| f.is_finite()),
+        Value::Number(n) => n.as_f64().filter(|f| !f.is_nan()),
+        Value::String(s) => s.trim().parse::<f64>().ok().filter(|f| !f.is_nan()),
         _ => None,
     };
     if let (Some(a), Some(b)) = (val_num, parse_rhs_num(rhs)) {
         return a == b;
     }
     false
+}
+
+fn format_py_numeric_for_has(f: f64) -> String {
+    if f.is_infinite() {
+        return if f.is_sign_negative() {
+            "-inf".to_string()
+        } else {
+            "inf".to_string()
+        };
+    }
+    let s = format!("{f}");
+    if s.contains('.') && !s.contains('e') && !s.contains('E') {
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    } else {
+        s
+    }
 }
 
 fn value_matches_has(val: &Value, rhs: &str) -> bool {
@@ -1262,8 +1318,33 @@ fn value_matches_has(val: &Value, rhs: &str) -> bool {
                 let stripped = strip_html_tags(&s);
                 return stripped.chars().any(|c| c != '\n');
             }
-            if !rhs.contains('*') && numeric_operand_matches(val, rhs) {
-                return true;
+            if !rhs.contains('*') {
+                // Upstream `resource_expr.py:115-126, 581-588`: when RHS is a non-boolean numeric
+                // operand and `val` parses numerically, HAS matches against the canonicalized
+                // number (trailing `.0*` stripped) WITHOUT falling back to raw `"5.0"` / `"05"`.
+                let rhs_trim = rhs.trim();
+                let rhs_is_bool =
+                    rhs_trim.eq_ignore_ascii_case("true") || rhs_trim.eq_ignore_ascii_case("false");
+                if !rhs_is_bool
+                    && let Ok(rhs_num) = rhs_trim.parse::<f64>()
+                    && !rhs_num.is_nan()
+                {
+                    let val_num = match val {
+                        Value::Number(n) => n.as_f64().filter(|f| !f.is_nan()),
+                        Value::String(s) => s.trim().parse::<f64>().ok().filter(|f| !f.is_nan()),
+                        _ => None,
+                    };
+                    if let Some(vn) = val_num {
+                        if vn == rhs_num {
+                            return true;
+                        }
+                        let canon_v = format_py_numeric_for_has(vn);
+                        let canon_r = format_py_numeric_for_has(rhs_num);
+                        return str_matches_has(&canon_v, &canon_r);
+                    }
+                } else if numeric_operand_matches(val, rhs) {
+                    return true;
+                }
             }
             let s = value_to_string(val);
             str_matches_has(&s, rhs)
@@ -1371,8 +1452,8 @@ fn value_matches_eq_opts(val: &Value, rhs: &str, allow_dt_norm: bool) -> bool {
                 return a == b;
             }
             if let (Ok(a), Ok(b)) = (s.parse::<f64>(), rhs.parse::<f64>())
-                && a.is_finite()
-                && b.is_finite()
+                && !a.is_nan()
+                && !b.is_nan()
             {
                 return a == b;
             }
@@ -1398,15 +1479,14 @@ fn value_matches_eq_opts(val: &Value, rhs: &str, allow_dt_norm: bool) -> bool {
             .any(|item| value_matches_eq_opts(item, rhs, allow_dt_norm)),
         Value::String(s) => {
             let norm_rhs = normalize_for_search_impl(rhs, false);
-            if s.eq_ignore_ascii_case(rhs) || normalize_for_search(s) == norm_rhs {
+            if s == rhs || normalize_for_search(s) == norm_rhs {
                 return true;
             }
             // Upstream `resource_expr.py`: `=` on multiline strings uses `re.MULTILINE` (`^rhs$`),
             // matching any individual line as well as the full string.
             if s.contains('\n')
-                && s.split('\n').any(|line| {
-                    line.eq_ignore_ascii_case(rhs) || normalize_for_search(line) == norm_rhs
-                })
+                && s.split('\n')
+                    .any(|line| line == rhs || normalize_for_search(line) == norm_rhs)
             {
                 return true;
             }
@@ -1521,10 +1601,11 @@ fn parse_filter_resource_datetime(raw: &str) -> Option<chrono::DateTime<chrono::
     parse_filter_datetime(s)
 }
 
-/// Parse an absolute or relative (`-P1D`, `+P1H`, `YYYY-MM-DD`, RFC3339, space-separated)
-/// datetime expression matching upstream `times.ParseDateTime` for `--filter` comparisons.
-fn parse_filter_datetime(raw: &str) -> Option<chrono::DateTime<chrono::Utc>> {
-    use chrono::TimeZone;
+/// Parse an absolute or relative (`-P1D`, `+P1H`, `YYYY-MM-DD`, `YYYY/MM/DD`, `YYYY-MM`,
+/// `YYYY`, RFC3339, space-separated, colonless offset) datetime expression matching upstream
+/// `times.ParseDateTime` for `--filter` comparisons and `duration()`.
+pub(crate) fn parse_filter_datetime(raw: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    use chrono::{Datelike, TimeZone};
     let s = raw.trim();
     if s.is_empty() {
         return None;
@@ -1601,13 +1682,50 @@ fn parse_filter_datetime(raw: &str) -> Option<chrono::DateTime<chrono::Utc>> {
             return Some(chrono::Utc::now() + chrono::Duration::milliseconds(ms));
         }
     }
-    // Space-separated or naive datetimes / date-only `YYYY-MM-DD`
-    if s.len() >= 10 && s.as_bytes()[4] == b'-' && s.as_bytes()[7] == b'-' {
-        if let Ok(dt) = chrono::DateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f%#z")
-            .or_else(|_| chrono::DateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%#z"))
-            .or_else(|_| chrono::DateTime::parse_from_str(s, "%Y-%m-%d %H:%M%#z"))
-        {
+    let to_local_utc = |ndt: chrono::NaiveDateTime| -> Option<chrono::DateTime<chrono::Utc>> {
+        chrono::Local
+            .from_local_datetime(&ndt)
+            .earliest()
+            .map(|l| l.with_timezone(&chrono::Utc))
+            .or_else(|| Some(ndt.and_utc()))
+    };
+    // Normalize slash date separators (`YYYY/MM/DD...` -> `YYYY-MM-DD...`, `YYYY/MM` -> `YYYY-MM`)
+    let norm_owned: String;
+    let ns: &str = if s.len() >= 10
+        && s.as_bytes()[4] == b'/'
+        && s.as_bytes()[7] == b'/'
+        && s.as_bytes()[0..4].iter().all(u8::is_ascii_digit)
+    {
+        let mut b = s.as_bytes().to_vec();
+        b[4] = b'-';
+        b[7] = b'-';
+        norm_owned = String::from_utf8_lossy(&b).into_owned();
+        &norm_owned
+    } else if s.len() == 7
+        && s.as_bytes()[4] == b'/'
+        && s.as_bytes()[0..4].iter().all(u8::is_ascii_digit)
+    {
+        norm_owned = format!("{}-{}", &s[0..4], &s[5..7]);
+        &norm_owned
+    } else {
+        s
+    };
+    // Space-separated or T-separated datetimes (with or without colonless tz offset) & `YYYY-MM-DD`
+    if ns.len() >= 10 && ns.as_bytes()[4] == b'-' && ns.as_bytes()[7] == b'-' {
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(ns) {
             return Some(dt.with_timezone(&chrono::Utc));
+        }
+        for fmt in [
+            "%Y-%m-%dT%H:%M:%S%.f%#z",
+            "%Y-%m-%dT%H:%M:%S%#z",
+            "%Y-%m-%dT%H:%M%#z",
+            "%Y-%m-%d %H:%M:%S%.f%#z",
+            "%Y-%m-%d %H:%M:%S%#z",
+            "%Y-%m-%d %H:%M%#z",
+        ] {
+            if let Ok(dt) = chrono::DateTime::parse_from_str(ns, fmt) {
+                return Some(dt.with_timezone(&chrono::Utc));
+            }
         }
         for fmt in [
             "%Y-%m-%dT%H:%M:%S%.f",
@@ -1617,22 +1735,49 @@ fn parse_filter_datetime(raw: &str) -> Option<chrono::DateTime<chrono::Utc>> {
             "%Y-%m-%dT%H:%M",
             "%Y-%m-%d %H:%M",
         ] {
-            if let Ok(ndt) = chrono::NaiveDateTime::parse_from_str(s, fmt) {
-                return chrono::Local
-                    .from_local_datetime(&ndt)
-                    .earliest()
-                    .map(|l| l.with_timezone(&chrono::Utc))
-                    .or_else(|| Some(ndt.and_utc()));
+            if let Ok(ndt) = chrono::NaiveDateTime::parse_from_str(ns, fmt) {
+                return to_local_utc(ndt);
             }
         }
-        if let Ok(nd) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d")
+        if let Ok(nd) = chrono::NaiveDate::parse_from_str(ns, "%Y-%m-%d")
             && let Some(ndt) = nd.and_hms_opt(0, 0, 0)
         {
-            return chrono::Local
-                .from_local_datetime(&ndt)
-                .earliest()
-                .map(|l| l.with_timezone(&chrono::Utc))
-                .or_else(|| Some(ndt.and_utc()));
+            return to_local_utc(ndt);
+        }
+    }
+    // Partial `YYYY-MM` or `YYYY` (matching `times.ParseDateTime` default month/day from today)
+    if ns.len() == 7
+        && ns.as_bytes()[4] == b'-'
+        && ns.as_bytes()[0..4].iter().all(u8::is_ascii_digit)
+        && ns.as_bytes()[5..7].iter().all(u8::is_ascii_digit)
+        && let (Ok(yr), Ok(mo)) = (ns[0..4].parse::<i32>(), ns[5..7].parse::<u32>())
+        && (1..=12).contains(&mo)
+    {
+        let today = chrono::Local::now().date_naive();
+        let mut day = today.day();
+        while day > 1 && chrono::NaiveDate::from_ymd_opt(yr, mo, day).is_none() {
+            day -= 1;
+        }
+        if let Some(nd) = chrono::NaiveDate::from_ymd_opt(yr, mo, day)
+            && let Some(ndt) = nd.and_hms_opt(0, 0, 0)
+        {
+            return to_local_utc(ndt);
+        }
+    }
+    if ns.len() == 4
+        && ns.as_bytes().iter().all(u8::is_ascii_digit)
+        && let Ok(yr) = ns.parse::<i32>()
+    {
+        let today = chrono::Local::now().date_naive();
+        let mo = today.month();
+        let mut day = today.day();
+        while day > 1 && chrono::NaiveDate::from_ymd_opt(yr, mo, day).is_none() {
+            day -= 1;
+        }
+        if let Some(nd) = chrono::NaiveDate::from_ymd_opt(yr, mo, day)
+            && let Some(ndt) = nd.and_hms_opt(0, 0, 0)
+        {
+            return to_local_utc(ndt);
         }
     }
     None

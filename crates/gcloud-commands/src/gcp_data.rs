@@ -59,12 +59,15 @@ pub fn dispatch_spanner(
                 ],
             )?;
             let edition = if let Some(raw_ed) = args.flag("edition") {
-                if !matches!(raw_ed, "STANDARD" | "ENTERPRISE" | "ENTERPRISE_PLUS") {
+                if !matches!(
+                    raw_ed,
+                    "STANDARD" | "ENTERPRISE" | "ENTERPRISE_PLUS" | "EDITION_UNSPECIFIED"
+                ) {
                     return Err(GcloudError::InvalidArgument {
                         command: ctx.command_dot_path.clone(),
                         flag: "--edition".into(),
                         message: format!(
-                            "Invalid choice: '{raw_ed}'. Expected one of: STANDARD, ENTERPRISE, ENTERPRISE_PLUS."
+                            "Invalid choice: '{raw_ed}'. Expected one of: STANDARD, ENTERPRISE, ENTERPRISE_PLUS, EDITION_UNSPECIFIED."
                         ),
                     });
                 }
@@ -886,14 +889,116 @@ pub fn dispatch_dataflow(
             out.stderr = format!("{warn_stderr}{}", out.stderr);
             Ok(Some(out))
         }
-        ["jobs", "show"] | ["jobs", "describe"] => {
+        ["jobs", "show"] => {
             let job = req_pos(ctx, args, "JOB_ID")?;
             let region = args.flag("region").unwrap_or("us-central1");
             crate::validate_resource_id(region, "region")?;
             crate::validate_resource_id(job, "JOB_ID")?;
             let project = ctx.require_project()?;
             gcloud_http::validate_path_segment(&project, "project")?;
-            let view = if sub[1] == "show" || args.bool_flag("full") {
+            let q = vec![("alt", "json"), ("view", "JOB_VIEW_ALL")];
+            let val = api_get(
+                ctx,
+                "dataflow",
+                DATAFLOW_V1B3,
+                &format!("v1b3/projects/{project}/locations/{region}/jobs/{job}"),
+                &q,
+            )?;
+            // Upstream `surface/dataflow/jobs/show.py:41-74` (`job_display.DisplayInfo(job)`):
+            // project into summary fields and include `environment` / prettified `steps` only
+            // when `--environment` / `--steps` are requested.
+            let fmt_ts = |s: &str| -> String {
+                chrono::DateTime::parse_from_rfc3339(s)
+                    .map(|dt| {
+                        dt.with_timezone(&chrono::Utc)
+                            .format("%Y-%m-%d %H:%M:%S")
+                            .to_string()
+                    })
+                    .unwrap_or_else(|_| s.to_string())
+            };
+            let jtype = match val.get("type").and_then(|v| v.as_str()) {
+                Some("JOB_TYPE_BATCH") => Some("Batch"),
+                Some("JOB_TYPE_STREAMING") => Some("Streaming"),
+                Some(other) => Some(other),
+                None => None,
+            };
+            let state = match val.get("currentState").and_then(|v| v.as_str()) {
+                Some("JOB_STATE_STOPPED") => Some("Stopped"),
+                Some("JOB_STATE_RUNNING") => Some("Running"),
+                Some("JOB_STATE_DONE") => Some("Done"),
+                Some("JOB_STATE_FAILED") => Some("Failed"),
+                Some("JOB_STATE_CANCELLED") => Some("Cancelled"),
+                Some("JOB_STATE_UPDATED") => Some("Updated"),
+                Some("JOB_STATE_DRAINING") => Some("Draining"),
+                Some("JOB_STATE_DRAINED") => Some("Drained"),
+                Some("JOB_STATE_PENDING") => Some("Pending"),
+                Some("JOB_STATE_CANCELLING") => Some("Cancelling"),
+                Some("JOB_STATE_QUEUED") => Some("Queued"),
+                Some("JOB_STATE_RESOURCE_CLEANING_UP") => Some("Resource Cleaning Up"),
+                Some(other) => Some(other),
+                None => None,
+            };
+            let mut disp = serde_json::Map::new();
+            if let Some(s) = val.get("createTime").and_then(|v| v.as_str()) {
+                disp.insert("creationTime".into(), json!(fmt_ts(s)));
+            }
+            if let Some(s) = val.get("id").and_then(|v| v.as_str()) {
+                disp.insert("id".into(), json!(s));
+            }
+            if let Some(s) = val.get("location").and_then(|v| v.as_str()) {
+                disp.insert("location".into(), json!(s));
+            }
+            if let Some(s) = val.get("name").and_then(|v| v.as_str()) {
+                disp.insert("name".into(), json!(s));
+            }
+            if let Some(st) = state {
+                disp.insert("state".into(), json!(st));
+            }
+            if let Some(s) = val.get("currentStateTime").and_then(|v| v.as_str()) {
+                disp.insert("stateTime".into(), json!(fmt_ts(s)));
+            }
+            if let Some(jt) = jtype {
+                disp.insert("type".into(), json!(jt));
+            }
+            if args.bool_flag("environment")
+                && let Some(env) = val.get("environment")
+            {
+                disp.insert("environment".into(), env.clone());
+            }
+            if args.bool_flag("steps")
+                && let Some(steps) = val.get("steps").and_then(|v| v.as_array())
+            {
+                let pretty_steps: Vec<serde_json::Value> = steps
+                    .iter()
+                    .map(|st| {
+                        let mut m = serde_json::Map::new();
+                        if let Some(id) = st.get("name").and_then(|v| v.as_str()) {
+                            m.insert("id".into(), json!(id));
+                        }
+                        if let Some(un) = st
+                            .get("properties")
+                            .and_then(|p| p.get("user_name"))
+                            .and_then(|v| v.as_str())
+                        {
+                            m.insert("user_name".into(), json!(un));
+                        }
+                        serde_json::Value::Object(m)
+                    })
+                    .collect();
+                disp.insert("steps".into(), serde_json::Value::Array(pretty_steps));
+            }
+            let out_val = serde_json::Value::Object(disp);
+            let opts = make_display_options(ctx, "yaml");
+            Ok(Some(CommandOutput::ok(format_single(&out_val, &opts))))
+        }
+        ["jobs", "describe"] => {
+            let job = req_pos(ctx, args, "JOB_ID")?;
+            let region = args.flag("region").unwrap_or("us-central1");
+            crate::validate_resource_id(region, "region")?;
+            crate::validate_resource_id(job, "JOB_ID")?;
+            let project = ctx.require_project()?;
+            gcloud_http::validate_path_segment(&project, "project")?;
+            let view = if args.bool_flag("full") {
                 "JOB_VIEW_ALL"
             } else {
                 "JOB_VIEW_SUMMARY"

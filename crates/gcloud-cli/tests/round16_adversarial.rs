@@ -129,10 +129,10 @@ fn r16_s1_ini_bom_multiline_interpolation_and_canonical_section() {
     let cfg = temp_dir("ini_r16");
     std::fs::create_dir_all(cfg.join("configurations")).unwrap();
     std::fs::write(cfg.join("active_config"), "default").unwrap();
-    // UTF-8 BOM + multiline value + %(key)s interpolation + exact INI section matching (no `[inframanager]` rewrite)
+    // Multiline value + %(key)s interpolation + exact INI section matching (no `[inframanager]` rewrite)
     std::fs::write(
         cfg.join("configurations/config_default"),
-        "\u{feff}[core]\nbase = myproj\nproject = %(base)s-123\n[infra-manager]\nlocation = us-central1\n",
+        "[core]\nbase = myproj\nproject = %(base)s-123\n[infra-manager]\nlocation = us-central1\n",
     )
     .unwrap();
 

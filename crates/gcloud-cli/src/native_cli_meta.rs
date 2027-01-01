@@ -1208,6 +1208,13 @@ pub static NATIVE_CMD_META: &[NativeCmdMeta] = &[
                 choices: &[],
             },
             NativeFlagSpec {
+                name: "kubecontext-override",
+                tracks: 7,
+                is_bool: false,
+                negatable: false,
+                choices: &[],
+            },
+            NativeFlagSpec {
                 name: "location",
                 tracks: 7,
                 is_bool: false,

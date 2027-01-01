@@ -376,7 +376,11 @@ pub fn dispatch_container(
                 .and_then(|m| m.get("clusterCaCertificate"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            let ctx_name = format!("gke_{project}_{loc}_{name}");
+            let ctx_name = args
+                .flag("kubecontext-override")
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| format!("gke_{project}_{loc}_{name}"));
             let kubeconfig_path = std::env::var("KUBECONFIG")
                 .ok()
                 .and_then(|s| {
@@ -463,16 +467,42 @@ pub fn dispatch_container(
                     "user": ctx_name,
                 }
             });
+            let use_adc = ctx.config.get_validated_bool(
+                "container",
+                "use_application_default_credentials",
+                &ctx.flags,
+                false,
+            )?;
+            let mut exec_args: Vec<String> = Vec::new();
+            if use_adc {
+                exec_args.push("--use_application_default_credentials".to_string());
+            }
+            if let Some(imp_sa) = ctx
+                .config
+                .get_explicit_property("auth", "impersonate_service_account", &ctx.flags)
+                .filter(|s| !s.is_empty())
+            {
+                exec_args.push(format!("--impersonate_service_account={imp_sa}"));
+            }
+            let mut exec_obj = serde_json::Map::new();
+            exec_obj.insert(
+                "apiVersion".into(),
+                json!("client.authentication.k8s.io/v1beta1"),
+            );
+            if !exec_args.is_empty() {
+                exec_obj.insert("args".into(), json!(exec_args));
+            }
+            exec_obj.insert("command".into(), json!("gke-gcloud-auth-plugin"));
+            exec_obj.insert(
+                "installHint".into(),
+                json!("Install gke-gcloud-auth-plugin for use with kubectl"),
+            );
+            exec_obj.insert("interactiveMode".into(), json!("IfAvailable"));
+            exec_obj.insert("provideClusterInfo".into(), json!(true));
             let new_user = json!({
                 "name": ctx_name,
                 "user": {
-                    "exec": {
-                        "apiVersion": "client.authentication.k8s.io/v1beta1",
-                        "command": "gke-gcloud-auth-plugin",
-                        "installHint": "Install gke-gcloud-auth-plugin for use with kubectl",
-                        "interactiveMode": "IfAvailable",
-                        "provideClusterInfo": true,
-                    }
+                    "exec": serde_json::Value::Object(exec_obj)
                 }
             });
             if let Some(root) = kube_doc.as_object_mut() {
@@ -1751,24 +1781,45 @@ pub fn dispatch_kms(
             Ok(Some(format_list_with_opts(ctx, items, &opts)))
         }
         ["keys", "list"] => {
-            let loc = args
-                .flag("location")
-                .ok_or_else(|| GcloudError::InvalidArgument {
-                    command: ctx.command_dot_path.clone(),
-                    flag: "--location".into(),
-                    message: "Must be specified.".into(),
-                })?;
-            let kr = args
+            let kr_raw = args
                 .flag("keyring")
                 .ok_or_else(|| GcloudError::InvalidArgument {
                     command: ctx.command_dot_path.clone(),
                     flag: "--keyring".into(),
                     message: "Must be specified.".into(),
                 })?;
-            crate::validate_resource_id(loc, "location")?;
-            crate::validate_resource_id(kr, "keyring")?;
-            let project = ctx.require_project()?;
+            let (project, loc, kr) = if kr_raw.starts_with("projects/") {
+                let segs: Vec<&str> = kr_raw.split('/').collect();
+                if segs.len() == 6
+                    && segs[0] == "projects"
+                    && segs[2] == "locations"
+                    && segs[4] == "keyRings"
+                {
+                    (
+                        segs[1].to_string(),
+                        segs[3].to_string(),
+                        segs[5].to_string(),
+                    )
+                } else {
+                    return Err(GcloudError::InvalidArgument {
+                        command: ctx.command_dot_path.clone(),
+                        flag: "--keyring".into(),
+                        message: format!("Invalid keyring resource name: '{kr_raw}'."),
+                    });
+                }
+            } else {
+                let loc = args
+                    .flag("location")
+                    .ok_or_else(|| GcloudError::InvalidArgument {
+                        command: ctx.command_dot_path.clone(),
+                        flag: "--location".into(),
+                        message: "Must be specified.".into(),
+                    })?;
+                (ctx.require_project()?, loc.to_string(), kr_raw.to_string())
+            };
             gcloud_http::validate_path_segment(&project, "project")?;
+            crate::validate_resource_id(&loc, "location")?;
+            crate::validate_resource_id(&kr, "keyring")?;
             let items = api_list_paginated(
                 ctx,
                 "cloudkms",

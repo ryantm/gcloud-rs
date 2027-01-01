@@ -617,6 +617,14 @@ fn execute_parsed(
         full_args.positionals = pos;
 
         let ctx = RuntimeContext::new(global_flags.clone(), effective_dot.clone());
+        gcloud_commands::register_default_api_endpoint_lookup(|api_name| {
+            get_registry().get_api(api_name, None).map(|a| a.base_url)
+        });
+        gcloud_format::set_core_default_format(ctx.config.get_property(
+            "core",
+            "default_format",
+            &ctx.flags,
+        ));
         ctx.config.validate_active_config()?;
         reject_misplaced_flags(track, &token_refs, native_len, &meta)?;
         validate_global_flags(
@@ -709,6 +717,11 @@ fn execute_parsed(
                     }
                 };
                 let ctx = RuntimeContext::new(global_flags.clone(), effective_dot.clone());
+                gcloud_format::set_core_default_format(ctx.config.get_property(
+                    "core",
+                    "default_format",
+                    &ctx.flags,
+                ));
                 ctx.config.validate_active_config()?;
                 reject_misplaced_flags(track, &token_refs, split, &meta)?;
                 validate_global_flags(

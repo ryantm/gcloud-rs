@@ -1,0 +1,156 @@
+suite = "round26_adversarial_parity"
+
+# Slice 1: Core / Auth / HTTP
+[[cases]]
+name = "r26_s1_large_duration_builds_timeout_no_overflow"
+args = ["config", "set", "builds/timeout", "99999999999999999999s"]
+check_stderr = false
+
+[[cases]]
+name = "r26_s1_storage_grpc_unbracketed_ipv6_port"
+args = ["config", "set", "api_endpoint_overrides/storage_grpc", "::1:443"]
+check_stderr = false
+
+[[cases]]
+name = "r26_s1_access_policy_unicode_superscript_digit"
+args = ["config", "set", "access_context_manager/policy", "²"]
+check_stderr = false
+
+[[cases]]
+name = "r26_s1_config_list_empty_project_rejected"
+args = ["config", "list", "--project="]
+check_stderr = false
+
+# Slice 2: CLI / Declarative / Compiler
+[[cases]]
+name = "r26_s2_iam_managed_identities_requires_namespace"
+args = ["iam", "workload-identity-pools", "managed-identities", "list", "--location=global", "--workload-identity-pool=pool1", "--project=p1"]
+check_stderr = false
+
+[[cases]]
+name = "r26_s2_service_directory_namespaces_requires_namespace"
+args = ["service-directory", "namespaces", "describe", "--location=us-central1", "--project=p1"]
+check_stderr = false
+
+[[cases]]
+name = "r26_s2_cert_manager_list_rejects_bogus_positional"
+args = ["certificate-manager", "certificates", "list", "bogus-extra-arg", "--project=p1"]
+check_stderr = false
+
+[[cases]]
+name = "r26_s2_scheduler_http_create_regexp_validator_rejects_bad_uri"
+args = ["scheduler", "jobs", "create", "http", "j1", "--location=us-central1", "--schedule=* * * * *", "--uri=not-a-valid-url", "--project=p1"]
+check_stderr = false
+
+[[cases]]
+name = "r26_s2_scheduler_http_update_regexp_validator_rejects_ftp_uri"
+args = ["scheduler", "jobs", "update", "http", "j1", "--location=us-central1", "--uri=ftp://bad.example.com", "--project=p1"]
+check_stderr = false
+
+[[cases]]
+name = "r26_s2_dataplex_entries_search_requires_explicit_project"
+args = ["dataplex", "entries", "search", "foo", "--page-size=5"]
+check_stderr = false
+
+# Slice 3: Format / Filter / Local commands
+[[cases]]
+name = "r26_s3_filter_dash_paren_rejected"
+args = ["config", "configurations", "list", "--filter=-(name=default)"]
+check_stderr = false
+
+[[cases]]
+name = "r26_s3_filter_not_not_global_restriction"
+args = ["config", "configurations", "list", "--format=value(name)", "--filter=NOT NOT name=default"]
+
+[[cases]]
+name = "r26_s3_map_shorthand_dot_star_dot_rejected"
+args = ["config", "configurations", "list", "--format=value(name, properties.*.lower())"]
+check_stderr = false
+
+[[cases]]
+name = "r26_s3_format_nested_brace_width_spec"
+args = ["config", "configurations", "list", "--format=value(format('{0:>{1}}', name, name.len()))"]
+
+[[cases]]
+name = "r26_s3_synthesize_missing_key_inserts_none"
+args = ["config", "configurations", "list", "--format=value(synthesize((k:lit, m=bogus_missing)))"]
+
+[[cases]]
+name = "r26_s3_table_explicit_label_no_collision"
+args = ["config", "configurations", "list", "--format=table(name:label=ADDRESS, properties.proxy.address)"]
+
+[[cases]]
+name = "r26_s3_table_default_label_inherited_and_disambiguated"
+args = ["config", "configurations", "list", "--format=table(properties.compute.zone, properties.other.zone, properties.core.account, properties.other.account)"]
+
+[[cases]]
+name = "r26_s3_table_format_angry_snake_case"
+args = ["config", "configurations", "list", "--format=table(format('{0}-{1}', name, properties.core.account))"]
+
+[[cases]]
+name = "r26_s3_table_firstof_angry_snake_case"
+args = ["config", "configurations", "list", "--format=table(firstof(properties.proxy.address, properties.core.account))"]
+
+[[cases]]
+name = "r26_s3_table_extract_angry_snake_case"
+args = ["config", "configurations", "list", "--format=table(extract(name, properties.core.account))"]
+
+[[cases]]
+name = "r26_s3_table_ascii_box"
+args = ["config", "configurations", "list", "--format=table[ascii,box](name, is_active)"]
+
+[[cases]]
+name = "r26_s3_table_all_box_ascii"
+args = ["config", "configurations", "list", "--format=table[all-box,ascii](name, is_active)"]
+
+[[cases]]
+name = "r26_s3_table_wrap_header_and_title"
+args = ["config", "configurations", "list", "--format=table[width=18](name, properties.compute.zone:wrap=5)"]
+
+[[cases]]
+name = "r26_s3_table_box_wrap_long_title"
+args = ["config", "configurations", "list", "--format=table[box,width=20,title='A VERY LONG TABLE TITLE HERE'](name:wrap=4, is_active)"]
+
+[[cases]]
+name = "r26_s3_multi_falsy_calls_finish"
+args = ["config", "configurations", "list", "--format=multi(properties.proxy.address:format=json)"]
+
+[[cases]]
+name = "r26_s3_list_title_cancelled_by_no_title"
+args = ["config", "configurations", "list", "--format=list[title=FOO,no-title](name)"]
+
+[[cases]]
+name = "r26_s3_config_title_cancelled_by_no_title"
+args = ["config", "list", "--format=config[title=FOO,no-title]"]
+
+[[cases]]
+name = "r26_s3_flattened_nested_dict_label_preserves_path"
+args = ["config", "configurations", "list", "--format=flattened(properties.compute:label=COMP)"]
+
+[[cases]]
+name = "r26_s3_json_bracket_string_key"
+args = ["config", "configurations", "list", "--format=json(properties['core'].account)"]
+
+[[cases]]
+name = "r26_s3_json_dict_slice_null"
+args = ["config", "configurations", "list", "--format=json(properties[].zone)"]
+
+[[cases]]
+name = "r26_s3_json_child_transform_not_clobbered_by_ancestor"
+args = ["config", "configurations", "list", "--format=json(name.upper(), name)"]
+
+[[cases]]
+name = "r26_s3_single_yaml_null_projection"
+args = ["config", "list", "--format=yaml(bogus)"]
+
+[[cases]]
+name = "r26_s3_single_yaml_version_null_projection"
+args = ["config", "list", "--format=yaml[version=1.1](properties.bogus)"]
+
+[[cases]]
+name = "r26_s3_empty_format_key_attr_accepted"
+args = ["config", "configurations", "list", "--format=table(name, is_active:format=)"]
+
+[[cases]]
+name = "r26_s3_config_get_api_endpoint_override_default_hint"
+args = ["config", "get", "api_endpoint_overrides/compute"]

@@ -1286,11 +1286,22 @@ fn buckets_create(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandO
         if !labels_map.is_empty() {
             body.insert("labels".into(), serde_json::Value::Object(labels_map));
         }
+        if args.bool_flag("enable-hierarchical-namespace") {
+            body.insert("hierarchicalNamespace".into(), json!({ "enabled": true }));
+        }
         if !iam_cfg.is_empty() {
             body.insert(
                 "iamConfiguration".into(),
                 serde_json::Value::Object(iam_cfg.clone()),
             );
+        }
+        let mut create_q: Vec<(&str, &str)> = vec![("alt", "json")];
+        if args.bool_flag("enable-per-object-retention") {
+            create_q.push(("enableObjectRetention", "True"));
+        }
+        create_q.push(("project", project.as_str()));
+        if args.bool_flag("enable-per-object-retention") {
+            create_q.push(("projection", "noAcl"));
         }
         let _ = api_mutate(
             ctx,
@@ -1298,7 +1309,7 @@ fn buckets_create(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandO
             "storage",
             STORAGE_V1,
             "storage/v1/b",
-            &[("alt", "json"), ("project", project.as_str())],
+            &create_q,
             Some(&serde_json::Value::Object(body)),
         )?;
         if ctx.user_output_enabled() {

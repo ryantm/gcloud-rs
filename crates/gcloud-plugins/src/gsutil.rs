@@ -548,9 +548,40 @@ fn execute_gsutil(
     _global_opts: &std::collections::BTreeMap<(String, String), String>,
     quiet: bool,
 ) -> gcloud_core::Result<Vec<u8>> {
+    const KNOWN_GSUTIL_SUBCMDS: &[&str] = &[
+        "version",
+        "help",
+        "--help",
+        "-h",
+        "hash",
+        "ls",
+        "cat",
+        "cp",
+        "mv",
+        "rm",
+        "mb",
+        "rb",
+        "stat",
+        "du",
+        "rsync",
+        "setmeta",
+        "versioning",
+        "lifecycle",
+        "cors",
+        "label",
+        "iam",
+        "compose",
+    ];
     let sub = args.first().map(|s| s.as_str()).unwrap_or("help");
-    // R25-S4-14: Support `gsutil <subcmd> --help` and `gsutil help <subcmd>`.
+    if !KNOWN_GSUTIL_SUBCMDS.contains(&sub) {
+        return Err(gcloud_core::GcloudError::Message(format!(
+            "CommandException: Invalid command \"{sub}\"."
+        )));
+    }
+    // R25-S4-14 + R26-S4-20: Support `gsutil <valid_subcmd> --help` and `gsutil help <subcmd>`.
     if sub != "help"
+        && sub != "--help"
+        && sub != "-h"
         && args
             .iter()
             .skip(1)
@@ -3303,7 +3334,8 @@ fn execute_gsutil(
             Ok(out.into_bytes())
         }
         "mv" => {
-            let mut cp_args = vec!["cp".to_string()];
+            // Upstream `gslib/commands/mv.py:88,96`: `mv` always implies `-r` on both cp and rm.
+            let mut cp_args = vec!["cp".to_string(), "-r".to_string()];
             let mut pos_srcs: Vec<String> = Vec::new();
             for a in args.iter().skip(1) {
                 cp_args.push(a.clone());
@@ -3316,13 +3348,23 @@ fn execute_gsutil(
                     "Usage: gsutil mv <src>... <dst>".into(),
                 ));
             }
+            let dst = pos_srcs.last().cloned().unwrap_or_default();
             let cp_out = execute_gsutil(ctx, &cp_args, global_headers, _global_opts, quiet)?;
             for src in &pos_srcs[..pos_srcs.len() - 1] {
+                if src == &dst {
+                    continue;
+                }
                 if src.starts_with("gs://") {
-                    let rm_args = vec!["rm".to_string(), src.clone()];
+                    let rm_args = vec!["rm".to_string(), "-r".to_string(), src.clone()];
                     let _ = execute_gsutil(ctx, &rm_args, global_headers, _global_opts, quiet)?;
                 } else {
                     let p = std::path::Path::new(src);
+                    let dst_p = std::path::Path::new(&dst);
+                    if let (Ok(cs), Ok(cd)) = (p.canonicalize(), dst_p.canonicalize())
+                        && cs == cd
+                    {
+                        continue;
+                    }
                     if p.is_dir() {
                         std::fs::remove_dir_all(p)?;
                     } else if p.exists() {
@@ -3336,13 +3378,39 @@ fn execute_gsutil(
             let mut recursive = false;
             let mut delete_extra = false;
             let mut dry_run = false;
+            let mut exclude_re: Option<regex::Regex> = None;
             let mut pos: Vec<&str> = Vec::new();
             let mut ri = 1usize;
             while ri < args.len() {
                 let a = args[ri].as_str();
-                if a == "-x" && ri + 1 < args.len() {
+                if a == "-x" {
+                    if ri + 1 >= args.len() {
+                        return Err(gcloud_core::GcloudError::Message(
+                            "CommandException: Option -x requires an argument.".into(),
+                        ));
+                    }
+                    let pat = &args[ri + 1];
+                    exclude_re = Some(regex::Regex::new(pat).map_err(|e| {
+                        gcloud_core::GcloudError::Message(format!(
+                            "CommandException: Invalid exclude regex '{pat}': {e}"
+                        ))
+                    })?);
                     ri += 2;
                     continue;
+                }
+                if let Some(pat) = a.strip_prefix("-x") {
+                    exclude_re = Some(regex::Regex::new(pat).map_err(|e| {
+                        gcloud_core::GcloudError::Message(format!(
+                            "CommandException: Invalid exclude regex '{pat}': {e}"
+                        ))
+                    })?);
+                    ri += 1;
+                    continue;
+                }
+                if a.starts_with("--") {
+                    return Err(gcloud_core::GcloudError::Message(format!(
+                        "CommandException: Incorrect option(s) specified: '{a}'."
+                    )));
                 }
                 if a.starts_with('-') && a.len() > 1 {
                     for ch in a[1..].chars() {
@@ -3350,7 +3418,12 @@ fn execute_gsutil(
                             'r' | 'R' => recursive = true,
                             'd' => delete_extra = true,
                             'n' => dry_run = true,
-                            _ => {}
+                            'c' | 'C' | 'e' | 'j' | 'p' | 'P' | 'u' | 'U' => {}
+                            other => {
+                                return Err(gcloud_core::GcloudError::Message(format!(
+                                    "CommandException: Incorrect option(s) specified: '-{other}'."
+                                )));
+                            }
                         }
                     }
                     ri += 1;
@@ -3361,10 +3434,18 @@ fn execute_gsutil(
             }
             if pos.len() != 2 {
                 return Err(gcloud_core::GcloudError::Message(
-                    "Usage: gsutil rsync [-r] [-d] [-n] <src_url> <dst_url>".into(),
+                    "Usage: gsutil rsync [-r] [-d] [-n] [-x <regex>] <src_url> <dst_url>".into(),
                 ));
             }
             let (src_root, dst_root) = (pos[0], pos[1]);
+            if !src_root.starts_with("gs://") {
+                let sp = std::path::Path::new(src_root);
+                if !sp.is_dir() {
+                    return Err(gcloud_core::GcloudError::Message(format!(
+                        "CommandException: arg ({src_root}) does not name a directory, bucket, or bucket subdir."
+                    )));
+                }
+            }
             let mut src_files: std::collections::BTreeMap<String, (String, u64)> =
                 std::collections::BTreeMap::new();
             let mut dst_files: std::collections::BTreeMap<String, (String, u64)> =
@@ -3385,42 +3466,56 @@ fn execute_gsutil(
                     let tok = AuthManager::get_access_token(ctx, &http)?;
                     let base = resolve_storage_base(ctx);
                     let enc_b = encode_gs_seg(b, "rsync", "BUCKET")?;
-                    let mut q = vec![("alt", "json".to_string())];
-                    if let Some(ref p) = pfx {
-                        q.push(("prefix", p.clone()));
-                    }
-                    if !recursive {
-                        q.push(("delimiter", "/".to_string()));
-                    }
-                    let qrefs: Vec<(&str, &str)> =
-                        q.iter().map(|(k, v)| (*k, v.as_str())).collect();
-                    let url = format!(
-                        "{}?{}",
-                        join_gcs_url(&base, &format!("storage/v1/b/{enc_b}/o")),
-                        build_query_string(&qrefs)
-                    );
-                    let resp = http.api_request(ctx, "GET", &url, Some(&tok), None, None)?;
-                    if !resp.is_success() {
-                        return Err(format_api_error("gsutil.rsync", &resp));
-                    }
-                    let val = resp.json()?;
-                    if let Some(items) = val.get("items").and_then(|v| v.as_array()) {
-                        for it in items {
-                            if let Some(n) = it.get("name").and_then(|v| v.as_str()) {
-                                let rel = match &pfx {
-                                    Some(p) => n.strip_prefix(p.as_str()).unwrap_or(n),
-                                    None => n,
-                                };
-                                if rel.is_empty() || rel.ends_with('/') {
-                                    continue;
+                    let mut page_token: Option<String> = None;
+                    for _ in 0..1000 {
+                        let mut q = vec![("alt", "json".to_string())];
+                        if let Some(ref p) = pfx {
+                            q.push(("prefix", p.clone()));
+                        }
+                        if !recursive {
+                            q.push(("delimiter", "/".to_string()));
+                        }
+                        if let Some(ref pt) = page_token {
+                            q.push(("pageToken", pt.clone()));
+                        }
+                        let qrefs: Vec<(&str, &str)> =
+                            q.iter().map(|(k, v)| (*k, v.as_str())).collect();
+                        let url = format!(
+                            "{}?{}",
+                            join_gcs_url(&base, &format!("storage/v1/b/{enc_b}/o")),
+                            build_query_string(&qrefs)
+                        );
+                        let resp = http.api_request(ctx, "GET", &url, Some(&tok), None, None)?;
+                        if !resp.is_success() {
+                            return Err(format_api_error("gsutil.rsync", &resp));
+                        }
+                        let val = resp.json()?;
+                        if let Some(items) = val.get("items").and_then(|v| v.as_array()) {
+                            for it in items {
+                                if let Some(n) = it.get("name").and_then(|v| v.as_str()) {
+                                    let rel = match &pfx {
+                                        Some(p) => n.strip_prefix(p.as_str()).unwrap_or(n),
+                                        None => n,
+                                    };
+                                    if rel.is_empty() || rel.ends_with('/') {
+                                        continue;
+                                    }
+                                    let sz = it
+                                        .get("size")
+                                        .and_then(|s| s.as_str())
+                                        .and_then(|s| s.parse::<u64>().ok())
+                                        .unwrap_or(0);
+                                    out.insert(rel.to_string(), (format!("gs://{b}/{n}"), sz));
                                 }
-                                let sz = it
-                                    .get("size")
-                                    .and_then(|s| s.as_str())
-                                    .and_then(|s| s.parse::<u64>().ok())
-                                    .unwrap_or(0);
-                                out.insert(rel.to_string(), (format!("gs://{b}/{n}"), sz));
                             }
+                        }
+                        page_token = val
+                            .get("nextPageToken")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .map(|s| s.to_string());
+                        if page_token.is_none() {
+                            break;
                         }
                     }
                 } else {
@@ -3428,6 +3523,9 @@ fn execute_gsutil(
                     if p.exists() {
                         collect_local_dir_files(p, p, recursive, out)?;
                     }
+                }
+                if let Some(ref re) = exclude_re {
+                    out.retain(|rel, _| !re.is_match(rel));
                 }
                 Ok(())
             };
@@ -3474,16 +3572,25 @@ fn execute_gsutil(
             let mut targets: Vec<&str> = Vec::new();
             let mut si = 1usize;
             while si < args.len() {
-                if args[si] == "-h" && si + 1 < args.len() {
+                if args[si] == "-h" {
+                    if si + 1 >= args.len() {
+                        return Err(gcloud_core::GcloudError::Message(
+                            "CommandException: Option -h requires an argument.".into(),
+                        ));
+                    }
                     let raw = &args[si + 1];
                     let (k, v) = raw.split_once(':').unwrap_or((raw.as_str(), ""));
                     meta_headers.push((k.trim().to_string(), v.trim().to_string()));
                     si += 2;
                     continue;
                 }
-                if !args[si].starts_with('-') {
-                    targets.push(args[si].as_str());
+                if args[si].starts_with('-') {
+                    return Err(gcloud_core::GcloudError::Message(format!(
+                        "CommandException: Incorrect option(s) specified: '{}'.",
+                        args[si]
+                    )));
                 }
+                targets.push(args[si].as_str());
                 si += 1;
             }
             if targets.is_empty() {
@@ -3496,8 +3603,9 @@ fn execute_gsutil(
             for (k, v) in meta_headers {
                 let val_json = if v.is_empty() { Value::Null } else { json!(v) };
                 let kl = k.to_ascii_lowercase();
-                if let Some(mk) = kl.strip_prefix("x-goog-meta-") {
-                    custom_meta.insert(mk.to_string(), val_json);
+                if kl.starts_with("x-goog-meta-") {
+                    let orig_key = &k["x-goog-meta-".len()..];
+                    custom_meta.insert(orig_key.to_string(), val_json);
                 } else {
                     match kl.as_str() {
                         "content-type" => {
@@ -3519,7 +3627,9 @@ fn execute_gsutil(
                             patch_body.insert("customTime".into(), val_json);
                         }
                         _ => {
-                            custom_meta.insert(k, val_json);
+                            return Err(gcloud_core::GcloudError::Message(format!(
+                                "CommandException: Invalid or disallowed header ({k})."
+                            )));
                         }
                     }
                 }
@@ -3554,14 +3664,14 @@ fn execute_gsutil(
         }
         "versioning" => {
             let act = args.get(1).map(|s| s.as_str()).unwrap_or("");
-            let http = HttpClient::from_context(ctx)?;
-            let tok = AuthManager::get_access_token(ctx, &http)?;
-            let base = resolve_storage_base(ctx);
             match act {
                 "get" => {
+                    let buckets = parse_gs_bucket_only_urls("versioning", &args[2..])?;
+                    let http = HttpClient::from_context(ctx)?;
+                    let tok = AuthManager::get_access_token(ctx, &http)?;
+                    let base = resolve_storage_base(ctx);
                     let mut out = String::new();
-                    for raw in args.iter().skip(2) {
-                        let (b, _) = parse_gs_url("versioning", raw)?;
+                    for b in buckets {
                         let enc_b = encode_gs_seg(b, "versioning", "BUCKET")?;
                         let url = format!(
                             "{}?alt=json",
@@ -3597,9 +3707,12 @@ fn execute_gsutil(
                             ));
                         }
                     };
+                    let buckets = parse_gs_bucket_only_urls("versioning", &args[3..])?;
+                    let http = HttpClient::from_context(ctx)?;
+                    let tok = AuthManager::get_access_token(ctx, &http)?;
+                    let base = resolve_storage_base(ctx);
                     let body = json!({ "versioning": { "enabled": enabled } });
-                    for raw in args.iter().skip(3) {
-                        let (b, _) = parse_gs_url("versioning", raw)?;
+                    for b in buckets {
                         let enc_b = encode_gs_seg(b, "versioning", "BUCKET")?;
                         let url = format!(
                             "{}?alt=json",
@@ -3620,15 +3733,16 @@ fn execute_gsutil(
         }
         "lifecycle" | "cors" => {
             let field = sub;
+            let disp_field = if field == "cors" { "CORS" } else { field };
             let act = args.get(1).map(|s| s.as_str()).unwrap_or("");
-            let http = HttpClient::from_context(ctx)?;
-            let tok = AuthManager::get_access_token(ctx, &http)?;
-            let base = resolve_storage_base(ctx);
             match act {
                 "get" => {
+                    let buckets = parse_gs_bucket_only_urls(sub, &args[2..])?;
+                    let http = HttpClient::from_context(ctx)?;
+                    let tok = AuthManager::get_access_token(ctx, &http)?;
+                    let base = resolve_storage_base(ctx);
                     let mut out = String::new();
-                    for raw in args.iter().skip(2) {
-                        let (b, _) = parse_gs_url(sub, raw)?;
+                    for b in buckets {
                         let enc_b = encode_gs_seg(b, sub, "BUCKET")?;
                         let url = format!(
                             "{}?alt=json",
@@ -3645,7 +3759,9 @@ fn execute_gsutil(
                                 serde_json::to_string_pretty(cfg).unwrap_or_default()
                             ));
                         } else {
-                            out.push_str(&format!("gs://{b}/ has no {field} configuration.\n"));
+                            out.push_str(&format!(
+                                "gs://{b}/ has no {disp_field} configuration.\n"
+                            ));
                         }
                     }
                     Ok(out.into_bytes())
@@ -3656,6 +3772,7 @@ fn execute_gsutil(
                             "Usage: gsutil {sub} set <config.json> <gs://bucket>..."
                         ))
                     })?;
+                    let buckets = parse_gs_bucket_only_urls(sub, &args[3..])?;
                     let raw_cfg = std::fs::read_to_string(cfg_file)?;
                     let parsed: Value = serde_json::from_str(&raw_cfg).map_err(|e| {
                         gcloud_core::GcloudError::Message(format!(
@@ -3669,8 +3786,10 @@ fn execute_gsutil(
                         m.insert(field.to_string(), parsed);
                         Value::Object(m)
                     };
-                    for raw in args.iter().skip(3) {
-                        let (b, _) = parse_gs_url(sub, raw)?;
+                    let http = HttpClient::from_context(ctx)?;
+                    let tok = AuthManager::get_access_token(ctx, &http)?;
+                    let base = resolve_storage_base(ctx);
+                    for b in buckets {
                         let enc_b = encode_gs_seg(b, sub, "BUCKET")?;
                         let url = format!(
                             "{}?alt=json",
@@ -3691,14 +3810,14 @@ fn execute_gsutil(
         }
         "label" => {
             let act = args.get(1).map(|s| s.as_str()).unwrap_or("");
-            let http = HttpClient::from_context(ctx)?;
-            let tok = AuthManager::get_access_token(ctx, &http)?;
-            let base = resolve_storage_base(ctx);
             match act {
                 "get" => {
+                    let buckets = parse_gs_bucket_only_urls("label", &args[2..])?;
+                    let http = HttpClient::from_context(ctx)?;
+                    let tok = AuthManager::get_access_token(ctx, &http)?;
+                    let base = resolve_storage_base(ctx);
                     let mut out = String::new();
-                    for raw in args.iter().skip(2) {
-                        let (b, _) = parse_gs_url("label", raw)?;
+                    for b in buckets {
                         let enc_b = encode_gs_seg(b, "label", "BUCKET")?;
                         let url = format!(
                             "{}?alt=json",
@@ -3709,11 +3828,18 @@ fn execute_gsutil(
                             return Err(format_api_error("gsutil.label", &resp));
                         }
                         let v = resp.json()?;
-                        let labels = v.get("labels").cloned().unwrap_or_else(|| json!({}));
-                        out.push_str(&format!(
-                            "{}\n",
-                            serde_json::to_string_pretty(&labels).unwrap_or_default()
-                        ));
+                        match v.get("labels").and_then(|l| l.as_object()) {
+                            Some(m) if !m.is_empty() => {
+                                out.push_str(&format!(
+                                    "{}\n",
+                                    serde_json::to_string_pretty(&Value::Object(m.clone()))
+                                        .unwrap_or_default()
+                                ));
+                            }
+                            _ => {
+                                out.push_str(&format!("gs://{b}/ has no label configuration.\n"));
+                            }
+                        }
                     }
                     Ok(out.into_bytes())
                 }
@@ -3723,18 +3849,39 @@ fn execute_gsutil(
                             "Usage: gsutil label set <labels.json> <gs://bucket>...".into(),
                         )
                     })?;
+                    let buckets = parse_gs_bucket_only_urls("label", &args[3..])?;
                     let parsed: Value = serde_json::from_str(&std::fs::read_to_string(cfg_file)?)
                         .map_err(|e| {
                         gcloud_core::GcloudError::Message(format!("Invalid JSON: {e}"))
                     })?;
-                    let body = json!({ "labels": parsed });
-                    for raw in args.iter().skip(3) {
-                        let (b, _) = parse_gs_url("label", raw)?;
+                    let new_map = parsed.as_object().cloned().ok_or_else(|| {
+                        gcloud_core::GcloudError::Message(
+                            "CommandException: Label JSON file must contain a JSON object.".into(),
+                        )
+                    })?;
+                    let http = HttpClient::from_context(ctx)?;
+                    let tok = AuthManager::get_access_token(ctx, &http)?;
+                    let base = resolve_storage_base(ctx);
+                    for b in buckets {
                         let enc_b = encode_gs_seg(b, "label", "BUCKET")?;
                         let url = format!(
                             "{}?alt=json",
                             join_gcs_url(&base, &format!("storage/v1/b/{enc_b}"))
                         );
+                        let mut merged = new_map.clone();
+                        let gresp = http.api_request(ctx, "GET", &url, Some(&tok), None, None)?;
+                        if !gresp.is_success() {
+                            return Err(format_api_error("gsutil.label", &gresp));
+                        }
+                        if let Ok(cur_val) = gresp.json()
+                            && let Some(cur_labels) =
+                                cur_val.get("labels").and_then(|l| l.as_object())
+                        {
+                            for old_k in cur_labels.keys() {
+                                merged.entry(old_k.clone()).or_insert(Value::Null);
+                            }
+                        }
+                        let body = json!({ "labels": Value::Object(merged) });
                         let resp =
                             http.api_request(ctx, "PATCH", &url, Some(&tok), Some(&body), None)?;
                         if !resp.is_success() {
@@ -3745,25 +3892,47 @@ fn execute_gsutil(
                 }
                 "ch" => {
                     let mut patch = serde_json::Map::new();
-                    let mut buckets = Vec::new();
+                    let mut bucket_raws: Vec<String> = Vec::new();
                     let mut li = 2usize;
                     while li < args.len() {
-                        if args[li] == "-l" && li + 1 < args.len() {
-                            if let Some((k, v)) = args[li + 1].split_once(':') {
-                                patch.insert(k.to_string(), json!(v));
+                        if args[li] == "-l" {
+                            if li + 1 >= args.len() {
+                                return Err(gcloud_core::GcloudError::Message(
+                                    "CommandException: Option -l requires an argument.".into(),
+                                ));
                             }
+                            let spec = &args[li + 1];
+                            let Some((k, v)) = spec.split_once(':') else {
+                                return Err(gcloud_core::GcloudError::Message(format!(
+                                    "CommandException: Found incorrectly formatted option for \"gsutil label ch\": \"{spec}\". To add a label, please use the form <key>:<value>."
+                                )));
+                            };
+                            patch.insert(k.to_string(), json!(v));
                             li += 2;
-                        } else if args[li] == "-d" && li + 1 < args.len() {
+                        } else if args[li] == "-d" {
+                            if li + 1 >= args.len() {
+                                return Err(gcloud_core::GcloudError::Message(
+                                    "CommandException: Option -d requires an argument.".into(),
+                                ));
+                            }
                             patch.insert(args[li + 1].clone(), Value::Null);
                             li += 2;
+                        } else if args[li].starts_with('-') {
+                            return Err(gcloud_core::GcloudError::Message(format!(
+                                "CommandException: Incorrect option(s) specified: '{}'.",
+                                args[li]
+                            )));
                         } else {
-                            buckets.push(args[li].as_str());
+                            bucket_raws.push(args[li].clone());
                             li += 1;
                         }
                     }
+                    let buckets = parse_gs_bucket_only_urls("label", &bucket_raws)?;
+                    let http = HttpClient::from_context(ctx)?;
+                    let tok = AuthManager::get_access_token(ctx, &http)?;
+                    let base = resolve_storage_base(ctx);
                     let body = json!({ "labels": Value::Object(patch) });
-                    for raw in buckets {
-                        let (b, _) = parse_gs_url("label", raw)?;
+                    for b in buckets {
                         let enc_b = encode_gs_seg(b, "label", "BUCKET")?;
                         let url = format!(
                             "{}?alt=json",
@@ -3784,17 +3953,17 @@ fn execute_gsutil(
         }
         "iam" => {
             let act = args.get(1).map(|s| s.as_str()).unwrap_or("");
-            let http = HttpClient::from_context(ctx)?;
-            let tok = AuthManager::get_access_token(ctx, &http)?;
-            let base = resolve_storage_base(ctx);
             match act {
                 "get" => {
+                    let buckets = parse_gs_bucket_only_urls("iam", &args[2..])?;
+                    let http = HttpClient::from_context(ctx)?;
+                    let tok = AuthManager::get_access_token(ctx, &http)?;
+                    let base = resolve_storage_base(ctx);
                     let mut out = String::new();
-                    for raw in args.iter().skip(2) {
-                        let (b, _) = parse_gs_url("iam", raw)?;
+                    for b in buckets {
                         let enc_b = encode_gs_seg(b, "iam", "BUCKET")?;
                         let url = format!(
-                            "{}?alt=json",
+                            "{}?alt=json&optionsRequestedPolicyVersion=3",
                             join_gcs_url(&base, &format!("storage/v1/b/{enc_b}/iam"))
                         );
                         let resp = http.api_request(ctx, "GET", &url, Some(&tok), None, None)?;
@@ -3815,12 +3984,15 @@ fn execute_gsutil(
                             "Usage: gsutil iam set <policy.json> <gs://bucket>...".into(),
                         )
                     })?;
+                    let buckets = parse_gs_bucket_only_urls("iam", &args[3..])?;
                     let body: Value = serde_json::from_str(&std::fs::read_to_string(pol_file)?)
                         .map_err(|e| {
                             gcloud_core::GcloudError::Message(format!("Invalid policy JSON: {e}"))
                         })?;
-                    for raw in args.iter().skip(3) {
-                        let (b, _) = parse_gs_url("iam", raw)?;
+                    let http = HttpClient::from_context(ctx)?;
+                    let tok = AuthManager::get_access_token(ctx, &http)?;
+                    let base = resolve_storage_base(ctx);
+                    for b in buckets {
                         let enc_b = encode_gs_seg(b, "iam", "BUCKET")?;
                         let url = format!(
                             "{}?alt=json",
@@ -3836,34 +4008,88 @@ fn execute_gsutil(
                 }
                 "ch" => {
                     let mut grants: Vec<(String, String)> = Vec::new();
-                    let mut removes: Vec<(String, String)> = Vec::new();
-                    let mut buckets: Vec<&str> = Vec::new();
+                    let mut removes: Vec<(String, Option<String>)> = Vec::new();
+                    let mut bucket_raws: Vec<String> = Vec::new();
                     let mut ii = 2usize;
+                    let is_bare_member = |spec: &str| -> bool {
+                        if matches!(spec, "allUsers" | "allAuthenticatedUsers") {
+                            return true;
+                        }
+                        if let Some((pfx, rest)) = spec.split_once(':') {
+                            matches!(
+                                pfx,
+                                "user"
+                                    | "group"
+                                    | "serviceAccount"
+                                    | "domain"
+                                    | "projectOwner"
+                                    | "projectEditor"
+                                    | "projectViewer"
+                            ) && !rest.contains(':')
+                        } else {
+                            false
+                        }
+                    };
                     while ii < args.len() {
                         let a = args[ii].as_str();
-                        if a == "-d" && ii + 1 < args.len() {
-                            if let Some((m, r)) = args[ii + 1].rsplit_once(':') {
-                                removes.push((m.to_string(), r.to_string()));
+                        if a == "-d" {
+                            if ii + 1 >= args.len() {
+                                return Err(gcloud_core::GcloudError::Message(
+                                    "CommandException: Option -d requires an argument.".into(),
+                                ));
+                            }
+                            let spec = args[ii + 1].as_str();
+                            if is_bare_member(spec) {
+                                removes.push((spec.to_string(), None));
+                            } else if let Some((m, r)) = spec.rsplit_once(':')
+                                && !m.is_empty()
+                                && !r.is_empty()
+                            {
+                                removes.push((m.to_string(), Some(r.to_string())));
+                            } else {
+                                return Err(gcloud_core::GcloudError::Message(format!(
+                                    "CommandException: Incorrect binding specification \"{spec}\"."
+                                )));
                             }
                             ii += 2;
-                        } else if a.starts_with("gs://") {
-                            buckets.push(a);
+                        } else if matches!(a, "-f" | "-r" | "-R") {
                             ii += 1;
-                        } else if let Some((m, r)) = a.rsplit_once(':') {
+                        } else if a.starts_with('-') {
+                            return Err(gcloud_core::GcloudError::Message(format!(
+                                "CommandException: Incorrect option(s) specified: '{a}'."
+                            )));
+                        } else if a.starts_with("gs://") {
+                            bucket_raws.push(a.to_string());
+                            ii += 1;
+                        } else if let Some((m, r)) = a.rsplit_once(':')
+                            && !m.is_empty()
+                            && !r.is_empty()
+                            && !is_bare_member(a)
+                        {
                             grants.push((m.to_string(), r.to_string()));
                             ii += 1;
                         } else {
-                            ii += 1;
+                            return Err(gcloud_core::GcloudError::Message(format!(
+                                "CommandException: Incorrect binding specification \"{a}\"."
+                            )));
                         }
                     }
-                    for raw in buckets {
-                        let (b, _) = parse_gs_url("iam", raw)?;
+                    let buckets = parse_gs_bucket_only_urls("iam", &bucket_raws)?;
+                    let http = HttpClient::from_context(ctx)?;
+                    let tok = AuthManager::get_access_token(ctx, &http)?;
+                    let base = resolve_storage_base(ctx);
+                    for b in buckets {
                         let enc_b = encode_gs_seg(b, "iam", "BUCKET")?;
-                        let url = format!(
+                        let get_url = format!(
+                            "{}?alt=json&optionsRequestedPolicyVersion=3",
+                            join_gcs_url(&base, &format!("storage/v1/b/{enc_b}/iam"))
+                        );
+                        let put_url = format!(
                             "{}?alt=json",
                             join_gcs_url(&base, &format!("storage/v1/b/{enc_b}/iam"))
                         );
-                        let gresp = http.api_request(ctx, "GET", &url, Some(&tok), None, None)?;
+                        let gresp =
+                            http.api_request(ctx, "GET", &get_url, Some(&tok), None, None)?;
                         if !gresp.is_success() {
                             return Err(format_api_error("gsutil.iam", &gresp));
                         }
@@ -3894,15 +4120,22 @@ fn execute_gsutil(
                                 bindings.push(json!({ "role": role, "members": [m] }));
                             }
                         }
-                        for (m, r) in &removes {
-                            let role = if r.starts_with("roles/") {
-                                r.clone()
-                            } else {
-                                format!("roles/storage.{r}")
-                            };
+                        for (m, r_opt) in &removes {
+                            let target_role = r_opt.as_deref().map(|r| {
+                                if r.starts_with("roles/") {
+                                    r.to_string()
+                                } else {
+                                    format!("roles/storage.{r}")
+                                }
+                            });
                             for b_entry in bindings.iter_mut() {
-                                if b_entry.get("role").and_then(|v| v.as_str())
-                                    == Some(role.as_str())
+                                let role_matches = match target_role.as_deref() {
+                                    Some(tr) => {
+                                        b_entry.get("role").and_then(|v| v.as_str()) == Some(tr)
+                                    }
+                                    None => true,
+                                };
+                                if role_matches
                                     && let Some(marr) =
                                         b_entry.get_mut("members").and_then(|x| x.as_array_mut())
                                 {
@@ -3916,7 +4149,7 @@ fn execute_gsutil(
                             });
                         }
                         let presp =
-                            http.api_request(ctx, "PUT", &url, Some(&tok), Some(&pol), None)?;
+                            http.api_request(ctx, "PUT", &put_url, Some(&tok), Some(&pol), None)?;
                         if !presp.is_success() {
                             return Err(format_api_error("gsutil.iam", &presp));
                         }
@@ -3991,9 +4224,39 @@ fn gsutil_help_text(sub: Option<&str>) -> String {
         Some("iam") => "NAME\n  iam - Get, set, or change bucket and/or object IAM permissions\n\nSYNOPSIS\n  gsutil iam <get|set policy.json|ch ...> gs://bucket...\n".into(),
         Some("compose") => "NAME\n  compose - Concatenate a sequence of objects into a new composite object\n\nSYNOPSIS\n  gsutil compose gs://bucket/obj1 [gs://bucket/obj2...] gs://bucket/composite\n".into(),
         Some("cors") => "NAME\n  cors - Get or set a CORS JSON document for one or more buckets\n\nSYNOPSIS\n  gsutil cors <get|set cors.json> gs://bucket...\n".into(),
-        Some(other) => format!("NAME\n  {other} - gsutil {other} command\n\nSYNOPSIS\n  gsutil {other} [options] [args...]\n"),
+        Some("cat") => "NAME\n  cat - Concatenate object content to stdout\n\nSYNOPSIS\n  gsutil cat [-h] [-r range] url...\n".into(),
+        Some("mb") => "NAME\n  mb - Make buckets\n\nSYNOPSIS\n  gsutil mb [-b on|off] [-c class] [-l location] [-p proj_id] gs://bucket...\n".into(),
+        Some("rb") => "NAME\n  rb - Remove buckets\n\nSYNOPSIS\n  gsutil rb [-f] gs://bucket...\n".into(),
+        Some("stat") => "NAME\n  stat - Display object status\n\nSYNOPSIS\n  gsutil stat url...\n".into(),
+        Some("du") => "NAME\n  du - Display object size usage\n\nSYNOPSIS\n  gsutil du [-0] [-a] [-c] [-e] [-h] [-s] url...\n".into(),
+        Some("hash") => "NAME\n  hash - Calculate file hashes\n\nSYNOPSIS\n  gsutil hash [-c] [-h] [-m] filename...\n".into(),
+        Some("version") => "NAME\n  version - Print version info about gsutil\n\nSYNOPSIS\n  gsutil version [-l]\n".into(),
+        Some("help") => "NAME\n  help - Get help about commands and topics\n\nSYNOPSIS\n  gsutil help [command or topic]\n".into(),
+        Some(other) => format!("No help available for \"{other}\"\n"),
         None => "gsutil (gcloud-rs native Rust)\n\nCommands: ls, cat, cp, mv, rm, mb, rb, stat, du, hash, rsync, setmeta, versioning, lifecycle, label, iam, compose, cors, version, help\n".into(),
     }
+}
+
+fn parse_gs_bucket_only_urls<'a>(
+    sub: &str,
+    raw_urls: &'a [String],
+) -> gcloud_core::Result<Vec<&'a str>> {
+    if raw_urls.is_empty() {
+        return Err(gcloud_core::GcloudError::Message(format!(
+            "CommandException: The {sub} command requires at least 2 arguments."
+        )));
+    }
+    let mut out = Vec::with_capacity(raw_urls.len());
+    for raw in raw_urls {
+        let (b, obj) = parse_gs_url(sub, raw)?;
+        if obj.is_some_and(|o| !o.is_empty()) {
+            return Err(gcloud_core::GcloudError::Message(format!(
+                "CommandException: \"{sub}\" command must specify a bucket."
+            )));
+        }
+        out.push(b);
+    }
+    Ok(out)
 }
 
 fn copy_local_dir_recursive(

@@ -62,6 +62,15 @@ pub struct AuthorizedUserCreds {
 
 pub struct AuthManager;
 
+fn read_sqlite_text_or_blob(row: &rusqlite::Row<'_>, idx: usize) -> Option<String> {
+    match row.get_ref(idx).ok()? {
+        rusqlite::types::ValueRef::Text(b) | rusqlite::types::ValueRef::Blob(b) => {
+            Some(String::from_utf8_lossy(b).into_owned())
+        }
+        _ => None,
+    }
+}
+
 impl AuthManager {
     pub fn credentials_db_path(ctx: &RuntimeContext) -> PathBuf {
         ctx.config.config_dir.join("credentials.db")
@@ -199,10 +208,10 @@ impl AuthManager {
                 && let Ok(conn) = Self::open_readonly_db(&db_path)
             {
                 let db_key = Self::format_db_account_id(ctx, &account);
-                if let Ok(raw) = conn.query_row(
+                if let Ok(Some(raw)) = conn.query_row(
                     "SELECT value FROM credentials WHERE account_id = ?1",
                     params![db_key],
-                    |row| row.get::<_, String>(0),
+                    |row| Ok(read_sqlite_text_or_blob(row, 0)),
                 ) && let Ok(v) = serde_json::from_str::<Value>(&raw)
                     && v.get("type").and_then(|t| t.as_str()) == Some("external_account")
                 {
@@ -572,15 +581,19 @@ impl AuthManager {
                 _ => CLOUDSDK_SCOPES.iter().map(|s| (*s).to_string()).collect(),
             };
             body_obj.insert("scope".into(), serde_json::json!(scope_list));
-            if let Some(secs) = lifetime_secs {
-                body_obj.insert("lifetime".into(), serde_json::json!(format!("{secs}s")));
-            }
+            let eff_lifetime = lifetime_secs.unwrap_or(3600);
+            body_obj.insert(
+                "lifetime".into(),
+                serde_json::json!(format!("{eff_lifetime}s")),
+            );
             if parts.len() > 1 {
                 let delegates: Vec<String> = parts[..parts.len() - 1]
                     .iter()
                     .map(|d| format!("projects/-/serviceAccounts/{d}"))
                     .collect();
                 body_obj.insert("delegates".into(), serde_json::json!(delegates));
+            } else {
+                body_obj.insert("delegates".into(), serde_json::Value::Null);
             }
             let body = serde_json::Value::Object(body_obj);
             http.set_token_refresher(std::sync::Arc::new(Self::force_refresh_access_token));
@@ -1228,12 +1241,32 @@ impl AuthManager {
             let raw = fs::read_to_string(&adc)?;
             return exchange_adc_raw(&raw);
         }
-        let (base_tok, base_exp) = if let Ok((tok, exp)) = Self::fetch_metadata_access_token() {
-            if !has_impersonation && (scopes.is_some() || lifetime_secs.is_some()) {
+        let gce_scopes: Option<Vec<String>> = if !has_impersonation {
+            scopes.filter(|s| !s.is_empty()).map(|s| {
+                let mut list = s.to_vec();
+                for extra in ["openid", "https://www.googleapis.com/auth/userinfo.email"] {
+                    if !list.iter().any(|x| x == extra) {
+                        list.push(extra.to_string());
+                    }
+                }
+                list
+            })
+        } else {
+            None
+        };
+        let (base_tok, base_exp) = if let Ok((tok, exp)) =
+            Self::fetch_metadata_access_token_for_scopes("default", gce_scopes.as_deref())
+        {
+            if !has_impersonation && lifetime_secs.is_some() {
                 return Err(GcloudError::CommandError {
                     command: ctx.command_dot_path.clone(),
-                    message: "Custom --scopes and --lifetime are not supported for GCE metadata credentials without --impersonate-service-account.".into(),
+                    message: "Custom --lifetime is not supported for GCE metadata credentials without --impersonate-service-account.".into(),
                 });
+            }
+            if gce_scopes.is_some() && ctx.user_output_enabled() {
+                eprintln!(
+                    "WARNING: --scopes flag may not work as expected and will be ignored for account type gce."
+                );
             }
             (tok, Some(exp))
         } else {
@@ -1445,13 +1478,21 @@ impl AuthManager {
         Ok(String::from_utf8_lossy(&decoded).into_owned())
     }
 
-    fn fetch_metadata_access_token_for(account: &str) -> Result<(String, DateTime<Utc>)> {
+    fn fetch_metadata_access_token_for_scopes(
+        account: &str,
+        scopes: Option<&[String]>,
+    ) -> Result<(String, DateTime<Utc>)> {
         gcloud_http::validate_path_segment(account, "metadata account")
             .map_err(|_| GcloudError::AuthError("Invalid metadata account".into()))?;
         let encoded = gcloud_http::encode_path_segment(account);
-        let body = Self::fetch_metadata_raw(&format!(
-            "/computeMetadata/v1/instance/service-accounts/{encoded}/token"
-        ))?;
+        let path = if let Some(sc) = scopes.filter(|s| !s.is_empty()) {
+            let joined = sc.join(",");
+            let qs = gcloud_http::build_query_string(&[("scopes", joined.as_str())]);
+            format!("/computeMetadata/v1/instance/service-accounts/{encoded}/token?{qs}")
+        } else {
+            format!("/computeMetadata/v1/instance/service-accounts/{encoded}/token")
+        };
+        let body = Self::fetch_metadata_raw(&path)?;
         let val: Value = serde_json::from_str(body.trim())
             .map_err(|e| GcloudError::AuthError(format!("Metadata JSON error: {e}")))?;
         let tok = val
@@ -1464,6 +1505,10 @@ impl AuthManager {
             .and_then(|v| v.as_i64())
             .unwrap_or(3600);
         Ok((tok, safe_expiry_from_secs(exp_secs)?))
+    }
+
+    fn fetch_metadata_access_token_for(account: &str) -> Result<(String, DateTime<Utc>)> {
+        Self::fetch_metadata_access_token_for_scopes(account, None)
     }
 
     fn fetch_metadata_access_token() -> Result<(String, DateTime<Utc>)> {
@@ -1584,6 +1629,28 @@ impl AuthManager {
             [],
         )
         .map_err(|e| GcloudError::AuthError(format!("Failed to init access_tokens table: {e}")))?;
+        // Migrate legacy access_tokens.db schemas (matching upstream `creds.py:612-649`).
+        let mut existing_cols = std::collections::HashSet::new();
+        if let Ok(mut stmt) = conn.prepare("PRAGMA table_info(\"access_tokens\")")
+            && let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(1))
+        {
+            for col in rows.flatten() {
+                existing_cols.insert(col);
+            }
+        }
+        for (col, ty) in [
+            ("rapt_token", "TEXT"),
+            ("id_token", "TEXT"),
+            ("regional_access_boundary", "TEXT"),
+            ("regional_access_boundary_expiry", "TIMESTAMP"),
+        ] {
+            if !existing_cols.is_empty() && !existing_cols.contains(col) {
+                let _ = conn.execute(
+                    &format!("ALTER TABLE access_tokens ADD COLUMN {col} {ty}"),
+                    [],
+                );
+            }
+        }
         Ok(conn)
     }
 
@@ -1623,14 +1690,9 @@ impl AuthManager {
         if let Some(row) = rows
             .next()
             .map_err(|e| GcloudError::AuthError(e.to_string()))?
+            && let Some(s) = read_sqlite_text_or_blob(row, 0)
         {
-            // Python gcloud stores value as TEXT or BLOB
-            if let Ok(s) = row.get::<_, String>(0) {
-                return Ok(Some(s));
-            }
-            if let Ok(b) = row.get::<_, Vec<u8>>(0) {
-                return Ok(Some(String::from_utf8_lossy(&b).into_owned()));
-            }
+            return Ok(Some(s));
         }
         // Upstream `creds.py:Load`: if the account exists under other universe domains in
         // credentials.db, fail closed with the universe-domain mismatch error instead of
@@ -1942,7 +2004,7 @@ impl AuthManager {
             };
             let rows = stmt
                 .query_map([], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1).ok()))
+                    Ok((row.get::<_, String>(0)?, read_sqlite_text_or_blob(row, 1)))
                 })
                 .map_err(|e| GcloudError::AuthError(e.to_string()))?;
             for (raw_id, val_opt) in rows.flatten() {
@@ -1972,15 +2034,21 @@ impl AuthManager {
         active: Option<String>,
         active_universe: &str,
     ) -> Result<Vec<AccountEntry>> {
-        // Also include GCE metadata service accounts when running on GCE (or mock GCE metadata).
-        if let Some(sa_list) = gcloud_core::config::query_gce_metadata(
-            &ctx.config.config_dir,
-            "/computeMetadata/v1/instance/service-accounts/",
-        ) {
+        // Also include GCE metadata service accounts when running on GCE (or mock GCE metadata)
+        // and `core/check_gce_metadata` is enabled.
+        if ctx.config.check_gce_metadata_enabled(&ctx.flags)
+            && let Some(sa_list) = gcloud_core::config::query_gce_metadata(
+                &ctx.config.config_dir,
+                "/computeMetadata/v1/instance/service-accounts/",
+            )
+        {
             let mut gce_accts: Vec<String> = Vec::new();
             for line in sa_list.lines() {
                 let name = line.trim().trim_end_matches('/');
-                if name.is_empty() || name == "default" {
+                if name.is_empty()
+                    || name == "default"
+                    || name == gcloud_core::config::CLOUDTOP_COMMON_SERVICE_ACCOUNT
+                {
                     continue;
                 }
                 if !gce_accts.iter().any(|a| a == name) {
@@ -1992,7 +2060,7 @@ impl AuthManager {
                 "/computeMetadata/v1/instance/service-accounts/default/email",
             )
             .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && s != gcloud_core::config::CLOUDTOP_COMMON_SERVICE_ACCOUNT)
                 && !gce_accts.iter().any(|a| a == &def_email)
             {
                 gce_accts.push(def_email);
@@ -2048,17 +2116,12 @@ impl AuthManager {
         // Upstream `SqliteCredentialStore.Load`: NEVER fall back to bare `googleapis.com` row when
         // active `core/universe_domain` is non-default — fail closed with universe mismatch error!
         let db_key = Self::format_db_account_id_for_universe(account, &universe);
-        let res: std::result::Result<String, _> = conn.query_row(
+        let res: std::result::Result<Option<String>, _> = conn.query_row(
             "SELECT value FROM credentials WHERE account_id = ?1",
             rusqlite::params![db_key],
-            |row| match row.get_ref(0)? {
-                rusqlite::types::ValueRef::Text(b) | rusqlite::types::ValueRef::Blob(b) => {
-                    Ok(String::from_utf8_lossy(b).into_owned())
-                }
-                _ => Err(rusqlite::Error::InvalidQuery),
-            },
+            |row| Ok(read_sqlite_text_or_blob(row, 0)),
         );
-        if let Ok(raw) = res {
+        if let Ok(Some(raw)) = res {
             let parsed: serde_json::Value =
                 serde_json::from_str(&raw).map_err(|e| GcloudError::CommandError {
                     command: ctx.command_dot_path.clone(),
@@ -2341,11 +2404,15 @@ impl AuthManager {
                         }
                     });
                 body_obj.insert("scope".into(), serde_json::json!(effective_scopes));
-                if let Some(secs) = lifetime_secs {
-                    body_obj.insert("lifetime".into(), serde_json::json!(format!("{secs}s")));
-                }
+                let eff_lifetime = lifetime_secs.unwrap_or(3600);
+                body_obj.insert(
+                    "lifetime".into(),
+                    serde_json::json!(format!("{eff_lifetime}s")),
+                );
                 if let Some(dels) = val.get("delegates") {
                     body_obj.insert("delegates".into(), dels.clone());
+                } else {
+                    body_obj.insert("delegates".into(), Value::Null);
                 }
                 let body = Value::Object(body_obj);
                 let resp = http.api_request_no_redirects_no_quota(
@@ -3032,7 +3099,17 @@ impl AuthManager {
             validate_token_endpoint_url(imp)?;
             let eff_scopes: Vec<String> = scopes
                 .filter(|s| !s.is_empty())
-                .map(|s| s.to_vec())
+                .map(|s| {
+                    let mut list = s.to_vec();
+                    if append_adc_openid_scopes {
+                        for extra in ["openid", "https://www.googleapis.com/auth/userinfo.email"] {
+                            if !list.iter().any(|x| x == extra) {
+                                list.push(extra.to_string());
+                            }
+                        }
+                    }
+                    list
+                })
                 .unwrap_or_else(|| {
                     if is_adc {
                         vec!["https://www.googleapis.com/auth/cloud-platform".into()]
@@ -3047,9 +3124,9 @@ impl AuthManager {
                     .and_then(|v| v.get("token_lifetime_seconds"))
                     .and_then(|v| v.as_u64())
             });
-            if let Some(secs) = eff_lifetime {
-                body_obj.insert("lifetime".into(), serde_json::json!(format!("{secs}s")));
-            }
+            let secs = eff_lifetime.unwrap_or(3600);
+            body_obj.insert("lifetime".into(), serde_json::json!(format!("{secs}s")));
+            body_obj.insert("delegates".into(), Value::Null);
             let body = Value::Object(body_obj);
             let resp = http.api_request_no_redirects_no_quota(
                 ctx,

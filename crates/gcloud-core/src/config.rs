@@ -226,7 +226,6 @@ impl ConfigStore {
             }
             Err(e) => return Err(e.into()),
         };
-        let content = content.strip_prefix('\u{feff}').unwrap_or(&content);
         let mut current_section: Option<String> = None;
         let mut seen_sections: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut last_key: Option<(bool, String)> = None;
@@ -581,17 +580,17 @@ impl ConfigStore {
         }
 
         // 4. Property callbacks (e.g., `metrics/agent_name`, dynamic storage dirs, `app/runtime_root`,
-        // and GCE metadata callbacks for `core/account` and `core/project`).
+        // and GCE metadata callbacks for `core/account`, `core/project`, and `core/universe_domain`).
         match (section, name) {
-            ("core", "account") => {
+            ("core", "account") if self.check_gce_metadata_enabled(flags) => {
                 return query_gce_metadata(
                     &self.config_dir,
                     "/computeMetadata/v1/instance/service-accounts/default/email",
                 )
                 .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
+                .filter(|s| !s.is_empty() && s != CLOUDTOP_COMMON_SERVICE_ACCOUNT);
             }
-            ("core", "project") => {
+            ("core", "project") if self.check_gce_metadata_enabled(flags) => {
                 return query_gce_metadata(
                     &self.config_dir,
                     "/computeMetadata/v1/project/project-id",
@@ -599,6 +598,15 @@ impl ConfigStore {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
             }
+            ("core", "universe_domain") if self.check_gce_metadata_enabled(flags) => {
+                return query_gce_metadata(
+                    &self.config_dir,
+                    "/computeMetadata/v1/universe/universe-domain",
+                )
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            }
+            ("core", "account") | ("core", "project") | ("core", "universe_domain") => return None,
             ("metrics", "agent_name") => return detect_ai_agent(),
             ("storage", "rsync_files_directory") => {
                 return Some(
@@ -1013,14 +1021,14 @@ impl ConfigStore {
                 }
             }
             PV::AccessPolicy => {
-                if value.is_empty() || !value.chars().all(|c| unicode_decimal_digit(c).is_some()) {
+                if value.is_empty() || !value.chars().all(is_py_isdigit) {
                     return Err(err(
                         "The access_context_manager.policy property must be set to the policy number, not a string.".into(),
                     ));
                 }
             }
             PV::AccessContextManagerOrganization => {
-                if value.is_empty() || !value.chars().all(|c| unicode_decimal_digit(c).is_some()) {
+                if value.is_empty() || !value.chars().all(is_py_isdigit) {
                     return Err(err(
                         "The access_context_manager.organization property must be set to the organization ID number, not a string.".into(),
                     ));
@@ -1436,36 +1444,38 @@ impl ConfigStore {
         }
 
         // Upstream `properties.VALUES.AllValues()` invokes property callbacks for core/account
-        // and core/project (GCE metadata) when not explicitly set.
-        if !props
-            .get("core")
-            .and_then(|m| m.get("account"))
-            .is_some_and(|v| v.as_deref().is_some_and(|s| !s.is_empty()))
-            && let Some(acct) = query_gce_metadata(
-                &self.config_dir,
-                "/computeMetadata/v1/instance/service-accounts/default/email",
-            )
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-        {
-            props
-                .entry("core".into())
-                .or_default()
-                .insert("account".into(), Some(acct));
-        }
-        if !props
-            .get("core")
-            .and_then(|m| m.get("project"))
-            .is_some_and(|v| v.as_deref().is_some_and(|s| !s.is_empty()))
-            && let Some(proj) =
-                query_gce_metadata(&self.config_dir, "/computeMetadata/v1/project/project-id")
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-        {
-            props
-                .entry("core".into())
-                .or_default()
-                .insert("project".into(), Some(proj));
+        // and core/project (GCE metadata) when not explicitly set and check_gce_metadata is enabled.
+        if self.check_gce_metadata_enabled(flags) {
+            if !props
+                .get("core")
+                .and_then(|m| m.get("account"))
+                .is_some_and(|v| v.as_deref().is_some_and(|s| !s.is_empty()))
+                && let Some(acct) = query_gce_metadata(
+                    &self.config_dir,
+                    "/computeMetadata/v1/instance/service-accounts/default/email",
+                )
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty() && s != CLOUDTOP_COMMON_SERVICE_ACCOUNT)
+            {
+                props
+                    .entry("core".into())
+                    .or_default()
+                    .insert("account".into(), Some(acct));
+            }
+            if !props
+                .get("core")
+                .and_then(|m| m.get("project"))
+                .is_some_and(|v| v.as_deref().is_some_and(|s| !s.is_empty()))
+                && let Some(proj) =
+                    query_gce_metadata(&self.config_dir, "/computeMetadata/v1/project/project-id")
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+            {
+                props
+                    .entry("core".into())
+                    .or_default()
+                    .insert("project".into(), Some(proj));
+            }
         }
 
         if include_all {
@@ -2323,6 +2333,50 @@ fn interpolate_ini_value_strict(
     Ok(out)
 }
 
+/// Upstream `gce.py:33` (`CLOUDTOP_COMMON_SERVICE_ACCOUNT`): filtered out from GCE metadata
+/// service accounts so Cloudtop shared SAs are never exposed as default accounts.
+pub const CLOUDTOP_COMMON_SERVICE_ACCOUNT: &str =
+    "insecure-cloudtop-shared-user@cloudtop-prod.google.com.iam.gserviceaccount.com";
+
+impl ConfigStore {
+    /// Returns whether `core/check_gce_metadata` is enabled (defaults to `true`, matching
+    /// upstream `gce_cache.py:288-294`). Reads explicit property sources directly so it can
+    /// safely be called from `get_property` callbacks without recursing.
+    pub fn check_gce_metadata_enabled(&self, flags: &GlobalFlags) -> bool {
+        let Some(raw) = self.get_explicit_property("core", "check_gce_metadata", flags) else {
+            return true;
+        };
+        !matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "false" | "0" | "off" | "no" | "n" | "" | "none"
+        )
+    }
+}
+
+fn decode_gce_chunked_body(raw: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < raw.len() {
+        let rel_end = raw[i..].windows(2).position(|w| w == b"\r\n")?;
+        let size_line = std::str::from_utf8(&raw[i..i + rel_end]).ok()?.trim();
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_len = usize::from_str_radix(size_hex, 16).ok()?;
+        i += rel_end + 2;
+        if chunk_len == 0 {
+            return Some(out);
+        }
+        if i + chunk_len > raw.len() {
+            return None;
+        }
+        out.extend_from_slice(&raw[i..i + chunk_len]);
+        i += chunk_len;
+        if raw.get(i..i + 2) == Some(b"\r\n") {
+            i += 2;
+        }
+    }
+    Some(out)
+}
+
 /// Query GCE VM metadata server for a single path (e.g. `/computeMetadata/v1/project/project-id`),
 /// returning `None` immediately on non-GCE hosts without network delay unless `GCE_METADATA_HOST`,
 /// `GCE_METADATA_ROOT`, or `GCE_METADATA_IP` is set or Linux DMI / `$CLOUDSDK_CONFIG/gce` indicates GCE.
@@ -2469,7 +2523,26 @@ pub fn query_gce_metadata(config_dir: &Path, path_and_query: &str) -> Option<Str
     if !(200..300).contains(&status) {
         return None;
     }
+    let has_google_flavor = hdr_str.lines().skip(1).any(|line| {
+        line.split_once(':').is_some_and(|(k, v)| {
+            k.trim().eq_ignore_ascii_case("metadata-flavor")
+                && v.trim().eq_ignore_ascii_case("google")
+        })
+    });
+    if !has_google_flavor {
+        return None;
+    }
+    let is_chunked = hdr_str.lines().skip(1).any(|line| {
+        line.split_once(':').is_some_and(|(k, v)| {
+            k.trim().eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+        })
+    });
     let body_slice = &resp[pos + 4..];
+    if is_chunked {
+        let decoded = decode_gce_chunked_body(body_slice)?;
+        return Some(String::from_utf8_lossy(&decoded).into_owned());
+    }
     let body_bytes = if let Some(cl) = content_length {
         &body_slice[..cl.min(body_slice.len())]
     } else {
@@ -2533,6 +2606,40 @@ fn split_host_and_optional_port(authority: &str) -> Option<(&str, Option<&str>)>
         return Some((h, Some(p)));
     }
     None
+}
+
+/// Returns `true` for any Unicode character where Python 3 `str.isdigit()` is true
+/// (General Category `Nd` plus Unicode `Numeric_Type=Digit` superscripts/subscripts/circled digits).
+pub fn is_py_isdigit(c: char) -> bool {
+    if unicode_decimal_digit(c).is_some() {
+        return true;
+    }
+    let cp = c as u32;
+    const EXTRA_DIGIT_RANGES: &[(u32, u32)] = &[
+        (0x00B2, 0x00B3),
+        (0x00B9, 0x00B9),
+        (0x1369, 0x1371),
+        (0x19DA, 0x19DA),
+        (0x2070, 0x2070),
+        (0x2074, 0x2079),
+        (0x2080, 0x2089),
+        (0x2460, 0x2468),
+        (0x2474, 0x247C),
+        (0x2488, 0x2490),
+        (0x24EA, 0x24EA),
+        (0x24F5, 0x24FD),
+        (0x24FF, 0x24FF),
+        (0x2776, 0x277E),
+        (0x2780, 0x2788),
+        (0x278A, 0x2792),
+        (0x10A40, 0x10A43),
+        (0x10E60, 0x10E68),
+        (0x11052, 0x1105A),
+        (0x1F100, 0x1F10A),
+    ];
+    EXTRA_DIGIT_RANGES
+        .iter()
+        .any(|&(lo, hi)| cp >= lo && cp <= hi)
 }
 
 /// Map any Unicode General Category `Nd` decimal digit character to its 0..=9 digit value,
@@ -2720,9 +2827,14 @@ fn is_valid_storage_grpc_endpoint_override(value: &str) -> bool {
         }
         return false;
     }
-    // Pure gRPC: host:port
-    if let Some((host, Some(_port))) = split_host_and_optional_port(value) {
-        return is_valid_netloc_host(host);
+    // Pure gRPC: host:port (split on last `:` directly so unbracketed IPv6 + port like `::1:443`
+    // backtracks properly per upstream `validators.py:77-84` `_PURE_GRPC`).
+    if let Some((host, port)) = value.rsplit_once(':')
+        && !port.is_empty()
+        && port.chars().all(|c| c.is_ascii_digit())
+        && is_valid_netloc_host(host)
+    {
+        return true;
     }
     false
 }
@@ -2937,8 +3049,22 @@ fn normalize_iso_duration_seconds(
     const SECONDS_PER_MONTH: f64 = SECONDS_PER_YEAR / MONTHS_PER_YEAR;
     const MICROSECONDS_PER_SECOND: f64 = 1_000_000.0;
 
-    fn percolate(f: f64) -> (i64, f64) {
-        let int_value = f.trunc() as i64;
+    // Guard against integer overflow for astronomical durations (e.g. `99999999999999999999s`):
+    // Python uses arbitrary-precision ints, so compute directly in f64 when outside safe i128 bounds.
+    if [years, months, days, hours, minutes, seconds]
+        .iter()
+        .any(|v| !v.is_finite() || v.abs() > 1e25)
+    {
+        return years * SECONDS_PER_YEAR
+            + months * SECONDS_PER_MONTH
+            + days * SECONDS_PER_DAY
+            + hours * SECONDS_PER_HOUR
+            + minutes * SECONDS_PER_MINUTE
+            + seconds;
+    }
+
+    fn percolate(f: f64) -> (i128, f64) {
+        let int_value = f.trunc() as i128;
         let r4 = (f * 10_000.0).round() / 10_000.0;
         let frac = ((r4 - int_value as f64) * 10_000.0).round() / 10_000.0;
         (int_value, frac)
@@ -2953,7 +3079,7 @@ fn normalize_iso_duration_seconds(
     let (mo_i, frac) = percolate(months);
     months = mo_i as f64;
     if frac != 0.0 {
-        days += ((DAYS_PER_YEAR * frac / MONTHS_PER_YEAR).trunc()) as i64 as f64;
+        days += ((DAYS_PER_YEAR * frac / MONTHS_PER_YEAR).trunc()) as i128 as f64;
     }
 
     let (d_i, frac) = percolate(days);
@@ -2977,7 +3103,7 @@ fn normalize_iso_duration_seconds(
     let (s_i, frac) = percolate(seconds);
     let mut s_int = s_i;
     let mut us_int = if frac != 0.0 {
-        (MICROSECONDS_PER_SECOND * frac).trunc() as i64
+        (MICROSECONDS_PER_SECOND * frac).trunc() as i128
     } else {
         0
     };
@@ -3018,7 +3144,7 @@ fn normalize_iso_duration_seconds(
     total_seconds += h_int as f64 * SECONDS_PER_HOUR;
     d_int += carry;
 
-    let leap_days = (DAYS_PER_YEAR + 1.0).trunc() as i64;
+    let leap_days = (DAYS_PER_YEAR + 1.0).trunc() as i128;
     if d_int >= leap_days {
         d_int -= leap_days;
         y_int += 1;
@@ -3026,8 +3152,8 @@ fn normalize_iso_duration_seconds(
         d_int += leap_days;
         y_int -= 1;
     }
-    let carry = (d_int as f64 / DAYS_PER_YEAR).trunc() as i64;
-    d_int -= (carry as f64 * DAYS_PER_YEAR).trunc() as i64;
+    let carry = (d_int as f64 / DAYS_PER_YEAR).trunc() as i128;
+    d_int -= (carry as f64 * DAYS_PER_YEAR).trunc() as i128;
     total_seconds += d_int as f64 * SECONDS_PER_DAY;
     y_int += carry;
 

@@ -129,23 +129,42 @@ pub fn execute_declarative(
             if let Some((_, seg)) = explicit_parents.first() {
                 matched = all_colls.iter().copied().find(|c| c.contains(seg));
             } else {
-                // Score all candidate collections by how many of their dotted segments match
-                // explicitly supplied CLI flags, giving configured `core/project` a tie-breaker
-                // over `.folders.`/`.organizations.` when only shared flags like `--location` are passed.
+                // Dynamically score all candidate collections by how many of their dotted segments
+                // match ANY explicitly supplied CLI flag (not just 7 hardcoded flags), giving
+                // configured `core/project` a tie-breaker over `.folders.`/`.organizations.` when
+                // only shared flags like `--location` are passed.
                 let has_default_project = ctx.project().is_some();
                 let mut best: Option<(usize, &str)> = None;
+                let flag_matches_coll = |flag: &str, coll: &str| -> bool {
+                    let camel = kebab_to_camel(flag);
+                    let mut cands = vec![
+                        format!(".{camel}s."),
+                        format!(".{camel}es."),
+                        format!(".{camel}."),
+                        format!(".{camel}s"),
+                        format!(".{camel}"),
+                    ];
+                    if let Some(stem) = camel.strip_suffix('y') {
+                        cands.push(format!(".{stem}ies."));
+                        cands.push(format!(".{stem}ies"));
+                    }
+                    cands.iter().any(|pat| {
+                        if pat.ends_with('.') {
+                            coll.contains(pat.as_str())
+                        } else {
+                            coll.ends_with(pat.as_str())
+                        }
+                    })
+                };
                 for &c in &all_colls {
                     let mut score = 0usize;
-                    for (flag, seg, weight) in [
-                        ("organization", ".organizations.", 10usize),
-                        ("folder", ".folders.", 10usize),
-                        ("billing-account", ".billingAccounts.", 10usize),
-                        ("zone", ".zones.", 2usize),
-                        ("region", ".regions.", 2usize),
-                        ("location", ".locations.", 2usize),
-                        ("network", ".networks.", 2usize),
-                    ] {
-                        if args.flag(flag).is_some() && c.contains(seg) {
+                    for flag in args.flags.keys() {
+                        if flag_matches_coll(flag, c) {
+                            let weight = match flag.as_str() {
+                                "organization" | "folder" | "billing-account" => 10usize,
+                                "zone" | "region" | "location" | "project" => 2usize,
+                                _ => 6usize,
+                            };
                             score += weight;
                         }
                     }
@@ -249,13 +268,19 @@ pub fn execute_declarative(
                 )
         })
     });
-    // Default project fallbacks
+    // Default project fallbacks (match upstream `arg_utils.py:292-295`: `appsId` only for
+    // App Engine, `namespacesId` only for Cloud Run — never hijack non-Run APIs like IAM /
+    // Service Directory!).
     if let Some(proj) = ctx.project() {
         path_vars.insert("project".into(), proj.clone());
         path_vars.insert("projectId".into(), proj.clone());
         path_vars.insert("projectsId".into(), proj.clone());
-        path_vars.insert("appsId".into(), proj.clone());
-        path_vars.insert("namespacesId".into(), proj);
+        if api_name == "appengine" {
+            path_vars.insert("appsId".into(), proj.clone());
+        }
+        if api_name == "run" {
+            path_vars.insert("namespacesId".into(), proj);
+        }
     }
     if let Some(zone) = args.flag("zone").map(|s| s.to_string()).or_else(|| {
         if matches!(api_name, "compute" | "container") && !res_has_loc_or_region {
@@ -565,8 +590,10 @@ pub fn execute_declarative(
             return pvals.clone();
         }
         // Mirror GlobalFlags intercepted by `parse_argv` into declarative params with matching names
+        // (explicit CLI `--project` only, never falling back to `core/project` for command-level
+        // required `--project` args like `dataplex entries search`).
         match param.arg_name.as_str() {
-            "project" => ctx.project().into_iter().collect(),
+            "project" => ctx.flags.project.iter().cloned().collect(),
             "filter" => ctx.flags.filter.iter().cloned().collect(),
             "limit" => ctx.flags.limit.map(|n| n.to_string()).into_iter().collect(),
             "page-size" => ctx
@@ -857,6 +884,30 @@ pub fn execute_declarative(
             format!("--{}", param.arg_name)
         };
         let all_vals: Vec<&str> = pos_vals.iter().map(|s| s.as_str()).collect();
+        // R26-S2-10: Enforce `arg_parsers:RegexpValidator:pattern=...,description=...` pre-auth.
+        if let Some(rv_rest) = param
+            .param_type
+            .split_once("RegexpValidator:")
+            .map(|(_, r)| r)
+            && let Some((pat, desc)) = parse_regexp_validator_spec(rv_rest)
+        {
+            let anchored = if pat.starts_with('^') {
+                format!("{pat}$")
+            } else {
+                format!("^(?:{pat})$")
+            };
+            if let Ok(re) = regex::Regex::new(&anchored) {
+                for raw in &all_vals {
+                    if !re.is_match(raw) {
+                        return Err(GcloudError::InvalidArgument {
+                            command: ctx.command_dot_path.clone(),
+                            flag: flag_label.clone(),
+                            message: format!("Bad value [{raw}]: {desc}"),
+                        });
+                    }
+                }
+            }
+        }
         if is_file_contents_param(&param.param_type) {
             let is_binary = param.param_type.contains("binary=True")
                 || param.param_type.contains("binary=true");
@@ -2131,28 +2182,38 @@ pub fn execute_declarative(
             }
         } else if let Some(target) = strip_pseudo(&param.api_field, "__update_map__", "labels") {
             if let Some(Value::Object(pre_map)) = precomputed_param_values.get(&param.arg_name) {
-                let entry = map_patches.entry(target).or_default();
-                for (k, v) in pre_map {
-                    entry.update_pairs.push((k.clone(), v.clone()));
+                if !pre_map.is_empty() {
+                    let entry = map_patches.entry(target).or_default();
+                    for (k, v) in pre_map {
+                        entry.update_pairs.push((k.clone(), v.clone()));
+                    }
                 }
             } else {
                 let vals = args.flag_values(&param.arg_name);
                 if !vals.is_empty() {
-                    let entry = map_patches.entry(target).or_default();
+                    let mut parsed_pairs: Vec<(String, Value)> = Vec::new();
                     for raw in &vals {
                         for pair in split_gcloud_list_value(raw) {
                             if let Some((k, v)) = pair.split_once('=') {
-                                entry
-                                    .update_pairs
+                                parsed_pairs
                                     .push((k.trim().to_string(), Value::String(v.to_string())));
                             }
                         }
                     }
+                    if !parsed_pairs.is_empty() {
+                        let entry = map_patches.entry(target).or_default();
+                        entry.update_pairs.extend(parsed_pairs);
+                    }
                 }
             }
         } else if let Some(target) = strip_pseudo(&param.api_field, "__clear_list__", "") {
-            if !target.is_empty() && is_bool_active(&param.arg_name) {
-                list_patches.entry(target).or_default().clear = true;
+            if !target.is_empty() {
+                if is_bool_active(&param.arg_name) {
+                    list_patches.entry(target).or_default().clear = true;
+                } else if args.has_flag(&format!("no-{}", param.arg_name)) {
+                    // `--no-clear-<list>` marks the field dirty in `updateMask` without clearing it.
+                    list_patches.entry(target).or_default();
+                }
             }
         } else if let Some(target) = strip_pseudo(&param.api_field, "__remove_list__", "") {
             let vals = args.flag_values(&param.arg_name);
@@ -2489,6 +2550,7 @@ pub fn execute_declarative(
     });
     if method.http_method == "PATCH"
         && !spec.update_disable_auto_field_mask
+        && spec.command_type.as_deref() != Some("IMPORT")
         && let Some(ref mask_path) = resolved_mask_path
     {
         let is_query_mask =
@@ -2797,7 +2859,7 @@ pub fn execute_declarative(
 
     let has_server_filter_param = active_params.iter().any(|p| p.arg_name == "filter");
     let default_fmt = spec.output_format.clone().unwrap_or_else(|| {
-        if spec.command_type.as_deref() == Some("DELETE") {
+        if matches!(spec.command_type.as_deref(), Some("CREATE" | "DELETE")) {
             "none".to_string()
         } else {
             "yaml".to_string()
@@ -3327,14 +3389,8 @@ pub fn execute_declarative(
                         message: msg,
                     });
                 }
-                if let Some(ref attr) = spec.async_result_attribute
-                    && let Some(sub) = lookup_dotted_json(&json, attr).cloned()
-                {
-                    json = sub;
-                } else if spec.async_extract_resource_result {
-                    if let Some(res_obj) = json.get("response").cloned() {
-                        json = res_obj;
-                    } else if let Some(fetched) = fetch_primary_resource_after_lro(
+                if spec.async_extract_resource_result {
+                    if let Some(fetched) = fetch_primary_resource_after_lro(
                         ctx,
                         &http,
                         &api,
@@ -3348,7 +3404,14 @@ pub fn execute_declarative(
                         extra_headers.as_ref(),
                     ) {
                         json = fetched;
+                    } else if let Some(res_obj) = json.get("response").cloned() {
+                        json = res_obj;
                     }
+                }
+                if let Some(ref attr) = spec.async_result_attribute
+                    && let Some(sub) = lookup_dotted_json(&json, attr).cloned()
+                {
+                    json = sub;
                 }
             } else if let Some(op_name) = raw_op_target {
                 let poll_url = if op_name.starts_with("http://") || op_name.starts_with("https://")
@@ -3363,14 +3426,54 @@ pub fn execute_declarative(
                     parsed.to_string()
                 } else {
                     let trimmed_op = op_name.trim_start_matches('/');
-                    let safe_op = gcloud_http::encode_resource_path(trimmed_op)?;
-                    let ver_prefix = format!("{}/", api.version);
-                    let poll_path = if safe_op.starts_with(&ver_prefix) {
-                        safe_op
+                    let coll_poll_url = if !trimmed_op.contains('/')
+                        && let Some(ac) = effective_async_coll
+                        && let Some((ac_api_name, ac_rest)) = ac.split_once('.')
+                    {
+                        let ac_api = if ac_api_name == api.name {
+                            Some(api.clone())
+                        } else {
+                            registry.get_api(ac_api_name, None)
+                        };
+                        ac_api.and_then(|target_api| {
+                            let m = find_method(&target_api, ac, ac_rest, "get")?;
+                            let tpl = m.flat_path.as_deref().unwrap_or(&m.relative_path);
+                            let ac_base = resolve_api_base_preserving_path(
+                                ctx,
+                                &target_api.name,
+                                &target_api.base_url,
+                            )
+                            .ok()?;
+                            let mut vars = path_vars.clone();
+                            // Bind the operation ID placeholder (e.g. `operation`, `operationsId`, `name`)
+                            for k in ["operation", "operationsId", "operationId"] {
+                                vars.insert(k.to_string(), trimmed_op.to_string());
+                            }
+                            if let Some(last_p) = m.path_params.last() {
+                                vars.insert(last_p.clone(), trimmed_op.to_string());
+                            }
+                            let rendered_path =
+                                substitute_path_template(ctx, tpl, &vars, args, None).ok()?;
+                            Some(format!(
+                                "{}?alt=json",
+                                join_declarative_url(&ac_base, &rendered_path)
+                            ))
+                        })
                     } else {
-                        format!("{ver_prefix}{safe_op}")
+                        None
                     };
-                    format!("{}?alt=json", join_declarative_url(&base, &poll_path))
+                    if let Some(u) = coll_poll_url {
+                        u
+                    } else {
+                        let safe_op = gcloud_http::encode_resource_path(trimmed_op)?;
+                        let ver_prefix = format!("{}/", api.version);
+                        let poll_path = if safe_op.starts_with(&ver_prefix) {
+                            safe_op
+                        } else {
+                            format!("{ver_prefix}{safe_op}")
+                        };
+                        format!("{}?alt=json", join_declarative_url(&base, &poll_path))
+                    }
                 };
                 let mut completed = false;
                 for attempt in 0..120u32 {
@@ -3395,14 +3498,8 @@ pub fn execute_declarative(
                                 message: msg,
                             });
                         }
-                        if let Some(ref attr) = spec.async_result_attribute
-                            && let Some(sub) = lookup_dotted_json(&pjson, attr).cloned()
-                        {
-                            json = sub;
-                        } else if spec.async_extract_resource_result {
-                            if let Some(res_obj) = pjson.get("response").cloned() {
-                                json = res_obj;
-                            } else if let Some(fetched) = fetch_primary_resource_after_lro(
+                        if spec.async_extract_resource_result {
+                            if let Some(fetched) = fetch_primary_resource_after_lro(
                                 ctx,
                                 &http,
                                 &api,
@@ -3416,11 +3513,18 @@ pub fn execute_declarative(
                                 extra_headers.as_ref(),
                             ) {
                                 json = fetched;
+                            } else if let Some(res_obj) = pjson.get("response").cloned() {
+                                json = res_obj;
                             } else {
                                 json = pjson;
                             }
                         } else {
                             json = pjson;
+                        }
+                        if let Some(ref attr) = spec.async_result_attribute
+                            && let Some(sub) = lookup_dotted_json(&json, attr).cloned()
+                        {
+                            json = sub;
                         }
                         completed = true;
                         break;
@@ -3448,41 +3552,44 @@ pub fn execute_declarative(
         {
             obj.retain(|k, _| spec.export_schema_fields.iter().any(|allowed| allowed == k));
         }
-        // R19-S2-8 + R25-S2-15: Upstream `yaml_command_translator.py:1034-1038`: `--async` on
-        // declarative LRO commands emits status to stderr and returns None (empty stdout) unless
-        // an explicit `--format` was requested.
-        if effective_async_coll.is_some() && args.bool_flag("async") {
-            if ctx.user_output_enabled() {
-                let res_name = args.positionals.first().map(|s| s.as_str()).unwrap_or("");
-                let action_verb = match spec.command_type.as_deref() {
-                    Some("CREATE") => "Create request issued",
-                    Some("DELETE") => "Delete request issued",
-                    _ => "Request issued",
-                };
-                if !res_name.is_empty() {
-                    eprintln!("{action_verb} for: [{res_name}]");
-                } else {
-                    eprintln!("{action_verb}");
-                }
-                if let Some(op_name) = json.get("name").and_then(|v| v.as_str()) {
-                    eprintln!("Check operation [{op_name}] for status.");
-                }
+        // R19-S2-8 + R25-S2-15 + R26-S2-4: Emit LRO status to stderr on `--async`, then let
+        // `format_single(&json, &disp)` render stdout (`none` -> empty for CREATE/DELETE,
+        // Operation YAML for UPDATE/IMPORT/GENERIC).
+        if effective_async_coll.is_some() && args.bool_flag("async") && ctx.user_output_enabled() {
+            let res_name = args.positionals.first().map(|s| s.as_str()).unwrap_or("");
+            let action_verb = match spec.command_type.as_deref() {
+                Some("CREATE") => "Create request issued",
+                Some("DELETE") => "Delete request issued",
+                _ => "Request issued",
+            };
+            if !res_name.is_empty() {
+                eprintln!("{action_verb} for: [{res_name}]");
+            } else {
+                eprintln!("{action_verb}");
             }
-            if ctx.flags.format.is_none() {
+            if let Some(op_name) = json.get("name").and_then(|v| v.as_str()) {
+                eprintln!("Check operation [{op_name}] for status.");
+            }
+        }
+        // R19-S2-9 + R26-S2-15: Declarative `EXPORT` always serializes strictly as YAML
+        // (ignoring `--format`) for both `--destination` and stdout.
+        if spec.command_type.as_deref() == Some("EXPORT") {
+            let yaml_disp = DisplayOptions {
+                format: Some("yaml".to_string()),
+                default_format: "yaml".to_string(),
+                ..Default::default()
+            };
+            let rendered = format_single(&json, &yaml_disp);
+            if let Some(dest_path) = args.flag("destination").filter(|s| *s != "-") {
+                std::fs::write(dest_path, &rendered).map_err(|e| GcloudError::CommandError {
+                    command: ctx.command_dot_path.clone(),
+                    message: format!("Unable to write destination file [{dest_path}]: {e}"),
+                })?;
                 return Ok(String::new());
             }
+            return Ok(rendered);
         }
         let rendered = format_single(&json, &disp);
-        // R19-S2-9: Declarative `EXPORT` writes YAML to `--destination` when specified.
-        if spec.command_type.as_deref() == Some("EXPORT")
-            && let Some(dest_path) = args.flag("destination").filter(|s| *s != "-")
-        {
-            std::fs::write(dest_path, &rendered).map_err(|e| GcloudError::CommandError {
-                command: ctx.command_dot_path.clone(),
-                message: format!("Unable to write destination file [{dest_path}]: {e}"),
-            })?;
-            return Ok(String::new());
-        }
         Ok(rendered)
     }
 }
@@ -3568,6 +3675,23 @@ fn find_method<'a>(
     api.methods
         .values()
         .find(|m| m.method_id.ends_with(&suffix) && m.method_id.contains(coll_rest))
+}
+
+/// Parse `pattern=<regex>,description=<desc>` from YAML `arg_parsers:RegexpValidator:...`.
+fn parse_regexp_validator_spec(spec: &str) -> Option<(String, String)> {
+    let rest = spec.trim();
+    if let Some(after_pat) = rest.strip_prefix("pattern=") {
+        if let Some((pat, desc)) = after_pat.split_once(",description=") {
+            return Some((pat.trim().to_string(), desc.trim().to_string()));
+        }
+        return Some((after_pat.trim().to_string(), "Invalid value.".to_string()));
+    }
+    if let Some(after_desc) = rest.strip_prefix("description=")
+        && let Some((desc, pat)) = after_desc.split_once(",pattern=")
+    {
+        return Some((pat.trim().to_string(), desc.trim().to_string()));
+    }
+    None
 }
 
 fn validate_region_label(command: &str, flag: &str, val: &str) -> Result<()> {
@@ -4932,9 +5056,22 @@ fn expand_secondary_resource_param(
         if is_last {
             out.push_str(val);
         } else {
-            // Convert camelCase collection var (e.g. `keyRingsId` -> `key-ring`, `locationsId` -> `location`)
+            // Convert camelCase collection var (e.g. `keyRingsId` -> `key-ring`, `resourcePoliciesId` -> `resource-policy`)
             let base_camel = var_name.strip_suffix("Id").unwrap_or(var_name);
-            let singular_camel = base_camel.strip_suffix('s').unwrap_or(base_camel);
+            let singular_owned: String;
+            let singular_camel = if let Some(stem) = base_camel.strip_suffix("ies") {
+                singular_owned = format!("{stem}y");
+                singular_owned.as_str()
+            } else if base_camel.ends_with("ses")
+                || base_camel.ends_with("shes")
+                || base_camel.ends_with("ches")
+                || base_camel.ends_with("xes")
+                || base_camel.ends_with("zes")
+            {
+                &base_camel[..base_camel.len() - 2]
+            } else {
+                base_camel.strip_suffix('s').unwrap_or(base_camel)
+            };
             let kebab = to_kebab_case(singular_camel);
             let scoped_flag = format!("{}-{kebab}", param.arg_name);
             let resolved = args

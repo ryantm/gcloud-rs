@@ -182,6 +182,17 @@ pub fn dispatch_native(
     }
 }
 
+static DEFAULT_API_ENDPOINT_LOOKUP: std::sync::OnceLock<fn(&str) -> Option<String>> =
+    std::sync::OnceLock::new();
+
+pub fn register_default_api_endpoint_lookup(f: fn(&str) -> Option<String>) {
+    let _ = DEFAULT_API_ENDPOINT_LOOKUP.set(f);
+}
+
+pub(crate) fn lookup_default_api_endpoint(api_name: &str) -> Option<String> {
+    DEFAULT_API_ENDPOINT_LOOKUP.get().and_then(|f| f(api_name))
+}
+
 pub fn make_display_options(ctx: &RuntimeContext, default_format: &str) -> DisplayOptions {
     DisplayOptions {
         format: ctx.flags.format.clone(),
@@ -893,17 +904,16 @@ pub fn parse_dict_flag(
     flag_name: &str,
     raw: &str,
 ) -> Result<Vec<(String, String)>> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    if raw.trim().is_empty() {
         return Ok(Vec::new());
     }
-    let (delim, body) = if let Some(rest) = trimmed.strip_prefix('^')
+    let (delim, body) = if let Some(rest) = raw.strip_prefix('^')
         && let Some(end) = rest.find('^')
         && end > 0
     {
         (&rest[..end], &rest[end + 1..])
     } else {
-        (",", trimmed)
+        (",", raw)
     };
     let mut pairs = Vec::new();
     for entry in body.split(delim) {
@@ -925,7 +935,8 @@ pub fn parse_dict_flag(
                 message: format!("Bad syntax for dict arg: [{entry}]. Empty key."),
             });
         }
-        pairs.push((key.to_string(), v.trim().to_string()));
+        // Upstream `arg_parsers.ArgDict(cleanup_input=False)` preserves leading/trailing whitespace in values.
+        pairs.push((key.to_string(), v.to_string()));
     }
     Ok(pairs)
 }

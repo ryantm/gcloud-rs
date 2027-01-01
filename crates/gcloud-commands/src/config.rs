@@ -161,6 +161,23 @@ fn cmd_list(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput>
             }
         }
     }
+    // Upstream `surface/config/list.py:125`: Epilog runs only for default display (`--format` unset),
+    // printing the config + active-configuration line first, then calling `core.project.Get()`.
+    if let Some(raw_proj) = ctx
+        .config
+        .get_explicit_property("core", "project", &ctx.flags)
+        && let Err(e) =
+            ctx.config
+                .validate_property_value("core", "project", &raw_proj, &ctx.command_dot_path)
+    {
+        if !stdout.is_empty() {
+            print!("{stdout}");
+        }
+        if !stderr.is_empty() {
+            eprint!("{stderr}");
+        }
+        return Err(e);
+    }
     Ok(CommandOutput::with_stderr(stdout, stderr))
 }
 
@@ -261,6 +278,25 @@ fn cmd_get(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOutput> 
         stderr.push_str(&format!("WARNING: {warn}\n"));
     } else if val.is_none() {
         stderr.push_str("(unset)\n");
+        // Upstream `surface/config/get.py:81-85`: for unset `api_endpoint_overrides/<api>`,
+        // print `Defaults to  <default_endpoint>` on stderr when user output is enabled.
+        if sec == "api_endpoint_overrides" && ctx.user_output_enabled() {
+            let api_key = match prop {
+                "sql" => "sqladmin",
+                "transfer" => "storagetransfer",
+                other => other,
+            };
+            if let Some(mut base) = crate::lookup_default_api_endpoint(api_key) {
+                if !base.ends_with('/') {
+                    base.push('/');
+                }
+                let univ = ctx.universe_domain();
+                if univ != "googleapis.com" {
+                    base = base.replace("googleapis.com", &univ);
+                }
+                stderr.push_str(&format!("Defaults to  {base}\n"));
+            }
+        }
     }
 
     if ctx

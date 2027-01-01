@@ -74,6 +74,7 @@ pub struct HttpClient {
     gcloud_proxy: Option<ProxyConfig>,
     log_http: bool,
     log_http_redact_token: bool,
+    log_http_show_request_body: bool,
     dry_run: bool,
     timeout: Duration,
     tls_pool: Mutex<HashMap<(String, u16), StreamOwned<ClientConnection, TcpStream>>>,
@@ -108,22 +109,30 @@ impl HttpClient {
                 message: "Use of client certificate requires endpoint verification agent. Run `gcloud topic client-certificate` for installation guide.".into(),
             });
         }
+        let gcloud_proxy = resolve_gcloud_proxy_config(ctx)?;
         let custom_ca = ctx
             .config
             .get_property("core", "custom_ca_certs_file", &ctx.flags);
         let disable_ssl_validation =
             ctx.config
                 .get_validated_bool("auth", "disable_ssl_validation", &ctx.flags, false)?;
-        let tls_config = build_tls_config(custom_ca.as_deref(), disable_ssl_validation)?;
-        let gcloud_proxy = resolve_gcloud_proxy_config(ctx)?;
+        let tls_config = build_tls_config(
+            custom_ca.as_deref(),
+            disable_ssl_validation,
+            gcloud_proxy.is_none(),
+        )?;
         let log_http = ctx
             .config
             .get_validated_bool("core", "log_http", &ctx.flags, false)?;
-        // Upstream `http.py` only reads `core/log_http_redact_token` when `core/log_http` is true.
-        let log_http_redact_token = if log_http {
-            parse_strict_bool_prop(ctx, "core", "log_http_redact_token", true)?
+        // Upstream `http.py`/`transport.py` only reads `core/log_http_redact_token` and
+        // `core/log_http_show_request_body` when `core/log_http` is true.
+        let (log_http_redact_token, log_http_show_request_body) = if log_http {
+            (
+                parse_strict_bool_prop(ctx, "core", "log_http_redact_token", true)?,
+                parse_strict_bool_prop(ctx, "core", "log_http_show_request_body", false)?,
+            )
         } else {
-            true
+            (true, false)
         };
         let dry_run = std::env::var("CLOUDSDK_CORE_DRY_RUN").as_deref() == Ok("1");
         let timeout_secs = match ctx.config.get_property("core", "http_timeout", &ctx.flags) {
@@ -156,6 +165,7 @@ impl HttpClient {
             gcloud_proxy,
             log_http,
             log_http_redact_token,
+            log_http_show_request_body,
             dry_run,
             timeout: Duration::from_secs_f64(timeout_secs),
             tls_pool: Mutex::new(HashMap::new()),
@@ -351,9 +361,9 @@ impl HttpClient {
             eprintln!("== headers end ==");
             eprintln!("== body start ==");
             if !req.body.is_empty() {
-                if self.log_http_redact_token && token_uri {
+                if !self.log_http_show_request_body && self.log_http_redact_token && token_uri {
                     eprintln!("--- Token Redacted ---");
-                } else if self.log_http_redact_token {
+                } else if !self.log_http_show_request_body && self.log_http_redact_token {
                     eprintln!(
                         "{}",
                         redact_body_secrets(&String::from_utf8_lossy(&req.body))
@@ -1733,6 +1743,7 @@ impl rustls::client::danger::ServerCertVerifier for NoCertificateVerification {
 fn build_tls_config(
     custom_ca_file: Option<&str>,
     disable_ssl_validation: bool,
+    trust_env: bool,
 ) -> Result<ClientConfig> {
     // Upstream validates `core/custom_ca_certs_file` (ExistingAbsoluteFilepathValidator)
     // before considering `auth/disable_ssl_validation`. Empty string `""` is invalid too!
@@ -1758,11 +1769,31 @@ fn build_tls_config(
                 .with_no_client_auth();
         return Ok(config);
     }
+    // Upstream `requests/sessions.py:766-771`: when `core/custom_ca_certs_file` is unset and
+    // `trust_env` is true (no explicit gcloud proxy/* overrides), honor `REQUESTS_CA_BUNDLE`
+    // then `CURL_CA_BUNDLE`.
+    let env_ca_file = if custom_ca_file.is_none() && trust_env {
+        std::env::var("REQUESTS_CA_BUNDLE")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                std::env::var("CURL_CA_BUNDLE")
+                    .ok()
+                    .filter(|s| !s.is_empty())
+            })
+    } else {
+        None
+    };
+    let effective_ca = custom_ca_file.or(env_ca_file.as_deref());
     let mut root_store = RootCertStore::empty();
-    if let Some(ca_path) = custom_ca_file
+    if let Some(ca_path) = effective_ca
         && !ca_path.is_empty()
     {
-        let file = File::open(ca_path)?;
+        let file = File::open(ca_path).map_err(|e| {
+            GcloudError::Message(format!(
+                "Could not find a suitable TLS CA certificate bundle, invalid path: {ca_path} ({e})"
+            ))
+        })?;
         let mut reader = BufReader::new(file);
         for cert in rustls_pemfile::certs(&mut reader) {
             let cert = cert
@@ -2448,11 +2479,11 @@ fn should_bypass_proxy(host: &str, port: u16) -> bool {
         .unwrap_or(host)
         .to_ascii_lowercase();
     let target_ip = clean.parse::<std::net::IpAddr>().ok();
-    // Match Python `urllib.request.getproxies_environment()` / `requests.utils.should_bypass_proxies`:
-    // lowercase `no_proxy` takes exclusive precedence even when set to `""` (bypass nothing).
+    // Match Python `requests.utils.should_bypass_proxies`: `os.environ.get("no_proxy") or os.environ.get("NO_PROXY")`.
     let no_proxy = std::env::var("no_proxy")
         .ok()
-        .or_else(|| std::env::var("NO_PROXY").ok());
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var("NO_PROXY").ok().filter(|s| !s.is_empty()));
     if let Some(no_proxy) = no_proxy {
         for entry in no_proxy.split(',') {
             let e = entry.trim();

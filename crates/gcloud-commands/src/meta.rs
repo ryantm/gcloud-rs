@@ -530,7 +530,14 @@ pub fn cmd_info(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
                     .unwrap_or_default(),
                 "components": comps,
                 "duplicate_tool_paths": [],
-                "kubectl": serde_json::Value::Null,
+                "kubectl": std::env::var_os("PATH")
+                    .and_then(|paths| {
+                        std::env::split_paths(&paths)
+                            .map(|dir| dir.join("kubectl"))
+                            .find(|p| p.is_file())
+                    })
+                    .map(|p| json!(scrub_str(&p.to_string_lossy())))
+                    .unwrap_or_else(|| json!([])),
                 "on_path": true,
                 "other_tool_paths": [],
                 "path": path_list,

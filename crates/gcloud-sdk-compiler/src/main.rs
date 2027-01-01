@@ -789,9 +789,13 @@ fn parse_all_apis(apis_dir: &Path, reg: &mut SdkRegistry) -> Result<()> {
 
 fn parse_resources_py(path: &Path) -> BTreeMap<String, CollectionSpec> {
     let mut out = BTreeMap::new();
-    let Ok(src) = fs::read_to_string(path) else {
+    let Ok(raw_src) = fs::read_to_string(path) else {
         return out;
     };
+    // Collapse Python implicit adjacent string literal concatenation (`'a/'\n  'b'` -> `'a/b'`)
+    // before matching collection/flat_path tuples (fixes 684 multiline collections & 2,698 flat_paths).
+    let concat_re = Regex::new(r"'\s+'").unwrap();
+    let src = concat_re.replace_all(&raw_src, "");
     let coll_re = Regex::new(
         r"(?s)\n\s+([A-Z0-9_]+)\s*=\s*\(\s*'([^']+)',\s*'([^']+)',\s*\{(.*?)\},\s*\[(.*?)\]",
     )
@@ -1944,6 +1948,10 @@ fn extract_declarative(
         .and_then(|v| v.as_str())
         .map(|s| s.to_ascii_uppercase())
         .or_else(|| match cmd_leaf {
+            "create" => Some("CREATE".to_string()),
+            "update" => Some("UPDATE".to_string()),
+            "describe" => Some("DESCRIBE".to_string()),
+            "list" => Some("LIST".to_string()),
             "get-iam-policy" => Some("GET_IAM_POLICY".to_string()),
             "set-iam-policy" => Some("SET_IAM_POLICY".to_string()),
             "add-iam-policy-binding" => Some("ADD_IAM_POLICY_BINDING".to_string()),
@@ -1952,6 +1960,7 @@ fn extract_declarative(
             "wait" => Some("WAIT".to_string()),
             "import" => Some("IMPORT".to_string()),
             "export" => Some("EXPORT".to_string()),
+            "config-export" => Some("CONFIG_EXPORT".to_string()),
             _ => None,
         });
     let method = lookup_req_track_or_top(req, tracks, "method")
@@ -5439,6 +5448,7 @@ fn synthesize_python_command(
                 cmd_parts.first().map(|s| s.as_str()),
                 Some("pubsub" | "storage")
             );
+        let is_get_iam = leaf == "get-iam-policy" || method.eq_ignore_ascii_case("getIamPolicy");
         DeclarativeCommandSpec {
             api_version: Some(ver),
             track_api_versions: BTreeMap::new(),
@@ -5454,7 +5464,7 @@ fn synthesize_python_command(
             declarative_tracks: Vec::new(),
             resource_ref: None,
             resource_inline: None,
-            resource_is_positional: true,
+            resource_is_positional: !is_list,
             params: synth_params,
             output_format: output_format.clone(),
             response_id_field: None,
@@ -5474,6 +5484,12 @@ fn synthesize_python_command(
             disable_paging_flags: false,
             command_type: if is_set_iam {
                 Some("SET_IAM_POLICY".to_string())
+            } else if is_get_iam {
+                Some("GET_IAM_POLICY".to_string())
+            } else if leaf == "add-iam-policy-binding" {
+                Some("ADD_IAM_POLICY_BINDING".to_string())
+            } else if leaf == "remove-iam-policy-binding" {
+                Some("REMOVE_IAM_POLICY_BINDING".to_string())
             } else if is_prompted_delete {
                 Some("DELETE".to_string())
             } else {
@@ -6701,6 +6717,7 @@ fn infer_implicit_param_types(
             let Some(method) = api.methods.get(&method_id) else {
                 continue;
             };
+            let mut resolved_non_bool_proto_field = false;
             if !param.api_field.is_empty()
                 && !param.api_field.starts_with("__")
                 && let Some(req_type) = method.request_type_name.as_deref()
@@ -6731,12 +6748,24 @@ fn infer_implicit_param_types(
                         }
                         resolved_type = match fi.kind {
                             MsgFieldKind::Bool => Some("bool"),
-                            MsgFieldKind::Int32 => Some("int"),
-                            MsgFieldKind::Int64 => Some("int64"),
-                            MsgFieldKind::Float => Some("float"),
+                            MsgFieldKind::Int32 => {
+                                resolved_non_bool_proto_field = true;
+                                Some("int")
+                            }
+                            MsgFieldKind::Int64 => {
+                                resolved_non_bool_proto_field = true;
+                                Some("int64")
+                            }
+                            MsgFieldKind::Float => {
+                                resolved_non_bool_proto_field = true;
+                                Some("float")
+                            }
                             MsgFieldKind::Other
                             | MsgFieldKind::Message(_)
-                            | MsgFieldKind::Enum(_) => None,
+                            | MsgFieldKind::Enum(_) => {
+                                resolved_non_bool_proto_field = true;
+                                None
+                            }
                         };
                     } else if let MsgFieldKind::Message(ref next_msg) = fi.kind {
                         cur_msg = next_msg.as_str();
@@ -6764,6 +6793,8 @@ fn infer_implicit_param_types(
                 param.default_value = None;
             } else if param.param_type == "bool"
                 && param.default_value.is_none()
+                && param.processor.is_none()
+                && !resolved_non_bool_proto_field
                 && entry.kind == CommandKind::DeclarativeYaml
                 && !param.api_field.is_empty()
                 && !param.api_field.starts_with("__")
@@ -6771,7 +6802,8 @@ fn infer_implicit_param_types(
                     || matches!(method.http_method.as_str(), "POST" | "PUT" | "PATCH"))
             {
                 // Upstream `arg_utils.GenerateFlagType` gives `store_true` / `bool` YAML params
-                // without explicit `default: null` (and outside mutex/group) an argparse default of `False`.
+                // without explicit `default: null` (and without custom processor / non-Bool proto field)
+                // an argparse default of `False`.
                 param.default_value = Some("False".to_string());
             }
         }

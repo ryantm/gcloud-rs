@@ -206,23 +206,20 @@ fn test_r25_slice1_core_auth_http() {
     let _ = std::fs::remove_file(cfgs_dir.join("config_broken"));
 
     // 4 & 5. GCE metadata callbacks for core/account, core/project, and auth list
-    let (meta_base, _, meta_h) = start_mock_http(4, |_m, path, _h, _b, _i| {
+    let (meta_base, _, meta_h) = start_mock_http(6, |_m, path, _h, _b, _i| {
+        let ct = "text/plain\r\nMetadata-Flavor: Google".to_string();
         if path.ends_with("/instance/service-accounts/default/email") {
-            (
-                200,
-                "text/plain".into(),
-                "meta-sa@example.iam.gserviceaccount.com".into(),
-            )
+            (200, ct, "meta-sa@example.iam.gserviceaccount.com".into())
         } else if path.ends_with("/project/project-id") {
-            (200, "text/plain".into(), "meta-proj".into())
+            (200, ct, "meta-proj".into())
         } else if path.ends_with("/instance/service-accounts/") {
             (
                 200,
-                "text/plain".into(),
+                ct,
                 "default/\nmeta-sa@example.iam.gserviceaccount.com/\n".into(),
             )
         } else {
-            (404, "text/plain".into(), "not found".into())
+            (404, ct, "not found".into())
         }
     });
     let meta_host = meta_base

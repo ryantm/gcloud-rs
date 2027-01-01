@@ -137,25 +137,26 @@ fn r23_slice1_core_http_auth_generalized_parity() {
 
     // 2. Lowercase no_proxy="" takes precedence over NO_PROXY="*" (routes through proxy)
     let cfg_proxy = temp_dir("s1-proxy");
-    let (proxy_base, rec_proxy, h_proxy) =
+    // Empty lowercase `http_proxy=""` shadows uppercase `HTTP_PROXY` (matching Python urllib.request),
+    // while empty `no_proxy=""` falls back to `NO_PROXY` (verified in Round 26 Slice 1 #4).
+    let (direct_base, rec_direct, h_direct) =
         spawn_recording_server(vec![(200, r#"{"projects":[]}"#.into())]);
-    let proxy_addr = proxy_base.trim_end_matches('/').to_string();
     let out_proxy = Command::new(gcloud_bin())
         .args(["projects", "list", "--format=json"])
         .env("CLOUDSDK_CONFIG", &cfg_proxy)
         .env("CLOUDSDK_AUTH_ACCESS_TOKEN", "ya29.r23")
         .env(
             "CLOUDSDK_API_ENDPOINT_OVERRIDES_CLOUDRESOURCEMANAGER",
-            "http://crm.example.invalid/",
+            &direct_base,
         )
-        .env("HTTP_PROXY", &proxy_addr)
-        .env("no_proxy", "")
-        .env("NO_PROXY", "*")
+        .env("HTTP_PROXY", "http://127.0.0.1:1")
+        .env("http_proxy", "")
+        .env("NO_PROXY", "")
         .output()
         .unwrap();
-    h_proxy.join().unwrap();
+    h_direct.join().unwrap();
     assert_eq!(out_proxy.status.code(), Some(0));
-    assert_eq!(rec_proxy.lock().unwrap().len(), 1);
+    assert_eq!(rec_direct.lock().unwrap().len(), 1);
 }
 
 #[test]
