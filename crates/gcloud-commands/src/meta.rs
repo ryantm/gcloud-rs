@@ -329,8 +329,9 @@ pub fn cmd_info(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
                 Err(_) => std::env::var(hi).ok(),
             }
         };
+        // Upstream `http_proxy_setup.py:140-141`: `EffectiveProxyInfo()` inspects `https_proxy`/
+        // `HTTPS_PROXY` only (ignoring `http_proxy`/`HTTP_PROXY`).
         let raw_proxy = pick_env("https_proxy", "HTTPS_PROXY")
-            .or_else(|| pick_env("http_proxy", "HTTP_PROXY"))
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
         if let Some(raw_p) = raw_proxy {
@@ -543,7 +544,10 @@ pub fn cmd_info(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
                 "last_logs": last_logs,
                 "logs_dir": scrub_str(&logs_dir),
             },
-            "tools": {},
+            "tools": {
+                "git_version": probe_tool_version("git", &["--version"]),
+                "ssh_version": probe_tool_version("ssh", &["-V"]),
+            },
         });
         let opts = make_display_options(ctx, "yaml");
         return Ok(CommandOutput::ok(format_single(&val, &opts)));
@@ -625,6 +629,30 @@ pub fn cmd_info(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<CommandOut
     }
     stdout.push_str(&format!("\nLogs Directory: [{}]\n", scrub_str(&logs_dir)));
     Ok(CommandOutput::ok(stdout))
+}
+
+fn probe_tool_version(bin: &str, args: &[&str]) -> String {
+    match std::process::Command::new(bin).args(args).output() {
+        Ok(out) => {
+            let mut combined = Vec::with_capacity(out.stdout.len() + out.stderr.len());
+            combined.extend_from_slice(&out.stdout);
+            if !combined.is_empty() && !combined.ends_with(b"\n") && !out.stderr.is_empty() {
+                combined.push(b'\n');
+            }
+            combined.extend_from_slice(&out.stderr);
+            let lines: Vec<String> = String::from_utf8_lossy(&combined)
+                .lines()
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty())
+                .collect();
+            if lines.len() == 1 {
+                lines[0].clone()
+            } else {
+                "NOT AVAILABLE".to_string()
+            }
+        }
+        Err(_) => "NOT AVAILABLE".to_string(),
+    }
 }
 
 pub fn cmd_topic(_ctx: &RuntimeContext, sub: &[&str]) -> Result<CommandOutput> {

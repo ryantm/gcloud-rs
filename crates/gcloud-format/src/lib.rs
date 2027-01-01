@@ -293,6 +293,18 @@ fn validate_format_depth(fmt: &str, depth: usize) -> Result<(), String> {
                 let expr_part = segs.first().cloned().unwrap_or_default();
                 projection::validate_transform_calls_in_expr(&expr_part)
                     .map_err(|e| format!("{e} in format [{trimmed}]."))?;
+                for s in segs.iter().skip(1) {
+                    let st = s.trim();
+                    if let Some(raw_fmt) = st.strip_prefix("format=") {
+                        let rf = raw_fmt.trim();
+                        let is_quoted = rf.len() >= 2
+                            && ((rf.starts_with('"') && rf.ends_with('"'))
+                                || (rf.starts_with('\'') && rf.ends_with('\'')));
+                        if !is_quoted && rf.contains(['(', ')', ',', ':']) {
+                            return Err(format!("Name expected [{trimmed}]."));
+                        }
+                    }
+                }
                 // Validate any key attributes other than `format=...` on multi() columns.
                 let non_fmt_segs: Vec<String> = segs
                     .into_iter()
@@ -886,6 +898,60 @@ fn inherit_default_labels(user_inner: &str, def_inner: &str) -> String {
 
 /// Apply `--flatten`, `--filter`, `--sort-by`, `--limit`, and `--format` to a list of resources.
 pub fn format_list(mut items: Vec<Value>, opts: &DisplayOptions) -> String {
+    // Upstream `display_taps.py:141`: `Flattener.Tap` runs `MakeSerializable`
+    // (`resource_projector.py:_ProjectDict` / `_ProjectList`) before flattening:
+    // empty containers stay empty, non-empty dicts drop `None` entries and collapse
+    // to `None` when all entries are pruned.
+    fn prune_null_dict_entries(v: Value) -> Value {
+        match v {
+            Value::Object(map) => {
+                if map.is_empty() {
+                    return Value::Object(map);
+                }
+                let mut out = serde_json::Map::new();
+                for (k, val) in map {
+                    if !val.is_null() {
+                        let pv = prune_null_dict_entries(val);
+                        if !pv.is_null() {
+                            out.insert(k, pv);
+                        }
+                    }
+                }
+                if out.is_empty() {
+                    Value::Null
+                } else {
+                    Value::Object(out)
+                }
+            }
+            Value::Array(arr) => {
+                if arr.is_empty() {
+                    return Value::Array(arr);
+                }
+                let mut out: Vec<Value> = arr
+                    .into_iter()
+                    .map(|val| {
+                        if val.is_null() {
+                            Value::Null
+                        } else {
+                            prune_null_dict_entries(val)
+                        }
+                    })
+                    .collect();
+                while out.last().is_some_and(Value::is_null) {
+                    out.pop();
+                }
+                if out.is_empty() {
+                    Value::Null
+                } else {
+                    Value::Array(out)
+                }
+            }
+            other => other,
+        }
+    }
+    if !opts.flatten.is_empty() {
+        items = items.into_iter().map(prune_null_dict_entries).collect();
+    }
     // 1. Flatten (supports nested array paths like `bindings[].members[]` and consecutive `matrix[][]`)
     for flat_key in &opts.flatten {
         let mut stages: Vec<String> = Vec::new();
@@ -1165,10 +1231,11 @@ pub fn format_single(item: &Value, opts: &DisplayOptions) -> String {
 fn json_decode_value(v: &Value) -> Value {
     match v {
         Value::String(s) => {
-            let t = s.trim();
-            if ((t.starts_with('{') && t.ends_with('}'))
-                || (t.starts_with('[') && t.ends_with(']')))
-                && let Ok(parsed) = serde_json::from_str::<Value>(t)
+            // Upstream `resource_projector.py:409-413`: strict `startswith('{"') and endswith('}')`
+            // or `startswith('[') and endswith(']')` without trimming, so `{}` and `{ "a": 1 }` stay strings.
+            if ((s.starts_with("{\"") && s.ends_with('}'))
+                || (s.starts_with('[') && s.ends_with(']')))
+                && let Ok(parsed) = serde_json::from_str::<Value>(s)
             {
                 return json_decode_value(&parsed);
             }
@@ -1448,6 +1515,7 @@ fn render_items_depth(
         })
         .unwrap_or(false);
     let _no_tr_guard = projection::enter_no_transforms(no_transforms);
+    let _ko_guard = projection::enter_key_only_modifiers(&key_only);
     let mut working_owned: Option<Vec<Value>> = if json_decode {
         Some(items.iter().map(json_decode_value).collect())
     } else {
@@ -1552,6 +1620,7 @@ fn render_items_depth(
         "multi" => render_multi(eff_items, &attrs, &inner, is_list, depth),
         "text" | "flattened" => render_flattened_projected(eff_items, &attrs, &inner, is_list),
         "json" => {
+            let _json_guard = projection::enter_json_printer(true);
             let has_proj = !inner.is_empty();
             let base_items: Vec<Value> = if !has_proj {
                 eff_items.to_vec()
@@ -1793,7 +1862,11 @@ fn render_config(items: &[Value], attrs: &[String]) -> String {
             let env_name = format_config_env_name(section_prefix, &format!("I{idx}"));
             match elem {
                 Value::Object(sub) => {
-                    let next = if section_prefix.is_empty() {
+                    // Upstream `config_printer.py:128-133, 151-156`: `export`/`unset` emit dict
+                    // elements directly under `section_prefix` without a numeric index.
+                    let next = if is_export || is_unset {
+                        section_prefix.to_string()
+                    } else if section_prefix.is_empty() {
                         format!("{idx}")
                     } else {
                         format!("{section_prefix}.{idx}")
@@ -2031,7 +2104,15 @@ fn py_cell_repr(v: &Value) -> String {
     match v {
         Value::Null => String::new(),
         Value::Bool(b) => if *b { "True" } else { "False" }.to_string(),
-        Value::Number(n) => n.to_string(),
+        Value::Number(n) => {
+            if n.is_i64() || n.is_u64() {
+                n.to_string()
+            } else if let Some(f) = n.as_f64() {
+                projection::format_default_float(f)
+            } else {
+                n.to_string()
+            }
+        }
         Value::String(s) => s.clone(),
         Value::Array(_) | Value::Object(_) => py_repr_value(v),
     }
@@ -2994,8 +3075,9 @@ fn render_table(
                 } else {
                     render_items_depth(&[val], sf, false, &[], depth + 1)
                 };
-                for line in rendered.split('\n') {
-                    if !line.is_empty() {
+                if !rendered.is_empty() {
+                    let trimmed_r = rendered.strip_suffix('\n').unwrap_or(&rendered);
+                    for line in trimmed_r.split('\n') {
                         out.push_str("    ");
                         out.push_str(line);
                         out.push('\n');
@@ -3395,7 +3477,6 @@ fn unescape_format_attr(s: &str) -> String {
             match chars.next() {
                 Some('n') => out.push('\n'),
                 Some('t') => out.push('\t'),
-                Some('r') => out.push('\r'),
                 Some('\\') => out.push('\\'),
                 Some('\'') => out.push('\''),
                 Some('"') => out.push('"'),
@@ -3864,7 +3945,33 @@ fn format_yaml_single(item: &Value) -> String {
         } else if num_under_re.is_match(body) {
             num_under_re.replace(body, "$1'$2'").into_owned()
         } else {
-            body.to_string()
+            // Upstream `yaml_printer.py:80-82`: render unquoted YAML float scalars via `TransformFloat`.
+            let format_yaml_float_scalar = |scalar: &str| -> Option<String> {
+                if scalar.is_empty()
+                    || scalar.starts_with(['\'', '"'])
+                    || !scalar.contains(['.', 'e', 'E'])
+                {
+                    return None;
+                }
+                let f = scalar.parse::<f64>().ok().filter(|x| x.is_finite())?;
+                Some(projection::format_default_float(f))
+            };
+            if let Some(cp) = find_unquoted_colon_space(body) {
+                let val_s = &body[cp + 2..];
+                if let Some(formatted_f) = format_yaml_float_scalar(val_s) {
+                    format!("{}{formatted_f}", &body[..cp + 2])
+                } else {
+                    body.to_string()
+                }
+            } else {
+                let seq_val = after_dashes.trim();
+                if let Some(formatted_f) = format_yaml_float_scalar(seq_val) {
+                    let prefix_len = body.len() - seq_val.len();
+                    format!("{}{formatted_f}", &body[..prefix_len])
+                } else {
+                    body.to_string()
+                }
+            }
         };
         // PyYAML uses double quotes instead of single-quoted `''` escaping when a quoted scalar
         // contains a single quote and no double quotes (e.g. `"'quoted'"` instead of `'''quoted'''`).

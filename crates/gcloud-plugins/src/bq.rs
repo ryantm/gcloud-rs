@@ -39,25 +39,48 @@ pub fn run_bq(args: &[String]) -> i32 {
     let mut i = 0;
     let mut after_double_dash = false;
     let mut seen_sub = false;
+    let mut synchronous_mode = true;
+    let mut quiet_global = false;
+    let mut headless_global = false;
+    // R25-S4-10: absl.flags accepts single-dash long flags (`-project_id=...`, `-format=...`, etc.).
+    let norm_absl_global = |raw: &str| -> String {
+        if raw.starts_with('-') && !raw.starts_with("--") && raw.len() > 2 && !raw.starts_with("-q")
+        {
+            format!("-{raw}")
+        } else {
+            raw.to_string()
+        }
+    };
     while i < args.len() {
-        let a = &args[i];
+        let a_raw = &args[i];
         if after_double_dash {
-            sub_args.push(a.clone());
+            sub_args.push(a_raw.clone());
             i += 1;
             continue;
         }
-        if a == "--" {
+        if a_raw == "--" {
             after_double_dash = true;
-            sub_args.push(a.clone());
+            sub_args.push(a_raw.clone());
             i += 1;
             continue;
         }
-        if seen_sub && SUBCMD_VALUE_FLAGS.contains(&a.as_str()) && i + 1 < args.len() {
-            sub_args.push(a.clone());
+        if seen_sub && SUBCMD_VALUE_FLAGS.contains(&a_raw.as_str()) && i + 1 < args.len() {
+            sub_args.push(a_raw.clone());
             sub_args.push(args[i + 1].clone());
             i += 2;
             continue;
         }
+        let a_norm = if !seen_sub {
+            norm_absl_global(a_raw)
+        } else if a_raw.starts_with("-project_id")
+            || a_raw.starts_with("-format")
+            || a_raw.starts_with("-api")
+        {
+            format!("-{a_raw}")
+        } else {
+            a_raw.clone()
+        };
+        let a = &a_norm;
         if let Some(p) = a.strip_prefix("--project_id=") {
             project = Some(p.to_string());
         } else if a == "--project_id" && i + 1 < args.len() {
@@ -94,17 +117,33 @@ pub fn run_bq(args: &[String]) -> i32 {
                     | "--use_gce_service_account"
             )
         {
-            // Global absl boolean flags accepted before subcommand
+            match a.as_str() {
+                "-q" | "--quiet" => quiet_global = true,
+                "--noquiet" => quiet_global = false,
+                "--headless" => headless_global = true,
+                "--noheadless" => headless_global = false,
+                "--synchronous_mode" => synchronous_mode = true,
+                "--nosynchronous_mode" => synchronous_mode = false,
+                _ => {}
+            }
         } else if !seen_sub
             && (a.starts_with("--quiet=")
                 || a.starts_with("--headless=")
                 || a.starts_with("--synchronous_mode=")
                 || a.starts_with("--debug_mode="))
         {
-            let (_, val) = a.split_once('=').unwrap();
-            if let Err(e) = parse_bq_bool_str(a, val) {
-                eprintln!("{e}");
-                return 1;
+            let (flag_k, val) = a.split_once('=').unwrap();
+            match parse_bq_bool_str(a, val) {
+                Ok(b) => match flag_k {
+                    "--quiet" => quiet_global = b,
+                    "--headless" => headless_global = b,
+                    "--synchronous_mode" => synchronous_mode = b,
+                    _ => {}
+                },
+                Err(e) => {
+                    eprintln!("{e}");
+                    return 1;
+                }
             }
         } else if !seen_sub
             && (a.starts_with("--apilog=")
@@ -129,15 +168,19 @@ pub fn run_bq(args: &[String]) -> i32 {
                 "Python script for interacting with BigQuery.\n\nUSAGE: bq [--global_flags] <command> [--command_flags] [args]\n\nCommands: ls, show, mk, rm, cp, update, head, query, load, extract, cancel, wait, version, help"
             );
             return 0;
-        } else if !seen_sub && a.starts_with('-') && a != "-" && a != "--" {
-            let clean = a.trim_start_matches('-').split('=').next().unwrap_or(a);
+        } else if !seen_sub && a_raw.starts_with('-') && a_raw != "-" && a_raw != "--" {
+            let clean = a_raw
+                .trim_start_matches('-')
+                .split('=')
+                .next()
+                .unwrap_or(a_raw);
             eprintln!("FATAL Flags parsing error: Unknown command line flag '{clean}'");
             return 1;
         } else {
-            if !a.starts_with('-') {
+            if !a_raw.starts_with('-') {
                 seen_sub = true;
             }
-            sub_args.push(a.clone());
+            sub_args.push(a_raw.clone());
         }
         i += 1;
     }
@@ -166,12 +209,13 @@ pub fn run_bq(args: &[String]) -> i32 {
     let flags = GlobalFlags {
         project,
         format: format.clone(),
+        quiet: quiet_global || headless_global,
         ..Default::default()
     };
     let sub = sub_args.first().map(|s| s.as_str()).unwrap_or("help");
     let ctx = RuntimeContext::new(flags, format!("bq.{sub}"));
 
-    match execute_bq(&ctx, &sub_args, api_override.as_deref()) {
+    match execute_bq(&ctx, &sub_args, api_override.as_deref(), synchronous_mode) {
         Ok(out) => {
             print!("{out}");
             0
@@ -1373,6 +1417,7 @@ fn execute_bq(
     ctx: &RuntimeContext,
     args: &[String],
     api_override: Option<&str>,
+    synchronous_mode: bool,
 ) -> gcloud_core::Result<String> {
     let sub = args.first().map(|s| s.as_str()).unwrap_or("help");
     match sub {
@@ -2525,6 +2570,19 @@ fn execute_bq(
                     let qs = build_query_string(&q);
                     format!("{base}bigquery/v2/projects/{enc_proj}/datasets/{enc_ds}?{qs}")
                 };
+                // R25-S4-8: Upstream `bq rm` prompts `(y/N)` unless `-f`/`--force` is specified,
+                // skipping DELETE and exiting 0 when the user declines (or stdin is empty).
+                if !rm_force {
+                    use std::io::Write;
+                    let kind = if is_table { "table" } else { "dataset" };
+                    eprint!("rm: remove {kind} '{target_proj}:{res}'? (y/N) ");
+                    let _ = std::io::stderr().flush();
+                    let mut answer = String::new();
+                    let _ = std::io::stdin().read_line(&mut answer);
+                    if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+                        continue;
+                    }
+                }
                 let resp = http.api_request(ctx, "DELETE", &url, Some(&tok), None, None)?;
                 if rm_force && resp.status == 404 {
                     continue;
@@ -2767,6 +2825,32 @@ fn execute_bq(
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string())
                 .or_else(|| loc.map(|s| s.to_string()));
+            // R25-S4-9: Honor `--nosynchronous_mode` / `--synchronous_mode=false`:
+            // return immediately after `POST .../jobs` without polling `getQueryResults`.
+            if !synchronous_mode {
+                let fmt_low = ctx
+                    .flags
+                    .format
+                    .as_deref()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty());
+                if fmt_low.as_deref() == Some("json") {
+                    let sorted = gcloud_format::sort_json_keys(&val);
+                    return Ok(format!(
+                        "{}\n",
+                        serde_json::to_string(&sorted).unwrap_or_else(|_| "{}".into())
+                    ));
+                }
+                if fmt_low.as_deref() == Some("prettyjson") {
+                    let sorted = gcloud_format::sort_json_keys(&val);
+                    return Ok(format!(
+                        "{}\n",
+                        serde_json::to_string_pretty(&sorted).unwrap_or_else(|_| "{}".into())
+                    ));
+                }
+                let jid = job_id.as_deref().unwrap_or("");
+                return Ok(format!("Successfully started query {proj}:{jid}\n"));
+            }
             if val.get("jobComplete").and_then(|v| v.as_bool()) == Some(false) {
                 needs_results_fetch = true;
             }
@@ -2958,10 +3042,675 @@ fn execute_bq(
             let opts = bq_display_options(ctx, &table_spec, &csv_cols, "json");
             Ok(format_list(rows, &opts))
         }
+        "head" => {
+            let head_value_flags = [
+                "-n",
+                "--max_rows",
+                "-s",
+                "--start_row",
+                "-j",
+                "--selected_fields",
+                "--project_id",
+                "--format",
+            ];
+            validate_bq_subcmd_flags(args, &head_value_flags, &[], &[])?;
+            let max_rows = bq_flag_val(args, &["-n", "--max_rows"], &head_value_flags)
+                .map(|s| {
+                    s.parse::<usize>().map_err(|_| {
+                        gcloud_core::GcloudError::InvalidArgument {
+                            command: "bq.head".into(),
+                            flag: "--max_rows".into(),
+                            message: format!("Invalid --max_rows value: '{s}'"),
+                        }
+                    })
+                })
+                .transpose()?
+                .unwrap_or(100);
+            let start_row = bq_flag_val(args, &["-s", "--start_row"], &head_value_flags)
+                .map(|s| {
+                    s.parse::<u64>().map_err(|_| {
+                        gcloud_core::GcloudError::InvalidArgument {
+                            command: "bq.head".into(),
+                            flag: "--start_row".into(),
+                            message: format!("Invalid --start_row value: '{s}'"),
+                        }
+                    })
+                })
+                .transpose()?;
+            let selected_fields = bq_flag_val(args, &["-j", "--selected_fields"], &head_value_flags);
+            let pos = bq_positionals(args, &head_value_flags);
+            let target = pos.first().copied().ok_or_else(|| {
+                gcloud_core::GcloudError::Message("Must specify a table for bq head.".into())
+            })?;
+            let proj = if target.rsplit_once(':').is_some_and(|(p, _)| !p.is_empty()) {
+                String::new()
+            } else {
+                ctx.require_project()?
+            };
+            let (target_proj, res) = split_bq_project_resource(target, &proj);
+            let (ds, tbl) = res.split_once('.').ok_or_else(|| {
+                gcloud_core::GcloudError::Message(format!(
+                    "bq head requires a table reference 'dataset.table', got '{target}'."
+                ))
+            })?;
+            let http = HttpClient::from_context(ctx)?;
+            let tok = AuthManager::get_access_token(ctx, &http)?;
+            let base = resolve_bq_base(ctx, api_override);
+            let enc_proj = encode_bq_seg(target_proj, "bq.head", "PROJECT_ID")?;
+            let enc_ds = encode_bq_seg(ds, "bq.head", "DATASET")?;
+            let enc_tbl = encode_bq_seg(tbl, "bq.head", "TABLE")?;
+            let meta_url = format!(
+                "{base}bigquery/v2/projects/{enc_proj}/datasets/{enc_ds}/tables/{enc_tbl}?alt=json"
+            );
+            let mresp = http.api_request(ctx, "GET", &meta_url, Some(&tok), None, None)?;
+            if !mresp.is_success() {
+                return Err(format_api_error("bq.head", &mresp));
+            }
+            let meta_val = mresp.json()?;
+            let mut q = vec![
+                ("alt", "json".to_string()),
+                ("maxResults", max_rows.to_string()),
+            ];
+            if let Some(sr) = start_row {
+                q.push(("startIndex", sr.to_string()));
+            }
+            if let Some(sf) = selected_fields {
+                q.push(("selectedFields", sf.to_string()));
+            }
+            let qrefs: Vec<(&str, &str)> = q.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            let data_url = format!(
+                "{base}bigquery/v2/projects/{enc_proj}/datasets/{enc_ds}/tables/{enc_tbl}/data?{}",
+                build_query_string(&qrefs)
+            );
+            let dresp = http.api_request(ctx, "GET", &data_url, Some(&tok), None, None)?;
+            if !dresp.is_success() {
+                return Err(format_api_error("bq.head", &dresp));
+            }
+            let mut data_val = dresp.json()?;
+            if let Some(schema) = meta_val.get("schema").cloned()
+                && let Some(obj) = data_val.as_object_mut()
+            {
+                obj.entry("schema".to_string()).or_insert(schema);
+            }
+            let rows = parse_bq_rows(&data_val);
+            let col_names: Vec<String> = data_val
+                .pointer("/schema/fields")
+                .and_then(|f| f.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|f| f.get("name").and_then(|n| n.as_str()).map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let col_types: Vec<String> = data_val
+                .pointer("/schema/fields")
+                .and_then(|f| f.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .map(|f| {
+                            f.get("type")
+                                .and_then(|t| t.as_str())
+                                .unwrap_or("STRING")
+                                .to_ascii_uppercase()
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let explicit_fmt = ctx
+                .flags
+                .format
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty());
+            match explicit_fmt.as_deref() {
+                None | Some("pretty") => Ok(render_bq_pretty_table(&col_names, &col_types, &rows)),
+                Some("none") => Ok(String::new()),
+                Some("json") => {
+                    let sorted: Vec<Value> = rows.iter().map(gcloud_format::sort_json_keys).collect();
+                    Ok(format!(
+                        "{}\n",
+                        serde_json::to_string(&sorted).unwrap_or_else(|_| "[]".into())
+                    ))
+                }
+                Some("prettyjson") => {
+                    let sorted: Vec<Value> = rows.iter().map(gcloud_format::sort_json_keys).collect();
+                    Ok(format!(
+                        "{}\n",
+                        serde_json::to_string_pretty(&sorted).unwrap_or_else(|_| "[]".into())
+                    ))
+                }
+                _ => {
+                    let csv_cols = col_names.join(",");
+                    let table_spec = if col_names.is_empty() {
+                        "table".to_string()
+                    } else {
+                        format!("table({})", col_names.join(", "))
+                    };
+                    let opts = bq_display_options(ctx, &table_spec, &csv_cols, "json");
+                    Ok(format_list(rows, &opts))
+                }
+            }
+        }
+        "cp" => {
+            let cp_value_flags = ["--location", "--project_id", "--format"];
+            let cp_bool_flags = [
+                "-f",
+                "--force",
+                "-n",
+                "--no_clobber",
+                "-a",
+                "--append_table",
+            ];
+            validate_bq_subcmd_flags(args, &cp_value_flags, &cp_bool_flags, &['f', 'n', 'a'])?;
+            let force = bq_bool_flag(args, &["-f", "--force"], &cp_value_flags)?.unwrap_or(false);
+            let _no_clobber =
+                bq_bool_flag(args, &["-n", "--no_clobber"], &cp_value_flags)?.unwrap_or(false);
+            let append =
+                bq_bool_flag(args, &["-a", "--append_table"], &cp_value_flags)?.unwrap_or(false);
+            let loc = bq_flag_val(args, &["--location"], &cp_value_flags);
+            let pos = bq_positionals(args, &cp_value_flags);
+            if pos.len() < 2 {
+                return Err(gcloud_core::GcloudError::Message(
+                    "Usage: bq cp <source_table>... <destination_table>".into(),
+                ));
+            }
+            let proj = ctx.require_project()?;
+            let parse_tbl = |raw: &str| -> gcloud_core::Result<Value> {
+                let (tp, res) = split_bq_project_resource(raw, &proj);
+                let (ds, tbl) = res.split_once('.').ok_or_else(|| {
+                    gcloud_core::GcloudError::Message(format!(
+                        "Invalid table reference '{raw}': expected 'dataset.table'."
+                    ))
+                })?;
+                Ok(json!({
+                    "projectId": tp,
+                    "datasetId": ds,
+                    "tableId": tbl,
+                }))
+            };
+            let dst = parse_tbl(pos[pos.len() - 1])?;
+            let mut srcs = Vec::new();
+            for s in &pos[..pos.len() - 1] {
+                srcs.push(parse_tbl(s)?);
+            }
+            let write_disp = if force {
+                "WRITE_TRUNCATE"
+            } else if append {
+                "WRITE_APPEND"
+            } else {
+                "WRITE_EMPTY"
+            };
+            let http = HttpClient::from_context(ctx)?;
+            let tok = AuthManager::get_access_token(ctx, &http)?;
+            let base = resolve_bq_base(ctx, api_override);
+            let enc_proj = encode_bq_seg(&proj, "bq.cp", "PROJECT_ID")?;
+            let mut job_ref = serde_json::Map::new();
+            job_ref.insert("projectId".into(), json!(proj));
+            if let Some(l) = loc {
+                job_ref.insert("location".into(), json!(l));
+            }
+            let body = json!({
+                "configuration": {
+                    "copy": {
+                        "sourceTables": srcs,
+                        "destinationTable": dst,
+                        "writeDisposition": write_disp,
+                    }
+                },
+                "jobReference": job_ref,
+            });
+            let url = format!("{base}bigquery/v2/projects/{enc_proj}/jobs?alt=json");
+            let resp = http.api_request(ctx, "POST", &url, Some(&tok), Some(&body), None)?;
+            if !resp.is_success() {
+                return Err(format_api_error("bq.cp", &resp));
+            }
+            let val = resp.json()?;
+            check_bq_job_errors(&val)?;
+            let jid = val
+                .pointer("/jobReference/jobId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if !synchronous_mode {
+                return Ok(format!("Successfully started copy job {proj}:{jid}\n"));
+            }
+            if !jid.is_empty()
+                && val.pointer("/status/state").and_then(|v| v.as_str()) != Some("DONE")
+            {
+                poll_bq_job_done(ctx, &http, &tok, &base, &proj, jid, loc, "bq.cp")?;
+            }
+            Ok(String::new())
+        }
+        "update" => {
+            let upd_value_flags = [
+                "--description",
+                "--expiration",
+                "--schema",
+                "--set_label",
+                "--clear_label",
+                "--project_id",
+                "--location",
+                "--format",
+            ];
+            let upd_bool_flags = ["-t", "--table", "-d", "--dataset"];
+            validate_bq_subcmd_flags(args, &upd_value_flags, &upd_bool_flags, &['t', 'd'])?;
+            let want_table =
+                bq_bool_flag(args, &["-t", "--table"], &upd_value_flags)?.unwrap_or(false);
+            let want_dataset =
+                bq_bool_flag(args, &["-d", "--dataset"], &upd_value_flags)?.unwrap_or(false);
+            let pos = bq_positionals(args, &upd_value_flags);
+            let target = pos.first().copied().ok_or_else(|| {
+                gcloud_core::GcloudError::Message(
+                    "Must specify a dataset or table to update.".into(),
+                )
+            })?;
+            let proj = if target.rsplit_once(':').is_some_and(|(p, _)| !p.is_empty()) {
+                String::new()
+            } else {
+                ctx.require_project()?
+            };
+            let (target_proj, res) = split_bq_project_resource(target, &proj);
+            let is_table = want_table || (!want_dataset && res.contains('.'));
+            let mut body = serde_json::Map::new();
+            if let Some(desc) = bq_flag_val(args, &["--description"], &upd_value_flags) {
+                body.insert("description".into(), json!(desc));
+            }
+            if let Some(exp) = bq_flag_val(args, &["--expiration"], &upd_value_flags) {
+                let secs: i64 = exp.parse().map_err(|_| {
+                    gcloud_core::GcloudError::InvalidArgument {
+                        command: "bq.update".into(),
+                        flag: "--expiration".into(),
+                        message: format!("Invalid --expiration value: '{exp}'"),
+                    }
+                })?;
+                if is_table {
+                    let exp_ms = if secs == 0 {
+                        0i64
+                    } else {
+                        chrono::Utc::now().timestamp_millis() + secs * 1000
+                    };
+                    body.insert("expirationTime".into(), json!(exp_ms.to_string()));
+                } else {
+                    body.insert(
+                        "defaultTableExpirationMs".into(),
+                        json!((secs * 1000).to_string()),
+                    );
+                }
+            }
+            let mut labels_map = serde_json::Map::new();
+            let mut i_arg = 1usize;
+            while i_arg < args.len() {
+                let a = args[i_arg].as_str();
+                if let Some(v) = a.strip_prefix("--set_label=") {
+                    if let Some((k, lv)) = v.split_once(':') {
+                        labels_map.insert(k.to_string(), json!(lv));
+                    }
+                } else if a == "--set_label" && i_arg + 1 < args.len() {
+                    if let Some((k, lv)) = args[i_arg + 1].split_once(':') {
+                        labels_map.insert(k.to_string(), json!(lv));
+                    }
+                    i_arg += 1;
+                } else if let Some(k) = a.strip_prefix("--clear_label=") {
+                    labels_map.insert(k.to_string(), Value::Null);
+                } else if a == "--clear_label" && i_arg + 1 < args.len() {
+                    labels_map.insert(args[i_arg + 1].clone(), Value::Null);
+                    i_arg += 1;
+                }
+                i_arg += 1;
+            }
+            if !labels_map.is_empty() {
+                body.insert("labels".into(), Value::Object(labels_map));
+            }
+            if let Some(schema_arg) =
+                bq_flag_val(args, &["--schema"], &upd_value_flags).or_else(|| pos.get(1).copied())
+                && is_table
+            {
+                let fields = parse_bq_schema_arg(schema_arg)?;
+                body.insert("schema".into(), json!({ "fields": fields }));
+            }
+            let http = HttpClient::from_context(ctx)?;
+            let tok = AuthManager::get_access_token(ctx, &http)?;
+            let base = resolve_bq_base(ctx, api_override);
+            let enc_proj = encode_bq_seg(target_proj, "bq.update", "PROJECT_ID")?;
+            let url = if is_table {
+                let (ds, tbl) = res.split_once('.').ok_or_else(|| {
+                    gcloud_core::GcloudError::Message(format!(
+                        "Invalid table reference '{target}': expected 'dataset.table'."
+                    ))
+                })?;
+                let enc_ds = encode_bq_seg(ds, "bq.update", "DATASET")?;
+                let enc_tbl = encode_bq_seg(tbl, "bq.update", "TABLE")?;
+                format!("{base}bigquery/v2/projects/{enc_proj}/datasets/{enc_ds}/tables/{enc_tbl}?alt=json")
+            } else {
+                let enc_ds = encode_bq_seg(res, "bq.update", "DATASET")?;
+                format!("{base}bigquery/v2/projects/{enc_proj}/datasets/{enc_ds}?alt=json")
+            };
+            let resp = http.api_request(
+                ctx,
+                "PATCH",
+                &url,
+                Some(&tok),
+                Some(&Value::Object(body)),
+                None,
+            )?;
+            if !resp.is_success() {
+                return Err(format_api_error("bq.update", &resp));
+            }
+            let kind = if is_table { "Table" } else { "Dataset" };
+            Ok(format!("{kind} '{target_proj}:{res}' successfully updated.\n"))
+        }
+        "load" => {
+            let load_value_flags = [
+                "--source_format",
+                "--skip_leading_rows",
+                "--field_delimiter",
+                "--location",
+                "--project_id",
+                "--format",
+                "--schema",
+            ];
+            let load_bool_flags = ["--autodetect", "--replace", "--noreplace"];
+            validate_bq_subcmd_flags(args, &load_value_flags, &load_bool_flags, &[])?;
+            let pos = bq_positionals(args, &load_value_flags);
+            if pos.len() < 2 {
+                return Err(gcloud_core::GcloudError::Message(
+                    "Usage: bq load <destination_table> <source_uris> [schema]".into(),
+                ));
+            }
+            let proj = ctx.require_project()?;
+            let (target_proj, res) = split_bq_project_resource(pos[0], &proj);
+            let (ds, tbl) = res.split_once('.').ok_or_else(|| {
+                gcloud_core::GcloudError::Message(format!(
+                    "Invalid destination table '{0}': expected 'dataset.table'.",
+                    pos[0]
+                ))
+            })?;
+            let source_uris: Vec<String> = pos[1]
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let loc = bq_flag_val(args, &["--location"], &load_value_flags);
+            let mut load_cfg = serde_json::Map::new();
+            load_cfg.insert("sourceUris".into(), json!(source_uris));
+            load_cfg.insert(
+                "destinationTable".into(),
+                json!({
+                    "projectId": target_proj,
+                    "datasetId": ds,
+                    "tableId": tbl,
+                }),
+            );
+            if let Some(sf) = bq_flag_val(args, &["--source_format"], &load_value_flags) {
+                load_cfg.insert("sourceFormat".into(), json!(sf.to_ascii_uppercase()));
+            }
+            if let Some(slr) = bq_flag_val(args, &["--skip_leading_rows"], &load_value_flags)
+                && let Ok(n) = slr.parse::<i64>()
+            {
+                load_cfg.insert("skipLeadingRows".into(), json!(n));
+            }
+            if let Some(fd) = bq_flag_val(args, &["--field_delimiter"], &load_value_flags) {
+                load_cfg.insert("fieldDelimiter".into(), json!(fd));
+            }
+            if bq_bool_flag(args, &["--autodetect"], &load_value_flags)?.unwrap_or(false) {
+                load_cfg.insert("autodetect".into(), json!(true));
+            }
+            if bq_bool_flag(args, &["--replace"], &load_value_flags)?.unwrap_or(false) {
+                load_cfg.insert("writeDisposition".into(), json!("WRITE_TRUNCATE"));
+            }
+            if let Some(schema_arg) = bq_flag_val(args, &["--schema"], &load_value_flags)
+                .or_else(|| pos.get(2).copied())
+            {
+                let fields = parse_bq_schema_arg(schema_arg)?;
+                load_cfg.insert("schema".into(), json!({ "fields": fields }));
+            }
+            let http = HttpClient::from_context(ctx)?;
+            let tok = AuthManager::get_access_token(ctx, &http)?;
+            let base = resolve_bq_base(ctx, api_override);
+            let enc_proj = encode_bq_seg(&proj, "bq.load", "PROJECT_ID")?;
+            let mut job_ref = serde_json::Map::new();
+            job_ref.insert("projectId".into(), json!(proj));
+            if let Some(l) = loc {
+                job_ref.insert("location".into(), json!(l));
+            }
+            let body = json!({
+                "configuration": { "load": Value::Object(load_cfg) },
+                "jobReference": job_ref,
+            });
+            let url = format!("{base}bigquery/v2/projects/{enc_proj}/jobs?alt=json");
+            let resp = http.api_request(ctx, "POST", &url, Some(&tok), Some(&body), None)?;
+            if !resp.is_success() {
+                return Err(format_api_error("bq.load", &resp));
+            }
+            let val = resp.json()?;
+            check_bq_job_errors(&val)?;
+            let jid = val
+                .pointer("/jobReference/jobId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if !synchronous_mode {
+                return Ok(format!("Successfully started load job {proj}:{jid}\n"));
+            }
+            if !jid.is_empty()
+                && val.pointer("/status/state").and_then(|v| v.as_str()) != Some("DONE")
+            {
+                poll_bq_job_done(ctx, &http, &tok, &base, &proj, jid, loc, "bq.load")?;
+            }
+            Ok(String::new())
+        }
+        "extract" => {
+            let ext_value_flags = [
+                "--destination_format",
+                "--compression",
+                "--field_delimiter",
+                "--location",
+                "--project_id",
+                "--format",
+            ];
+            let ext_bool_flags = ["--print_header", "--noprint_header"];
+            validate_bq_subcmd_flags(args, &ext_value_flags, &ext_bool_flags, &[])?;
+            let pos = bq_positionals(args, &ext_value_flags);
+            if pos.len() < 2 {
+                return Err(gcloud_core::GcloudError::Message(
+                    "Usage: bq extract <source_table> <destination_uris>".into(),
+                ));
+            }
+            let proj = ctx.require_project()?;
+            let (target_proj, res) = split_bq_project_resource(pos[0], &proj);
+            let (ds, tbl) = res.split_once('.').ok_or_else(|| {
+                gcloud_core::GcloudError::Message(format!(
+                    "Invalid source table '{0}': expected 'dataset.table'.",
+                    pos[0]
+                ))
+            })?;
+            let dst_uris: Vec<String> = pos[1]
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let loc = bq_flag_val(args, &["--location"], &ext_value_flags);
+            let mut ext_cfg = serde_json::Map::new();
+            ext_cfg.insert(
+                "sourceTable".into(),
+                json!({
+                    "projectId": target_proj,
+                    "datasetId": ds,
+                    "tableId": tbl,
+                }),
+            );
+            ext_cfg.insert("destinationUris".into(), json!(dst_uris));
+            if let Some(df) = bq_flag_val(args, &["--destination_format"], &ext_value_flags) {
+                ext_cfg.insert("destinationFormat".into(), json!(df.to_ascii_uppercase()));
+            }
+            if let Some(comp) = bq_flag_val(args, &["--compression"], &ext_value_flags) {
+                ext_cfg.insert("compression".into(), json!(comp.to_ascii_uppercase()));
+            }
+            if let Some(fd) = bq_flag_val(args, &["--field_delimiter"], &ext_value_flags) {
+                ext_cfg.insert("fieldDelimiter".into(), json!(fd));
+            }
+            if let Some(ph) = bq_bool_flag(args, &["--print_header"], &ext_value_flags)? {
+                ext_cfg.insert("printHeader".into(), json!(ph));
+            }
+            let http = HttpClient::from_context(ctx)?;
+            let tok = AuthManager::get_access_token(ctx, &http)?;
+            let base = resolve_bq_base(ctx, api_override);
+            let enc_proj = encode_bq_seg(&proj, "bq.extract", "PROJECT_ID")?;
+            let mut job_ref = serde_json::Map::new();
+            job_ref.insert("projectId".into(), json!(proj));
+            if let Some(l) = loc {
+                job_ref.insert("location".into(), json!(l));
+            }
+            let body = json!({
+                "configuration": { "extract": Value::Object(ext_cfg) },
+                "jobReference": job_ref,
+            });
+            let url = format!("{base}bigquery/v2/projects/{enc_proj}/jobs?alt=json");
+            let resp = http.api_request(ctx, "POST", &url, Some(&tok), Some(&body), None)?;
+            if !resp.is_success() {
+                return Err(format_api_error("bq.extract", &resp));
+            }
+            let val = resp.json()?;
+            check_bq_job_errors(&val)?;
+            let jid = val
+                .pointer("/jobReference/jobId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if !synchronous_mode {
+                return Ok(format!("Successfully started extract job {proj}:{jid}\n"));
+            }
+            if !jid.is_empty()
+                && val.pointer("/status/state").and_then(|v| v.as_str()) != Some("DONE")
+            {
+                poll_bq_job_done(ctx, &http, &tok, &base, &proj, jid, loc, "bq.extract")?;
+            }
+            Ok(String::new())
+        }
+        "cancel" => {
+            let cancel_value_flags = ["--location", "--project_id", "--format"];
+            validate_bq_subcmd_flags(args, &cancel_value_flags, &[], &[])?;
+            let pos = bq_positionals(args, &cancel_value_flags);
+            let raw_job = pos.first().copied().ok_or_else(|| {
+                gcloud_core::GcloudError::Message("Must specify a job_id to cancel.".into())
+            })?;
+            let default_proj = if raw_job.contains(':') {
+                String::new()
+            } else {
+                ctx.require_project()?
+            };
+            let (target_proj, job_rest) = split_bq_project_resource(raw_job, &default_proj);
+            let (loc_from_id, jid) = match job_rest.split_once('.') {
+                Some((l, j)) => (Some(l), j),
+                None => (None, job_rest),
+            };
+            let loc = bq_flag_val(args, &["--location"], &cancel_value_flags).or(loc_from_id);
+            let http = HttpClient::from_context(ctx)?;
+            let tok = AuthManager::get_access_token(ctx, &http)?;
+            let base = resolve_bq_base(ctx, api_override);
+            let enc_proj = encode_bq_seg(target_proj, "bq.cancel", "PROJECT_ID")?;
+            let enc_jid = encode_bq_seg(jid, "bq.cancel", "JOB_ID")?;
+            let mut q = vec![("alt", "json")];
+            if let Some(l) = loc {
+                q.push(("location", l));
+            }
+            let url = format!(
+                "{base}bigquery/v2/projects/{enc_proj}/jobs/{enc_jid}/cancel?{}",
+                build_query_string(&q)
+            );
+            let resp = http.api_request(ctx, "POST", &url, Some(&tok), Some(&json!({})), None)?;
+            if !resp.is_success() {
+                return Err(format_api_error("bq.cancel", &resp));
+            }
+            Ok(format!("Job '{target_proj}:{jid}' cancelled.\n"))
+        }
+        "wait" => {
+            let wait_value_flags = ["--location", "--project_id", "--format"];
+            validate_bq_subcmd_flags(args, &wait_value_flags, &[], &[])?;
+            let pos = bq_positionals(args, &wait_value_flags);
+            let raw_job = pos.first().copied().ok_or_else(|| {
+                gcloud_core::GcloudError::Message("Must specify a job_id to wait for.".into())
+            })?;
+            let default_proj = if raw_job.contains(':') {
+                String::new()
+            } else {
+                ctx.require_project()?
+            };
+            let (target_proj, job_rest) = split_bq_project_resource(raw_job, &default_proj);
+            let (loc_from_id, jid) = match job_rest.split_once('.') {
+                Some((l, j)) => (Some(l), j),
+                None => (None, job_rest),
+            };
+            let loc = bq_flag_val(args, &["--location"], &wait_value_flags).or(loc_from_id);
+            let http = HttpClient::from_context(ctx)?;
+            let tok = AuthManager::get_access_token(ctx, &http)?;
+            let base = resolve_bq_base(ctx, api_override);
+            let done_val =
+                poll_bq_job_done(ctx, &http, &tok, &base, target_proj, jid, loc, "bq.wait")?;
+            let fmt_low = ctx
+                .flags
+                .format
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty());
+            if fmt_low.as_deref() == Some("json") {
+                let sorted = gcloud_format::sort_json_keys(&done_val);
+                return Ok(format!(
+                    "{}\n",
+                    serde_json::to_string(&sorted).unwrap_or_else(|_| "{}".into())
+                ));
+            }
+            if fmt_low.as_deref() == Some("prettyjson") {
+                let sorted = gcloud_format::sort_json_keys(&done_val);
+                return Ok(format!(
+                    "{}\n",
+                    serde_json::to_string_pretty(&sorted).unwrap_or_else(|_| "{}".into())
+                ));
+            }
+            Ok(String::new())
+        }
         other => Err(gcloud_core::GcloudError::Message(format!(
             "Unknown bq command: {other}"
         ))),
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn poll_bq_job_done(
+    ctx: &RuntimeContext,
+    http: &HttpClient,
+    tok: &str,
+    base: &str,
+    project: &str,
+    job_id: &str,
+    location: Option<&str>,
+    cmd: &str,
+) -> gcloud_core::Result<Value> {
+    let enc_proj = encode_bq_seg(project, cmd, "PROJECT_ID")?;
+    let enc_jid = encode_bq_seg(job_id, cmd, "JOB_ID")?;
+    let mut q = vec![("alt", "json")];
+    if let Some(l) = location {
+        q.push(("location", l));
+    }
+    let url = format!(
+        "{base}bigquery/v2/projects/{enc_proj}/jobs/{enc_jid}?{}",
+        build_query_string(&q)
+    );
+    for attempt in 0..120 {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+        let resp = http.api_request(ctx, "GET", &url, Some(tok), None, None)?;
+        if !resp.is_success() {
+            return Err(format_api_error(cmd, &resp));
+        }
+        let val = resp.json()?;
+        check_bq_job_errors(&val)?;
+        if val.pointer("/status/state").and_then(|v| v.as_str()) == Some("DONE") {
+            return Ok(val);
+        }
+    }
+    Err(gcloud_core::GcloudError::CommandError {
+        command: cmd.to_string(),
+        message: format!("Timed out waiting for BigQuery job [{job_id}] to complete."),
+    })
 }
 
 fn format_bq_timestamp_cell(s: &str) -> String {

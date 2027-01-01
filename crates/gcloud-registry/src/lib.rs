@@ -319,6 +319,12 @@ pub struct DeclarativeCommandSpec {
     /// `import.create_request.collection` for `IMPORT` fallback.
     #[serde(default)]
     pub import_create_collection: Option<String>,
+    /// Required top-level properties from `$SDK_ROOT/lib/googlecloudsdk/schemas/.../*.yaml` for `IMPORT`.
+    #[serde(default)]
+    pub import_required_fields: Vec<String>,
+    /// Allowed non-output-only top-level properties from the export schema for `EXPORT`.
+    #[serde(default)]
+    pub export_schema_fields: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

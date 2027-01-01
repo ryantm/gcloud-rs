@@ -1,0 +1,153 @@
+suite = "round25_adversarial_parity"
+
+# Slice 1: Core / Auth / HTTP
+[[cases]]
+name = "r25_s1_unicode_duration_builds_timeout"
+args = ["config", "set", "builds/timeout", "१०s"]
+check_stderr = false
+
+[[cases]]
+name = "r25_s1_universe_domain_trailing_dot_accepted"
+args = ["config", "set", "core/universe_domain", "googleapis.com."]
+check_stderr = false
+
+[[cases]]
+name = "r25_s1_endpoint_override_ipv6_regex_cafe_babe"
+args = ["config", "set", "api_endpoint_overrides/compute", "https://cafe:babe/"]
+check_stderr = false
+
+[[cases]]
+name = "r25_s1_endpoint_override_ipv6_unclosed_bracket"
+args = ["config", "set", "api_endpoint_overrides/compute", "https://[::1/"]
+check_stderr = false
+
+# Slice 2: CLI / Declarative / Compiler
+[[cases]]
+name = "r25_s2_ancestor_group_flag_components_repositories"
+args = ["components", "repositories", "--sdk-root-override=/tmp", "list"]
+check_stderr = false
+
+[[cases]]
+name = "r25_s2_apihub_apis_update_positional_rejected"
+args = ["apihub", "apis", "update", "a1", "--location=us-central1", "--project=p1", "--description=hi"]
+check_stderr = false
+
+[[cases]]
+name = "r25_s2_arg_dict_bool_on_rejected"
+args = ["apihub", "apis", "update", "--api=a1", "--location=us-central1", "--project=p1", "--service-type-enum-values=id=v1,immutable=on"]
+check_stderr = false
+
+[[cases]]
+name = "r25_s2_declarative_iam_basic_role_condition_rejected"
+args = ["deploy", "targets", "add-iam-policy-binding", "t1", "--region=us-central1", "--project=p1", "--member=user:a@b.com", "--role=roles/viewer", "--condition=expression=true,title=t"]
+check_stderr = false
+
+# Slice 3: Format / Filter / Local commands
+[[cases]]
+name = "r25_s3_key_only_label_modifier"
+args = ["config", "configurations", "list", "--format=table:(name:label=CUSTOM)(name)"]
+
+[[cases]]
+name = "r25_s3_key_only_align_right_modifier"
+args = ["config", "configurations", "list", "--format=table:(name:align=right)(name)"]
+
+[[cases]]
+name = "r25_s3_key_only_transform_modifier"
+args = ["config", "configurations", "list", "--format=table:(name.upper())(name)"]
+
+[[cases]]
+name = "r25_s3_repeated_key_inherits_transform"
+args = ["config", "configurations", "list", "--format=value(name.upper(),name)"]
+
+[[cases]]
+name = "r25_s3_format_nested_unknown_fn_rejected"
+args = ["config", "configurations", "list", "--format=value(format('{0}',bogus_fn(name)))"]
+check_stderr = false
+
+[[cases]]
+name = "r25_s3_format_nested_bad_arity_rejected"
+args = ["config", "configurations", "list", "--format=value(format('{0:05d}',len(name)))"]
+check_stderr = false
+
+[[cases]]
+name = "r25_s3_firstof_no_transform_eval"
+args = ["config", "configurations", "list", "--format=value(firstof(name.upper(),is_active))"]
+
+[[cases]]
+name = "r25_s3_firstof_unknown_fn_falls_through"
+args = ["config", "configurations", "list", "--format=value(firstof(bogus_fn(name),name))"]
+
+[[cases]]
+name = "r25_s3_trailing_field_after_transform_rejected"
+args = ["config", "configurations", "list", "--format=value(name.upper().bogus_field)"]
+check_stderr = false
+
+[[cases]]
+name = "r25_s3_trailing_subscript_after_transform_rejected"
+args = ["config", "configurations", "list", "--format=value(synthesize((uri:https://example.com/foo)).slice(0)[0].uri(undefined=NO_URI))"]
+check_stderr = false
+
+[[cases]]
+name = "r25_s3_list_always_kwarg_rejected"
+args = ["config", "configurations", "list", "--format=value(name.list(always=true))"]
+check_stderr = false
+
+[[cases]]
+name = "r25_s3_regex_pattern_kwarg_rejected"
+args = ["config", "configurations", "list", "--format=value(name.regex(pattern=^d))"]
+check_stderr = false
+
+[[cases]]
+name = "r25_s3_trailoff_length_kwarg_rejected"
+args = ["config", "configurations", "list", "--format=value(name.trailoff(length=4))"]
+check_stderr = false
+
+[[cases]]
+name = "r25_s3_global_quota_rejected"
+args = ["config", "configurations", "list", "--format=value(name.quota())"]
+check_stderr = false
+
+[[cases]]
+name = "r25_s3_sort_attr_kwarg_stripped"
+args = ["config", "configurations", "list", "--format=value(synthesize((k:b,v:1),(k:a,v:2)).sort(attr=k).list())"]
+
+[[cases]]
+name = "r25_s3_encode_ascii_supported"
+args = ["config", "configurations", "list", "--format=value(name.encode(ascii,undefined=UNDEF))"]
+
+[[cases]]
+name = "r25_s3_encode_base64_case_sensitive"
+args = ["config", "configurations", "list", "--format=value(name.encode(BASE64,undefined=UNDEF))"]
+
+[[cases]]
+name = "r25_s3_uri_ignores_uri_key"
+args = ["config", "configurations", "list", "--format=value(synthesize((uri:https://example.com/foo)).map().uri(undefined=NO_URI))"]
+
+[[cases]]
+name = "r25_s3_table_len_header"
+args = ["config", "configurations", "list", "--format=table(len())"]
+
+[[cases]]
+name = "r25_s3_table_format_header"
+args = ["config", "configurations", "list", "--format=table(format('{0}-{1}',name,is_active))"]
+
+[[cases]]
+name = "r25_s3_table_firstof_header"
+args = ["config", "configurations", "list", "--format=table(firstof(properties.compute.zone,name))"]
+
+[[cases]]
+name = "r25_s3_format_attr_cr_literal"
+args = ["config", "configurations", "list", "--format=value[separator=\"\\r\"](name,is_active)"]
+
+[[cases]]
+name = "r25_s3_multi_unquoted_subformat_rejected"
+args = ["config", "configurations", "list", "--format=multi(name:format=value(.),properties.compute:format=json)"]
+check_stderr = false
+
+[[cases]]
+name = "r25_s3_flatten_prunes_nulls"
+args = ["config", "configurations", "list", "--flatten=properties.core", "--format=json"]
+
+[[cases]]
+name = "r25_s3_info_tools_keys"
+args = ["info", "--format=value(tools.list(show=keys))"]

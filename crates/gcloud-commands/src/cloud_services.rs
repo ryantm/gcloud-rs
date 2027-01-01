@@ -340,7 +340,18 @@ pub fn dispatch_container(
                 &format!("v1/projects/{project}/locations/{loc}/clusters/{name}"),
                 &[("alt", "json")],
             )?;
-            let endpoint = if args.bool_flag("internal-ip") {
+            let use_dns_endpoint = args.bool_flag("dns-endpoint");
+            let endpoint = if use_dns_endpoint {
+                val.pointer("/controlPlaneEndpointsConfig/dnsEndpointConfig/endpoint")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| GcloudError::CommandError {
+                        command: ctx.command_dot_path.clone(),
+                        message: format!(
+                            "Cluster [{name}] does not have a DNS endpoint for --dns-endpoint."
+                        ),
+                    })?
+            } else if args.bool_flag("internal-ip") {
                 val.get("privateClusterConfig")
                     .and_then(|p| p.get("privateEndpoint"))
                     .and_then(|v| v.as_str())
@@ -429,13 +440,22 @@ pub fn dispatch_container(
                     "users": [],
                 })
             };
-            let new_cluster = json!({
-                "name": ctx_name,
-                "cluster": {
-                    "certificate-authority-data": ca,
-                    "server": format!("https://{endpoint}"),
-                }
-            });
+            let new_cluster = if use_dns_endpoint {
+                json!({
+                    "name": ctx_name,
+                    "cluster": {
+                        "server": format!("https://{endpoint}"),
+                    }
+                })
+            } else {
+                json!({
+                    "name": ctx_name,
+                    "cluster": {
+                        "certificate-authority-data": ca,
+                        "server": format!("https://{endpoint}"),
+                    }
+                })
+            };
             let new_context = json!({
                 "name": ctx_name,
                 "context": {
@@ -602,7 +622,7 @@ pub fn dispatch_pubsub(
             let schema_raw = args.flag("schema");
             let msg_encoding = args.flag("message-encoding");
             if let Some(enc) = msg_encoding
-                && !matches!(enc, "json" | "binary")
+                && !matches!(enc.to_ascii_lowercase().as_str(), "json" | "binary")
             {
                 return Err(GcloudError::InvalidArgument {
                     command: ctx.command_dot_path.clone(),

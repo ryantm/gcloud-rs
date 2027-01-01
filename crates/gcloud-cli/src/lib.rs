@@ -566,9 +566,11 @@ fn execute_parsed(
             });
         }
         validate_global_flags(help_dot, Some("help"), &global_flags, &meta, None, false)?;
-        // Support `gcloud help -- SEARCH_TERMS` advertised in every CLI error
-        if cmd_tokens.len() == 1 && !cmd_args.positionals.is_empty() {
-            return Ok(search_help_terms(&cmd_args.positionals));
+        // Support `gcloud help [COMMAND...] -- SEARCH_TERMS` (upstream `surface/help.py:90-137`)
+        if !cmd_args.positionals.is_empty() {
+            let mut search_terms: Vec<String> = cmd_tokens[1..].to_vec();
+            search_terms.extend(cmd_args.positionals.iter().cloned());
+            return Ok(search_help_terms(&search_terms));
         }
         // Upstream `gcloud [beta|alpha] help [COMMAND...]` always resolves `COMMAND...`
         // from the root GA CLI tree unless `COMMAND[0]` explicitly names `alpha`/`beta`/`preview`.
@@ -3061,7 +3063,9 @@ fn reject_misplaced_flags(
     for (pos, flag_name) in &meta.cmd_flag_positions {
         if *pos < cmd_len {
             let prefix = token_refs[..*pos].join(" ");
-            if !prefix.is_empty() && is_group_level_flag(&prefix, flag_name) {
+            if *pos > 0
+                && (1..=*pos).any(|k| is_group_level_flag(&token_refs[..k].join(" "), flag_name))
+            {
                 continue;
             }
             let group_dot = if prefix.is_empty() {

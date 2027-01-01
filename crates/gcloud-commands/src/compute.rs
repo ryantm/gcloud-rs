@@ -461,7 +461,7 @@ fn instances_action(
                     .unwrap_or(&fallback_link);
                 stderr.push_str(&format!("Updated [{target_link}].\n"));
             }
-            op
+            Some(op)
         } else {
             let done_op =
                 crate::poll_compute_lro(ctx, "compute", COMPUTE_V1, op, hdrs.as_ref(), |v| {
@@ -507,15 +507,17 @@ fn instances_action(
                         }
                     }
                 }
-                inst
+                Some(inst)
             } else {
                 if ctx.user_output_enabled() {
                     stderr.push_str(&format!("Updated [{target_link}].\n"));
                 }
-                done_op
+                None
             }
         };
-        vals.push(val);
+        if let Some(v) = val {
+            vals.push(v);
+        }
     }
     if ctx
         .flags
@@ -525,11 +527,7 @@ fn instances_action(
         .is_some_and(|s| !s.is_empty())
     {
         let opts = make_display_options(ctx, "yaml");
-        let stdout = if vals.len() == 1 {
-            format_single(&vals[0], &opts)
-        } else {
-            format_list_with_opts(ctx, vals, &opts).stdout
-        };
+        let stdout = format_list_with_opts(ctx, vals, &opts).stdout;
         return Ok(CommandOutput::with_stderr(stdout, stderr));
     }
     Ok(CommandOutput::with_stderr(String::new(), stderr))
@@ -723,7 +721,9 @@ fn instances_delete(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comman
                 .unwrap_or(&fallback_link);
             stderr.push_str(&format!("Deleted [{target_link}].\n"));
         }
-        vals.push(val);
+        if is_async {
+            vals.push(val);
+        }
     }
     if ctx
         .flags
@@ -733,11 +733,7 @@ fn instances_delete(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Comman
         .is_some_and(|s| !s.is_empty())
     {
         let opts = make_display_options(ctx, "yaml");
-        let stdout = if vals.len() == 1 {
-            format_single(&vals[0], &opts)
-        } else {
-            format_list_with_opts(ctx, vals, &opts).stdout
-        };
+        let stdout = format_list_with_opts(ctx, vals, &opts).stdout;
         return Ok(CommandOutput::with_stderr(stdout, stderr));
     }
     Ok(CommandOutput::with_stderr(String::new(), stderr))

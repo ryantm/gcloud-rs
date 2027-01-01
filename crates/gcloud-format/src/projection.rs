@@ -189,7 +189,6 @@ pub(crate) fn is_known_transform_name(name: &str) -> bool {
             | "enum"
             | "error"
             | "fatal"
-            | "quota"
             | "sub"
             | "split"
             | "join"
@@ -220,6 +219,25 @@ pub(crate) fn validate_transform_calls_in_expr(expr: &str) -> Result<(), String>
     let trimmed = expr.trim();
     if trimmed.is_empty() {
         return Ok(());
+    }
+    // R25-S3-4: Reject trailing non-transform path segments or trailing subscripts after a transform
+    // (e.g. `name.upper().bogus_field` or `synthesize(...).slice(0)[0]`).
+    let dot_parts = split_top_level(trimmed, '.');
+    let mut seen_transform = false;
+    for part in &dot_parts {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        let has_open_paren = p.contains('(');
+        if has_open_paren {
+            seen_transform = true;
+            if !p.ends_with(')') {
+                return Err(format!("Expected ) in projection expression [{trimmed}]"));
+            }
+        } else if seen_transform {
+            return Err(format!("Transform function expected [{trimmed}]"));
+        }
     }
     let bytes = trimmed.as_bytes();
     let mut i = 0;
@@ -275,6 +293,13 @@ pub(crate) fn validate_transform_calls_in_expr(expr: &str) -> Result<(), String>
                     if fn_name == "filter" {
                         let inner = unquote_unescape(raw_inner);
                         crate::filter::validate_filter(&inner)?;
+                    } else if fn_name == "format" {
+                        // R25-S3-3: Recursively validate projection/transform args inside `format(...)`.
+                        let fmt_args = split_top_level(raw_inner, ',');
+                        for sub_arg in fmt_args.iter().skip(1) {
+                            let sub_expr = unquote(sub_arg.trim());
+                            validate_transform_calls_in_expr(sub_expr)?;
+                        }
                     }
                 }
             }
@@ -303,7 +328,7 @@ fn validate_builtin_transform_args(fn_name: &str, raw_inner: &str) -> Result<(),
         "segment" => (0, 2, &["index", "undefined"], false),
         "scope" => (0, usize::MAX, &[], false),
         "yesno" => (0, 2, &["yes", "no"], false),
-        "list" => (0, 3, &["show", "undefined", "separator", "always"], false),
+        "list" => (0, 3, &["show", "undefined", "separator"], false),
         "date" => (
             0,
             5,
@@ -345,13 +370,8 @@ fn validate_builtin_transform_args(fn_name: &str, raw_inner: &str) -> Result<(),
         "firstof" | "extract" | "group" | "synthesize" => (0, usize::MAX, &[], true),
         "flatten" => (0, 3, &["show", "undefined", "separator"], false),
         "map" => (0, 1, &["depth"], false),
-        "regex" => (
-            1,
-            3,
-            &["expression", "pattern", "does_match", "match", "nomatch"],
-            false,
-        ),
-        "trailoff" => (1, 2, &["character_limit", "length", "undefined"], false),
+        "regex" => (1, 3, &["expression", "does_match", "nomatch"], false),
+        "trailoff" => (1, 2, &["character_limit", "undefined"], false),
         "filter" => (1, 1, &["expression"], true),
         "resolution" => (0, 2, &["undefined", "transpose"], false),
         "color" => (0, 4, &["red", "yellow", "green", "blue"], false),
@@ -491,6 +511,81 @@ pub fn column_enabled_by_if(col: &ColumnSpec) -> bool {
     })
 }
 
+std::thread_local! {
+    static KEY_ONLY_MODIFIERS: std::cell::RefCell<Vec<ColumnSpec>> = const { std::cell::RefCell::new(Vec::new()) };
+    static IN_JSON_PRINTER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) struct KeyOnlyGuard(Vec<ColumnSpec>);
+
+pub(crate) fn enter_key_only_modifiers(key_only: &str) -> KeyOnlyGuard {
+    let parsed = if key_only.trim().is_empty() {
+        Vec::new()
+    } else {
+        split_top_level(key_only, ',')
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(|s| parse_single_column(&s))
+            .collect()
+    };
+    let prev = KEY_ONLY_MODIFIERS.with(|cell| std::mem::replace(&mut *cell.borrow_mut(), parsed));
+    KeyOnlyGuard(prev)
+}
+
+impl Drop for KeyOnlyGuard {
+    fn drop(&mut self) {
+        KEY_ONLY_MODIFIERS.with(|cell| {
+            *cell.borrow_mut() = std::mem::take(&mut self.0);
+        });
+    }
+}
+
+pub(crate) struct JsonPrinterGuard(bool);
+
+pub(crate) fn enter_json_printer(active: bool) -> JsonPrinterGuard {
+    let prev = IN_JSON_PRINTER.with(|c| c.replace(active));
+    JsonPrinterGuard(prev)
+}
+
+impl Drop for JsonPrinterGuard {
+    fn drop(&mut self) {
+        IN_JSON_PRINTER.with(|c| c.set(self.0));
+    }
+}
+
+fn inherit_column_attrs(dst: &mut ColumnSpec, src: &ColumnSpec) {
+    if !dst.explicit_label && src.explicit_label {
+        dst.label = src.label.clone();
+        dst.explicit_label = true;
+    }
+    if !dst.align_right && !dst.align_center {
+        dst.align_right = src.align_right;
+        dst.align_center = src.align_center;
+    }
+    if dst.sort_order.is_none() && src.sort_order.is_some() {
+        dst.sort_order = src.sort_order;
+    }
+    if !dst.reverse && src.reverse {
+        dst.reverse = true;
+    }
+    if !dst.optional && src.optional {
+        dst.optional = true;
+    }
+    if dst.width.is_none() && src.width.is_some() {
+        dst.width = src.width;
+    }
+    if dst.wrap.is_none() && src.wrap.is_some() {
+        dst.wrap = src.wrap;
+    }
+    if dst.subformat.is_none() && src.subformat.is_some() {
+        dst.subformat = src.subformat.clone();
+    }
+    if dst.transforms.is_empty() && !src.transforms.is_empty() {
+        dst.transforms = src.transforms.clone();
+    }
+}
+
 /// Parse a projection column list like `projectId:label=PROJECT_ID,name,zone.basename():label=ZONE`
 pub fn parse_columns(spec_str: &str) -> Vec<ColumnSpec> {
     let parts = split_top_level(spec_str, ',');
@@ -501,6 +596,40 @@ pub fn parse_columns(spec_str: &str) -> Vec<ColumnSpec> {
             continue;
         }
         cols.push(parse_single_column(raw));
+    }
+    // R25-S3-1: Apply active key-only modifiers `:(...)` onto matching projected columns.
+    KEY_ONLY_MODIFIERS.with(|cell| {
+        let kos = cell.borrow();
+        if !kos.is_empty() {
+            for col in &mut cols {
+                if col.key.is_empty() {
+                    continue;
+                }
+                for ko in kos.iter() {
+                    if !ko.key.is_empty()
+                        && (ko.key == col.key || col.alias.as_deref() == Some(ko.key.as_str()))
+                    {
+                        inherit_column_attrs(col, ko);
+                    }
+                }
+            }
+        }
+    });
+    // R25-S3-2: Upstream `resource_projection_parser.py:205-255`: repeated references to the same
+    // key inherit transforms & attributes accumulated on that key's projection-tree node.
+    let mut key_nodes: std::collections::HashMap<String, ColumnSpec> =
+        std::collections::HashMap::new();
+    for col in &mut cols {
+        if col.key.is_empty() {
+            continue;
+        }
+        if let Some(prev) = key_nodes.get(&col.key) {
+            inherit_column_attrs(col, prev);
+        }
+        key_nodes
+            .entry(col.key.clone())
+            .and_modify(|node| inherit_column_attrs(node, col))
+            .or_insert_with(|| col.clone());
     }
     // Upstream `resource_projection_spec.py:Labels`: disambiguate colliding default labels
     // across *different* keys by prepending parent key segments (e.g. `REGION`, `RUN_REGION`),
@@ -643,10 +772,15 @@ fn parse_single_column(raw: &str) -> ColumnSpec {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect();
-        let default_label = args
-            .last()
-            .map(|k| key_to_header(unquote_unescape(k).trim()))
-            .unwrap_or_else(|| key_to_header(&fmt));
+        let default_label = if !args.is_empty() {
+            args.iter()
+                .map(|k| key_to_header(unquote_unescape(k).trim()))
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("_")
+        } else {
+            key_to_header(&fmt)
+        };
         let mut transforms = vec![Transform::Format { fmt, args }];
         if let Some(rest_chain) = trailing.strip_prefix('.') {
             let (_, extra_transforms) = parse_key_and_transforms(rest_chain);
@@ -680,10 +814,26 @@ fn parse_single_column(raw: &str) -> ColumnSpec {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect();
-        let default_label = keys
-            .last()
-            .map(|k| key_to_header(unquote_unescape(k).trim()))
-            .unwrap_or_else(|| "VALUE".into());
+        let default_label = if !keys.is_empty() {
+            keys.iter()
+                .map(|k| {
+                    let clean = unquote_unescape(k);
+                    let t = clean.trim();
+                    if t.contains('.') {
+                        t.split('.')
+                            .map(key_to_header)
+                            .collect::<Vec<_>>()
+                            .join(".")
+                    } else {
+                        key_to_header(t)
+                    }
+                })
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("_")
+        } else {
+            "FIRSTOF".into()
+        };
         let mut transforms = vec![Transform::FirstOf(keys.clone())];
         if let Some(rest_chain) = trailing.strip_prefix('.') {
             let (_, extra_transforms) = parse_key_and_transforms(rest_chain);
@@ -710,14 +860,27 @@ fn parse_single_column(raw: &str) -> ColumnSpec {
     let (key, transforms) = parse_key_and_transforms(expr);
     let final_label = label.unwrap_or_else(|| {
         if key.is_empty()
-            && let Some(Transform::Extract(keys)) = transforms.first()
-            && !keys.is_empty()
+            && let Some(first_tr) = transforms.first()
         {
-            return keys
-                .iter()
-                .map(|k| key_to_header(k))
-                .collect::<Vec<_>>()
-                .join("_");
+            if let Transform::Extract(keys) = first_tr
+                && !keys.is_empty()
+            {
+                return keys
+                    .iter()
+                    .map(|k| key_to_header(k))
+                    .collect::<Vec<_>>()
+                    .join("_");
+            }
+            // R25-S3-10: Top-level keyless transform (e.g. `table(len())`) gets uppercase transform name.
+            let raw_fn = expr
+                .split('(')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .trim_start_matches('*');
+            if !raw_fn.is_empty() {
+                return key_to_header(raw_fn);
+            }
         }
         key_to_header(&key)
     });
@@ -1230,10 +1393,11 @@ fn parse_transform(s: &str) -> Option<Transform> {
         }
         "sort" => {
             let attr = args_str.trim();
-            let parsed = if attr.is_empty() {
+            let raw_attr = attr.strip_prefix("attr=").unwrap_or(attr).trim();
+            let parsed = if raw_attr.is_empty() {
                 None
             } else {
-                Some(unquote(attr).to_string())
+                Some(unquote(raw_attr).to_string())
             };
             Some(Transform::Sort(parsed))
         }
@@ -1556,16 +1720,10 @@ fn parse_transform(s: &str) -> Option<Transform> {
                 if kv.is_empty() {
                     continue;
                 }
-                if let Some(v) = kv
-                    .strip_prefix("expression=")
-                    .or_else(|| kv.strip_prefix("pattern="))
-                {
+                if let Some(v) = kv.strip_prefix("expression=") {
                     pattern = unquote_unescape(v);
                     saw_pattern = true;
-                } else if let Some(v) = kv
-                    .strip_prefix("does_match=")
-                    .or_else(|| kv.strip_prefix("match="))
-                {
+                } else if let Some(v) = kv.strip_prefix("does_match=") {
                     match_val = Some(unquote_unescape(v));
                 } else if let Some(v) = kv.strip_prefix("nomatch=") {
                     nomatch_val = unquote_unescape(v);
@@ -1600,10 +1758,7 @@ fn parse_transform(s: &str) -> Option<Transform> {
                 if kv.is_empty() {
                     continue;
                 }
-                if let Some(v) = kv
-                    .strip_prefix("character_limit=")
-                    .or_else(|| kv.strip_prefix("length="))
-                {
+                if let Some(v) = kv.strip_prefix("character_limit=") {
                     saw_limit = true;
                     match unquote_unescape(v).trim().parse::<isize>() {
                         Ok(n) => limit = Some(n),
@@ -1790,12 +1945,13 @@ fn eval_column_value_depth(res: &Value, col: &ColumnSpec, depth: usize) -> Value
     if col.key.is_empty()
         && let Some(Transform::FirstOf(keys)) = col.transforms.first()
     {
+        // R25-S3-3: Upstream `TransformFirstOf` uses plain `GetKeyValue(r, key)` and never evaluates transforms.
         let mut chosen = Value::String(String::new());
         for k in keys {
             let key_expr = unquote(k.trim());
-            let sub_col = parse_single_column(key_expr);
-            let v = eval_column_value_depth(res, &sub_col, depth + 1);
-            if !v.is_null() {
+            if let Some(v) = lookup_single(res, key_expr)
+                && !v.is_null()
+            {
                 chosen = v;
                 break;
             }
@@ -2914,12 +3070,12 @@ fn apply_transform(val: Value, t: &Transform, depth: usize) -> Value {
             if depth >= MAX_PROJECTION_DEPTH {
                 return Value::Null;
             }
-            // Chained method form `x.firstof(a, b)`: evaluate keys against `val`!
+            // Upstream `TransformFirstOf` uses plain `GetKeyValue(r, key)` (no transform execution).
             for k in keys {
                 let key_expr = unquote(k.trim());
-                let sub_col = parse_single_column(key_expr);
-                let v = eval_column_value_depth(&val, &sub_col, depth + 1);
-                if !v.is_null() {
+                if let Some(v) = lookup_single(&val, key_expr)
+                    && !v.is_null()
+                {
                     return v;
                 }
             }
@@ -3488,7 +3644,6 @@ fn apply_transform(val: Value, t: &Transform, depth: usize) -> Value {
                 && let Some(u) = map
                     .get("selfLink")
                     .or_else(|| map.get("SelfLink"))
-                    .or_else(|| map.get("uri"))
                     .and_then(|v| v.as_str())
             {
                 return Value::String(u.to_string());
@@ -3504,14 +3659,24 @@ fn apply_transform(val: Value, t: &Transform, depth: usize) -> Value {
             } else {
                 scalar_to_string(&val)
             };
-            if encoding.eq_ignore_ascii_case("base64") {
+            // Upstream `resource_transform.py:435-456`: `'base64'` check is case-sensitive;
+            // other encodings delegate to Python codec `SafeText(r, encoding)`.
+            if encoding == "base64" {
                 Value::String(base64::engine::general_purpose::STANDARD.encode(s.as_bytes()))
-            } else if encoding.eq_ignore_ascii_case("utf8")
-                || encoding.eq_ignore_ascii_case("utf-8")
-            {
-                Value::String(s)
             } else {
-                Value::String(undefined.clone())
+                let enc_low = encoding.to_ascii_lowercase();
+                match enc_low.as_str() {
+                    "utf-8" | "utf8" | "utf_8" | "latin-1" | "latin1" | "latin_1"
+                    | "iso-8859-1" | "iso8859-1" | "cp1252" => Value::String(s),
+                    "ascii" | "us-ascii" => {
+                        let ascii_safe: String = s
+                            .chars()
+                            .map(|c| if c.is_ascii() { c } else { '?' })
+                            .collect();
+                        Value::String(ascii_safe)
+                    }
+                    _ => Value::String(undefined.clone()),
+                }
             }
         }
         Transform::Decode {
@@ -3522,12 +3687,22 @@ fn apply_transform(val: Value, t: &Transform, depth: usize) -> Value {
                 return Value::String(undefined.clone());
             }
             let s = scalar_to_string(&val);
-            if encoding.eq_ignore_ascii_case("base64") {
+            // Upstream `resource_transform.py:291-330`: `'base64'` check is case-sensitive,
+            // and returns Python `bytes` (which fails JSON serialization).
+            if encoding == "base64" {
                 match base64::engine::general_purpose::STANDARD
                     .decode(s.as_bytes())
                     .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(s.as_bytes()))
                 {
-                    Ok(decoded) => Value::String(String::from_utf8_lossy(&decoded).into_owned()),
+                    Ok(decoded) => {
+                        if IN_JSON_PRINTER.with(|c| c.get()) {
+                            record_transform_error(
+                                false,
+                                "Object of type bytes is not JSON serializable".into(),
+                            );
+                        }
+                        Value::String(String::from_utf8_lossy(&decoded).into_owned())
+                    }
                     Err(_) => Value::String(undefined.clone()),
                 }
             } else {
@@ -4221,6 +4396,25 @@ pub fn lookup_values(res: &Value, path: &str) -> Vec<Value> {
     }
 }
 
+/// Format a floating-point number identically to upstream `resource_transform.TransformFloat`
+/// (default `precision=6, spec=None`), used by `yaml`, `value`, `csv`, `table`, and `flattened`.
+pub fn format_default_float(f: f64) -> String {
+    if !f.is_finite() {
+        return f.to_string();
+    }
+    let repr = format_sig_figs(f, 6);
+    if let Some(idx) = repr.find("e+")
+        && let Ok(exp) = repr[idx + 2..].parse::<i32>()
+        && exp < 9
+    {
+        format!("{f:.1}")
+    } else if !repr.contains('.') && !repr.contains('e') {
+        format!("{repr}.0")
+    } else {
+        repr
+    }
+}
+
 pub fn scalar_to_string(v: &Value) -> String {
     match v {
         Value::Null => String::new(),
@@ -4231,7 +4425,15 @@ pub fn scalar_to_string(v: &Value) -> String {
                 "False".into()
             }
         }
-        Value::Number(n) => n.to_string(),
+        Value::Number(n) => {
+            if n.is_i64() || n.is_u64() {
+                n.to_string()
+            } else if let Some(f) = n.as_f64() {
+                format_default_float(f)
+            } else {
+                n.to_string()
+            }
+        }
         Value::String(s) => s.clone(),
         Value::Array(arr) => arr
             .iter()
@@ -4678,42 +4880,60 @@ fn format_date_value(
     unit: f64,
     undefined: &str,
 ) -> Value {
-    // Support structured datetime dicts: `{datetime: ...}` or `{year, month, day, hours?, minutes?, seconds?, nanos?}`
+    // Support structured datetime dicts: `{datetime: ...}` or any >=3 fields among
+    // `(year, month, day, hour/hours, minute/minutes, second/seconds)` (upstream `_FormatFromParts`).
     let owned_dict_str: Option<String> = if let Value::Object(map) = val {
         if let Some(ds) = map.get("datetime").and_then(|v| v.as_str()) {
             Some(ds.to_string())
-        } else if let (Some(y), Some(m), Some(d)) = (
-            map.get("year").and_then(|v| v.as_i64()),
-            map.get("month").and_then(|v| v.as_u64()),
-            map.get("day").and_then(|v| v.as_u64()),
-        ) {
-            let hh = map
+        } else {
+            let y_opt = map.get("year").and_then(|v| v.as_i64());
+            let m_opt = map.get("month").and_then(|v| v.as_u64());
+            let d_opt = map.get("day").and_then(|v| v.as_u64());
+            let hh_opt = map
                 .get("hours")
                 .or_else(|| map.get("hour"))
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            let mm = map
+                .and_then(|v| v.as_u64());
+            let mm_opt = map
                 .get("minutes")
                 .or_else(|| map.get("minute"))
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            let ss = map
+                .and_then(|v| v.as_u64());
+            let ss_opt = map
                 .get("seconds")
                 .or_else(|| map.get("second"))
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            let base = format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}");
-            if let Some(tz_off) = map
-                .get("utcOffset")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-            {
-                Some(format!("{base}{tz_off}"))
+                .and_then(|v| v.as_u64());
+            let present_count = [
+                y_opt.is_some(),
+                m_opt.is_some(),
+                d_opt.is_some(),
+                hh_opt.is_some(),
+                mm_opt.is_some(),
+                ss_opt.is_some(),
+            ]
+            .into_iter()
+            .filter(|&b| b)
+            .count();
+            if present_count >= 3 {
+                use chrono::Datelike;
+                let now = chrono::Utc::now();
+                let y = y_opt.unwrap_or_else(|| now.year() as i64);
+                let m = m_opt.unwrap_or_else(|| now.month() as u64);
+                let d = d_opt.unwrap_or_else(|| now.day() as u64);
+                let hh = hh_opt.unwrap_or(0);
+                let mm = mm_opt.unwrap_or(0);
+                let ss = ss_opt.unwrap_or(0);
+                let base = format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}");
+                if let Some(tz_off) = map
+                    .get("utcOffset")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(format!("{base}{tz_off}"))
+                } else {
+                    Some(base)
+                }
             } else {
-                Some(base)
+                None
             }
-        } else {
-            None
         }
     } else {
         None

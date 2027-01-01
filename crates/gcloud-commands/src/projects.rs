@@ -802,7 +802,25 @@ pub(crate) fn iam_modify_policy_binding(
         let had_existing_conds = policy
             .get("bindings")
             .and_then(|b| b.as_array())
-            .is_some_and(|arr| arr.iter().any(|b| b.get("condition").is_some()));
+            .is_some_and(|arr| {
+                arr.iter()
+                    .any(|b| b.get("condition").is_some_and(|c| !c.is_null()))
+            });
+        // Upstream `iam_util.py:423-429, 639-648`: reject non-interactive mutations on policies
+        // containing conditions unless `--condition` (incl. `None`), `--condition-from-file`, or
+        // `--all` was explicitly specified.
+        let cond_explicit = args.has_flag("condition") || args.has_flag("condition-from-file");
+        if had_existing_conds && !cond_explicit && !remove_all {
+            let msg = if is_add {
+                "Adding a binding without specifying a condition to a policy containing conditions is prohibited in non-interactive mode. Run the command again with `--condition=None`"
+            } else {
+                "Removing a binding without specifying a condition from a policy containing conditions is prohibited in non-interactive mode. Run the command again with `--condition=None` to remove a binding without condition or run command with `--all` to remove all bindings of the specified principal and role."
+            };
+            return Err(GcloudError::CommandError {
+                command: ctx.command_dot_path.clone(),
+                message: msg.to_string(),
+            });
+        }
 
         // Match Python apitools/iam_util: always send version 3 (matching requestedPolicyVersion=3)
         // and URL-safe base64 etag, and omit empty `bindings` array (proto3 omission).

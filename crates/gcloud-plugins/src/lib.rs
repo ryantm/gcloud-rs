@@ -104,11 +104,6 @@ pub(crate) fn parse_gcloud_wide_helper_args(
         "--verbosity",
         "--billing-project",
         "--format",
-        "--filter",
-        "--flatten",
-        "--limit",
-        "--page-size",
-        "--sort-by",
         "--trace-token",
         "--flags-file",
         "--universe-domain",
@@ -116,8 +111,6 @@ pub(crate) fn parse_gcloud_wide_helper_args(
         "--authority-selector",
         "--authorization-token-file",
         "--credential-file-override",
-        "--show-structured-logs",
-        "--log-http-redact-token",
     ];
 
     let apply_value_flag =
@@ -171,8 +164,6 @@ pub(crate) fn parse_gcloud_wide_helper_args(
                     | "--no-log-http"
                     | "--user-output-enabled"
                     | "--no-user-output-enabled"
-                    | "--uri"
-                    | "--no-uri"
             ) {
                 if matches!(a, "-q" | "--quiet") {
                     gflags.quiet = true;
@@ -241,6 +232,23 @@ pub(crate) fn parse_gcloud_wide_helper_args(
             extra_pos.join(" ")
         );
         return Err(2);
+    }
+    if let Some(ref v) = gflags.verbosity
+        && !matches!(
+            v.as_str(),
+            "debug" | "info" | "warning" | "error" | "critical" | "none"
+        )
+    {
+        eprintln!(
+            "ERROR: ({cmd_dot}) argument --verbosity: Invalid choice: '{v}'. Expected one of: debug, info, warning, error, critical, none."
+        );
+        return Err(2);
+    }
+    if let Some(ref fmt) = gflags.format
+        && let Err(e) = gcloud_format::validate_format(fmt)
+    {
+        eprintln!("ERROR: ({cmd_dot}) {e}");
+        return Err(1);
     }
     Ok(ParsedHelperArgs {
         action,

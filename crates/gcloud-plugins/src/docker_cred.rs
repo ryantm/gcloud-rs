@@ -244,7 +244,20 @@ pub fn run_docker_credential(args: &[String], is_gcr: bool) -> i32 {
                             "Username": username
                         })
                     };
-                    println!("{}", serde_json::to_string_pretty(&out).unwrap());
+                    if ctx.user_output_enabled() {
+                        if let Some(ref fmt) = ctx.flags.format
+                            && !fmt.trim().is_empty()
+                        {
+                            let opts = gcloud_format::DisplayOptions {
+                                format: Some(fmt.clone()),
+                                default_format: "json".to_string(),
+                                ..Default::default()
+                            };
+                            print!("{}", gcloud_format::format_single(&out, &opts));
+                        } else {
+                            println!("{}", serde_json::to_string_pretty(&out).unwrap());
+                        }
+                    }
                     0
                 }
                 Err(e) => {
@@ -258,14 +271,27 @@ pub fn run_docker_credential(args: &[String], is_gcr: bool) -> i32 {
             }
         }
         "list" => {
+            let ctx = RuntimeContext::new(gflags, "gcloud.auth.docker-helper".into());
+            if !ctx.user_output_enabled() {
+                return 0;
+            }
             let mut map = Map::new();
             for reg in DEFAULT_GCR_REGISTRIES {
                 map.insert((*reg).to_string(), json!(username));
             }
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&Value::Object(map)).unwrap()
-            );
+            let out = Value::Object(map);
+            if let Some(ref fmt) = ctx.flags.format
+                && !fmt.trim().is_empty()
+            {
+                let opts = gcloud_format::DisplayOptions {
+                    format: Some(fmt.clone()),
+                    default_format: "json".to_string(),
+                    ..Default::default()
+                };
+                print!("{}", gcloud_format::format_single(&out, &opts));
+            } else {
+                println!("{}", serde_json::to_string_pretty(&out).unwrap());
+            }
             0
         }
         "store" | "erase" => 0,

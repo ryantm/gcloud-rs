@@ -579,20 +579,20 @@ impl HttpClient {
             .get_property("auth", "authorization_token_file", &ctx.flags)
             .filter(|s| !s.is_empty())
         {
-            let tok_val = std::fs::read_to_string(&auth_tok_file)
-                .map_err(|e| GcloudError::CommandError {
+            let raw_tok =
+                std::fs::read_to_string(&auth_tok_file).map_err(|e| GcloudError::CommandError {
                     command: ctx.command_dot_path.clone(),
                     message: format!(
                         "Failed to read auth/authorization_token_file [{auth_tok_file}]: {e}"
                     ),
-                })?
-                .trim()
-                .to_string();
-            if !tok_val.is_empty() {
+                })?;
+            // Upstream `core/credentials/transport.py:164-182`: truthiness is checked on raw file
+            // content (`if authorization_token:`), then `.strip()` is sent as the header value.
+            if !raw_tok.is_empty() {
                 upsert_header_ci(
                     &mut headers,
                     "x-goog-iam-authorization-token".to_string(),
-                    tok_val,
+                    raw_tok.trim().to_string(),
                 );
             }
         }

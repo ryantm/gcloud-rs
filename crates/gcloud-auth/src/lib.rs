@@ -181,7 +181,34 @@ impl AuthManager {
         {
             return Ok(None);
         }
+        // Upstream `googlecloudsdk/core/credentials/requests.py:120-124`:
+        // Do NOT refresh and retry HTTP 401 for still-valid `external_account` credentials.
+        if let Some(override_path) = ctx
+            .config
+            .get_property("auth", "credential_file_override", &ctx.flags)
+            .filter(|s| !s.is_empty())
+            && let Ok(raw) = fs::read_to_string(&override_path)
+            && let Ok(v) = serde_json::from_str::<Value>(&raw)
+            && v.get("type").and_then(|t| t.as_str()) == Some("external_account")
+        {
+            return Ok(None);
+        }
         if let Some(account) = ctx.account() {
+            let db_path = Self::credentials_db_path(ctx);
+            if db_path.exists()
+                && let Ok(conn) = Self::open_readonly_db(&db_path)
+            {
+                let db_key = Self::format_db_account_id(ctx, &account);
+                if let Ok(raw) = conn.query_row(
+                    "SELECT value FROM credentials WHERE account_id = ?1",
+                    params![db_key],
+                    |row| row.get::<_, String>(0),
+                ) && let Ok(v) = serde_json::from_str::<Value>(&raw)
+                    && v.get("type").and_then(|t| t.as_str()) == Some("external_account")
+                {
+                    return Ok(None);
+                }
+            }
             let tok_db = Self::access_tokens_db_path(ctx);
             if tok_db.exists()
                 && let Ok(tconn) = Self::init_access_tokens_db(&tok_db)
@@ -1901,49 +1928,106 @@ impl AuthManager {
         let db_path = Self::credentials_db_path(ctx);
         let active = ctx.account();
         let active_universe = ctx.universe_domain();
-        let mut accounts = Vec::new();
+        let mut raw_entries: Vec<(String, Option<String>)> = Vec::new();
         if db_path.exists() {
             let conn = Self::open_readonly_db(&db_path)?;
-            let mut stmt =
-                match conn.prepare("SELECT account_id FROM credentials ORDER BY account_id ASC") {
-                    Ok(s) => s,
-                    Err(e) if e.to_string().contains("no such table") => return Ok(accounts),
-                    Err(e) => return Err(GcloudError::AuthError(e.to_string())),
-                };
+            let mut stmt = match conn
+                .prepare("SELECT account_id, value FROM credentials ORDER BY account_id ASC")
+            {
+                Ok(s) => s,
+                Err(e) if e.to_string().contains("no such table") => {
+                    return Self::list_accounts_finish(ctx, raw_entries, active, &active_universe);
+                }
+                Err(e) => return Err(GcloudError::AuthError(e.to_string())),
+            };
             let rows = stmt
-                .query_map([], |row| row.get::<_, String>(0))
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1).ok()))
+                })
                 .map_err(|e| GcloudError::AuthError(e.to_string()))?;
-            let raw_ids: Vec<String> = rows.flatten().collect();
-            let has_non_default_universe = raw_ids.iter().any(|id| {
-                id.split_once('#')
-                    .is_some_and(|(_, u)| !u.is_empty() && u != "googleapis.com")
-            });
-            for raw_id in raw_ids {
+            for (raw_id, val_opt) in rows.flatten() {
                 let (acct_name, univ_opt) = match raw_id.split_once('#') {
                     Some((a, u)) if !u.is_empty() => (a.to_string(), Some(u.to_string())),
-                    _ => (
-                        raw_id,
-                        if has_non_default_universe {
-                            Some("googleapis.com".to_string())
-                        } else {
-                            None
-                        },
-                    ),
+                    _ => {
+                        let json_univ = val_opt.as_deref().and_then(|s| {
+                            serde_json::from_str::<Value>(s).ok().and_then(|v| {
+                                v.get("universe_domain")
+                                    .and_then(|u| u.as_str())
+                                    .filter(|u| !u.is_empty())
+                                    .map(|u| u.to_string())
+                            })
+                        });
+                        (raw_id, json_univ)
+                    }
                 };
-                let entry_univ = univ_opt.as_deref().unwrap_or("googleapis.com");
-                let status = if active.as_deref() == Some(acct_name.as_str())
-                    && entry_univ == active_universe
-                {
+                raw_entries.push((acct_name, univ_opt));
+            }
+        }
+        Self::list_accounts_finish(ctx, raw_entries, active, &active_universe)
+    }
+
+    fn list_accounts_finish(
+        ctx: &RuntimeContext,
+        mut raw_entries: Vec<(String, Option<String>)>,
+        active: Option<String>,
+        active_universe: &str,
+    ) -> Result<Vec<AccountEntry>> {
+        // Also include GCE metadata service accounts when running on GCE (or mock GCE metadata).
+        if let Some(sa_list) = gcloud_core::config::query_gce_metadata(
+            &ctx.config.config_dir,
+            "/computeMetadata/v1/instance/service-accounts/",
+        ) {
+            let mut gce_accts: Vec<String> = Vec::new();
+            for line in sa_list.lines() {
+                let name = line.trim().trim_end_matches('/');
+                if name.is_empty() || name == "default" {
+                    continue;
+                }
+                if !gce_accts.iter().any(|a| a == name) {
+                    gce_accts.push(name.to_string());
+                }
+            }
+            if let Some(def_email) = gcloud_core::config::query_gce_metadata(
+                &ctx.config.config_dir,
+                "/computeMetadata/v1/instance/service-accounts/default/email",
+            )
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+                && !gce_accts.iter().any(|a| a == &def_email)
+            {
+                gce_accts.push(def_email);
+            }
+            for ga in gce_accts {
+                if !raw_entries.iter().any(|(a, u)| {
+                    a == &ga && u.as_deref().unwrap_or("googleapis.com") == "googleapis.com"
+                }) {
+                    raw_entries.push((ga, None));
+                }
+            }
+        }
+        let has_non_default_universe = raw_entries.iter().any(|(_, u)| {
+            u.as_deref()
+                .is_some_and(|ud| !ud.is_empty() && ud != "googleapis.com")
+        });
+        let mut accounts = Vec::with_capacity(raw_entries.len());
+        for (acct_name, univ_opt) in raw_entries {
+            let normalized_univ = if has_non_default_universe {
+                Some(univ_opt.unwrap_or_else(|| "googleapis.com".to_string()))
+            } else {
+                None
+            };
+            let entry_univ = normalized_univ.as_deref().unwrap_or("googleapis.com");
+            let status =
+                if active.as_deref() == Some(acct_name.as_str()) && entry_univ == active_universe {
                     "ACTIVE".to_string()
                 } else {
                     String::new()
                 };
-                accounts.push(AccountEntry {
-                    account: acct_name,
-                    status,
-                    universe_domain: univ_opt,
-                });
-            }
+            accounts.push(AccountEntry {
+                account: acct_name,
+                status,
+                universe_domain: normalized_univ,
+            });
         }
         Ok(accounts)
     }
@@ -2372,7 +2456,6 @@ impl AuthManager {
                         "external_account subject token JSON missing field [{field}]"
                     ))
                 })?
-                .trim()
                 .to_string();
             if tok.is_empty() {
                 return Err(GcloudError::AuthError(format!(
@@ -2535,7 +2618,7 @@ impl AuthManager {
                         "Interactive timeout must be between 30 seconds and 30 minutes.".into(),
                     )
                 })?;
-                if !(30_000..=1_800_000).contains(&ms) {
+                if ms != 0 && !(30_000..=1_800_000).contains(&ms) {
                     return Err(GcloudError::AuthError(
                         "Interactive timeout must be between 30 seconds and 30 minutes.".into(),
                     ));
@@ -2546,40 +2629,46 @@ impl AuthManager {
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.is_empty());
 
-            let parse_exec_response = |out_json: &Value, require_exp: bool| -> Result<String> {
+            enum ExecParseErr {
+                RefreshMiss(String),
+                Fatal(String),
+            }
+            let parse_exec_response = |out_json: &Value,
+                                       require_exp: bool|
+             -> std::result::Result<String, ExecParseErr> {
                 let ver = out_json
                     .get("version")
                     .and_then(|v| v.as_i64())
                     .ok_or_else(|| {
-                        GcloudError::AuthError(
+                        ExecParseErr::Fatal(
                             "The executable response is missing the version field.".into(),
                         )
                     })?;
-                if ver != 1 {
-                    return Err(GcloudError::AuthError(format!(
-                        "REFRESH_MISS: Executable returned unsupported version {ver}."
+                if ver > 1 {
+                    return Err(ExecParseErr::RefreshMiss(format!(
+                        "Executable returned unsupported version {ver}."
                     )));
                 }
                 let success = out_json
                     .get("success")
                     .and_then(|v| v.as_bool())
                     .ok_or_else(|| {
-                        GcloudError::AuthError(
+                        ExecParseErr::Fatal(
                             "The executable response is missing the success field.".into(),
                         )
                     })?;
                 if !success {
                     let Some(code) = out_json.get("code") else {
-                        return Err(GcloudError::AuthError(
+                        return Err(ExecParseErr::Fatal(
                             "Error code and message fields are required in the response.".into(),
                         ));
                     };
                     let Some(msg) = out_json.get("message").and_then(|v| v.as_str()) else {
-                        return Err(GcloudError::AuthError(
+                        return Err(ExecParseErr::Fatal(
                             "Error code and message fields are required in the response.".into(),
                         ));
                     };
-                    return Err(GcloudError::AuthError(format!(
+                    return Err(ExecParseErr::RefreshMiss(format!(
                         "Executable returned unsuccessful response: code: {code}, message: {msg}."
                     )));
                 }
@@ -2587,15 +2676,15 @@ impl AuthManager {
                 if let Some(exp) = exp_opt
                     && exp <= (Utc::now().timestamp_millis() as f64 / 1000.0)
                 {
-                    return Err(GcloudError::AuthError(
-                        "REFRESH_MISS: The token returned by the executable is expired.".into(),
+                    return Err(ExecParseErr::RefreshMiss(
+                        "The token returned by the executable is expired.".into(),
                     ));
                 }
                 let resp_tt = out_json
                     .get("token_type")
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| {
-                        GcloudError::AuthError(
+                        ExecParseErr::Fatal(
                             "The executable response is missing the token_type field.".into(),
                         )
                     })?;
@@ -2605,7 +2694,7 @@ impl AuthManager {
                         .get("id_token")
                         .and_then(|v| v.as_str())
                         .ok_or_else(|| {
-                            GcloudError::AuthError(
+                            ExecParseErr::Fatal(
                                 "external_account executable output missing id_token".into(),
                             )
                         })?
@@ -2614,20 +2703,20 @@ impl AuthManager {
                         .get("saml_response")
                         .and_then(|v| v.as_str())
                         .ok_or_else(|| {
-                            GcloudError::AuthError(
+                            ExecParseErr::Fatal(
                                 "external_account executable output missing saml_response".into(),
                             )
                         })?
                         .to_string(),
                     _ => {
-                        return Err(GcloudError::AuthError(
-                            "REFRESH_MISS: Executable returned unsupported token type.".into(),
+                        return Err(ExecParseErr::RefreshMiss(
+                            "Executable returned unsupported token type.".into(),
                         ));
                     }
                 };
                 if require_exp && exp_opt.is_none() {
-                    return Err(GcloudError::AuthError(
-                        "REFRESH_MISS: external_account executable output_file response missing expiration_time"
+                    return Err(ExecParseErr::RefreshMiss(
+                        "external_account executable output_file response missing expiration_time"
                             .into(),
                     ));
                 }
@@ -2647,14 +2736,8 @@ impl AuthManager {
                     Err(_) => None,
                     Ok(v) => match parse_exec_response(&v, true) {
                         Ok(tok) => Some(tok),
-                        Err(GcloudError::AuthError(msg))
-                            if msg.starts_with("REFRESH_MISS:")
-                                || msg
-                                    .starts_with("Executable returned unsuccessful response:") =>
-                        {
-                            None
-                        }
-                        Err(e) => return Err(e),
+                        Err(ExecParseErr::RefreshMiss(_)) => None,
+                        Err(ExecParseErr::Fatal(msg)) => return Err(GcloudError::AuthError(msg)),
                     },
                 }
             } else {
@@ -2795,7 +2878,11 @@ impl AuthManager {
                             .into(),
                     ));
                 };
-                parse_exec_response(&out_json, false)?
+                parse_exec_response(&out_json, false).map_err(|e| match e {
+                    ExecParseErr::RefreshMiss(m) | ExecParseErr::Fatal(m) => {
+                        GcloudError::AuthError(m)
+                    }
+                })?
             }
         } else {
             return Err(GcloudError::AuthError(

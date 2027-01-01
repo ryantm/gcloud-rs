@@ -476,7 +476,10 @@ fn cmd_configs_list(ctx: &RuntimeContext) -> Result<CommandOutput> {
     ctx.config
         .validate_active_config_ini()
         .map_err(|e| wrap_config_err(ctx, e))?;
-    let configs = ctx.config.list_configurations();
+    let configs = ctx
+        .config
+        .list_configurations_strict()
+        .map_err(|e| wrap_config_err(ctx, e))?;
     let has_non_default_universe = configs.iter().any(|c| {
         c.properties
             .get("core")
@@ -639,7 +642,10 @@ fn cmd_configs_describe(ctx: &RuntimeContext, args: &ParsedCmdArgs) -> Result<Co
             properties: std::collections::BTreeMap::new(),
         }
     } else {
-        let configs = ctx.config.list_configurations();
+        let configs = ctx
+            .config
+            .list_configurations_strict()
+            .map_err(|e| wrap_config_err(ctx, e))?;
         configs
             .into_iter()
             .find(|c| &c.name == name)

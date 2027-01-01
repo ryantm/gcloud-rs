@@ -1231,8 +1231,20 @@ fn value_matches_has(val: &Value, rhs: &str) -> bool {
             if rhs == "*" {
                 !map.is_empty()
             } else {
-                map.iter()
-                    .any(|(k, v)| str_matches_has(k, rhs) || value_matches_has(v, rhs))
+                // Upstream `resource_expr.py:197-218` (`_WordMatch`): unpacks only one dict level,
+                // matching nested dict/list values via `repr(v)` rather than recursive numeric coercion.
+                map.iter().any(|(k, v)| {
+                    if str_matches_has(k, rhs) {
+                        return true;
+                    }
+                    match v {
+                        Value::Object(_) | Value::Array(_) => {
+                            let r = crate::py_str_value(v);
+                            str_matches_has(&r, rhs)
+                        }
+                        _ => value_matches_has(v, rhs),
+                    }
+                })
             }
         }
         Value::Array(arr) => {

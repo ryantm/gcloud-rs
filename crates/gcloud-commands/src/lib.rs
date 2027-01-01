@@ -930,19 +930,52 @@ pub fn parse_dict_flag(
     Ok(pairs)
 }
 
-/// Shared gcloud datetime parser supporting RFC3339, `YYYY-MM-DD`, and signed ISO-8601
-/// relative durations (`-P1D`, `P1D`, `-PT2H`, etc.) relative to `Utc::now()`.
+/// Shared gcloud datetime parser supporting RFC3339, colonless timezone offsets,
+/// naive ISO-8601 local datetimes (`YYYY-MM-DD[T ]HH:MM[:SS[.fff]]`), `YYYY-MM-DD`,
+/// and signed ISO-8601 relative durations (`-P1D`, `P1D`, `-PT2H`, etc.).
 pub fn parse_gcloud_datetime(
     ctx: &RuntimeContext,
     flag_name: &str,
     raw: &str,
 ) -> Result<chrono::DateTime<chrono::Utc>> {
+    use chrono::TimeZone;
     let s = raw.trim();
     if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
         return Ok(dt.with_timezone(&chrono::Utc));
     }
+    for fmt in [
+        "%Y-%m-%dT%H:%M:%S%.f%z",
+        "%Y-%m-%d %H:%M:%S%.f%z",
+        "%Y-%m-%dT%H:%M%z",
+        "%Y-%m-%d %H:%M%z",
+    ] {
+        if let Ok(dt) = chrono::DateTime::parse_from_str(s, fmt) {
+            return Ok(dt.with_timezone(&chrono::Utc));
+        }
+    }
+    for fmt in [
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M",
+        "%Y-%m-%d %H:%M",
+    ] {
+        if let Ok(ndt) = chrono::NaiveDateTime::parse_from_str(s, fmt) {
+            let utc = chrono::Local
+                .from_local_datetime(&ndt)
+                .earliest()
+                .map(|dt| dt.with_timezone(&chrono::Utc))
+                .unwrap_or_else(|| ndt.and_utc());
+            return Ok(utc);
+        }
+    }
     if let Ok(d) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d") {
-        return Ok(d.and_hms_opt(0, 0, 0).unwrap().and_utc());
+        let ndt = d.and_hms_opt(0, 0, 0).unwrap();
+        let utc = chrono::Local
+            .from_local_datetime(&ndt)
+            .earliest()
+            .map(|dt| dt.with_timezone(&chrono::Utc))
+            .unwrap_or_else(|| ndt.and_utc());
+        return Ok(utc);
     }
     let upper = s.to_ascii_uppercase();
     if (upper.starts_with('P') || upper.starts_with("-P") || upper.starts_with("+P"))

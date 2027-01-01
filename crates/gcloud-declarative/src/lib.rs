@@ -749,7 +749,7 @@ pub fn execute_declarative(
                                 }
                                 "bool" => matches!(
                                     item_val.to_ascii_lowercase().as_str(),
-                                    "true" | "false" | "1" | "0" | "yes" | "no" | "on" | "off"
+                                    "true" | "false" | "yes" | "no"
                                 ),
                                 _ => true,
                             };
@@ -935,7 +935,7 @@ pub fn execute_declarative(
                             message: msg,
                         }
                     })?;
-                if !param.append && !param.repeated {
+                if (!param.append && !param.repeated) || (is_map_obj && !param.append) {
                     vals.clear();
                 }
                 if is_map_obj {
@@ -1249,6 +1249,19 @@ pub fn execute_declarative(
         }
     }
 
+    // R25-S2-16: Support YAML `processor` hooks on `api_field: name`/`parent` with
+    // `disable_resource_check: true` (e.g. `dataplex.processors:ProjectToSearchEntriesName`).
+    for param in &active_params {
+        if matches!(param.api_field.as_str(), "name" | "parent")
+            && let Some(ref proc) = param.processor
+            && (proc.ends_with(":ProjectToSearchEntriesName") || proc.contains("Global"))
+        {
+            path_vars
+                .entry("locationsId".to_string())
+                .or_insert_with(|| "global".to_string());
+        }
+    }
+
     let resolve_path = |pvars: &BTreeMap<String, String>| -> Result<String> {
         if first_pos_is_full_resource
             && let Some(ref full_name) = normalized_first_pos
@@ -1336,6 +1349,7 @@ pub fn execute_declarative(
 
     // Validate IAM binding flags & mutexes BEFORE acquiring auth tokens so invalid/missing
     // arguments fail closed with exit 2 even when unauthenticated.
+    let mut preloaded_cond_obj: Option<Value> = None;
     if matches!(
         spec.command_type.as_deref(),
         Some("ADD_IAM_POLICY_BINDING" | "REMOVE_IAM_POLICY_BINDING")
@@ -1348,13 +1362,13 @@ pub fn execute_declarative(
                 message: "Must be specified.".into(),
             });
         }
-        if args.flag("role").is_none() {
-            return Err(GcloudError::InvalidArgument {
+        let role_val = args
+            .flag("role")
+            .ok_or_else(|| GcloudError::InvalidArgument {
                 command: ctx.command_dot_path.clone(),
                 flag: "--role".into(),
                 message: "Must be specified.".into(),
-            });
-        }
+            })?;
         let cond_raw = args.flag("condition");
         let cond_file = args.flag("condition-from-file");
         let remove_all = !is_add && args.bool_flag("all");
@@ -1378,15 +1392,14 @@ pub fn execute_declarative(
         if let Some(raw) = cond_raw
             && raw != "None"
         {
-            let mut has_expr = false;
-            let mut has_title = false;
+            let mut cmap = Map::new();
             for pair in split_gcloud_list_value(raw) {
-                if let Some((k, _)) = pair.split_once('=') {
+                if let Some((k, v)) = pair.split_once('=') {
                     let kt = k.trim();
                     match kt {
-                        "expression" => has_expr = true,
-                        "title" => has_title = true,
-                        "description" => {}
+                        "expression" | "title" | "description" => {
+                            cmap.insert(kt.to_string(), Value::String(v.trim().to_string()));
+                        }
                         _ => {
                             return Err(GcloudError::InvalidArgument {
                                 command: ctx.command_dot_path.clone(),
@@ -1399,20 +1412,22 @@ pub fn execute_declarative(
                     }
                 }
             }
-            if !has_expr || !has_title {
+            if !cmap.contains_key("expression") || !cmap.contains_key("title") {
                 return Err(GcloudError::InvalidArgument {
                     command: ctx.command_dot_path.clone(),
                     flag: "--condition".into(),
                     message: "Must specify both 'expression' and 'title'.".into(),
                 });
             }
+            preloaded_cond_obj = Some(Value::Object(cmap));
         }
         if let Some(path) = cond_file {
-            let txt = std::fs::read_to_string(path).map_err(|e| GcloudError::InvalidArgument {
+            let bytes = read_file_or_stdin(path).map_err(|e| GcloudError::InvalidArgument {
                 command: ctx.command_dot_path.clone(),
                 flag: "--condition-from-file".into(),
                 message: format!("Unable to read file [{path}]: {e}"),
             })?;
+            let txt = String::from_utf8_lossy(&bytes);
             let val: Value = serde_json::from_str(&txt)
                 .or_else(|_| serde_yaml_ng::from_str(&txt))
                 .map_err(|e| GcloudError::InvalidArgument {
@@ -1434,38 +1449,65 @@ pub fn execute_declarative(
                     message: "Must specify both 'expression' and 'title'.".into(),
                 });
             }
+            preloaded_cond_obj = Some(val);
+        }
+        // Upstream `iam_util.py:246`: basic roles cannot be combined with a condition.
+        if is_add
+            && preloaded_cond_obj.is_some()
+            && matches!(role_val, "roles/owner" | "roles/editor" | "roles/viewer")
+        {
+            return Err(GcloudError::CommandError {
+                command: ctx.command_dot_path.clone(),
+                message: "Binding with a condition and a basic role is not allowed. Basic roles are `roles/editor`, `roles/owner`, and `roles/viewer`.".into(),
+            });
         }
     }
 
     // Validate path resolution BEFORE acquiring auth tokens so missing required flags exit 2 cleanly
     let mut resolved_path = resolve_path(&path_vars)?;
 
-    // R21-S2-9: Read & validate `SET_IAM_POLICY` `POLICY_FILE` BEFORE auth/network I/O
-    // so missing, unreadable, or non-object policy files fail closed locally.
+    // R21-S2-9 + R25-S2-12: Read & validate `SET_IAM_POLICY` `POLICY_FILE` (including `-` stdin
+    // and strict base64 `etag` validation) BEFORE auth/network I/O.
     let preloaded_policy_obj: Option<Value> = if let Some(policy_param) = active_params
         .iter()
         .find(|p| p.api_field == "__policy_file__")
     {
         let pvals = resolve_param_vals(policy_param);
         if let Some(policy_path) = pvals.last() {
-            let raw =
-                std::fs::read_to_string(policy_path).map_err(|e| GcloudError::CommandError {
-                    command: ctx.command_dot_path.clone(),
-                    message: format!("Unable to read policy file [{policy_path}]: {e}"),
-                })?;
+            let bytes = read_file_or_stdin(policy_path).map_err(|e| GcloudError::CommandError {
+                command: ctx.command_dot_path.clone(),
+                message: format!("Unable to read policy file [{policy_path}]: {e}"),
+            })?;
+            let raw = String::from_utf8_lossy(&bytes);
             let parsed: Value = serde_json::from_str(&raw)
                 .or_else(|_| serde_yaml_ng::from_str(&raw))
                 .map_err(|e| GcloudError::CommandError {
                     command: ctx.command_dot_path.clone(),
                     message: format!("Failed to parse policy file [{policy_path}]: {e}"),
                 })?;
-            if !parsed.is_object() {
+            let Some(obj) = parsed.as_object() else {
                 return Err(GcloudError::CommandError {
                     command: ctx.command_dot_path.clone(),
                     message: format!(
                         "Failed to parse policy file [{policy_path}]: Policy file must contain a YAML or JSON object."
                     ),
                 });
+            };
+            if let Some(etag_val) = obj.get("etag").filter(|v| !v.is_null()) {
+                let valid_b64 = etag_val.as_str().is_some_and(|s| {
+                    use base64::Engine;
+                    s.is_empty()
+                        || base64::engine::general_purpose::STANDARD.decode(s).is_ok()
+                        || base64::engine::general_purpose::URL_SAFE.decode(s).is_ok()
+                });
+                if !valid_b64 {
+                    return Err(GcloudError::CommandError {
+                        command: ctx.command_dot_path.clone(),
+                        message: format!(
+                            "The etag of policy file [{policy_path}] is not properly formatted. Incorrect padding"
+                        ),
+                    });
+                }
             }
             Some(parsed)
         } else {
@@ -1475,8 +1517,8 @@ pub fn execute_declarative(
         None
     };
 
-    // R20-S2-4: Read & parse declarative `IMPORT` `--source` BEFORE auth/network I/O so missing
-    // or malformed source files fail closed locally before contacting auth/APIs.
+    // R20-S2-4 + R25-S2-13: Read, parse & schema-validate declarative `IMPORT` `--source` BEFORE
+    // auth/network I/O so missing/malformed/incomplete source files fail closed locally.
     let preloaded_import_obj: Option<Map<String, Value>> =
         if spec.command_type.as_deref() == Some("IMPORT") {
             let raw_import = if let Some(src_path) = args.flag("source").filter(|s| *s != "-") {
@@ -1502,7 +1544,17 @@ pub fn execute_declarative(
                     message: format!("Failed to parse import source: {e}"),
                 })?;
             match parsed_import {
-                Value::Object(map) => Some(map),
+                Value::Object(map) => {
+                    for req_field in &spec.import_required_fields {
+                        if !map.contains_key(req_field) {
+                            return Err(GcloudError::CommandError {
+                                command: ctx.command_dot_path.clone(),
+                                message: format!("'{req_field}' is a required property"),
+                            });
+                        }
+                    }
+                    Some(map)
+                }
                 _ => {
                     return Err(GcloudError::CommandError {
                         command: ctx.command_dot_path.clone(),
@@ -1632,7 +1684,8 @@ pub fn execute_declarative(
     }
     let mut body_root = Value::Object(Map::new());
 
-    // Bind positional resource ID to `request_id_field` ONLY on AIP-133 create/insert mutations
+    // Bind primary resource ID (positional OR non-positional `--<leaf>` flag) to `request_id_field`
+    // on AIP-133 create/insert mutations (R25-S2-4).
     let effective_req_id_field = spec.request_id_field.as_deref().or_else(|| {
         res_spec
             .as_ref()
@@ -1641,17 +1694,35 @@ pub fn execute_declarative(
     if matches!(spec.method.as_str(), "create" | "insert")
         && let Some(req_id_field) = effective_req_id_field
         && !req_id_field.is_empty()
-        && let Some(pos_id) = args.positionals.first()
     {
-        let short_id = pos_id.rsplit('/').next().unwrap_or(pos_id);
-        apply_param(
-            req_id_field,
-            short_id,
-            "string",
-            method,
-            &mut query_pairs,
-            &mut body_root,
-        );
+        let resolved_res_id: Option<String> = args.positionals.first().cloned().or_else(|| {
+            res_spec.as_ref().and_then(|rs| {
+                let leaf_attr = rs
+                    .leaf_attribute
+                    .as_deref()
+                    .and_then(|la| rs.attributes.iter().find(|a| a.attribute_name == la))
+                    .or_else(|| rs.attributes.last());
+                leaf_attr.and_then(|a| {
+                    let fname = a.attribute_name.replace('_', "-");
+                    args.flag(&fname).map(|s| s.to_string()).or_else(|| {
+                        lookup_path_var(&path_vars, &a.parameter_name)
+                            .or_else(|| lookup_path_var(&path_vars, &a.attribute_name))
+                            .map(|s| s.to_string())
+                    })
+                })
+            })
+        });
+        if let Some(ref res_id) = resolved_res_id {
+            let short_id = res_id.rsplit('/').next().unwrap_or(res_id);
+            apply_param(
+                req_id_field,
+                short_id,
+                "string",
+                method,
+                &mut query_pairs,
+                &mut body_root,
+            );
+        }
     }
 
     // Apply YAML `request.resource_method_params` (e.g. `foo.bar: '{__relative_name__}'` or `{attr}`).
@@ -1776,7 +1847,10 @@ pub fn execute_declarative(
         let pos_vals = resolve_param_vals(param);
         let has_neg = args.has_flag(&neg_arg);
         if pos_vals.is_empty() && !has_neg {
-            if let Some(def) = &param.default_value {
+            if let Some(def) = &param.default_value
+                && (!spec.update_read_modify_update
+                    || lookup_dotted_json(&body_root, &param.api_field).is_none())
+            {
                 let mapped = map_choice_value(param, def);
                 apply_param(
                     &param.api_field,
@@ -1999,7 +2073,7 @@ pub fn execute_declarative(
     struct MapPatch {
         clear: bool,
         remove_keys: Vec<String>,
-        update_pairs: Vec<(String, String)>,
+        update_pairs: Vec<(String, Value)>,
     }
     #[derive(Default)]
     struct ListPatch {
@@ -2056,15 +2130,22 @@ pub fn execute_declarative(
                 }
             }
         } else if let Some(target) = strip_pseudo(&param.api_field, "__update_map__", "labels") {
-            let vals = args.flag_values(&param.arg_name);
-            if !vals.is_empty() {
+            if let Some(Value::Object(pre_map)) = precomputed_param_values.get(&param.arg_name) {
                 let entry = map_patches.entry(target).or_default();
-                for raw in &vals {
-                    for pair in split_gcloud_list_value(raw) {
-                        if let Some((k, v)) = pair.split_once('=') {
-                            entry
-                                .update_pairs
-                                .push((k.trim().to_string(), v.to_string()));
+                for (k, v) in pre_map {
+                    entry.update_pairs.push((k.clone(), v.clone()));
+                }
+            } else {
+                let vals = args.flag_values(&param.arg_name);
+                if !vals.is_empty() {
+                    let entry = map_patches.entry(target).or_default();
+                    for raw in &vals {
+                        for pair in split_gcloud_list_value(raw) {
+                            if let Some((k, v)) = pair.split_once('=') {
+                                entry
+                                    .update_pairs
+                                    .push((k.trim().to_string(), Value::String(v.to_string())));
+                            }
                         }
                     }
                 }
@@ -2146,10 +2227,10 @@ pub fn execute_declarative(
             scalar_clears.push(target);
         }
     }
-    // If a direct map param (e.g. `--labels=a=1`) was provided alongside `--clear-labels`,
-    // preserve its entries as updates on top of the clear instead of clobbering them to `{}`.
+    // If a direct map param (e.g. `--labels=a=1` or `--attributes=k={...}`) was provided
+    // alongside `--clear-<map>`, preserve its entries as updates on top of the clear.
     for param in &active_params {
-        let is_direct_dict = param.param_type == "dict"
+        let is_direct_dict = (param.param_type == "dict" || is_arg_object_param(&param.param_type))
             && !param.api_field.starts_with("__")
             && !param.api_field.is_empty();
         if is_direct_dict {
@@ -2158,17 +2239,26 @@ pub fn execute_declarative(
                 .strip_suffix(".additionalProperties")
                 .unwrap_or(&param.api_field);
             if let Some(mp) = map_patches.get_mut(target) {
-                let vals = args.flag_values(&param.arg_name);
-                let src: Vec<&String> = if param.append {
-                    vals.iter().collect()
+                if let Some(Value::Object(pre_map)) = precomputed_param_values.get(&param.arg_name)
+                {
+                    for (k, v) in pre_map {
+                        mp.update_pairs.push((k.clone(), v.clone()));
+                    }
                 } else {
-                    vals.last().into_iter().collect()
-                };
-                for raw in src {
-                    for pair in split_gcloud_list_value(raw) {
-                        if let Some((k, v)) = pair.split_once('=') {
-                            mp.update_pairs
-                                .push((k.trim().to_string(), v.trim().to_string()));
+                    let vals = args.flag_values(&param.arg_name);
+                    let src: Vec<&String> = if param.append {
+                        vals.iter().collect()
+                    } else {
+                        vals.last().into_iter().collect()
+                    };
+                    for raw in src {
+                        for pair in split_gcloud_list_value(raw) {
+                            if let Some((k, v)) = pair.split_once('=') {
+                                mp.update_pairs.push((
+                                    k.trim().to_string(),
+                                    Value::String(v.trim().to_string()),
+                                ));
+                            }
                         }
                     }
                 }
@@ -2282,13 +2372,22 @@ pub fn execute_declarative(
                 merged.insert(k.clone(), v.clone());
             }
         }
+        // Upstream `labels_util.py:436-462`: apply clear -> update -> remove so `--remove-*` wins.
+        for (uk, uv) in &patch.update_pairs {
+            merged.insert(uk.clone(), uv.clone());
+        }
         for rk in &patch.remove_keys {
             merged.remove(rk);
         }
-        for (uk, uv) in &patch.update_pairs {
-            merged.insert(uk.clone(), Value::String(uv.clone()));
-        }
-        insert_dotted_json(&mut body_root, field, Value::Object(merged));
+        let write_field = if let Some(rf) = method.request_field.as_deref()
+            && !rf.is_empty()
+            && !field.starts_with(&format!("{rf}."))
+        {
+            format!("{rf}.{field}")
+        } else {
+            field.clone()
+        };
+        insert_dotted_json(&mut body_root, &write_field, Value::Object(merged));
     }
 
     for (field, patch) in &list_patches {
@@ -2346,10 +2445,35 @@ pub fn execute_declarative(
         }
     }
 
+    // Collect explicitly provided body fields so `--clear-<group>` never wipes a child flag
+    // explicitly provided in the same invocation (R25-S2-5).
+    let explicit_body_fields: Vec<String> = active_params
+        .iter()
+        .filter(|p| {
+            let neg_arg = format!("no-{}", p.arg_name);
+            (!resolve_param_vals(p).is_empty() || args.has_flag(&neg_arg))
+                && !p.api_field.is_empty()
+                && !p.api_field.starts_with("__")
+        })
+        .map(|p| p.api_field.clone())
+        .collect();
     for field in &scalar_clears {
+        let prefix = format!("{field}.");
+        let child_overrides: Vec<(String, Value)> = explicit_body_fields
+            .iter()
+            .filter(|ef| ef.as_str() == field.as_str() || ef.starts_with(&prefix))
+            .filter_map(|ef| {
+                lookup_dotted_json(&body_root, ef)
+                    .cloned()
+                    .map(|v| (ef.clone(), v))
+            })
+            .collect();
         // Upstream apitools `protojson.py:266` (`if value is None: continue`) omits cleared scalar/
-        // message fields from the PATCH JSON body rather than emitting `"field": null`.
+        // message fields from the PATCH JSON body, while preserving explicitly-set child flags.
         remove_dotted_json(&mut body_root, field);
+        for (ef, val) in child_overrides {
+            insert_dotted_json(&mut body_root, &ef, val);
+        }
     }
 
     // R20-S2-2: Auto-compute `updateMask` / `fieldMask` (both top-level query param AND
@@ -2426,13 +2550,26 @@ pub fn execute_declarative(
                 }
             }
             mask_fields.sort();
-            if !mask_fields.is_empty() {
-                let mask_str = mask_fields.join(",");
-                if is_query_mask {
-                    query_pairs.push((mask_path.clone(), mask_str));
-                } else {
-                    insert_dotted_json(&mut body_root, mask_path, Value::String(mask_str));
-                }
+            // Collapse redundant child paths whenever an ancestor group path is also in the mask
+            // (e.g. `documentation` + `documentation.externalUri` -> `documentation`, R25-S2-5).
+            let collapsed: Vec<String> = mask_fields
+                .iter()
+                .filter(|f| {
+                    !mask_fields.iter().any(|other| {
+                        other.len() < f.len()
+                            && f.starts_with(other.as_str())
+                            && f.as_bytes()[other.len()] == b'.'
+                    })
+                })
+                .cloned()
+                .collect();
+            let mask_str = collapsed.join(",");
+            // Upstream `yaml_command_translator.py:1165-1174`: always send `updateMask` on PATCH
+            // (even empty `updateMask=`) unless `update_disable_auto_field_mask` or already set.
+            if is_query_mask {
+                query_pairs.push((mask_path.clone(), mask_str));
+            } else if !mask_str.is_empty() {
+                insert_dotted_json(&mut body_root, mask_path, Value::String(mask_str));
             }
         }
     }
@@ -2602,30 +2739,7 @@ pub fn execute_declarative(
             } else if get_resp.is_success()
                 && spec.import_abort_if_equivalent
                 && let Ok(existing) = get_resp.json()
-                && existing.as_object().is_some_and(|ex_map| {
-                    const OUTPUT_ONLY_FIELDS: &[&str] = &[
-                        "name",
-                        "uid",
-                        "etag",
-                        "createTime",
-                        "updateTime",
-                        "deleteTime",
-                        "expireTime",
-                        "selfLink",
-                        "state",
-                        "reconciling",
-                        "satisfiesPzs",
-                        "satisfiesPzi",
-                    ];
-                    let import_subset = import_map
-                        .iter()
-                        .all(|(k, v)| ex_map.get(k).is_some_and(|ev| ev == v));
-                    let existing_subset = ex_map.iter().all(|(k, ev)| {
-                        OUTPUT_ONLY_FIELDS.contains(&k.as_str())
-                            || import_map.get(k).is_some_and(|v| v == ev)
-                    });
-                    import_subset && existing_subset
-                })
+                && existing.as_object() == Some(&import_map)
             {
                 let res_label = args
                     .positionals
@@ -2757,50 +2871,8 @@ pub fn execute_declarative(
                         .into(),
             });
         }
-        let condition: Option<Value> = if let Some(raw) = cond_raw
-            && raw != "None"
-        {
-            let mut cmap = Map::new();
-            for pair in split_gcloud_list_value(raw) {
-                if let Some((k, v)) = pair.split_once('=') {
-                    let kt = k.trim();
-                    if !matches!(kt, "expression" | "title" | "description") {
-                        return Err(GcloudError::InvalidArgument {
-                            command: ctx.command_dot_path.clone(),
-                            flag: "--condition".into(),
-                            message: format!(
-                                "valid keys are [None, description, expression, title]; received: {kt}"
-                            ),
-                        });
-                    }
-                    cmap.insert(kt.to_string(), Value::String(v.trim().to_string()));
-                }
-            }
-            if !cmap.contains_key("expression") || !cmap.contains_key("title") {
-                return Err(GcloudError::InvalidArgument {
-                    command: ctx.command_dot_path.clone(),
-                    flag: "--condition".into(),
-                    message: "Must specify both 'expression' and 'title'.".into(),
-                });
-            }
-            Some(Value::Object(cmap))
-        } else if let Some(path) = cond_file {
-            let txt = std::fs::read_to_string(path).map_err(|e| GcloudError::InvalidArgument {
-                command: ctx.command_dot_path.clone(),
-                flag: "--condition-from-file".into(),
-                message: format!("Unable to read file [{path}]: {e}"),
-            })?;
-            let val: Value = serde_json::from_str(&txt)
-                .or_else(|_| serde_yaml_ng::from_str(&txt))
-                .map_err(|e| GcloudError::InvalidArgument {
-                    command: ctx.command_dot_path.clone(),
-                    flag: "--condition-from-file".into(),
-                    message: format!("Failed to parse condition file [{path}]: {e}"),
-                })?;
-            Some(val)
-        } else {
-            None
-        };
+        let cond_explicitly_specified = cond_raw.is_some() || cond_file.is_some();
+        let condition: Option<Value> = preloaded_cond_obj.clone();
         let get_m =
             find_method(&api, effective_collection, coll_rest, "getIamPolicy").unwrap_or(method);
         let set_m = find_method(&api, effective_collection, coll_rest, "setIamPolicy").ok_or_else(
@@ -2888,6 +2960,27 @@ pub fn execute_declarative(
                     command: ctx.command_dot_path.clone(),
                     message: "Unexpected non-object IAM policy response".into(),
                 })?;
+            let had_existing_conds =
+                obj.get("bindings")
+                    .and_then(|b| b.as_array())
+                    .is_some_and(|arr| {
+                        arr.iter()
+                            .any(|b| b.get("condition").is_some_and(|c| !c.is_null()))
+                    });
+            // Upstream `iam_util.py:423-429, 639-648`: reject non-interactive mutations on
+            // policies containing conditions unless `--condition` (incl. `None`),
+            // `--condition-from-file`, or `--all` was explicitly specified.
+            if had_existing_conds && !cond_explicitly_specified && !remove_all {
+                let msg = if is_add {
+                    "Adding a binding without specifying a condition to a policy containing conditions is prohibited in non-interactive mode. Run the command again with `--condition=None`"
+                } else {
+                    "Removing a binding without specifying a condition from a policy containing conditions is prohibited in non-interactive mode. Run the command again with `--condition=None` to remove a binding without condition or run command with `--all` to remove all bindings of the specified principal and role."
+                };
+                return Err(GcloudError::CommandError {
+                    command: ctx.command_dot_path.clone(),
+                    message: msg.to_string(),
+                });
+            }
             if let Some(v) = eff_policy_ver {
                 obj.insert("version".into(), Value::Number(v.into()));
             } else if condition.is_some() {
@@ -3348,14 +3441,35 @@ pub fn execute_declarative(
         {
             json = sub;
         }
-        // R19-S2-8: Emit stderr notice on async `DELETE` requests
-        if spec.command_type.as_deref() == Some("DELETE")
-            && args.bool_flag("async")
-            && ctx.user_output_enabled()
+        // R25-S2-13: Declarative `EXPORT` strips output-only fields not listed in the schema.
+        if spec.command_type.as_deref() == Some("EXPORT")
+            && !spec.export_schema_fields.is_empty()
+            && let Some(obj) = json.as_object_mut()
         {
-            let res_name = args.positionals.first().map(|s| s.as_str()).unwrap_or("");
-            if !res_name.is_empty() {
-                eprintln!("Delete request issued for: [{res_name}]");
+            obj.retain(|k, _| spec.export_schema_fields.iter().any(|allowed| allowed == k));
+        }
+        // R19-S2-8 + R25-S2-15: Upstream `yaml_command_translator.py:1034-1038`: `--async` on
+        // declarative LRO commands emits status to stderr and returns None (empty stdout) unless
+        // an explicit `--format` was requested.
+        if effective_async_coll.is_some() && args.bool_flag("async") {
+            if ctx.user_output_enabled() {
+                let res_name = args.positionals.first().map(|s| s.as_str()).unwrap_or("");
+                let action_verb = match spec.command_type.as_deref() {
+                    Some("CREATE") => "Create request issued",
+                    Some("DELETE") => "Delete request issued",
+                    _ => "Request issued",
+                };
+                if !res_name.is_empty() {
+                    eprintln!("{action_verb} for: [{res_name}]");
+                } else {
+                    eprintln!("{action_verb}");
+                }
+                if let Some(op_name) = json.get("name").and_then(|v| v.as_str()) {
+                    eprintln!("Check operation [{op_name}] for status.");
+                }
+            }
+            if ctx.flags.format.is_none() {
+                return Ok(String::new());
             }
         }
         let rendered = format_single(&json, &disp);

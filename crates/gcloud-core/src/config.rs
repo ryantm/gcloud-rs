@@ -580,8 +580,25 @@ impl ConfigStore {
             }
         }
 
-        // 4. Property callbacks (e.g., `metrics/agent_name`, dynamic storage dirs, `app/runtime_root`)
+        // 4. Property callbacks (e.g., `metrics/agent_name`, dynamic storage dirs, `app/runtime_root`,
+        // and GCE metadata callbacks for `core/account` and `core/project`).
         match (section, name) {
+            ("core", "account") => {
+                return query_gce_metadata(
+                    &self.config_dir,
+                    "/computeMetadata/v1/instance/service-accounts/default/email",
+                )
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            }
+            ("core", "project") => {
+                return query_gce_metadata(
+                    &self.config_dir,
+                    "/computeMetadata/v1/project/project-id",
+                )
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            }
             ("metrics", "agent_name") => return detect_ai_agent(),
             ("storage", "rsync_files_directory") => {
                 return Some(
@@ -1418,6 +1435,39 @@ impl ConfigStore {
             });
         }
 
+        // Upstream `properties.VALUES.AllValues()` invokes property callbacks for core/account
+        // and core/project (GCE metadata) when not explicitly set.
+        if !props
+            .get("core")
+            .and_then(|m| m.get("account"))
+            .is_some_and(|v| v.as_deref().is_some_and(|s| !s.is_empty()))
+            && let Some(acct) = query_gce_metadata(
+                &self.config_dir,
+                "/computeMetadata/v1/instance/service-accounts/default/email",
+            )
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            props
+                .entry("core".into())
+                .or_default()
+                .insert("account".into(), Some(acct));
+        }
+        if !props
+            .get("core")
+            .and_then(|m| m.get("project"))
+            .is_some_and(|v| v.as_deref().is_some_and(|s| !s.is_empty()))
+            && let Some(proj) =
+                query_gce_metadata(&self.config_dir, "/computeMetadata/v1/project/project-id")
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+        {
+            props
+                .entry("core".into())
+                .or_default()
+                .insert("project".into(), Some(proj));
+        }
+
         if include_all {
             for spec in crate::upstream_properties::UPSTREAM_ALL_PROPERTIES {
                 if spec.is_hidden || spec.is_internal {
@@ -1453,15 +1503,21 @@ impl ConfigStore {
     }
 
     pub fn list_configurations(&self) -> Vec<ConfigurationInfo> {
+        self.list_configurations_strict().unwrap_or_default()
+    }
+
+    pub fn list_configurations_strict(&self) -> Result<Vec<ConfigurationInfo>> {
         let mut out = Vec::new();
         let cfg_dir = self.configurations_dir();
         if let Ok(entries) = fs::read_dir(&cfg_dir) {
-            for e in entries.flatten() {
+            let mut entries_vec: Vec<_> = entries.flatten().collect();
+            entries_vec.sort_by_key(|e| e.file_name());
+            for e in entries_vec {
                 let fname = e.file_name().to_string_lossy().to_string();
                 if let Some(name) = fname.strip_prefix("config_")
                     && validate_config_name(name).is_ok()
                 {
-                    let props = Self::read_ini(&e.path());
+                    let props = Self::read_ini_strict(&e.path())?;
                     out.push(ConfigurationInfo {
                         name: name.to_string(),
                         is_active: name == self.active_config_name,
@@ -1478,7 +1534,7 @@ impl ConfigStore {
             });
         }
         out.sort_by(|a, b| a.name.cmp(&b.name));
-        out
+        Ok(out)
     }
 
     pub fn create_configuration(&self, name: &str, activate: bool) -> Result<()> {
@@ -1683,11 +1739,12 @@ fn is_valid_project_id(s: &str) -> bool {
 }
 
 fn is_valid_universe_domain(s: &str) -> bool {
-    !s.is_empty()
-        && !s.starts_with('.')
-        && !s.ends_with('.')
-        && !s.contains("..")
-        && s.bytes()
+    let check = s.strip_suffix('.').unwrap_or(s);
+    !check.is_empty()
+        && !check.starts_with('.')
+        && !check.contains("..")
+        && check
+            .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
 }
 
@@ -1989,6 +2046,17 @@ impl RuntimeContext {
 
         let mcp_metrics = get_valid_mcp_metrics_string();
 
+        let gocloud_fragment =
+            if std::env::var("CLOUDSDK_FROM_GOCLOUD").ok().as_deref() == Some("1") {
+                let go_ver = std::env::var("CLOUDSDK_GOCLOUD_GO_VERSION")
+                    .ok()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "0".to_string());
+                format!(" gl-go/{go_ver}")
+            } else {
+                String::new()
+            };
+
         let runtime_fragment = if let Ok(py_ver) = std::env::var("GCLOUD_RS_COMPAT_PYTHON_VERSION")
         {
             format!("python/{py_ver}")
@@ -2027,7 +2095,7 @@ impl RuntimeContext {
             .unwrap_or_default();
 
         format!(
-            "google-cloud-sdk gcloud/{}{} command/{} invocation-id/{} environment/{} environment-version/{} client-os/{} client-os-ver/{} client-pltf-arch/{} interactive/{} from-script/{} {} term/{} {} ({} {}){}",
+            "google-cloud-sdk gcloud/{}{} command/{} invocation-id/{} environment/{} environment-version/{} client-os/{} client-os-ver/{} client-pltf-arch/{} interactive/{} from-script/{}{} {} term/{} {} ({} {}){}",
             self.sdk_version,
             agent_fragment,
             self.command_dot_path,
@@ -2039,6 +2107,7 @@ impl RuntimeContext {
             arch,
             interactive,
             from_script,
+            gocloud_fragment,
             runtime_fragment,
             term,
             mcp_metrics,
@@ -2254,24 +2323,177 @@ fn interpolate_ini_value_strict(
     Ok(out)
 }
 
+/// Query GCE VM metadata server for a single path (e.g. `/computeMetadata/v1/project/project-id`),
+/// returning `None` immediately on non-GCE hosts without network delay unless `GCE_METADATA_HOST`,
+/// `GCE_METADATA_ROOT`, or `GCE_METADATA_IP` is set or Linux DMI / `$CLOUDSDK_CONFIG/gce` indicates GCE.
+pub fn query_gce_metadata(config_dir: &Path, path_and_query: &str) -> Option<String> {
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+    if std::env::var("NO_GCE_CHECK")
+        .ok()
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
+    {
+        return None;
+    }
+    let env_host = std::env::var("GCE_METADATA_HOST")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            std::env::var("GCE_METADATA_ROOT")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+    let env_ip = std::env::var("GCE_METADATA_IP")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if env_host.is_none() && env_ip.is_none() {
+        let gce_cache = config_dir.join("gce");
+        if let Ok(meta) = fs::metadata(&gce_cache)
+            && let Ok(modified) = meta.modified()
+            && let Ok(age) = modified.elapsed()
+            && age < std::time::Duration::from_secs(600)
+            && let Ok(contents) = fs::read_to_string(&gce_cache)
+        {
+            if contents.trim().eq_ignore_ascii_case("false") {
+                return None;
+            }
+        } else {
+            let on_gce_dmi = [
+                "/sys/class/dmi/id/product_name",
+                "/sys/class/dmi/id/sys_vendor",
+            ]
+            .iter()
+            .any(|p| {
+                fs::read_to_string(p)
+                    .ok()
+                    .is_some_and(|s| s.contains("Google"))
+            });
+            if !on_gce_dmi {
+                return None;
+            }
+        }
+    }
+    let format_host_addr = |raw: &str| -> (String, String) {
+        if raw.starts_with('[') {
+            if raw.contains("]:") {
+                (raw.to_string(), raw.to_string())
+            } else {
+                (raw.to_string(), format!("{raw}:80"))
+            }
+        } else if raw.matches(':').count() >= 2 {
+            (format!("[{raw}]"), format!("[{raw}]:80"))
+        } else if raw.contains(':') {
+            (raw.to_string(), raw.to_string())
+        } else {
+            (raw.to_string(), format!("{raw}:80"))
+        }
+    };
+    let raw_host = env_host
+        .as_deref()
+        .unwrap_or("metadata.google.internal")
+        .trim_start_matches("http://")
+        .trim_start_matches("https://")
+        .trim_end_matches('/');
+    let (host_header, addr_str) = format_host_addr(raw_host);
+    let fallback_ip = env_ip.unwrap_or_else(|| "169.254.169.254".to_string());
+    let (_, fallback_addr) = format_host_addr(
+        fallback_ip
+            .trim_start_matches("http://")
+            .trim_start_matches("https://")
+            .trim_end_matches('/'),
+    );
+    let addrs: Vec<SocketAddr> = match addr_str.to_socket_addrs() {
+        Ok(it) => {
+            let v: Vec<SocketAddr> = it.collect();
+            if v.is_empty() && env_host.is_none() {
+                fallback_addr.parse().into_iter().collect()
+            } else {
+                v
+            }
+        }
+        Err(_) if env_host.is_none() => fallback_addr.parse().into_iter().collect(),
+        Err(_) => Vec::new(),
+    };
+    let mut connected = None;
+    for addr in addrs {
+        if let Ok(s) = TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(400)) {
+            connected = Some(s);
+            break;
+        }
+    }
+    let mut s = connected?;
+    let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+    let _ = s.set_write_timeout(Some(std::time::Duration::from_secs(2)));
+    let req = format!(
+        "GET {path_and_query} HTTP/1.1\r\nHost: {host_header}\r\nMetadata-Flavor: Google\r\nConnection: close\r\n\r\n"
+    );
+    s.write_all(req.as_bytes()).ok()?;
+    let mut resp = Vec::new();
+    let mut buf = [0u8; 4096];
+    let mut sep_pos: Option<usize> = None;
+    let mut content_length: Option<usize> = None;
+    loop {
+        match s.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                resp.extend_from_slice(&buf[..n]);
+                if sep_pos.is_none()
+                    && let Some(pos) = resp.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    sep_pos = Some(pos);
+                    let hdr_str = String::from_utf8_lossy(&resp[..pos]);
+                    for line in hdr_str.lines().skip(1) {
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.trim().eq_ignore_ascii_case("content-length")
+                        {
+                            content_length = v.trim().parse::<usize>().ok();
+                        }
+                    }
+                }
+                if let (Some(pos), Some(cl)) = (sep_pos, content_length)
+                    && resp.len() >= pos + 4 + cl
+                {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let pos = sep_pos?;
+    let hdr_str = String::from_utf8_lossy(&resp[..pos]);
+    let status_line = hdr_str.lines().next()?;
+    let status: u16 = status_line.split_whitespace().nth(1)?.parse().ok()?;
+    if !(200..300).contains(&status) {
+        return None;
+    }
+    let body_slice = &resp[pos + 4..];
+    let body_bytes = if let Some(cl) = content_length {
+        &body_slice[..cl.min(body_slice.len())]
+    } else {
+        body_slice
+    };
+    Some(String::from_utf8_lossy(body_bytes).into_owned())
+}
+
 fn is_valid_netloc_host(host: &str) -> bool {
     if host.is_empty() {
         return false;
     }
-    // IPv6 literal (with or without brackets; matches upstream `\[?[A-F0-9]*:[A-F0-9:]+\]?`, incl. `[::]`)
-    let stripped_v6 = host
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(host);
-    if stripped_v6.len() >= 2
-        && stripped_v6.contains(':')
-        && stripped_v6
-            .chars()
-            .all(|c| c.is_ascii_hexdigit() || c == ':')
+    // Match upstream `validators.py:55-60` (`_VALID_ENDPOINT_OVERRIDE_REGEX`):
+    // 1. Domain name: `[A-Z0-9](?:[A-Z0-9-.])+`
+    let bytes = host.as_bytes();
+    if bytes.len() >= 2
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'.')
     {
         return true;
     }
-    // IPv4 address
+    // 2. IPv4: `\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}`
     let parts: Vec<&str> = host.split('.').collect();
     if parts.len() == 4
         && parts
@@ -2280,44 +2502,37 @@ fn is_valid_netloc_host(host: &str) -> bool {
     {
         return true;
     }
-    // Domain name or localhost: starts with alnum, length >= 2, chars in [A-Za-z0-9-.]
-    let bytes = host.as_bytes();
-    bytes.len() >= 2
-        && bytes[0].is_ascii_alphanumeric()
-        && bytes
-            .iter()
-            .all(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'.')
+    // 3. IPv6: `\[?[A-F0-9]*:[A-F0-9:]+\]?` (case-insensitive)
+    let stripped_v6 = host.strip_prefix('[').unwrap_or(host);
+    let stripped_v6 = stripped_v6.strip_suffix(']').unwrap_or(stripped_v6);
+    if let Some(colon_idx) = stripped_v6.find(':') {
+        let after = &stripped_v6[colon_idx + 1..];
+        if !after.is_empty()
+            && stripped_v6
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() || c == ':')
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn split_host_and_optional_port(authority: &str) -> Option<(&str, Option<&str>)> {
     if authority.is_empty() {
         return None;
     }
-    if let Some(rest) = authority.strip_prefix('[') {
-        let close = rest.find(']')?;
-        let host = &authority[..=close + 1];
-        let after = &rest[close + 1..];
-        if after.is_empty() {
-            return Some((host, None));
-        }
-        let port = after.strip_prefix(':')?;
-        if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
-            return None;
-        }
-        return Some((host, Some(port)));
-    }
-    // If multiple colons, treat as bare IPv6 without port
-    let colon_count = authority.bytes().filter(|&b| b == b':').count();
-    if colon_count > 1 {
+    if is_valid_netloc_host(authority) {
         return Some((authority, None));
     }
-    if let Some((h, p)) = authority.split_once(':') {
-        if p.is_empty() || !p.chars().all(|c| c.is_ascii_digit()) {
-            return None;
-        }
+    if let Some((h, p)) = authority.rsplit_once(':')
+        && !p.is_empty()
+        && p.chars().all(|c| c.is_ascii_digit())
+        && is_valid_netloc_host(h)
+    {
         return Some((h, Some(p)));
     }
-    Some((authority, None))
+    None
 }
 
 /// Map any Unicode General Category `Nd` decimal digit character to its 0..=9 digit value,
@@ -2565,7 +2780,6 @@ pub fn parse_duration_seconds(raw: &str, default_suffix: &str) -> std::result::R
     let mut total_hours = 0.0f64;
     let mut total_minutes = 0.0f64;
     let mut total_seconds_part = 0.0f64;
-    let mut any_calendar = false;
     let mut t_separator = false;
     let mut t_implied = !has_p;
     let mut chars = iso.chars().peekable();
@@ -2591,8 +2805,11 @@ pub fn parse_duration_seconds(raw: &str, default_suffix: &str) -> std::result::R
         }
         let mut num_buf = String::new();
         while let Some(&ch) = chars.peek() {
-            if ch.is_ascii_digit() || ch == '.' || ch == ',' {
-                num_buf.push(if ch == ',' { '.' } else { ch });
+            if let Some(d) = unicode_decimal_digit(ch) {
+                num_buf.push((b'0' + d) as char);
+                chars.next();
+            } else if ch == '.' || ch == ',' {
+                num_buf.push('.');
                 chars.next();
             } else {
                 break;
@@ -2639,20 +2856,16 @@ pub fn parse_duration_seconds(raw: &str, default_suffix: &str) -> std::result::R
         match (in_time, unit_buf.as_str()) {
             (_, "Y") => {
                 total_years += val;
-                any_calendar = true;
             }
             (false, "M") => {
                 total_months += val;
-                any_calendar = true;
                 t_implied = true;
             }
             (_, "W") => {
                 total_days += val * 7.0;
-                any_calendar = true;
             }
             (_, "D") => {
                 total_days += val;
-                any_calendar = true;
             }
             (_, "H") => {
                 t_implied = true;
@@ -2689,6 +2902,8 @@ pub fn parse_duration_seconds(raw: &str, default_suffix: &str) -> std::result::R
     if !any_unit && !has_p && !t_separator {
         return Err(format!("Invalid duration [{raw}]."));
     }
+    // Upstream `iso_duration.py:200-205`: `calendar` starts False and only becomes True in
+    // `_Normalize()` when `days`, `months`, or `years` is non-zero.
     Ok(sign
         * normalize_iso_duration_seconds(
             total_years,
@@ -2697,7 +2912,7 @@ pub fn parse_duration_seconds(raw: &str, default_suffix: &str) -> std::result::R
             total_hours,
             total_minutes,
             total_seconds_part,
-            any_calendar,
+            false,
         ))
 }
 
